@@ -1,4 +1,5 @@
-import { Controller, Post, Body, UseGuards, Req, Get, Headers } from '@nestjs/common';
+import { BadRequestException, Controller, Post, Body, UseGuards, Req, Get, Headers, type RawBodyRequest } from '@nestjs/common';
+import type { Request } from 'express';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { PaymentsService } from './payments.service';
 import { CreateWalletTopupOrderDto } from './dto/create-wallet-topup-order.dto';
@@ -6,6 +7,7 @@ import { CreateSubscriptionRenewalOrderDto } from './dto/create-subscription-ren
 import { CreateAgentRegistrationOrderDto } from './dto/create-agent-registration-order.dto';
 import { ConfirmRazorpayPaymentDto } from './dto/confirm-razorpay-payment.dto';
 import { JwtAuthGuard } from '../../auth/jwt-auth.guard';
+import { Public } from '../../auth/public.decorator';
 
 @ApiTags('Payments')
 @ApiBearerAuth()
@@ -69,14 +71,17 @@ export class PaymentsController {
     return this.paymentsService.confirmAgentRegistrationPaid(dto);
   }
 
+  @Public()
   @Post('razorpay/webhook')
   @ApiOperation({ summary: 'Razorpay webhook for payment.captured/payment.failed reconciliation' })
   async razorpayWebhook(
-    @Body() body: any,
+    @Req() request: RawBodyRequest<Request>,
     @Headers('x-razorpay-signature') signature?: string,
   ) {
-    const rawBody = typeof body === 'string' ? body : JSON.stringify(body || {});
-    return this.paymentsService.handleRazorpayWebhook(rawBody, signature);
+    if (!request.rawBody) {
+      throw new BadRequestException('Missing raw Razorpay webhook body');
+    }
+    return this.paymentsService.handleRazorpayWebhook(request.rawBody, signature);
   }
 
  // Backward-compatible endpoints currently used by parts of the frontend.

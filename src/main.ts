@@ -20,7 +20,7 @@ import { AppModule } from './app.module';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { PrismaService } from './prisma.service';
 import { BigIntSerializerInterceptor } from './common/interceptors/bigint-serializer.interceptor';
-import { LogLevel, RequestMethod, ValidationPipe } from '@nestjs/common';
+import { LogLevel, RequestMethod, ValidationPipe, type RawBodyRequest } from '@nestjs/common';
 import { ensureUniqueOpenApiOperationIds } from './common/swagger/normalize-openapi';
 import * as express from 'express';
 import compression from 'compression';
@@ -93,7 +93,15 @@ async function bootstrap() {
 
  // Allow large STAAH ARI inventory/rate/restriction payloads.
  // Default Express JSON limit is too small for multi-date ARI pushes.
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({
+    limit: '25mb',
+    verify(request, _response, body) {
+      const requestPath = request.url?.split('?', 1)[0].replace(/\/$/, '').toLowerCase();
+      if (requestPath === '/api/v1/payments/razorpay/webhook') {
+        (request as RawBodyRequest<typeof request>).rawBody = body;
+      }
+    },
+  }));
   app.use(express.urlencoded({ limit: '25mb', extended: true }));
 
  // Trust reverse proxy when explicitly configured (required for accurate client IP behind Nginx/LB).
