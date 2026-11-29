@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import test from 'node:test';
+import nodemailer from 'nodemailer';
 import { readSupplierVoucherScope, supplierVoucherLink, voucherRecipientHash } from '../src/modules/itineraries/services/supplier-voucher-links';
 import { SupplierVoucherService } from '../src/modules/itineraries/services/supplier-voucher.service';
 import { ItinerariesController } from '../src/modules/itineraries/itineraries.controller';
@@ -20,6 +21,54 @@ const vehicle = { kind: 'vehicle' as const, planId: 42, voucherId: 27, version: 
 const provider = {
   kind: 'provider-hotel' as const, planId: 42, hotelId: 24, stayIds: [9], recipientHash: voucherRecipientHash('hotel@example.com'),
 };
+
+test('booking SMTP relay uses verified TLS and shared credentials only for booking confirmations', (t) => {
+  const settings = {
+    BOOKING_CONFIRMATION_MAIL_ENABLED: 'true',
+    BOOKING_CONFIRMATION_MAIL_RELAY_PORT: '1587',
+    DAILY_MOMENT_MAIL_ENABLED: 'false',
+    BOOKING_CONFIRMATION_MAIL_HOST: 'legacy.example',
+    BOOKING_CONFIRMATION_MAIL_PORT: '2525',
+    BOOKING_CONFIRMATION_MAIL_SECURE: 'false',
+    BOOKING_CONFIRMATION_MAIL_USER: 'legacy-user',
+    BOOKING_CONFIRMATION_MAIL_PASS: 'legacy-password',
+    SMTP_HOST: 'relay.example',
+    SMTP_USER: 'shared-user',
+    SMTP_PASS: 'shared-password',
+    SMTP_FROM: 'sender@example.com',
+  };
+  const previous = Object.fromEntries(Object.keys(settings).map(key => [key, process.env[key]]));
+  Object.assign(process.env, settings);
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const fakeTransport = {} as ReturnType<typeof nodemailer.createTransport>;
+  const transport = t.mock.method(nodemailer, 'createTransport', () => fakeTransport);
+  const makeNotifier = () => new ItineraryBookingConfirmationEmailNotifierService(null as any, null as any) as any;
+  const notifier = makeNotifier();
+
+  assert.equal(notifier.getTransporter('Daily Moment'), null);
+  assert.equal(transport.mock.callCount(), 0);
+  assert.equal(notifier.getTransporter('booking confirmation'), fakeTransport);
+  assert.deepEqual(transport.mock.calls[0].arguments[0], {
+    host: '127.0.0.1', port: 1587, secure: false, requireTLS: true,
+    tls: { servername: 'relay.example' }, auth: { user: 'shared-user', pass: 'shared-password' },
+  });
+
+  process.env.BOOKING_CONFIRMATION_MAIL_RELAY_PORT = '65536';
+  assert.equal(makeNotifier().getTransporter('booking confirmation'), null);
+  assert.equal(transport.mock.callCount(), 1);
+
+  delete process.env.BOOKING_CONFIRMATION_MAIL_RELAY_PORT;
+  assert.equal(makeNotifier().getTransporter('booking confirmation'), fakeTransport);
+  assert.deepEqual(transport.mock.calls[1].arguments[0], {
+    host: 'legacy.example', port: 2525, secure: false, auth: { user: 'legacy-user', pass: 'legacy-password' },
+  });
+});
 
 function setup({ withEmailDetails = false, withBasePlan = true } = {}) {
   let version = 1;
