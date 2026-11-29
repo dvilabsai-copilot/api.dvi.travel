@@ -21,7 +21,7 @@ const provider = {
   kind: 'provider-hotel' as const, planId: 42, hotelId: 24, stayIds: [9], recipientHash: voucherRecipientHash('hotel@example.com'),
 };
 
-function setup() {
+function setup({ withEmailDetails = false, withBasePlan = true } = {}) {
   let version = 1;
   let vehicleVersion = 1;
   let vehicleStatus = 1;
@@ -32,13 +32,19 @@ function setup() {
   ];
   let masterEmail = 'hotel@example.com';
   let details = {
-    status: 'pending', confirmedBy: '', phone: '', emails: ['hotel@example.com'],
+    status: 'pending', confirmedBy: withEmailDetails ? ' Reservations & Sales ' : '', phone: '', emails: ['hotel@example.com'],
     hotelResponse: undefined as Record<string, string> | undefined,
     rooms: [{ category: 'Superior', quantity: 2, rate: 5000 }], cancellationPolicies: [],
   };
   const emails: Array<{ recipients: string[]; subject: string; html: string; scoped: boolean }> = [];
   const prisma = {
-    dvi_confirmed_itinerary_plan_details: { findFirst: async () => ({ itinerary_quote_ID: 'Q-42' }) },
+    dvi_confirmed_itinerary_plan_details: { findFirst: async () => ({ itinerary_quote_ID: 'Q-42', confirmed_itinerary_plan_ID: 84 }) },
+    dvi_itinerary_plan_details: {
+      findUnique: async () => withBasePlan ? { itinerary_quote_ID: 'Q-42', agent_id: withEmailDetails ? 7 : null } : null,
+    },
+    dvi_global_settings: { findFirst: async () => withEmailDetails ? { site_title: 'DVi Holidays', company_logo: 'DVi Logo.png' } : null },
+    dvi_agent: { findUnique: async () => ({ travel_expert_id: 3 }) },
+    dvi_staff_details: { findFirst: async () => ({ staff_name: 'Assigned Expert', staff_mobile: '9876543210', staff_email: ' expert@example.com ' }) },
     dvi_cancelled_itineraries: { findFirst: async () => cancelled ? { cancelled_itinerary_ID: 31 } : null },
     dvi_itinerary_quote_revision: { findUnique: async () => revision },
     dvi_itinerary_route_details: { findFirst: async () => ({ itinerary_route_ID: hotel.routeId }) },
@@ -78,7 +84,10 @@ function setup() {
     },
     dvi_vendor_details: { findFirst: async () => ({ vendor_name: 'Fixture transport' }) },
     dvi_vehicle_type: { findFirst: async () => ({ vehicle_type_title: 'Sedan' }) },
-    dvi_hotel: { findFirst: async () => ({ hotel_name: 'Fixture hotel', hotel_email: masterEmail }) },
+    dvi_hotel: {
+      findFirst: async () => ({ hotel_name: 'Fixture hotel', hotel_email: masterEmail }),
+      findMany: async () => withEmailDetails ? [{ hotel_id: 24, hotel_address: ' 12 Tea Hill Road\nMunnar, Kerala 685612 ' }] : [],
+    },
     dvi_confirmed_itinerary_plan_hotel_details: { findMany: async ({ where }: any) => {
       assert.equal(where.itinerary_plan_id, 42);
       assert.equal(where.hotel_id, 24);
@@ -86,6 +95,13 @@ function setup() {
       assert.equal(where.hotel_cancellation_status, 0);
       return providerRows;
     } },
+  };
+  const hotelBlocking = {
+    getLeadGuest: async (planId: number, confirmedPlanId: number) => {
+      assert.equal(planId, 42);
+      assert.equal(confirmedPlanId, 84);
+      return withEmailDetails ? { name: 'Sample Guest', salutation: 'Mr' } : { name: '', salutation: '' };
+    },
   };
   const transport = {
     isDispatchEnabled: () => true,
@@ -95,7 +111,7 @@ function setup() {
     },
   };
   return {
-    service: new SupplierVoucherService(prisma as never, transport as never),
+    service: new SupplierVoucherService(prisma as never, transport as never, hotelBlocking as never),
     emails,
     get hotelDetails() { return details; },
     get vehicleStatus() { return vehicleStatus; },
@@ -129,6 +145,10 @@ test('offline hotel confirmation updates the scoped stay once and preserves save
   assert.equal(voucher.reference, 'Q-42');
   assert.equal(voucher.canConfirm, true);
   assert.equal('emails' in voucher, false);
+  assert.ok('hotelVoucher' in voucher && voucher.hotelVoucher);
+  assert.equal(voucher.hotelVoucher.greeting, 'Dear Reservations Team,');
+  assert.equal(voucher.hotelVoucher.guestName, '');
+  assert.equal(voucher.hotelVoucher.hotelAddress, undefined);
   const contact = { token, confirmedBy: 'Fixture contact', phone: '9876543210' };
   await assert.rejects(fixture.service.confirm(contact), /reservation number/);
   await assert.rejects(fixture.service.confirm({ ...contact, reservationNo: 'H-42' }), /hotel email/);
@@ -148,6 +168,25 @@ test('offline hotel confirmation updates the scoped stay once and preserves save
   await assert.rejects(() => fixture.service.open(token), /invalid, expired/);
 });
 
+test('an existing signed hotel link opens with the same presentation data as the voucher email', async () => {
+  const fixture = setup({ withEmailDetails: true });
+  fixture.setHotelStatus('confirmed');
+  const voucher = await fixture.service.open(tokenFrom(supplierVoucherLink(hotel)));
+  assert.equal(voucher.canConfirm, false);
+  assert.ok('hotelVoucher' in voucher && voucher.hotelVoucher);
+  assert.deepEqual(voucher.hotelVoucher, {
+    siteTitle: 'DVi Holidays',
+    logoUrl: 'https://vouchers.example/uploads/logo/DVi%20Logo.png',
+    hotelAddress: '12 Tea Hill Road\nMunnar, Kerala 685612',
+    greeting: 'Dear Mr/Ms Reservations & Sales',
+    welcome: 'Greetings from DVi Holidays!',
+    introduction: 'Thank you for your support. Please review the stay details below.',
+    guestName: 'Mr. Sample Guest',
+    travelExpert: { name: 'Assigned Expert', phone: '9876543210', email: 'expert@example.com' },
+  });
+  assert.equal('emails' in voucher, false);
+});
+
 test('vehicle email uses only the saved recipient and confirmation consumes the voucher version', async () => {
   const fixture = setup();
   assert.deepEqual(await fixture.service.sendVehicleVoucher(42, 27), { status: 'sent' });
@@ -158,7 +197,9 @@ test('vehicle email uses only the saved recipient and confirmation consumes the 
   assert.match(fixture.emails[0].html, />Confirm Book</);
   const token = fixture.emails[0].html.match(/#token=([^"]+)"/)![1];
   assert.deepEqual(readSupplierVoucherScope(token), vehicle);
-  assert.equal((await fixture.service.open(token)).canConfirm, true);
+  const voucher = await fixture.service.open(token);
+  assert.equal(voucher.canConfirm, true);
+  assert.equal('hotelVoucher' in voucher, false);
   await assert.rejects(() => fixture.service.confirm({ token, confirmedBy: 'Fixture', phone: '9876543210' }), /reservation number/);
   await fixture.service.confirm({ token, confirmedBy: 'Fixture', phone: '9876543210', reservationNo: 'X27' });
   assert.equal(fixture.vehicleStatus, 4);
@@ -167,7 +208,7 @@ test('vehicle email uses only the saved recipient and confirmation consumes the 
 });
 
 test('non-pending hotel statuses remain viewable until cancelled or superseded', async () => {
-  const fixture = setup();
+  const fixture = setup({ withBasePlan: false });
   const token = tokenFrom(supplierVoucherLink(hotel));
   for (const status of ['waitinglist', 'blocked', 'confirmed', 'sold_out']) {
     fixture.setHotelStatus(status);
@@ -189,7 +230,9 @@ test('cancelled vouchers, partial cancellations, and revoked provider recipients
   fixture.cancelVehicle();
   await assert.rejects(() => fixture.service.open(vehicleToken), /invalid, expired/);
   const providerToken = tokenFrom(supplierVoucherLink(provider));
-  assert.equal((await fixture.service.open(providerToken)).canConfirm, false);
+  const voucher = await fixture.service.open(providerToken);
+  assert.equal(voucher.canConfirm, false);
+  assert.equal('hotelVoucher' in voucher, false);
   await assert.rejects(() => fixture.service.confirm({ token: providerToken, confirmedBy: 'Fixture', phone: '9876543210' }), /invalid, expired/);
   fixture.removeProviderRecipient();
   await assert.rejects(() => fixture.service.open(providerToken), /invalid, expired/);

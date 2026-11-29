@@ -6,7 +6,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Prisma, dvi_itinerary_offline_hotel_booking } from '@prisma/client';
 import { Request } from 'express';
 import { plainToInstance } from 'class-transformer';
-import { isEmail, validateSync } from 'class-validator';
+import { validateSync } from 'class-validator';
 import { PrismaService } from '../../prisma.service';
 import { Public } from '../../auth/public.decorator';
 import { getRoleId, isLegacyTravelExpertUser, SystemRole } from '../auth/constants/system-role.constants';
@@ -18,9 +18,10 @@ import { ItineraryAccessService, ItineraryViewer } from './services/itinerary-ac
 import { loadOfflineHotelAddresses, loadOfflineHotelContacts } from './services/offline-hotel-contacts';
 import { HotelBlockEmailService } from './services/hotel-block-email.service';
 import { HotelBlockingService } from './services/hotel-blocking.service';
+import { getAssignedTravelExpert, loadOfflineHotelVoucherContext } from './services/offline-hotel-voucher-context';
 import { renderOfflineHotelVoucher } from './templates/offline-hotel-voucher.template';
 import { readOfflineHotelVoucherScope } from './utils/offline-hotel-voucher-link';
-import { supplierVoucherLink, supplierVoucherPublicOrigin } from './services/supplier-voucher-links';
+import { supplierVoucherLink } from './services/supplier-voucher-links';
 
 type BookingRequest = Request & { user?: ItineraryViewer & { userId?: number | string } };
 
@@ -149,7 +150,7 @@ export class OfflineHotelBookingController {
 
     const [contacts, expert] = await Promise.all([
       loadOfflineHotelContacts(this.prisma, body.hotelKeys),
-      this.getAssignedTravelExpert(planId),
+      getAssignedTravelExpert(this.prisma, planId),
     ]);
     return { contacts, confirmedBy: expert?.staff_name?.trim() ?? '' };
   }
@@ -165,7 +166,7 @@ export class OfflineHotelBookingController {
     await this.access.assertCanViewPlan(planId, request.user);
     assertRoomNightsWithinStay(body.stay, body.details);
     const [voucher, addresses] = await Promise.all([
-      this.getVoucherContext(planId),
+      loadOfflineHotelVoucherContext(this.prisma, this.hotelBlocking, planId),
       loadOfflineHotelAddresses(this.prisma, [body.stay.hotelKey]),
     ]);
     const { subject, html } = renderOfflineHotelVoucher(voucher, body.stay, body.details, {
@@ -190,7 +191,7 @@ export class OfflineHotelBookingController {
     const stays = [...new Map(body.stays.map((stay) => [stayKey(stay), stay])).values()];
     const routeIds = [...new Set(stays.map((stay) => stay.routeId))];
     const [voucher, bookings, routes, addresses] = await Promise.all([
-      this.getVoucherContext(planId),
+      loadOfflineHotelVoucherContext(this.prisma, this.hotelBlocking, planId),
       this.prisma.dvi_itinerary_offline_hotel_booking.findMany({
         where: { itinerary_plan_id: planId, group_type: groupType, route_id: { in: routeIds } },
       }),
@@ -335,65 +336,6 @@ export class OfflineHotelBookingController {
       }
       throw error;
     }
-  }
-
-  private async getVoucherContext(planId: number) {
-    const [plan, settings, confirmedPlan, expert] = await Promise.all([
-      this.prisma.dvi_itinerary_plan_details.findUnique({
-        where: { itinerary_plan_ID: planId, deleted: 0 },
-        select: { itinerary_quote_ID: true },
-      }),
-      this.prisma.dvi_global_settings.findFirst({
-        where: { status: 1, deleted: 0 },
-        orderBy: { global_settings_ID: 'asc' },
-        select: { site_title: true, company_logo: true },
-      }),
-      this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
-        where: { itinerary_plan_ID: planId, deleted: 0 },
-        orderBy: { confirmed_itinerary_plan_ID: 'desc' },
-        select: { confirmed_itinerary_plan_ID: true, itinerary_quote_ID: true },
-      }),
-      this.getAssignedTravelExpert(planId),
-    ]);
-    if (!plan) throw new BadRequestException('The itinerary is no longer available.');
-    const { name, salutation } = await this.hotelBlocking.getLeadGuest(planId, confirmedPlan?.confirmed_itinerary_plan_ID ?? null);
-    const logo = settings?.company_logo?.trim();
-    const logoPath = logo && /^[\w-][\w. -]*\.(png|jpe?g|gif|webp)$/i.test(logo)
-      ? '/uploads/logo/' + encodeURIComponent(logo)
-      : '/assets/img/DVi-Logo1-2048x1860.png';
-    const origin = supplierVoucherPublicOrigin();
-    const expertEmail = expert?.staff_email?.trim();
-    return {
-      quote: confirmedPlan?.itinerary_quote_ID?.trim() || plan.itinerary_quote_ID?.trim() || String(planId),
-      siteTitle: settings?.site_title?.trim() || 'DVi Travel',
-      customerName: name,
-      customerSalutation: salutation,
-      logoUrl: origin ? origin + logoPath : undefined,
-      travelExpert: {
-        name: expert?.staff_name?.trim(),
-        phone: expert?.staff_mobile?.trim(),
-        email: expertEmail && isEmail(expertEmail) ? expertEmail : undefined,
-      },
-    };
-  }
-
-  private async getAssignedTravelExpert(planId: number) {
-    const plan = await this.prisma.dvi_itinerary_plan_details.findUnique({
-      where: { itinerary_plan_ID: planId, deleted: 0 },
-      select: { agent_id: true },
-    });
-    if (!plan?.agent_id) return null;
-
-    const agent = await this.prisma.dvi_agent.findUnique({
-      where: { agent_ID: plan.agent_id, deleted: 0 },
-      select: { travel_expert_id: true },
-    });
-    if (!agent?.travel_expert_id) return null;
-
-    return this.prisma.dvi_staff_details.findFirst({
-      where: { staff_id: agent.travel_expert_id, deleted: 0 },
-      select: { staff_name: true, staff_email: true, staff_mobile: true },
-    });
   }
 
   private assertScope(request: BookingRequest, planId: number, groupType: number) {

@@ -1,4 +1,5 @@
 import type { OfflineHotelBookingDetailsDto, OfflineVoucherStayDto } from '../dto/offline-hotel-booking.dto';
+import { offlineHotelVoucherPresentation, type OfflineHotelVoucherContext } from '../services/offline-hotel-voucher-context';
 import { offlineHotelBookingStatusLabels } from '../utils/offline-hotel-booking-status';
 
 const escapeHtml = (value: string | number) => String(value).replace(/[&<>"']/g, (character) =>
@@ -9,22 +10,17 @@ const moneyFormat = new Intl.NumberFormat('en-IN', { style: 'currency', currency
 const date = (value: string) => dateFormat.format(new Date(value));
 
 export function renderOfflineHotelVoucher(
-  { quote, siteTitle, customerName, customerSalutation, logoUrl, travelExpert }: {
-    quote: string; siteTitle: string; customerName: string; customerSalutation: string;
-    logoUrl?: string; travelExpert: { name?: string; phone?: string; email?: string };
-  },
+  context: OfflineHotelVoucherContext,
   stay: OfflineVoucherStayDto,
   details: OfflineHotelBookingDetailsDto,
   { confirmationUrl, hotelAddress }: { confirmationUrl?: string; hotelAddress?: string },
 ) {
+  const { quote, customerName } = context;
+  const { siteTitle, logoUrl, travelExpert, guestName, greeting, welcome, introduction } =
+    offlineHotelVoucherPresentation(context, details, hotelAddress);
   const status = offlineHotelBookingStatusLabels[details.status];
   const title = `Hotel Voucher - ${status}`;
   const linkLabel = details.status === 'pending' ? 'Confirm Book' : 'View Voucher';
-  const confirmedBy = details.confirmedBy?.trim();
-  const greeting = confirmedBy ? `Dear Mr/Ms ${confirmedBy}` : 'Dear Reservations Team,';
-  const introduction = details.status === 'pending'
-    ? 'Thank you for your support. Please review the stay details below and confirm the reservation.'
-    : 'Thank you for your support. Please review the stay details below.';
   const roomHeaders = ['Room category', 'Rooms', 'Rate per night', 'Extra beds', 'Extra bed rate', 'Children without bed', 'Child rate'];
   const hasNightDates = details.rooms.some(room => room.nightDate);
   if (hasNightDates) roomHeaders.unshift('Night of');
@@ -34,7 +30,6 @@ export function renderOfflineHotelVoucher(
     room.childrenWithoutBed, moneyFormat.format(room.childWithoutBedRate),
   ]);
   const policies = details.cancellationPolicies.map((policy) => [date(policy.beforeDate), `${policy.percentage}%`]);
-  const guestName = customerName && (customerSalutation ? `${customerSalutation}. ${customerName}` : customerName);
   const fields = [
     ['Quotation', quote], ['Guest Name', guestName], ['Hotel', stay.hotelName], ['Hotel Address', hotelAddress],
     ['Location', stay.destination],
@@ -59,7 +54,7 @@ export function renderOfflineHotelVoucher(
   return {
     subject,
     text: [
-      title, '', greeting, 'Greetings from DVi Holidays!', introduction, '',
+      title, '', greeting, welcome, introduction, '',
       ...fields.map(([label, value]) => `${label}: ${value}`),
       ...(confirmationUrl ? ['', linkLabel + ': ' + confirmationUrl,
         travelExpert.email ? 'For payment or billing questions, please contact the Travel Expert listed below.'
@@ -74,7 +69,7 @@ export function renderOfflineHotelVoucher(
         : `<p style="margin:0;color:#5f129e;font-weight:bold">${escapeHtml(siteTitle)}</p>`}
       <h1 style="margin:12px 0 16px;font-size:24px;color:#d61818">${title}</h1>
       <p style="margin:0 0 10px;color:#001255">${escapeHtml(greeting)}</p>
-      <p style="margin:0 0 10px;color:#001255">Greetings from DVi Holidays!</p>
+      <p style="margin:0 0 10px;color:#001255">${welcome}</p>
       <p style="margin:0 0 16px;color:#001255">${introduction}</p>
       ${table(['Booking details', ''], fields)}
       ${confirmationUrl ? `<p><a href="${escapeHtml(confirmationUrl)}">${linkLabel}</a>.

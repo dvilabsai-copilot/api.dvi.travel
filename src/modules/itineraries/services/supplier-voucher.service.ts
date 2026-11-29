@@ -4,6 +4,9 @@ import { PrismaService } from '../../../prisma.service';
 import { OfflineHotelBookingDetailsDto } from '../dto/offline-hotel-booking.dto';
 import { ConfirmSupplierVoucherDto } from '../dto/supplier-voucher.dto';
 import { HotelBlockEmailService } from './hotel-block-email.service';
+import { HotelBlockingService } from './hotel-blocking.service';
+import { loadOfflineHotelAddresses } from './offline-hotel-contacts';
+import { loadOfflineHotelVoucherContext, offlineHotelVoucherPresentation } from './offline-hotel-voucher-context';
 import {
   isProviderHotelVoucher, linkedVoucherEmail, readSupplierVoucherScope, supplierVoucherLink,
   SupplierVoucherScope, unavailableVoucher, voucherEmailAddresses, voucherRecipientHash,
@@ -17,6 +20,7 @@ export class SupplierVoucherService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly email: HotelBlockEmailService,
+    private readonly hotelBlocking: HotelBlockingService,
   ) {}
 
   private async planSummary(planId: number, kind: SupplierVoucherScope['kind']) {
@@ -123,12 +127,17 @@ export class SupplierVoucherService {
     const { reference, startDate, endDate } = await this.planSummary(scope.planId, scope.kind);
     if (scope.kind === 'offline-hotel') {
       const { details } = await this.offlineBooking(scope);
+      const [context, addresses] = await Promise.all([
+        loadOfflineHotelVoucherContext(this.prisma, this.hotelBlocking, scope.planId, reference),
+        loadOfflineHotelAddresses(this.prisma, [scope.hotelKey]),
+      ]);
       return {
         kind: 'hotel' as const, reference, supplierName: scope.hotelName, status: details.status,
         canConfirm: details.status === 'pending',
         stays: [{ checkIn: scope.checkIn, checkOut: scope.checkOut, roomCount: details.rooms.reduce((total, room) => total + room.quantity, 0) }],
         rooms: details.rooms,
         cancellationPolicies: details.cancellationPolicies,
+        hotelVoucher: offlineHotelVoucherPresentation(context, details, addresses.get(scope.hotelKey)),
       };
     }
     if (scope.kind === 'vehicle') {
