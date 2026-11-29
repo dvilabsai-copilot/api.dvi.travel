@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import ExcelJS from 'exceljs';
+import { TboMasterHotelController } from '../src/modules/hotels/controllers/tbo-master-hotel.controller';
+import { TBOHotelProvider } from '../src/modules/hotels/providers/tbo-hotel.provider';
+import { SupplementNormalizerService } from '../src/modules/hotels/services/supplement-normalizer.service';
 import {
   normalizeTboMasterImportHeader,
   parseTboMasterListCell,
@@ -128,6 +131,68 @@ test('uses age 10 for each child in master price preview occupancy', async () =>
     { adults: 2, children: 2, childrenAges: [10, 10] },
   ]);
   assert.equal(searchCriteria.guestCount, 8);
+});
+
+test('returns the matching supplier exchange only to Super Admins', async () => {
+  const hotel = { tbo_hotel_code: '1739775', tbo_city_code: '128573', hotel_name: 'Snow Line Resort' };
+  const prisma = { tbo_hotel_master: { findUnique: async () => hotel, findMany: async () => [hotel] } } as any;
+  const gallery = { getHotelImagesForCodes: async () => new Map(), enqueueMissingFromSearchResults() {} } as any;
+  const provider = new TBOHotelProvider(prisma, new SupplementNormalizerService(), gallery);
+  const requests: Record<string, unknown>[] = [];
+  const room = { Name: ['Executive Valley View'], BookingCode: 'supplier-booking-code', NetAmount: 9000, TotalFare: 9143.91 };
+  Object.assign(provider, {
+    logger: { log() {}, debug() {}, warn() {}, error() {} },
+    resolveTboCityCode: async () => ({ tboCityCode: hotel.tbo_city_code }),
+    ensureCityAndHotelsInDb: async () => {},
+    getPriorityHotelCodesForCity: async () => new Set(),
+    getLegacyHotelMasterData: async () => null,
+    persistRawSearchResponse: async () => {},
+    http: {
+      post: async (_url: string, body: Record<string, unknown>) => {
+        requests.push(body);
+        if (body.CheckIn === '2026-12-07') return { status: 200, data: { Status: { Code: 200 }, HotelResult: [] } };
+        if (body.CheckIn === '2026-12-08') throw { response: { status: 503, data: { Status: { Code: 503, Description: 'Supplier unavailable' } } } };
+        if (body.CheckIn === '2026-12-09') throw new Error('Supplier timed out');
+        return { status: 200, data: { Status: { Code: 200 }, HotelResult: [{ HotelCode: hotel.tbo_hotel_code, Rooms: [room] }] } };
+      },
+    },
+  });
+  const controller = new TboMasterHotelController(new TboMasterHotelService(prisma, provider, gallery), gallery);
+  const dto = { checkIn: '2026-12-06', checkOut: '2026-12-11', rooms: 1, adults: 3, children: 1 };
+  const admin = { user: { roleID: 1 } };
+
+  const [available, empty] = await Promise.all([
+    controller.pricePreview(hotel.tbo_hotel_code, dto, admin),
+    controller.pricePreview(hotel.tbo_hotel_code, { ...dto, checkIn: '2026-12-07', rooms: 2 }, admin),
+  ]);
+  assert.equal(available.status, 'AVAILABLE');
+  assert.equal(available.options[0]?.price, 9000);
+  assert.deepEqual(available.providerExchanges, [{
+    request: requests.find((body) => body.CheckIn === dto.checkIn),
+    response: { httpStatus: 200, body: { Status: { Code: 200 }, HotelResult: [{ HotelCode: hotel.tbo_hotel_code, Rooms: [{ ...room, BookingCode: '[redacted]' }] }] } },
+  }]);
+  assert.equal(available.providerExchanges?.[0]?.request.HotelCodes, hotel.tbo_hotel_code);
+  assert.deepEqual(available.providerExchanges?.[0]?.request.PaxRooms, [{ Adults: 3, Children: 1, ChildrenAges: [10] }]);
+  assert.equal(empty.status, 'NO_AVAILABILITY');
+  assert.equal((empty.providerExchanges?.[0]?.request.PaxRooms as unknown[]).length, 2);
+  assert.equal(empty.providerExchanges?.[0]?.request.CheckIn, '2026-12-07');
+  assert.equal(room.BookingCode, 'supplier-booking-code');
+
+  const unavailable = await controller.pricePreview(hotel.tbo_hotel_code, { ...dto, checkIn: '2026-12-08' }, admin);
+  assert.equal(unavailable.status, 'NO_AVAILABILITY');
+  assert.deepEqual(unavailable.providerExchanges?.[0]?.response, { httpStatus: 503, body: { Status: { Code: 503, Description: 'Supplier unavailable' } } });
+  const timeout = await controller.pricePreview(hotel.tbo_hotel_code, { ...dto, checkIn: '2026-12-09' }, admin);
+  assert.equal(timeout.providerExchanges?.[0]?.response, null);
+
+  const { providerExchanges: _diagnostics, ...rates } = available;
+  for (const user of [{ roleID: 3 }, { roleID: 1, isImpersonating: true }]) {
+    const result = await controller.pricePreview(hotel.tbo_hotel_code, dto, { user });
+    assert.equal('providerExchanges' in result, false);
+    assert.equal(result.status, rates.status);
+    assert.equal(result.options[0]?.price, rates.options[0]?.price);
+  }
+  await assert.rejects(controller.pricePreview(hotel.tbo_hotel_code, { ...dto, checkOut: dto.checkIn }, admin), /Check-out must be after check-in/);
+  assert.equal(requests.length, 6);
 });
 
 test('imports only the six editable fields by hotel_id', async () => {

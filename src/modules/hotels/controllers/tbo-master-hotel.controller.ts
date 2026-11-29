@@ -118,7 +118,9 @@ async exportBulk(@Query() query: { search?: string; cityCode?: string; priority?
   }
 
   @Post(':code/price-preview')
-  pricePreview(@Param('code') code: string, @Body() dto: TboMasterPricePreviewDto) {
-    return this.service.pricePreview(code, dto);
+  pricePreview(@Param('code') code: string, @Body() dto: TboMasterPricePreviewDto, @Req() req: any) {
+    const user = req.user;
+    const includeProviderExchange = Number(user?.roleID ?? user?.role) === 1 && !user?.isImpersonating;
+    return this.service.pricePreview(code, dto, includeProviderExchange);
   }
 }
