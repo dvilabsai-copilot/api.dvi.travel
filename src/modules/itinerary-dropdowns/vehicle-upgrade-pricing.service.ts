@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../../prisma.service';
 import {
   calculateRouteVehicleDetails,
+  getDraftRouteMetrics,
   getStoredLocationCity,
   getVehicleLocationDetails,
   type RouteData,
@@ -11,6 +12,7 @@ import {
 } from '../itineraries/engines/vehicle-calculation.helpers';
 import { resolveVehicleOriginCoordinates } from '../itineraries/utils/vehicle-origin-coordinates.util';
 import { buildPermitLocationChain } from '../itineraries/engines/route-engine.service';
+import type { DraftVehicleQuoteDto } from './dto/eligible-vehicle-types.dto';
 
 const money = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
 const numberOf = (value: unknown): number => {
@@ -77,6 +79,16 @@ export interface UpgradePriceRow {
     vendorMarginGst: number;
   };
 }
+
+export type DraftQuoteCandidate = {
+  vehicle_type_id: number;
+  vehicle_id: number;
+  vendor_id: number;
+  vendor_branch_id: number;
+  vendor_vehicle_type_id: number | string | bigint;
+};
+
+export type DraftQuoteResult = { cost: number | null; status: 'quoted' | 'incomplete' };
 
 type PermitPreviewContext = {
   viaByRoute: Map<number, string[]>;
@@ -221,6 +233,7 @@ export class VehicleUpgradePricingService {
     routes: Array<{ itinerary_route_ID: number; itinerary_route_date: Date | null; location_name: string | null; next_visiting_location: string | null; no_of_km: string | null; route_start_time: Date | null; route_end_time: Date | null }>,
     sharedCache?: VehicleCalcRunCache,
     previewContext?: PermitPreviewContext,
+    draftQuote = false,
   ): Promise<Pick<UpgradePriceRow, 'unitPrice' | 'price' | 'breakdown'> | null> {
     // Keep branch-specific vehicle origin data isolated between candidates.
     const cache = sharedCache
@@ -267,6 +280,7 @@ export class VehicleUpgradePricingService {
       early_morning_charges: numberOf(vehicle.early_morning_charges),
       evening_charges: numberOf(vehicle.evening_charges),
       buildCache: cache,
+      draftQuote,
     };
   const firstRoute = routes[0];
 const lastRoute = routes[routes.length - 1];
@@ -368,7 +382,7 @@ const travelledKm =
 
 if (
   result.vehicle_cost_for_the_day <= 0 &&
-  (from !== to || travelledKm > 0)
+  (draftQuote || from !== to || travelledKm > 0)
 ) {
 if (process.env.DEBUG_VEHICLE_UPGRADE_PRICES === '1') {
   console.warn('[UPGRADE_MISSING_RENTAL_RATE]', {
@@ -462,6 +476,115 @@ if (process.env.DEBUG_VEHICLE_UPGRADE_PRICES === '1') {
         earlyLateCharges: money(earlyLateCharges), gst, vendorMargin, vendorMarginGst,
       },
     };
+  }
+
+  /**
+   * Read-only, route-only estimate for an unsaved itinerary. Does not generate
+   * or pretend to contain the final sightseeing/hotel/parking timeline.
+   * All candidates use the same supplied route context and quantity one.
+   */
+  async previewDraft(
+    draft: DraftVehicleQuoteDto,
+    candidates: DraftQuoteCandidate[],
+  ): Promise<Map<number, DraftQuoteResult>> {
+    const result = new Map<number, DraftQuoteResult>();
+    for (const candidate of candidates) {
+      result.set(Number(candidate.vehicle_type_id), { cost: null, status: 'incomplete' });
+    }
+    if (!draft.routes.length || !candidates.length) return result;
+    const referenceTransfer = draft.scope === 'reference-transfer';
+    if (referenceTransfer && draft.routes.length !== 1) return result;
+    const cache: VehicleCalcRunCache = {
+      storedLocationCity: new Map(), locationCoordinates: new Map(),
+      vehicleLocationDetails: new Map(), viaRouteNames: new Map(),
+      routeHotspotMetrics: new Map(), routeLocationId: new Map(),
+      localPoint: new Map(), permitCharges: new Map(),
+    };
+    const permitContext: PermitPreviewContext = { viaByRoute: new Map(), stateCache: new Map() };
+    type QuoteRoute = Parameters<VehicleUpgradePricingService['quoteVehicle']>[7][number];
+    const routes: QuoteRoute[] = [];
+    const timeSeconds = (time: string) => {
+      const [h, m] = time.split(':').map(Number);
+      return h * 3600 + m * 60;
+    };
+    const asTime = (sec: number) => new Date(Date.UTC(1970, 0, 1, 0, 0, sec));
+    const startSec = timeSeconds(draft.startTime);
+    const endSec = timeSeconds(draft.endTime);
+    if (![startSec, endSec].every((v) => Number.isFinite(v) && v >= 0 && v < 86400)) return result;
+    // Same departure buffer and default service envelope as RouteEngineService.rebuildRoutes.
+    const buffer = draft.departureType === 1 ? 7200 : draft.departureType === 2 ? 3600 : 0;
+    for (const [i, row] of draft.routes.entries()) {
+      const date = new Date(`${row.date}T00:00:00Z`);
+      if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== row.date) return result;
+      if (i && (date.getTime() - routes[i - 1].itinerary_route_date!.getTime() !== 86400000 ||
+          row.source.trim() !== draft.routes[i - 1].destination.trim())) return result;
+      const from = row.source.trim(), to = row.destination.trim();
+      if (!from || !to) return result;
+      const via = row.via.map((name) => name.trim()).filter(Boolean);
+      const metrics = await getDraftRouteMetrics(this.prisma, [from, ...via, to]);
+      if (!metrics) return result;
+      // In-memory IDs only; never written to the database.
+      const id = -(i + 1);
+      cache.viaRouteNames.set(id, via);
+      cache.routeHotspotMetrics.set(id, metrics);
+      permitContext.viaByRoute.set(id, via);
+      const last = i === draft.routes.length - 1;
+      const latestArrival = Math.max(0, endSec - buffer);
+      const begin = draft.routes.length === 1 ? startSec : last ? Math.min(8 * 3600, Math.max(0, latestArrival - metrics.runningSeconds)) : i === 0 ? startSec : 8 * 3600;
+      // Reference transfer duration is the stored actual direct journey duration;
+      // the full-trip departure deadline must not be applied to an arrival-day reference.
+      const end = referenceTransfer ? begin + metrics.runningSeconds : last ? Math.max(begin, latestArrival) : 20 * 3600;
+      if (end < begin || end >= 86400 || metrics.runningSeconds > end - begin || (!referenceTransfer && last && begin > latestArrival)) return result;
+      routes.push({ itinerary_route_ID: id, itinerary_route_date: date, location_name: from,
+        next_visiting_location: to, no_of_km: String(metrics.runningKm),
+        route_start_time: asTime(begin), route_end_time: asTime(end) });
+    }
+    const ids = (values: Array<number | string | bigint>) => [...new Set(values.map(Number).filter((v) => Number.isSafeInteger(v) && v > 0))];
+    const [mappings, vehicles, vendors, branches] = await Promise.all([
+      this.prisma.dvi_vendor_vehicle_types.findMany({ where: { vendor_vehicle_type_ID: { in: ids(candidates.map((c) => c.vendor_vehicle_type_id)) }, status: 1, deleted: 0 } }),
+      this.prisma.dvi_vehicle.findMany({ where: { vehicle_id: { in: ids(candidates.map((c) => c.vehicle_id)) }, status: 1, deleted: 0 } }),
+      this.prisma.dvi_vendor_details.findMany({ where: { vendor_id: { in: ids(candidates.map((c) => c.vendor_id)) }, status: 1, deleted: 0 } }),
+      this.prisma.dvi_vendor_branches.findMany({ where: { vendor_branch_id: { in: ids(candidates.map((c) => c.vendor_branch_id)) }, status: 1, deleted: 0 } }),
+    ]);
+    const mappingById = new Map<number, (typeof mappings)[number]>(mappings.map((row) => [row.vendor_vehicle_type_ID, row]));
+    const vehicleById = new Map<number, (typeof vehicles)[number]>(vehicles.map((row) => [row.vehicle_id, row]));
+    const vendorById = new Map<number, (typeof vendors)[number]>(vendors.map((row) => [row.vendor_id, row]));
+    const branchById = new Map<number, (typeof branches)[number]>(branches.map((row) => [row.vendor_branch_id, row]));
+    const incomplete = new Set<number>();
+    let next = 0;
+    const worker = async () => {
+      while (next < candidates.length) {
+        const candidate = candidates[next++];
+        const typeId = Number(candidate.vehicle_type_id);
+        const mapping = mappingById.get(Number(candidate.vendor_vehicle_type_id));
+        const vehicle = vehicleById.get(Number(candidate.vehicle_id));
+        const vendor = vendorById.get(Number(candidate.vendor_id));
+        const branch = branchById.get(Number(candidate.vendor_branch_id));
+        if (!mapping || !vehicle || !vendor || !branch ||
+            mapping.vehicle_type_id !== typeId || mapping.vendor_id !== vendor.vendor_id ||
+            vehicle.vendor_id !== vendor.vendor_id || vehicle.vendor_branch_id !== branch.vendor_branch_id ||
+            branch.vendor_id !== vendor.vendor_id ||
+            (vehicle.vehicle_type_id !== typeId && vehicle.vehicle_type_id !== mapping.vendor_vehicle_type_ID)) {
+          incomplete.add(typeId); continue;
+        }
+        try {
+          const quote = await this.quoteVehicle(0, typeId, 1, mapping, vehicle, vendor, branch, routes, cache, permitContext, true);
+          const cost = quote?.unitPrice;
+          if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0) {
+            // This candidate has no usable estimate; never fabricate a price.
+            incomplete.add(typeId); continue;
+          }
+          const old = result.get(typeId)?.cost;
+          if (old == null || cost < old) result.set(typeId, { cost, status: 'quoted' });
+        } catch (error) {
+          incomplete.add(typeId);
+          console.warn('[DRAFT_VEHICLE_QUOTE_FAILED]', typeId, error instanceof Error ? error.message : String(error));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, worker));
+    for (const id of incomplete) result.set(id, { cost: result.get(id)?.cost ?? null, status: 'incomplete' });
+    return result;
   }
 
   async preview(planId: number, currentVehicleTypeId: number, selectedVendorEligibleId?: number) {
