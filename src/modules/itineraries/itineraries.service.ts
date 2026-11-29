@@ -40,7 +40,8 @@ import { SameCityCrossDayOptimizerService } from "./services/same-city-cross-day
 import { ItineraryRouteNormalizationService } from './services/itinerary-route-normalization.service';
 import { ItineraryHotelDetailsTboService } from "./itinerary-hotel-details-tbo.service";
 import { HotelAvailabilitySnapshotService } from './services/hotel-availability-snapshot.service';
-import { OfflineHotelCatalogService } from './services/offline-hotel-catalog.service';
+import { OfflineHotelCatalogService, resolveOfflineRouteCharge } from './services/offline-hotel-catalog.service';
+import { withEarlyArrivalHotelCheckIn } from './utils/early-arrival-hotel-window.util';
 import { TimelineEnricher } from "./engines/helpers/timeline.enricher";
 import { normalizePassengerTitle } from "../../common/utils/passenger-title.util";
 import { SupplementNormalizerService } from "../../modules/hotels/services/supplement-normalizer.service";
@@ -3119,9 +3120,11 @@ timingStepStartedAt =
       : [];
     const repriceOfflineSelection = (option: any, routeDate: string): any => {
       if (normalize(option?.provider) !== 'offline') return option;
-      const nightlyRate = Array.isArray(option?.nightlyRates)
-        ? option.nightlyRates.find((night: any) => String(night?.date || '').slice(0, 10) === routeDate)
-        : null;
+      const nightlyRate = resolveOfflineRouteCharge(
+        Array.isArray(option.nightlyRates) ? option.nightlyRates : [],
+        routeDate,
+        option.earlyArrivalCheckInDate,
+      );
       const baseTotalPrice = Number(nightlyRate?.baseAmount || 0);
       if (!(baseTotalPrice > 0)) return option;
       const extraBedAmount = Number(nightlyRate.extraBedAmount || 0);
@@ -4481,13 +4484,15 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       });
     }
 
+    const hotelSearchRoutes = await withEarlyArrivalHotelCheckIn(this.prisma, Number(data.planId), routeRows);
+    const previousNight = hotelSearchRoutes[0]?.hotelCheckInDate;
     this.offlineHotelCatalogService.clearCache();
     const guestNationality = String(plan?.guest_nationality || 'IN').trim().toUpperCase() || 'IN';
     const requestedMealPlanCode = String(
       data.mealPlanCode || data.mealPlan || plan?.meal_plan_code || '',
     ).trim();
     const offlineByRoute = await this.offlineHotelCatalogService.fetchOfflineHotelsForRoutes(
-      routeRows,
+      hotelSearchRoutes,
       Number(stay.nights || 1),
       guestNationality,
       Math.max(Number(plan?.preferred_room_count || 1), 1),
@@ -4554,7 +4559,8 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
           if (requestedRoomId > 0 && Number(option.roomId ?? option.room_id ?? 0) !== requestedRoomId) return false;
           if (!requestedRoomTypeId && !requestedRoomId && requestedRoom && !roomLabelMatches(room, requestedRoom)) return false;
           if (requestedMeal && meal !== requestedMeal) return false;
-          return option.isSelectable !== false && option.isBookable !== false;
+          return option.isSelectable !== false && option.isBookable !== false &&
+            (!previousNight || option.completeStayBookable === true);
         })
         .sort((left: any, right: any) => Number(left.totalStayPrice || left.totalPrice || 0) - Number(right.totalStayPrice || right.totalPrice || 0));
       const selected = matching[0];
@@ -4562,7 +4568,9 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
         throw new BadRequestException({
           code: 'HOTEL_NO_AVAILABILITY',
           status: 'NO_AVAILABILITY',
-          message: `The selected hotel is not available for ${routeDate}.`,
+          message: previousNight
+            ? `The selected hotel has no rate for the complete stay from ${previousNight} through ${stay.checkOutDate}.`
+            : `The selected hotel is not available for ${routeDate}.`,
           affectedRouteIds: stay.routeIds,
         });
       }
@@ -4580,6 +4588,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
         date: routeDate,
         routeDate,
         routeIds: stay.routeIds,
+        ...(previousNight && index === 0 ? { earlyArrivalCheckInDate: previousNight } : {}),
       });
     }
     return candidates;

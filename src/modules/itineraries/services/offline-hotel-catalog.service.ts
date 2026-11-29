@@ -7,6 +7,7 @@ import { HotelAvailabilityTimingLogger } from './hotel-availability-timing.logge
 import { normalizeHotelDisplayName } from '../utils/hotel-selection-identity.util';
 import { ReferenceDataCacheService } from '../../../common/cache/reference-data-cache.service';
 import { HotelGalleryService } from '../../hotels/services/hotel-gallery.service';
+import { withEarlyArrivalHotelCheckIn } from '../utils/early-arrival-hotel-window.util';
 import { OfflineHotelMealPricingService } from './offline-hotel-meal-pricing.service';
 import { isHouseboatOnlyCity, loadHouseboatCities, sameHouseboatPreference } from '../utils/houseboat-city-policy.util';
 import {
@@ -145,6 +146,7 @@ export type OfflineRateResolution = {
   category: number;
   /** The active route on the selected itinerary. */
   routeId: number;
+  earlyArrivalCheckInDate?: string;
   routeDate: string;
   rateOptionId: string;
   bookingCode: string;
@@ -180,15 +182,55 @@ export type OfflineRateResolution = {
   mealPlanBreakdown: OfflineMealBreakdown;
   nightlyMealPlanBreakdown: OfflineMealBreakdown[];
   currency: string;
-  nightlyRates: Array<{
-    date: string;
-    baseAmount: number;
-    marginPercentage: number;
-    marginAmount: number;
-    sellAmount: number;
-    mealPlanBreakdown?: OfflineMealBreakdown;
-  }>;
+  nightlyRates: OfflineRouteNight[];
 };
+
+type OfflineRouteNight = {
+  date: string;
+  baseAmount: number;
+  marginPercentage: number;
+  marginAmount: number;
+  sellAmount: number;
+  roomCost?: number;
+  extraBedAmount?: number;
+  childWithBedAmount?: number;
+  childWithoutBedAmount?: number;
+  mealPlanBreakdown?: OfflineMealBreakdown;
+};
+
+/** The first travel row carries both verified nights when early check-in adds a hotel-only night. */
+export function resolveOfflineRouteCharge(
+  nightlyRates: OfflineRouteNight[],
+  routeDate: string,
+  previousNightDate?: string,
+): OfflineRouteNight | undefined {
+  const arrival = nightlyRates.find(night => night.date === routeDate);
+  if (!previousNightDate || !arrival) return arrival;
+  const previousNight = nightlyRates.find(night => night.date === previousNightDate);
+  if (!previousNight || !(previousNight.sellAmount > 0 && arrival.sellAmount > 0)) return undefined;
+
+  const sum = (left?: number, right?: number) => Number(((left || 0) + (right || 0)).toFixed(2));
+  const earlyMeals = previousNight.mealPlanBreakdown;
+  const arrivalMeals = arrival.mealPlanBreakdown;
+  const meals = arrivalMeals || earlyMeals;
+  return {
+    ...arrival,
+    baseAmount: sum(previousNight.baseAmount, arrival.baseAmount),
+    roomCost: sum(previousNight.roomCost, arrival.roomCost),
+    sellAmount: sum(previousNight.sellAmount, arrival.sellAmount),
+    marginAmount: sum(previousNight.marginAmount, arrival.marginAmount),
+    extraBedAmount: sum(previousNight.extraBedAmount, arrival.extraBedAmount),
+    childWithBedAmount: sum(previousNight.childWithBedAmount, arrival.childWithBedAmount),
+    childWithoutBedAmount: sum(previousNight.childWithoutBedAmount, arrival.childWithoutBedAmount),
+    ...(meals ? { mealPlanBreakdown: {
+      ...meals,
+      totalBreakfastCost: sum(earlyMeals?.totalBreakfastCost, arrivalMeals?.totalBreakfastCost),
+      totalLunchCost: sum(earlyMeals?.totalLunchCost, arrivalMeals?.totalLunchCost),
+      totalDinnerCost: sum(earlyMeals?.totalDinnerCost, arrivalMeals?.totalDinnerCost),
+      totalMealPlanCost: sum(earlyMeals?.totalMealPlanCost, arrivalMeals?.totalMealPlanCost),
+    } } : {}),
+  };
+}
 
 type OfflineCatalogRows = {
   roomsByHotel: Map<number, any[]>;
@@ -1676,6 +1718,21 @@ nightlyBase,
       });
     }
 
+    const routes = await this.prisma.dvi_itinerary_route_details.findMany({
+      where: { itinerary_plan_ID: Number(input.planId), deleted: 0, status: 1 },
+      orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_ID: 'asc' }],
+    });
+    const hotelSearchRoutes = await withEarlyArrivalHotelCheckIn(this.prisma, Number(input.planId), routes);
+    const previousNight = hotelSearchRoutes[0]?.hotelCheckInDate;
+    const earlyStay = previousNight
+      ? this.buildStayBlocks(hotelSearchRoutes, Number(plan.no_of_nights || 0)).find(
+          block => block.checkInDate === previousNight && block.routeIds.includes(Number(input.routeId)),
+        )
+      : undefined;
+    if (earlyStay && (checkInDate !== earlyStay.checkInDate || checkOutDate !== earlyStay.checkOutDate)) {
+      throw new Error(`Offline rate must cover the full stay from ${earlyStay.checkInDate} through ${earlyStay.checkOutDate}.`);
+    }
+
     const dateList = this.getNightDates(checkInDate, checkOutDate);
     const route = requestedRoute;
 
@@ -1765,6 +1822,7 @@ if (
       category: Number(hotel.hotel_category || 0),
       routeId: Number(route.itinerary_route_ID),
       routeDate: resolvedRouteDateOnly,
+      ...(earlyStay?.routeIds[0] === Number(input.routeId) ? { earlyArrivalCheckInDate: earlyStay.checkInDate } : {}),
       rateOptionId: input.rateOptionId,
       bookingCode: input.rateOptionId,
       searchReference: input.rateOptionId,
@@ -1802,14 +1860,7 @@ if (
       childWithBedCount: Number(plan.total_child_with_bed || 0),
       childWithoutBedCount: Number(plan.total_child_without_bed || 0),
       currency: 'INR',
-      nightlyRates: dateList.map((date, index) => ({
-        date,
-        baseAmount: offer.nightlyBase[index] || 0,
-        marginPercentage: offer.hotelMarginPercentage,
-        marginAmount: offer.nightlyMargin[index] || 0,
-        sellAmount: offer.nightlySell[index] || 0,
-        mealPlanBreakdown: offer.nightlyMealPlanBreakdown[index],
-      })),
+      nightlyRates: this.getOfferNightlyRates(offer, dateList),
     };
   }
 

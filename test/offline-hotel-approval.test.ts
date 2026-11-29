@@ -3,7 +3,7 @@ import test from 'node:test';
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { HotelSearchService } from '../src/modules/hotels/services/hotel-search.service';
 import { ItineraryHotelApprovalService } from '../src/modules/itineraries/services/itinerary-hotel-approval.service';
-import { OfflineHotelCatalogService } from '../src/modules/itineraries/services/offline-hotel-catalog.service';
+import { OfflineHotelCatalogService, resolveOfflineRouteCharge } from '../src/modules/itineraries/services/offline-hotel-catalog.service';
 import { ItineraryConfirmationService } from '../src/modules/itineraries/services/itinerary-confirmation.service';
 
 test('axis-only search never invokes registered forbidden suppliers and rejects conflicting flags', async (t) => {
@@ -39,7 +39,11 @@ test('offline option is priced from every requested night and missing nights are
     dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_plan_ID: 1 }) },
     // The route may be any night in the continuous stay represented by the
     // rate option, not only the first night.
-    dvi_itinerary_route_details: { findFirst: async () => ({ itinerary_route_ID: 10, itinerary_route_date: new Date('2099-01-02') }) },
+    dvi_itinerary_route_details: {
+      findFirst: async () => ({ itinerary_route_ID: 10, itinerary_route_date: new Date('2099-01-02') }),
+      findMany: async () => [{ itinerary_route_ID: 10, itinerary_route_date: new Date('2099-01-02') }],
+    },
+    dvi_itinerary_plan_hotel_details: { findFirst: async () => null },
     dvi_hotel: { findFirst: async () => ({ hotel_id: 153, hotel_code: 'GREENRIDGE-153', hotel_name: 'GREENRIDGE', hotel_category: 2, hotel_margin: 0, hotel_margin_gst_type: 0, hotel_margin_gst_percentage: 0 }) },
     dvi_hotel_rooms: { findMany: async () => [{ room_ID: 22, room_type_id: 7, room_title: 'Deluxe', room_ref_code: 'D', breakfast_included: 1, lunch_included: 0, dinner_included: 0 }] },
     dvi_hotel_room_price_book: { findMany: async () => [{ room_type_id: 7, price_type: 0, year: '2099', month: 'January', day_1: '4500', day_2: '3000' }] },
@@ -73,7 +77,26 @@ test('offline option is priced from every requested night and missing nights are
     hotelName: 'GREENRIDGE',
     category: 2,
   });
-  prisma.dvi_hotel_room_price_book.findMany = async () => [{ room_type_id: 7, price_type: 0, year: '2099', month: 'January', day_1: '4500' }];
+  prisma.dvi_itinerary_plan_details.findUnique = async () => ({ itinerary_plan_ID: 1, no_of_nights: 1 });
+  prisma.dvi_itinerary_plan_hotel_details.findFirst = async ({ where }: any) => {
+    assert.equal(where.itinerary_route_id, 10);
+    assert.equal(where.itinerary_route_date.toISOString().slice(0, 10), '2099-01-01');
+    return { itinerary_plan_hotel_details_ID: 91 };
+  };
+  const earlyArrival = {
+    planId: 1, routeId: 10, canonicalHotelId: 153,
+    rateOptionId: 'offline:153:22:7:2099-01-01:2099-01-03',
+  };
+  await assert.rejects(() => service.resolveOfflineRateOption({
+    ...earlyArrival, rateOptionId: 'offline:153:22:7:2099-01-02:2099-01-03',
+  }), /must cover the full stay from 2099-01-01/);
+  const complete = await service.resolveOfflineRateOption(earlyArrival);
+  assert.equal(complete.earlyArrivalCheckInDate, '2099-01-01');
+  assert.equal(resolveOfflineRouteCharge(
+    complete.nightlyRates, complete.routeDate, complete.earlyArrivalCheckInDate,
+  )?.sellAmount, 7500);
+
+  prisma.dvi_hotel_room_price_book.findMany = async () => [{ room_type_id: 7, price_type: 0, year: '2099', month: 'January', day_2: '3000' }];
   await assert.rejects(() => service.resolveOfflineRateOption({ planId: 1, routeId: 10, canonicalHotelId: 153, rateOptionId: 'offline:153:22:7:2099-01-01:2099-01-03', roomCount: 1 }), /no longer priced/);
 });
 
@@ -287,7 +310,9 @@ test('offline option uses the itinerary room count when the request omits or und
         total_children: 0,
       }),
     },
+    dvi_itinerary_plan_hotel_details: { findFirst: async () => null },
     dvi_itinerary_route_details: {
+      findMany: async () => [{ itinerary_route_ID: 10, itinerary_route_date: new Date('2099-01-02') }],
       findFirst: async () => ({ itinerary_route_ID: 10, itinerary_route_date: new Date('2099-01-01') }),
     },
     dvi_hotel: {

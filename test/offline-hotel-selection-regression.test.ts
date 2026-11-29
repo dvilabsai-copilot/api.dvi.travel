@@ -205,6 +205,7 @@ test('offline intent preview uses nationality and meal plan in the catalog contr
   const service = Object.create(ItinerariesService.prototype) as any;
   const calls: any[][] = [];
   service.prisma = {
+    dvi_itinerary_plan_hotel_details: { findFirst: async () => null },
     dvi_itinerary_route_details: {
       findMany: async () => [{
         itinerary_route_ID: 17019,

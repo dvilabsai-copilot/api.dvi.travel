@@ -6,7 +6,7 @@ import { PrismaService } from '../../../prisma.service';
 import { RouteEngineService } from '../engines/route-engine.service';
 import { ItineraryVehiclesEngine } from '../engines/itinerary-vehicles.engine';
 import { ItineraryHotelDetailsTboService } from '../itinerary-hotel-details-tbo.service';
-import { OfflineHotelCatalogService } from './offline-hotel-catalog.service';
+import { OfflineHotelCatalogService, resolveOfflineRouteCharge } from './offline-hotel-catalog.service';
 import { filterActiveVendorCandidateRows } from '../utils/active-vendor-candidate.util';
 import { getVehicleRateAvailability } from '../utils/vehicle-rate-availability.util';
 import {
@@ -1202,7 +1202,11 @@ export class ItinerarySelectionWorkflowService {
     );
     const now = new Date();
     const resolvedRouteId = Number(resolvedRate.routeId || data.routeId);
-    const routeNight = resolvedRate.nightlyRates.find((night: any) => night.date === resolvedRate.routeDate);
+    const routeNight = resolveOfflineRouteCharge(
+      resolvedRate.nightlyRates,
+      resolvedRate.routeDate,
+      resolvedRate.earlyArrivalCheckInDate,
+    );
     if (!routeNight) {
       throw new BadRequestException('Offline hotel pricing does not contain the selected route night');
     }
@@ -1245,6 +1249,12 @@ export class ItinerarySelectionWorkflowService {
       nightlyRates: [routeNight],
       mealPlanBreakdown: routeMealPlan,
       nightlyMealPlanBreakdown: routeMealPlan ? [routeMealPlan] : [],
+      ...(resolvedRate.earlyArrivalCheckInDate ? {
+        checkInDate: resolvedRate.earlyArrivalCheckInDate,
+        nightlyRates: resolvedRate.nightlyRates.filter(night =>
+          night.date === resolvedRate.earlyArrivalCheckInDate || night.date === resolvedRate.routeDate,
+        ),
+      } : {}),
     };
     const snapshot = JSON.stringify(routeSnapshot);
     const checkInDate = resolvedRate.routeDate || routeNight.date || null;
@@ -1313,8 +1323,8 @@ export class ItinerarySelectionWorkflowService {
         hotel_dinner_cost: Number(routeMealPlan?.totalDinnerCost || 0),
         total_hotel_meal_plan_cost: Number(routeMealPlan?.totalMealPlanCost || 0),
         total_hotel_meal_plan_cost_gst_amount: 0,
-        total_extra_bed_cost: Number(resolvedRate.extraBedAmount || 0),
-        total_childwith_bed_cost: Number(resolvedRate.childWithBedAmount || 0),
+        total_extra_bed_cost: Number(routeNight.extraBedAmount ?? resolvedRate.extraBedAmount ?? 0),
+        total_childwith_bed_cost: Number(routeNight.childWithBedAmount ?? resolvedRate.childWithBedAmount ?? 0),
         hotel_margin_percentage: resolvedRate.hotelMarginPercentage,
         hotel_margin_rate: routeMarginAmount,
         hotel_margin_rate_tax_amt: 0,
@@ -1336,7 +1346,7 @@ export class ItinerarySelectionWorkflowService {
         updatedon: now,
         status: 1,
         deleted: 0,
-        ...(checkInDate ? { hotel_check_in_date: toDatabaseBusinessDate(checkInDate) } : {}),
+        ...(checkInDate ? { hotel_check_in_date: toDatabaseBusinessDate(resolvedRate.earlyArrivalCheckInDate || checkInDate) } : {}),
         ...(checkOutDate ? { hotel_check_out_date: checkOutDate } : {}),
       };
       const selection = existingHotel

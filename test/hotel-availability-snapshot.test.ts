@@ -4682,3 +4682,32 @@ test('prices both supplier nights and both meal supplements for early arrival', 
     ...option, tboRoomNightBreakdown: option.tboRoomNightBreakdown.slice(1),
   }, 1, 5), undefined);
 });
+test('offline catalogue requires the extra night for the property and each room rate', async () => {
+  const prisma = makePrisma();
+  prisma.dvi_itinerary_plan_details.findFirst = async () => ({
+    itinerary_plan_ID: 44, no_of_nights: 1, preferred_room_count: 1, total_adult: 2, meal_plan_code: 'CP',
+  });
+  prisma.dvi_itinerary_route_details = { findMany: async () => [
+    { itinerary_route_ID: 10, itinerary_route_date: '2027-01-01', next_visiting_location: 'Chennai' },
+    { itinerary_route_ID: 11, itinerary_route_date: '2027-01-02', next_visiting_location: 'Chennai' },
+  ] };
+  (prisma.dvi_itinerary_plan_hotel_details as any).findFirst = async () => ({ itinerary_plan_hotel_details_ID: 99 });
+  const service = new HotelAvailabilitySnapshotService(prisma, {} as any, {
+    fetchOfflineHotelsForRoutes: async (scope: any[]) => {
+      assert.equal(scope[0].hotelCheckInDate, '2026-12-31');
+      return new Map([[10, [false, true].map((complete, index) => ({
+        provider: 'offline', roomType: 'Deluxe', mealPlan: 'CP', hotelId: index + 1,
+        hotelName: complete ? 'Both nights' : 'One night',
+        rateOptionId: 'offline-rate-' + index, pricePerNight: 1000,
+        isSelectable: complete, completeStayBookable: complete,
+        availableDates: complete ? ['2026-12-31', '2027-01-01'] : ['2027-01-01'],
+      }))]]);
+    },
+  } as any, {} as any, undefined, { resolveEffectiveHotelMarginPercentage: async () => 0 } as any);
+  const { hotels } = await service.readOfflineCatalogue('DVI202611104', 10);
+  const unavailable = hotels.find(row => row.hotelName === 'One night');
+  assert.equal(unavailable.hotelStayIsSelectable, false);
+  assert.deepEqual(unavailable.hotelStayUnavailableDates, ['2026-12-31']);
+  assert.equal(unavailable.rateOptions[0].completeStayBookable, false);
+  assert.equal(hotels.find(row => row.hotelName === 'Both nights').hotelStayIsSelectable, true);
+});

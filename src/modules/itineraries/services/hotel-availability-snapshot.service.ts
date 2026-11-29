@@ -1698,7 +1698,7 @@ export class HotelAvailabilitySnapshotService {
           previousSnapshotRetained: true,
         });
       }
-      rows = await this.applyCompleteStayAvailability(rows, routes, noOfNights);
+      rows = await this.applyCompleteStayAvailability(rows, hotelSearchRoutes, noOfNights);
       if (String(process.env.HOTEL_RECOMMENDATION_TRACE || '').trim() === 'true') {
         this.logger.log('[HOTEL_RECOMMENDATION_TRACE] authoritative-propagation-after-stay', {
           candidates: rows.filter((row: any) =>
@@ -1809,7 +1809,7 @@ export class HotelAvailabilitySnapshotService {
         rows,
         searchRunId,
         checkedAt,
-        routes,
+        hotelSearchRoutes,
         hasPartialAvailability ? 'PARTIAL' : 'FRESH',
         // Preserve the authoritative package output in the reset response.
         // The UI may use the compact inventory, but diagnostics and regression
@@ -2507,9 +2507,10 @@ export class HotelAvailabilitySnapshotService {
       orderBy: { itinerary_route_date: 'asc' },
     });
     const noOfNights = Math.max(Number((plan as any).no_of_nights || 0), 0);
+    const hotelSearchRoutes = await withEarlyArrivalHotelCheckIn(this.prisma, plan.itinerary_plan_ID, routes);
     const requestedRoutes = routeId
-      ? await this.getContinuousStayRoutes(routes, Number(routeId), noOfNights)
-      : routes.filter((route: any, index: number) => !(index === routes.length - 1 && index >= noOfNights));
+      ? await this.getContinuousStayRoutes(hotelSearchRoutes, Number(routeId), noOfNights)
+      : hotelSearchRoutes.filter((_, index) => !(index === hotelSearchRoutes.length - 1 && index >= noOfNights));
     const requestedRouteIds = new Set(requestedRoutes.map((route: any) => Number(route.itinerary_route_ID || 0)));
     if (requestedRouteIds.size === 0) throw new BadRequestException('Hotel stay route was not found');
 
@@ -2552,7 +2553,7 @@ export class HotelAvailabilitySnapshotService {
       fetchedHotelCount: offlineRows.length,
       noResultRouteIds: offlineNoResultRouteIds,
     };
-    return { plan, routes, noOfNights, requestedRoutes, requestedRouteIds, rows: this.dedupeRows(offlineRows), offlineFetch };
+    return { plan, routes: hotelSearchRoutes, noOfNights, requestedRoutes, requestedRouteIds, rows: this.dedupeRows(offlineRows), offlineFetch };
   }
 
   private async resolveStayCityByRouteId(routes: any[], db: any = this.prisma): Promise<Map<number, string>> {
@@ -3178,7 +3179,8 @@ export class HotelAvailabilitySnapshotService {
       stayCityByRouteId.get(Number(route?.itinerary_route_ID || 0)) || '';
     const routeDate = (route: any): string => this.toDateOnly(route?.itinerary_route_date);
     const routeId = (route: any): number => Number(route?.itinerary_route_ID || 0);
-    const stayBlocks: Array<{ routeIds: number[]; dates: string[] }> = [];
+    type AvailabilityStayBlock = { routeIds: number[]; dates: string[]; previousNightDate?: string };
+    const stayBlocks: AvailabilityStayBlock[] = [];
 
     for (const route of searchableRoutes) {
       const currentRouteId = routeId(route);
@@ -3217,11 +3219,17 @@ export class HotelAvailabilitySnapshotService {
         previousBlock.routeIds.push(currentRouteId);
         previousBlock.dates.push(currentDate);
       } else {
-        stayBlocks.push({ routeIds: [currentRouteId], dates: [currentDate] });
+        const previousNightDate = this.toDateOnly(route.hotelCheckInDate);
+        stayBlocks.push({
+          routeIds: [currentRouteId],
+          dates: [currentDate],
+          ...(previousNightDate && hotelDatesBetween(previousNightDate, currentDate) === 1
+            ? { previousNightDate } : {}),
+        });
       }
     }
 
-    const blockByRouteId = new Map<number, { routeIds: number[]; dates: string[] }>();
+    const blockByRouteId = new Map<number, AvailabilityStayBlock>();
     stayBlocks.forEach((block) => block.routeIds.forEach((id) => blockByRouteId.set(id, block)));
     const normalizeIdentity = (value: unknown): string => String(value ?? '').trim().toLowerCase();
     const propertyIdentity = (row: any): string => {
@@ -3292,11 +3300,22 @@ export class HotelAvailabilitySnapshotService {
       const parsed = new Date(`${date}T00:00:00.000Z`);
       return Number.isNaN(parsed.getTime()) ? date : parsed.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', timeZone: 'UTC' });
     };
-    const decorate = (row: any, coverage: Set<number>, block: { routeIds: number[]; dates: string[] }): any => {
-      const availableDates = block.routeIds.map((id, index) => coverage.has(id) ? block.dates[index] : null).filter(Boolean) as string[];
-      const unavailableDates = block.routeIds.map((id, index) => !coverage.has(id) ? block.dates[index] : null).filter(Boolean) as string[];
-      const completeStayBookable = unavailableDates.length === 0;
+    const decorate = (row: any, coverage: Set<number>, block: AvailabilityStayBlock): any => {
       const isOffline = normalizeIdentity(row?.provider || row?.hotel_provider) === 'offline';
+      let availableDates = block.dates.filter((_, index) => coverage.has(block.routeIds[index]));
+      let unavailableDates = block.dates.filter((_, index) => !coverage.has(block.routeIds[index]));
+      if (isOffline && block.previousNightDate) {
+        const requiredDates = [block.previousNightDate, ...block.dates];
+        const offers = row.rateOptions?.length ? row.rateOptions : [row];
+        // The extra night has no route ID. Only the date-specific rates
+        // from one catalogue offer can establish coverage for the full stay.
+        const offerDates = offers.map((offer: any) => requiredDates.filter(date =>
+          Array.isArray(offer.availableDates) && offer.availableDates.includes(date),
+        )).sort((left: string[], right: string[]) => right.length - left.length);
+        availableDates = offerDates[0] || [];
+        unavailableDates = requiredDates.filter(date => !availableDates.includes(date));
+      }
+      const completeStayBookable = unavailableDates.length === 0;
       const availabilityMessage = completeStayBookable ? row?.availabilityMessage : isOffline
         ? `Not available on ${unavailableDates.join(', ')}. The continuous stay is unavailable because rates are missing for another linked night.`
         : [
@@ -3351,7 +3370,7 @@ export class HotelAvailabilitySnapshotService {
         rateOptions: row.rateOptions.map((option: any) => {
           const mergedOption = { ...row, ...option };
           return {
-            ...decorate(option, optionCoverage.get(optionIdentity(mergedOption)) || new Set<number>(), block),
+            ...decorate({ provider: row.provider, ...option }, optionCoverage.get(optionIdentity(mergedOption)) || new Set<number>(), block),
             ...hotelStayAvailability,
           };
         }),
@@ -3364,7 +3383,7 @@ export class HotelAvailabilitySnapshotService {
     // night, but it must be UNAVAILABLE on every pane because the stay cannot
     // be booked as one unit.  Create a route marker for an omitted night from
     // the property's existing row and apply the same stay-level decoration.
-    const rowsByPropertyAndBlock = new Map<string, { block: { routeIds: number[]; dates: string[] }; rows: any[] }>();
+    const rowsByPropertyAndBlock = new Map<string, { block: AvailabilityStayBlock; rows: any[] }>();
     for (const row of decoratedRows) {
       const block = rowRouteIds(row).map((id) => blockByRouteId.get(id)).find(Boolean);
       if (!block) continue;
