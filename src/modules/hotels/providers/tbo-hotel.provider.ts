@@ -37,6 +37,11 @@ import { TBO_SEARCH_SESSION_VALIDITY_MS } from '../utils/tbo-search-session';
 import { shouldKeepSupplierRateForMealPlan } from '../../itineraries/utils/tbo-map-fallback.util';
 import { normalizeHotelStarRating } from '../../itineraries/utils/hotel-category.util';
 
+export type TboSearchExchange = {
+  request: Record<string, unknown>;
+  response: { httpStatus: number; body: unknown } | null;
+};
+
 @Injectable()
 export class TBOHotelProvider implements IHotelProvider {
  // TBO API Constraints - Certification Required
@@ -246,7 +251,11 @@ export class TBOHotelProvider implements IHotelProvider {
   async search(
     criteria: HotelSearchCriteria,
     preferences?: HotelPreferences,
-    options: { refreshSelectedRate?: boolean; splitStaySearch?: boolean } = {},
+    options: {
+      refreshSelectedRate?: boolean;
+      splitStaySearch?: boolean;
+      onSearchExchange?: (exchange: TboSearchExchange) => void;
+    } = {},
   ): Promise<HotelSearchResult[]> {
     const startTime = Date.now();
     if (!this.prisma) {
@@ -396,7 +405,8 @@ export class TBOHotelProvider implements IHotelProvider {
             },
           },
           basicAuth,
-          chunk ? `(chunk: ${chunk.split(',').length} hotels)` : '(city-wide search)'
+          chunk ? `(chunk: ${chunk.split(',').length} hotels)` : '(city-wide search)',
+          options.onSearchExchange,
         )
       ));
 
@@ -2051,7 +2061,8 @@ if (!realBookingCode) {
   private async executeTBOSearch(
     searchRequest: any,
     basicAuth: string,
-    description: string = ''
+    description = '',
+    onSearchExchange?: (exchange: TboSearchExchange) => void,
   ): Promise<any[]> {
     const requestStartedAt = Date.now();
     const requestUrl = `${this.SEARCH_API_URL}/Search`;
@@ -2100,6 +2111,18 @@ if (!realBookingCode) {
           'Content-Type': 'application/json',
           'Authorization': `Basic ${basicAuth}`,
         },
+      }).catch((error) => {
+        onSearchExchange?.({
+          request: searchRequest,
+          response: error?.response
+            ? { httpStatus: error.response.status, body: error.response.data }
+            : null,
+        });
+        throw error;
+      });
+      onSearchExchange?.({
+        request: searchRequest,
+        response: { httpStatus: response.status, body: response.data },
       });
 
       const responseTime = Date.now() - startTime;

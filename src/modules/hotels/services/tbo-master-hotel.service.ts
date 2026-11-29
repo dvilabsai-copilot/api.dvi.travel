@@ -1,9 +1,20 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import { PrismaService } from '../../../prisma.service';
-import { TBOHotelProvider } from '../providers/tbo-hotel.provider';
+import { TBOHotelProvider, type TboSearchExchange } from '../providers/tbo-hotel.provider';
 import { TboMasterPricePreviewDto, UpdateTboMasterHotelDto } from '../dto/tbo-master.dto';
 import { TboMasterGalleryService } from './tbo-master-gallery.service';
+
+function redactTboPreviewPayload(payload: unknown) {
+  if (!payload || typeof payload !== 'object') return null;
+
+  return JSON.parse(JSON.stringify(payload, (key, value) => {
+    const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+    return /authorization|cookie|credential|username|password|secret|token|apikey|bookingcode|sessionid/.test(normalizedKey)
+      ? '[redacted]'
+      : value;
+  }));
+}
 
 export const normalizeTboMasterImportHeader = (value: unknown) =>
   String(value ?? '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -424,7 +435,7 @@ const selectedStateNames = SOUTH_INDIAN_REGION_STATE_NAMES[region];
     return this.get(code);
   }
 
-  async pricePreview(code: string, dto: TboMasterPricePreviewDto) {
+  async pricePreview(code: string, dto: TboMasterPricePreviewDto, includeProviderExchange = false) {
     const hotel = await this.prisma.tbo_hotel_master.findUnique({ where: { tbo_hotel_code: String(code).trim() } });
     if (!hotel) throw new NotFoundException('TBO master hotel not found');
     if (new Date(dto.checkOut) <= new Date(dto.checkIn)) throw new BadRequestException('Check-out must be after check-in');
@@ -442,6 +453,7 @@ const selectedStateNames = SOUTH_INDIAN_REGION_STATE_NAMES[region];
       // Keep the fallback for older API callers that only send a child count.
       childrenAges: childAges,
     }));
+    const providerExchanges: TboSearchExchange[] = [];
     const results = await this.tboProvider.search({
       cityCode: hotel.tbo_city_code,
       hotelCodes: hotel.tbo_hotel_code,
@@ -451,14 +463,23 @@ const selectedStateNames = SOUTH_INDIAN_REGION_STATE_NAMES[region];
       guestCount: (dto.adults + childCount) * dto.rooms,
       guestNationality: 'IN',
       occupancies,
-    }, { mealPlanCode: dto.mealPlanCode, tboNoOfRooms: dto.rooms });
+    }, { mealPlanCode: dto.mealPlanCode, tboNoOfRooms: dto.rooms }, includeProviderExchange ? {
+      onSearchExchange: ({ request, response }) => {
+        providerExchanges.push({
+          request,
+          response: response && { ...response, body: redactTboPreviewPayload(response.body) },
+        });
+      },
+    } : undefined);
+    const diagnostics = providerExchanges.length ? { providerExchanges } : {};
     const matches = results.filter((result) => String(result.providerHotelCode || result.hotelCode) === hotel.tbo_hotel_code);
-    if (!matches.length) return { status: 'NO_AVAILABILITY', hotelCode: hotel.tbo_hotel_code, options: [] };
+    if (!matches.length) return { status: 'NO_AVAILABILITY', hotelCode: hotel.tbo_hotel_code, options: [], ...diagnostics };
     return {
       status: 'AVAILABLE',
       hotelCode: hotel.tbo_hotel_code,
       checkIn: dto.checkIn,
       checkOut: dto.checkOut,
+      ...diagnostics,
       options: matches.map((result) => ({
         hotelName: result.hotelName,
         roomType: result.roomType,
