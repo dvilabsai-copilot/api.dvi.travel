@@ -61,6 +61,7 @@ test('voucher preview preserves exact dated room rates and rejects dates outside
 
 function setup({
   status = 'pending', delivery = 'sent', withSecondStay = false, expertEmail, savedGuest, noConfirmedGuest = false,
+  logo, confirmedBy = '', hotelResponse,
 }: {
   status?: keyof typeof statusLabels;
   delivery?: 'sent' | 'demo' | 'partial' | 'failed';
@@ -68,10 +69,13 @@ function setup({
   expertEmail?: string;
   savedGuest?: { name: string; salutation: string };
   noConfirmedGuest?: boolean;
+  logo?: string;
+  confirmedBy?: string;
+  hotelResponse?: OfflineHotelBookingDetailsDto['hotelResponse'];
 } = {}) {
   const row = {
     route_id: stay.routeId, hotel_key: stay.hotelKey, check_in: new Date(stay.checkIn), check_out: new Date(stay.checkOut),
-    details: { ...bookingDetails, status }, version: stay.version,
+    details: { ...bookingDetails, status, confirmedBy, ...(hotelResponse ? { hotelResponse } : {}) }, version: stay.version,
   };
   const secondRow = {
     ...row,
@@ -92,6 +96,17 @@ function setup({
     tbo_hotel_booking_confirmation: {
       findFirst: async () => ({ tbo_hotel_booking_confirmation_ID: 12 }),
     },
+    dvi_hotel: {
+      findMany: async () => [
+        { hotel_id: 123, hotel_address: '12 Tea Hill Road, Munnar, Kerala 685612' },
+        { hotel_id: 456, hotel_address: '7 Lake Road, Thekkady, Kerala 685509' },
+      ],
+    },
+    tbo_hotel_master: {
+      findMany: async () => [
+        { tbo_hotel_code: '100999', hotel_address: 'Supplier Hotel Road, Munnar, Kerala 685612' },
+      ],
+    },
     dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_quote_ID: 'QUOTE-001', agent_id: expertEmail ? 27 : 0 }) },
     dvi_agent: { findUnique: async ({ where }: { where: object }) => {
       assert.deepEqual(where, { agent_ID: 27, deleted: 0 });
@@ -99,9 +114,9 @@ function setup({
     } },
     dvi_staff_details: { findFirst: async ({ where }: { where: object }) => {
       assert.deepEqual(where, { staff_id: 63, deleted: 0 });
-      return { staff_email: expertEmail };
+      return { staff_name: 'Assigned Expert', staff_email: expertEmail, staff_mobile: '9000000000' };
     } },
-    dvi_global_settings: { findFirst: async () => ({ site_title: 'DVi Holidays' }) },
+    dvi_global_settings: { findFirst: async () => ({ site_title: 'DVi Holidays', company_logo: logo }) },
     dvi_confirmed_itinerary_plan_details: { findFirst: async () => ({ confirmed_itinerary_plan_ID: 5 }) },
     dvi_confirmed_itinerary_customer_details: {
       findFirst: async () => noConfirmedGuest ? null : { customer_name: 'Sample Customer', customer_salutation: 'Ms.' },
@@ -205,6 +220,49 @@ test('voucher delivery uses the saved status, while Save Booking changes it and 
   assert.equal(row.version, 4);
 });
 
+test('preview and delivered vouchers share the configured logo, Confirmed by greeting and expert contacts', async () => {
+  const details = {
+    ...bookingDetails,
+    status: 'confirmed' as const,
+    confirmedBy: ' Nandini & Team ',
+    hotelResponse: {
+      status: 'confirmed' as const, reservationNumber: 'TEST-1', verifiedBy: 'Reservations & Sales',
+      email: 'hotel@example.com', phone: '9876543210', remarks: '', submittedAt: '2026-11-28T12:00:00.000Z',
+    },
+  };
+  const { controller, messages, messageTexts, copies } = setup({
+    status: 'confirmed', expertEmail: ' expert@example.com ', logo: 'DVi Hotel Logo.png',
+    confirmedBy: details.confirmedBy, hotelResponse: details.hotelResponse,
+  });
+  const preview = await controller.previewVoucher(42, 1, { template: body.template, stay, details }, request);
+  const { results } = await controller.sendVouchers(42, 1, body, request);
+  assert.equal(results[0].status, 'sent');
+  for (const html of [preview.html, messages[0]]) {
+    assert.match(html, /<img src="https:\/\/staging\.example\.test\/uploads\/logo\/DVi%20Hotel%20Logo\.png"/);
+    assert.match(html, /Dear Mr\/Ms Nandini &amp; Team<\/p>/);
+    assert.doesNotMatch(html, /Dear (?:Mr\/Ms )?Reservations &amp; Sales/);
+    assert.match(html, /Hotel Address<\/td><td[^>]*>12 Tea Hill Road, Munnar, Kerala 685612/);
+    assert.match(html, /Assigned Expert - 9000000000/);
+    assert.match(html, /Travel Expert Email<\/td><td[^>]*>expert@example\.com/);
+  }
+  assert.match(messageTexts[0], /^Dear Mr\/Ms Nandini & Team$/m);
+  assert.match(messageTexts[0], /Travel Expert Email: expert@example\.com/);
+  assert.deepEqual(copies, ['expert@example.com']);
+});
+
+test('VSR vouchers resolve the supplier address and greet the saved Confirmed by name without a hotel response', async () => {
+  const { controller } = setup({ expertEmail: 'invalid-address' });
+  const response = await controller.previewVoucher(42, 1, {
+    template: body.template,
+    stay: { ...stay, hotelKey: 'tbo:100999' },
+    details: { ...bookingDetails, confirmedBy: 'Assigned Expert' },
+  }, request);
+  assert.match(response.html, /Dear Mr\/Ms Assigned Expert<\/p>/);
+  assert.match(response.html, /Supplier Hotel Road, Munnar, Kerala 685612/);
+  assert.match(response.html, /assets\/img\/DVi-Logo1-2048x1860\.png/);
+  assert.doesNotMatch(response.html, /invalid-address|12 Tea Hill Road/);
+});
+
 test('one saved lead guest is used in the preview and in every voucher before confirmation', async () => {
   const savedGuest = { name: 'Taylor & Lane', salutation: 'Dr' };
   const { controller, calls, messages, messageTexts } = setup({ savedGuest, noConfirmedGuest: true, withSecondStay: true });
@@ -216,16 +274,23 @@ test('one saved lead guest is used in the preview and in every voucher before co
   assert.deepEqual(calls, ['send', 'send']);
   for (const message of messages) assert.match(message, /Guest Name<\/td><td[^>]*>Dr\. Taylor &amp; Lane/);
   for (const message of messageTexts) assert.match(message, /Guest Name: Dr\. Taylor & Lane/);
+  assert.match(messages[0], /12 Tea Hill Road, Munnar, Kerala 685612/);
+  assert.doesNotMatch(messages[0], /7 Lake Road/);
+  assert.match(messages[1], /7 Lake Road, Thekkady, Kerala 685509/);
+  assert.doesNotMatch(messages[1], /12 Tea Hill Road/);
 });
 
-test('a voucher can still be previewed and sent for a plan without a lead guest', async () => {
-  const { controller, messages } = setup({ noConfirmedGuest: true });
+test('a voucher can still be previewed and sent without a lead guest or confirmation name', async () => {
+  const { controller, messages, messageTexts } = setup({ noConfirmedGuest: true });
   const preview = await controller.previewVoucher(42, 1, { template: body.template, stay, details: bookingDetails }, request);
   assert.equal(preview.subject, 'DVi Holidays - Hotel Voucher of Itinerary #QUOTE-001');
   assert.doesNotMatch(preview.html, /Guest Name/);
+  assert.match(preview.html, /Dear Reservations Team,<\/p>/);
   const { results } = await controller.sendVouchers(42, 1, body, request);
   assert.equal(results[0].status, 'sent');
   assert.doesNotMatch(messages[0], /Guest Name/);
+  assert.match(messages[0], /Dear Reservations Team,<\/p>/);
+  assert.match(messageTexts[0], /^Dear Reservations Team,$/m);
 });
 
 test('the six legacy statuses are valid for booking edits and hotel responses', () => {

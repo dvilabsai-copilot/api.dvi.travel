@@ -24,7 +24,7 @@ function signature(payload: string, key: string): Buffer {
   return createHmac('sha256', key).update('supplier-voucher:v1:' + payload).digest();
 }
 
-function publicOrigin(): string {
+export function supplierVoucherPublicOrigin(): string | undefined {
   try {
     const url = new URL(
       process.env.PUBLIC_ITINERARY_BASE_URL?.trim() ||
@@ -38,14 +38,15 @@ function publicOrigin(): string {
   } catch {
     // Missing or invalid frontend origin.
   }
-  throw new ServiceUnavailableException('The supplier voucher website is unavailable.');
 }
 
 export function supplierVoucherLink(scope: SupplierVoucherScope): string {
   const expires = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
   const payload = Buffer.from(JSON.stringify({ scope, expires })).toString('base64url');
   const token = payload + '.' + signature(payload, signingKey()).toString('base64url');
-  return publicOrigin() + '/supplier-voucher#token=' + token;
+  const origin = supplierVoucherPublicOrigin();
+  if (!origin) throw new ServiceUnavailableException('The supplier voucher website is unavailable.');
+  return origin + '/supplier-voucher#token=' + token;
 }
 
 export function unavailableVoucher(): NotFoundException {
