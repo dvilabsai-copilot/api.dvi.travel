@@ -1,0 +1,70 @@
+name: Verify and deploy Hostinger shared API
+
+on:
+  push:
+    branches: [staging]
+    tags: ['hostinger-api-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hostinger-backend-${{ github.ref_type }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: mysql://build:build@127.0.0.1:3306/build
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release belongs to staging
+        if: github.ref_type == 'tag'
+        run: git merge-base --is-ancestor "$(git rev-parse HEAD)" origin/staging
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.5'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Generate and validate Prisma client
+        run: |
+          npx --no-install prisma generate
+          npx --no-install prisma validate
+
+      - name: Build and run payments tests
+        run: |
+          npm run build
+          npm run test:payments
+          bash -n scripts/deploy/hostinger-receive.sh
+
+      - name: Publish shared API to Hostinger
+        if: github.ref_type == 'tag'
+        env:
+          DEPLOY_KEY: ${{ secrets.SB_DEPLOY_SSH_KEY }}
+        run: |
+          revision=$(git rev-parse HEAD)
+          target=shared
+          set -euo pipefail
+          umask 077
+          test -n "$DEPLOY_KEY"
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$ssh_dir/key"
+          printf '%s\n' '189.72.156.212 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHHd537bqKbawb+/Gm0tZdF8KFcorPOWVHujQVrUQOAZ' > "$ssh_dir/known_hosts"
+          git archive --format=tar.gz "$revision" |
+            ssh -T -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" \
+              -o ConnectTimeout=20 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 \
+              dvi-sb@189.72.156.212 "deploy $revision $target"
