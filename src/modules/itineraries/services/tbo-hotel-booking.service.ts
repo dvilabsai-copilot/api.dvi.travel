@@ -19,6 +19,7 @@ import {
 import { isTboInsufficientBalanceResponse } from '../utils/tbo-hold-eligibility.util';
 import { normalizeTboHoldAmount } from '../utils/tbo-hold-price-approval.util';
 import { TBO_SEARCH_SESSION_VALIDITY_MS } from '../../hotels/utils/tbo-search-session';
+import { toTboSupplierOccupancy, type TboRoomOccupancy } from '../../hotels/utils/tbo-occupancy.util';
 
 interface TboHotelSelection {
   batchIndex?: number;
@@ -44,12 +45,6 @@ interface TboHotelSelection {
    * current voucher-booking behavior.
    */
   isVoucherBooking?: boolean;
-}
-
-interface TboRoomOccupancy {
-  adults: number;
-  children: number;
-  childrenAges?: number[];
 }
 
 interface TboHotelPassenger {
@@ -405,9 +400,13 @@ private readonly TBO_CLIENT_ID =
       }
 
  // Map passengers to TBO format
-      const hotelRoomsDetails = selection.batchIndex != null
+      const childWithBedRooming: TboRoomOccupancy[] | undefined = selection.prebookContext?.tboChildWithBedRooming;
+      const actualHotelRoomsDetails = selection.batchIndex != null
         ? this.mapBatchPassengersToRooms(selection)
-        : this.mapPassengersToRooms(selection.passengers, selection.numberOfRooms, selection.occupancies);
+        : this.mapPassengersToRooms(selection.passengers, selection.numberOfRooms, childWithBedRooming ?? selection.occupancies);
+      const hotelRoomsDetails = childWithBedRooming
+        ? this.applyChildWithBedRooming(actualHotelRoomsDetails, childWithBedRooming, selection.passengers)
+        : actualHotelRoomsDetails;
 
       const prebookBookingCode = String(
         preBookResponse?.BookingCode ||
@@ -715,6 +714,42 @@ private readonly TBO_CLIENT_ID =
       GSTCompanyEmail: null,
       PAN: p.pan || null,
     };
+  }
+
+  private applyChildWithBedRooming(
+    rooms: Array<{ HotelPassenger: Array<ReturnType<TboHotelBookingService['mapPassenger']>> }>,
+    rooming: TboRoomOccupancy[],
+    passengers: TboHotelPassenger[],
+  ) {
+    if (rooms.length !== rooming.length ||
+        passengers.filter((passenger) => passenger.paxType === 1).length !== rooming.reduce((count, room) => count + room.adults, 0) ||
+        passengers.filter((passenger) => passenger.paxType === 2).length !== rooming.reduce((count, room) => count + room.children, 0)) {
+      throw new BadRequestException('Named guests must match the itinerary rooming before VSR can book an extra bed.');
+    }
+    return rooms.map((room, index) => {
+      const actual = rooming[index];
+      const adults = room.HotelPassenger.filter((passenger) => passenger.PaxType === 1);
+      const children = room.HotelPassenger.filter((passenger) => passenger.PaxType === 2);
+      if (adults.length !== actual.adults || children.length !== actual.children ||
+          children.some((child, childIndex) => child.Age !== actual.childrenAges?.[childIndex])) {
+        throw new BadRequestException(`Guest details do not match the saved VSR Search for room ${index + 1}.`);
+      }
+      const supplier = toTboSupplierOccupancy(actual);
+      const extraAdults = Array.from({ length: supplier.adults - actual.adults }, () => ({
+        ...adults[0],
+        LastName: `${adults[0].LastName.trim()} Junior`,
+        LeadPassenger: false,
+        PassportNo: null,
+        PassportIssueDate: null,
+        PassportExpDate: null,
+        PAN: null,
+      }));
+      return { HotelPassenger: [
+        ...adults,
+        ...extraAdults,
+        ...children.filter((_, childIndex) => !actual.childWithBedIndices?.includes(childIndex)),
+      ] };
+    });
   }
 
  /**

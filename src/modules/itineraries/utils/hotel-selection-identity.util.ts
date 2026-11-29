@@ -3,6 +3,7 @@ import {
   inferCanonicalHotelRatePlanCodeFromMealText,
 } from '../../hotels/hotel-rate-plans';
 import { normalizeHotelStarRating } from './hotel-category.util';
+import type { TboRoomOccupancy } from '../../hotels/utils/tbo-occupancy.util';
 
 export type HotelSelectionOrigin = 'USER_SELECTED' | 'AUTO_SELECTED' | 'USER_REMOVED';
 
@@ -12,6 +13,7 @@ export type HotelSelectionSnapshot = {
   rateId?: string;
   bookingCode?: string;
   searchReference?: string;
+  tboChildWithBedRooming?: TboRoomOccupancy[];
   provider?: string;
   hotelCode?: string | number;
   hotelId?: string | number;
@@ -699,6 +701,7 @@ export function hotelDisplaySnapshot(row: any): Record<string, unknown> {
     ...(Array.isArray(row?.tboRoomNightBreakdown)
       ? { tboRoomNightBreakdown: row.tboRoomNightBreakdown }
       : {}),
+    tboChildWithBedRooming: row?.tboChildWithBedRooming,
     baseTotalPrice: Number(row?.baseTotalPrice ?? row?.base_total_price ?? row?.baseHotelCost ?? row?.base_hotel_cost ?? 0),
     extraBedCount: Number(row?.extraBedCount ?? row?.extra_bed_count ?? 0),
     extraBedRate: Number(row?.extraBedRate ?? row?.extra_bed_rate ?? 0),

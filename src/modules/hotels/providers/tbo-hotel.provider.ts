@@ -1,5 +1,7 @@
 import {
   buildTboRoomBatches,
+  hasTboChildWithBed,
+  toTboSupplierOccupancy,
   type TboRoomBatch,
 } from '../utils/tbo-occupancy.util';
 import { BadRequestException, Injectable, InternalServerErrorException, Logger, Inject } from '@nestjs/common';
@@ -605,6 +607,9 @@ if (!realBookingCode) {
             totalNoOfRooms: noOfRooms > 0 ? noOfRooms : undefined,
             amountIncludesRoomCount: noOfRooms > 0,
             ...(tboRoomNightBreakdown ? { tboRoomNightBreakdown } : {}),
+            ...(hasTboChildWithBed(criteria.occupancies)
+              ? { tboChildWithBedRooming: criteria.occupancies }
+              : {}),
             currency: hotel.Currency || 'INR',
  roomType: roomName, // Room type name for display
             isRefundable,
@@ -1601,9 +1606,10 @@ if (!realBookingCode) {
       );
     }
 
- // Validate each occupancy before building PaxRooms payload
- for (let i = 0; i < criteria.occupancies.length; i++) {
-const occ = criteria.occupancies[i];
+ const occupancies = criteria.occupancies.map(toTboSupplierOccupancy);
+ // Validate supplier occupancy after applying any child-with-bed changes.
+ for (let i = 0; i < occupancies.length; i++) {
+ const occ = occupancies[i];
   if (
     !Number.isSafeInteger(occ.adults) ||
     occ.adults < 1 ||
@@ -1642,7 +1648,7 @@ const occ = criteria.occupancies[i];
   }
 }
 
-return criteria.occupancies.map((occ) => ({
+ return occupancies.map((occ) => ({
   Adults: occ.adults,
   Children: occ.children,
   ChildrenAges: [...(occ.childrenAges ?? [])],

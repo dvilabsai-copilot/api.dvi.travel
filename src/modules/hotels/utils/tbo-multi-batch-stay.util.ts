@@ -1,5 +1,6 @@
 import { validateTboCompleteBatchGroups } from './tbo-complete-batch-validation.util';
 import { TBO_SEARCH_SESSION_VALIDITY_MS } from './tbo-search-session';
+import type { TboRoomOccupancy } from './tbo-occupancy.util';
 import { tboBatchMealPlan, tboBatchRoomTypeLabel } from './tbo-batch-hotel-matching.util';
 
 /**
@@ -14,7 +15,7 @@ export type TboStayBatch = {
   bookingCode: string;
   supplierNetAmount: number;
   supplierTotalFare: number;
-  occupancies: Array<{ adults: number; children: number; childrenAges?: number[] }>;
+  occupancies: TboRoomOccupancy[];
   hotelCode: string;
   roomType: string;
   mealPlan: string;
@@ -254,6 +255,9 @@ export function makeTboMultiBatchStay(input: Omit<TboMultiBatchStaySnapshot, 'sc
         adults: room.adults,
         children: room.children,
         childrenAges: [...(room.childrenAges || [])],
+        ...(room.childWithBedIndices?.length
+          ? { childWithBedIndices: [...room.childWithBedIndices] }
+          : {}),
       })),
     })),
     supplierNetAmount: Math.round(input.batches.reduce((sum, batch) => sum + Math.round(batch.supplierNetAmount * 100), 0)) / 100,

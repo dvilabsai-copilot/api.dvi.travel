@@ -50,6 +50,7 @@ test('split CP and MAP searches request WithMeal and retain room-only fallback a
     roomCount: 9, guestNationality: 'IN',
     occupancies: Array.from({ length: 9 }, (_, index) => ({
       adults: 2, children: index < 2 ? 1 : 0, childrenAges: index < 2 ? [7] : [],
+      ...(index === 0 ? { childWithBedIndices: [0] } : {}),
     })),
   };
   const config = {
@@ -67,6 +68,9 @@ test('split CP and MAP searches request WithMeal and retain room-only fallback a
     assert.equal(cp.rating, 4);
     assert.equal(cp.category, '4-Star');
     assert.deepEqual(cp.tboRoomBatches.map(batch => [batch.roomCount, batch.mealPlan]), [[6, 'CP'], [3, 'CP']]);
+    assert.deepEqual(cp.tboRoomBatches[0].occupancies[0], {
+      adults: 2, children: 1, childrenAges: [7], childWithBedIndices: [0],
+    });
     assert.deepEqual(getTboStayMealSupplement(cp, 'MAP', config), {
       mealPlan: 'MAP', breakfastRate: 0, breakfastPerNight: 0, dinnerRate: 1500, dinnerPerNight: 30000,
     });

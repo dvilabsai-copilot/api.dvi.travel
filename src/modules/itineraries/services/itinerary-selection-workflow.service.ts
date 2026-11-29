@@ -3,6 +3,7 @@
 import { Injectable, BadRequestException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { createConnection } from 'mysql2/promise';
 import { PrismaService } from '../../../prisma.service';
+import type { TboRoomOccupancy } from '../../hotels/utils/tbo-occupancy.util';
 import { RouteEngineService } from '../engines/route-engine.service';
 import { ItineraryVehiclesEngine } from '../engines/itinerary-vehicles.engine';
 import { ItineraryHotelDetailsTboService } from '../itinerary-hotel-details-tbo.service';
@@ -229,6 +230,7 @@ export class ItinerarySelectionWorkflowService {
     numberOfNights?: number;
     nightlyRates?: Array<Record<string, unknown>>;
     tboRoomNightBreakdown?: Array<Record<string, unknown>>;
+    tboChildWithBedRooming?: TboRoomOccupancy[];
     /** Server-validated complete TBO supplier batch stay, never from browser input. */
     tboMultiBatchStay?: import('../../hotels/utils/tbo-multi-batch-stay.util').TboMultiBatchStaySnapshot;
     isRefundable?: boolean | number | string;
@@ -735,6 +737,7 @@ export class ItinerarySelectionWorkflowService {
       ...(Array.isArray(data.tboRoomNightBreakdown)
         ? { tboRoomNightBreakdown: data.tboRoomNightBreakdown }
         : {}),
+      tboChildWithBedRooming: data.tboChildWithBedRooming,
       ...(data.tboMultiBatchStay ? { tboMultiBatchStay: data.tboMultiBatchStay } : {}),
       ...(tboMapFallbackApplied ? {
         tboMapFallbackApplied: true,
@@ -1554,6 +1557,7 @@ export class ItinerarySelectionWorkflowService {
             // in the persistence handoff so selectHotel can include them in
             // the saved price snapshot. Do not infer them from another rate.
             tboRoomNightBreakdown: hotel.tboRoomNightBreakdown,
+            tboChildWithBedRooming: hotel.tboChildWithBedRooming,
             tboMultiBatchStay: hotel.tboMultiBatchStay,
             hotelMarginPercentage: hotel.hotelMarginPercentage,
             hotelMarginAmount: hotel.hotelMarginAmount,

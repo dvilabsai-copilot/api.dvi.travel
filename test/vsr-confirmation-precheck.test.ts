@@ -16,6 +16,7 @@ function setup(prebook: (selection: { bookingCode: string; routeId: number }) =>
   const dates = ['2027-01-10', '2027-01-11'];
   Object.assign(service, {
     prisma: {
+      dvi_itinerary_plan_details: { findUnique: async () => null },
       dvi_itinerary_plan_hotel_details: { findMany: async () => [{
         itinerary_route_id: 10, hotel_code: '123', total_no_of_rooms: 2, total_room_cost: 8543.11,
         selected_price_snapshot: JSON.stringify({
@@ -59,6 +60,38 @@ test('Confirm & Pay calls fresh VSR PreBook and uses its code when the saved sup
   assert.equal(dto.hotel_bookings[0].netAmount, 17940.53);
 });
 
+test('Confirm & Pay uses saved child-with-bed rooming only with the VSR code searched for it', async () => {
+  const check = setup(async () => offer(17086.22));
+  const rooming = [
+    { adults: 2, children: 1, childrenAges: [8], childWithBedIndices: [0] },
+    { adults: 1, children: 0, childrenAges: [] },
+  ];
+  check.service.prisma.dvi_itinerary_plan_details.findUnique = async () => ({
+    total_child_with_bed: 1, preferred_room_count: 2, total_adult: 3, total_children: 1,
+  });
+  check.service.prisma.dvi_itinerary_traveller_details = { findMany: async () => [
+    { room_id: 1, traveller_type: 1 }, { room_id: 1, traveller_type: 1 },
+    { room_id: 1, traveller_type: 2, traveller_age: '8', child_bed_type: 2 },
+    { room_id: 2, traveller_type: 1 },
+  ] };
+  await assert.rejects(() => check.service.confirmQuotation(check.dto), /current room and child-with-bed details/);
+  assert.deepEqual(check.calls, []);
+
+  const [row] = await check.service.prisma.dvi_itinerary_plan_hotel_details.findMany();
+  check.service.prisma.dvi_itinerary_plan_hotel_details.findMany = async () => [{ ...row,
+    selected_price_snapshot: JSON.stringify({ ...JSON.parse(row.selected_price_snapshot),
+      bookingCode: booking.bookingCode, tboChildWithBedRooming: rooming,
+    }),
+  }];
+  const otherCode = { ...check.dto, hotel_bookings: [{ ...booking, bookingCode: 'old!TB!other-rooming' }] };
+  await assert.rejects(() => check.service.confirmQuotation(otherCode), /current room and child-with-bed details/);
+  assert.deepEqual(check.calls, []);
+
+  await check.service.confirmQuotation(check.dto);
+  assert.deepEqual(check.calls, ['prebook', 'confirm']);
+  assert.deepEqual(check.dto.hotel_bookings[0].prebookContext.tboChildWithBedRooming, rooming);
+});
+
 const refreshedRate = {
   hotelCode: '123', roomType: 'Executive Room', mealPlan: 'CP', isRefundable: true,
   bookingCode: '123!TB!2!TB!refreshed', supplierSearchCompletedAt: new Date().toISOString(),
@@ -76,7 +109,7 @@ test('Confirm & Pay refreshes the full stay after supplier session expiry and re
     assert.deepEqual(params, {
       planId: 1, routeIds: [10, 11], provider: 'tbo', hotelCode: '123',
       checkInDate: booking.checkInDate, checkOutDate: booking.checkOutDate,
-      vsrConfirmationRefresh: { guestNationality: 'IN' },
+      vsrConfirmationRefresh: { guestNationality: 'IN', supplierMealPlanCode: 'CP' },
     });
     return [{ ...refreshedRate, mealPlan: 'MAP' }, refreshedRate];
   } };

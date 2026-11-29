@@ -6,6 +6,7 @@ import { PrismaService } from '../../prisma.service';
 import { HotelSearchService } from '../hotels/services/hotel-search.service';
 import { HobseHotelProvider } from '../hotels/providers/hobse-hotel.provider';
 import { HotelSearchResult } from '../hotels/interfaces/hotel-provider.interface';
+import { loadSavedTboRooming } from '../hotels/utils/tbo-occupancy.util';
 import { OfflineHotelCatalogService } from './services/offline-hotel-catalog.service';
 import { HotelAvailabilityTimingLogger } from './services/hotel-availability-timing.logger';
 import {
@@ -1613,7 +1614,7 @@ const roomCount = Math.max(Number((plan as any).preferred_room_count || 1), 1);
 const adultCount = Math.max(Number((plan as any).total_adult || 1), 1);
 const childCount = Math.max(Number((plan as any).total_children || 0), 0);
 const selectedHotelRooming = normalizedProvider === 'tbo'
-  ? await this.loadPlanRoomOccupancies(Number(plan.itinerary_plan_ID), roomCount, adultCount, childCount)
+  ? await loadSavedTboRooming(this.prisma, Number(plan.itinerary_plan_ID), roomCount, adultCount, childCount)
   : undefined;
 
     const childWithBedCount = Math.max(Number((plan as any).total_child_with_bed || 0), 0);
@@ -2016,83 +2017,6 @@ matchedHotels: selectedHotelRows.map((hotel: any) => ({
     294: 'Zambia', 295: 'Zimbabwe',
   };
 
-  private async loadPlanRoomOccupancies(
-    planId: number,
-    roomCount: number,
-    adultCount: number,
-    childCount: number,
-  ): Promise<{
-    occupancies?: Array<{ adults: number; children: number; childrenAges: number[] }>;
-    childAges: number[];
-  }> {
-    const travellers = await this.prisma.dvi_itinerary_traveller_details.findMany({
-      where: {
-        itinerary_plan_ID: planId,
-        traveller_type: { in: [1, 2] },
-        deleted: 0,
-      },
-      orderBy: [{ room_id: 'asc' }, { traveller_details_ID: 'asc' }],
-      select: {
-        room_id: true,
-        traveller_type: true,
-        traveller_age: true,
-      },
-    });
-
-    const resolveChildAge = (traveller: (typeof travellers)[number]): number => {
-      const ageText = String(traveller.traveller_age ?? '').trim();
-      const age = ageText === '' ? Number.NaN : Number(ageText);
-      return Number.isFinite(age) && age >= 0 && age <= 11 ? Math.trunc(age) : 5;
-    };
-    const childAges = travellers
-      .filter((traveller) => Number(traveller.traveller_type) === 2)
-      .map(resolveChildAge);
-
-    // Multi-batch requests must use the child's recorded age, not the legacy
-    // default. A fabricated age changes the supplier occupancy/quote.
-    const hasExactChildAges = travellers.every((traveller) => {
-      if (Number(traveller.traveller_type) !== 2) return true;
-      const raw = String(traveller.traveller_age ?? '').trim();
-      const age = Number(raw);
-      return /^\d+$/.test(raw) && Number.isInteger(age) && age >= 0 && age <= 11;
-    });
-
-    const rooms = Math.max(Math.trunc(Number(roomCount) || 1), 1);
-    const byRoom = new Map<number, { adults: number; childrenAges: number[] }>();
-    for (const traveller of travellers) {
-      const roomIdValue = Number(traveller.room_id);
-      const roomId = Number.isInteger(roomIdValue) && roomIdValue > 0 ? roomIdValue : 1;
-      if (!byRoom.has(roomId)) byRoom.set(roomId, { adults: 0, childrenAges: [] });
-      const occupancy = byRoom.get(roomId)!;
-      if (Number(traveller.traveller_type) === 1) {
-        occupancy.adults += 1;
-      } else if (Number(traveller.traveller_type) === 2) {
-        occupancy.childrenAges.push(resolveChildAge(traveller));
-      }
-    }
-
-    const occupancies = Array.from({ length: rooms }, (_, index) => {
-      const room = byRoom.get(index + 1) || { adults: 0, childrenAges: [] };
-      return {
-        adults: room.adults,
-        children: room.childrenAges.length,
-        childrenAges: [...room.childrenAges],
-      };
-    });
-    const validRooming =
-      (rooms <= 6 || hasExactChildAges) &&
-      travellers.length === Math.max(Number(adultCount) || 0, 0) + Math.max(Number(childCount) || 0, 0) &&
-      byRoom.size <= rooms &&
-      occupancies.every((room) => room.adults > 0) &&
-      occupancies.reduce((total, room) => total + room.adults, 0) === Number(adultCount) &&
-      occupancies.reduce((total, room) => total + room.children, 0) === Number(childCount);
-
-    return {
-      occupancies: validRooming ? occupancies : undefined,
-      childAges,
-    };
-  }
-
   private async resolveGuestNationality(plan: any): Promise<string> {
     const nationalityId = Number((plan as any)?.nationality ?? 0);
     const rawNationality = String((plan as any)?.nationality ?? '')
@@ -2346,7 +2270,8 @@ this.logger.log(
     );
 
  // Fetch child ages from saved travellers so the TBO search uses actual ages, not defaults.
-    const planRooming = await this.loadPlanRoomOccupancies(
+    const planRooming = await loadSavedTboRooming(
+      this.prisma,
       planId,
       planRoomCount,
       planAdultCount,
@@ -5507,7 +5432,7 @@ this.logger.log(
 
     if (provider === 'tbo' || provider === 'resavenue') {
       const rooming = provider === 'tbo'
-        ? await this.loadPlanRoomOccupancies(Number(plan.itinerary_plan_ID), roomCount, adultCount, childCount)
+        ? await loadSavedTboRooming(this.prisma, Number(plan.itinerary_plan_ID), roomCount, adultCount, childCount)
         : undefined;
       // TBO accepts a maximum of six rooms per supplier search. Do not
       // silently call the single-rate search for a 7–25 room itinerary.
@@ -7552,6 +7477,7 @@ this.logger.log(
                 priceSource: (hotel as any).priceSource || (normalizedProvider === 'offline' || normalizedProvider === 'axisrooms' ? 'DATABASE' : 'LIVE_API'),
                 ...getTboMapFallbackMetadata(hotel),
                 tboRoomNightBreakdown: (hotel as any).tboRoomNightBreakdown,
+                tboChildWithBedRooming: hotel.tboChildWithBedRooming,
                 supplierSearchCompletedAt: hotel.supplierSearchCompletedAt,
                 supplierSessionExpiresAt: hotel.supplierSessionExpiresAt,
                 pricePerNight: Number((hotel as any).pricePerNight ?? totalHotelCost),
@@ -7576,6 +7502,7 @@ this.logger.log(
           tboRoomBatches: Array.isArray((hotel as any).tboRoomBatches)
             ? (hotel as any).tboRoomBatches
             : undefined,
+          tboChildWithBedRooming: hotel.tboChildWithBedRooming,
           tboRoomNightBreakdown: normalizedProvider === 'tbo' && Number(plan?.preferred_room_count ?? 0) > 6
             ? undefined
             : Array.isArray((hotel as any).tboRoomNightBreakdown)
@@ -8237,7 +8164,8 @@ this.logger.log(
       : null;
     const preferredMealPlanCode2 = explicitMealPlanCode2 || fallbackMealPlanCode2;
 
-    const planRooming2 = await this.loadPlanRoomOccupancies(
+    const planRooming2 = await loadSavedTboRooming(
+      this.prisma,
       planId,
       planRoomCount2,
       planAdultCount2,

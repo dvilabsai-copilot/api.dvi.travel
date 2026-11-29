@@ -1,4 +1,5 @@
 import type { TboMultiBatchStaySnapshot } from '../utils/tbo-multi-batch-stay.util';
+import type { TboRoomOccupancy } from '../utils/tbo-occupancy.util';
 
 export interface IHotelProvider {
   getName(): string;
@@ -23,6 +24,7 @@ export interface IHotelProvider {
 }
 
 export interface HotelSearchResult {
+  tboChildWithBedRooming?: TboRoomOccupancy[];
   provider: string;
   tboMultiBatchStay?: TboMultiBatchStaySnapshot;
  /** User-facing provider label; keep provider unchanged for internal routing. */
@@ -182,11 +184,7 @@ export interface HotelSearchCriteria {
  hotelCodes?: string; // Optional: specific hotel codes to search (comma-separated)
 }
 
-export interface RoomOccupancy {
-  adults: number;
-  children: number;
-  childrenAges?: number[];
-}
+export type RoomOccupancy = TboRoomOccupancy;
 
 export interface HotelPreferences {
   minRating?: number;

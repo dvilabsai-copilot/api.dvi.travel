@@ -69,6 +69,7 @@ import { getValidatedTboRoomNightBreakdownForDate } from './utils/validated-tbo-
 import { allocateTboRouteNightPricing } from '../hotels/utils/tbo-room-night-pricing';
 import { assertTboMultiBatchStay, describeTboBatchRoomPrices, makeTboMultiBatchStay, priceTboMultiBatchStay, TboMultiBatchStaySnapshot } from '../hotels/utils/tbo-multi-batch-stay.util';
 import { matchRefreshedTboBatchCode } from './utils/match-refreshed-tbo-batch.util';
+import { hasTboChildWithBed, loadSavedTboRooming, tboRoomingKey, type TboRoomOccupancy } from '../hotels/utils/tbo-occupancy.util';
 import { getTboStayMealSupplement, tboStayMealNightFields } from './utils/tbo-map-fallback.util';
 import { isTboBatchBooking, validateTboCompleteBatchGroups } from '../hotels/utils/tbo-complete-batch-validation.util';
 import {
@@ -3919,6 +3920,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
               })()
             : {}),
         amountIncludesHotelMargin: selected.amountIncludesHotelMargin === true,
+        tboChildWithBedRooming: selected.tboChildWithBedRooming,
         pricingIncludesHotelMargin: selected.pricingIncludesHotelMargin === true,
         bookingCode: selectedProvider === 'tbo'
           ? selected.bookingCode
@@ -5498,6 +5500,20 @@ async confirmQuotation(dto: ConfirmQuotationDto, actorId?: number) {
       dto.hotel_bookings = normalized;
       return;
     }
+    const plan = await this.prisma.dvi_itinerary_plan_details.findUnique({
+      where: { itinerary_plan_ID: dto.itinerary_plan_ID },
+      select: { total_child_with_bed: true, preferred_room_count: true, total_adult: true, total_children: true },
+    });
+    const hasChildWithBed = Number(plan?.total_child_with_bed || 0) > 0;
+    const childWithBedRooming = hasChildWithBed && plan
+      ? (await loadSavedTboRooming(this.prisma, dto.itinerary_plan_ID,
+        Number(plan.preferred_room_count), Number(plan.total_adult), Number(plan.total_children))).occupancies
+      : undefined;
+    const roomingChanged = () => new ConflictException({
+      code: 'VSR_RATE_UNVERIFIED',
+      message: 'Check Availability and reselect the VSR rate for the current room and child-with-bed details.',
+    });
+    if (hasChildWithBed && !hasTboChildWithBed(childWithBedRooming)) throw roomingChanged();
     const rates = pendingBookings.map((booking: HotelSelectionDto) => {
       const routeIds = new Set([booking.routeId, ...(booking.routeIds ?? [])].map(Number));
       const stayRows = rows.filter((row) => {
@@ -5522,22 +5538,32 @@ async confirmQuotation(dto: ConfirmQuotationDto, actorId?: number) {
       const saved = stayRows.find((row) =>
         this.formatDateOnly(row.hotel_check_in_date ?? row.itinerary_route_date) === booking.checkInDate,
       ) ?? stayRows[0];
+      const snapshot = parseHotelSelectionSnapshot(saved);
+      const searchedRooming = batch?.occupancies ?? snapshot.tboChildWithBedRooming;
+      const expectedRooming = batch
+        ? childWithBedRooming?.slice(batch.startRoomIndex, batch.startRoomIndex + batch.roomCount)
+        : childWithBedRooming;
+      if ((expectedRooming || hasTboChildWithBed(searchedRooming)) &&
+          tboRoomingKey(expectedRooming) !== tboRoomingKey(searchedRooming)) throw roomingChanged();
+      if (expectedRooming && !batch && ![snapshot.bookingCode, snapshot.searchReference, saved.selected_rate_option_id]
+        .some((code) => String(code || '').trim() === booking.bookingCode.trim())) throw roomingChanged();
       return {
         rate: { ...booking, netAmount: previousAmount, searchInitiatedAt: stay?.searchVerifiedAt ?? booking.searchInitiatedAt },
         saved,
         stay,
+        childWithBedRooming: hasTboChildWithBed(expectedRooming) ? expectedRooming : undefined,
       };
     });
     const refreshByStay = new Map<string, ReturnType<ItineraryHotelDetailsTboService['searchSelectedHotelForContinuousStay']>>();
-    const prechecks = await Promise.allSettled(rates.map(({ rate, saved, stay }) =>
-      this.prebookVsrConfirmationRate(dto.itinerary_plan_ID, rate, saved, stay, refreshByStay),
+    const prechecks = await Promise.allSettled(rates.map(({ rate, saved, stay, childWithBedRooming }) =>
+      this.prebookVsrConfirmationRate(dto.itinerary_plan_ID, rate, saved, stay, refreshByStay, childWithBedRooming),
     ));
     const reviews = [];
     const balances = [];
     const verifiedBatchCodes = new Set<string>();
     const faresByStay = new Map<TboMultiBatchStaySnapshot, Map<number, { supplierNetAmount: number; supplierTotalFare: number }>>();
     for (const [index, result] of prechecks.entries()) {
-      const { rate, stay } = rates[index];
+      const { rate, stay, childWithBedRooming } = rates[index];
       if (result.status === 'rejected') {
         if (this.vsrPrebookErrorCode(result.reason) !== 'VSR_PREBOOK_INSUFFICIENT_BALANCE') throw result.reason;
         balances.push({ hotelName: rate.hotelName || rate.hotelCode, error: result.reason });
@@ -5575,7 +5601,11 @@ async confirmQuotation(dto: ConfirmQuotationDto, actorId?: number) {
       if (booking) {
         // Keep the saved rate identity for pricing. Carry the new PreBook
         // context and session time in this confirmation request only.
-        booking.prebookContext = { ...context, savedSupplierAmount: stay ? newAmount : rate.netAmount };
+        booking.prebookContext = {
+          ...context,
+          savedSupplierAmount: stay ? newAmount : rate.netAmount,
+          ...(childWithBedRooming ? { tboChildWithBedRooming: childWithBedRooming } : {}),
+        };
         if (stay) booking.netAmount = newAmount;
         booking.searchInitiatedAt = searchInitiatedAt;
       }
@@ -5648,6 +5678,7 @@ async confirmQuotation(dto: ConfirmQuotationDto, actorId?: number) {
     saved: { selected_price_snapshot?: string | null; selected_currency?: string | null },
     stay: TboMultiBatchStaySnapshot | undefined,
     refreshByStay: Map<string, ReturnType<ItineraryHotelDetailsTboService['searchSelectedHotelForContinuousStay']>>,
+    childWithBedRooming?: TboRoomOccupancy[],
   ) {
     const prebook = (booking: HotelSelectionDto) => this.hotelPrebookService.prebookHotels({
       itinerary_plan_ID: planId,
@@ -5709,6 +5740,7 @@ async confirmQuotation(dto: ConfirmQuotationDto, actorId?: number) {
         if (!offers.length) throw unverified();
         const matches = new Map(offers
           .filter((offer) => offer.isBookable !== false && String(offer.hotelCode) === rate.hotelCode &&
+            (!childWithBedRooming || tboRoomingKey(offer.tboChildWithBedRooming) === tboRoomingKey(childWithBedRooming)) &&
             normalizeRoom(offer.roomType) === room &&
             normalizeMeal(offer.mealPlanCode || offer.mealPlan || '') === meal &&
             (snapshot.isRefundable == null || offer.isRefundable === snapshot.isRefundable) &&

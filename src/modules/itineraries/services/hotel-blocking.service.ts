@@ -27,7 +27,10 @@ import { booksSameBatch, getHotelHoldSelectionCoverage, splitHoldBatch } from '.
 import {
   DEFAULT_TBO_CHILD_AGE,
   distributeTboSearchOccupancies,
+  hasTboChildWithBed,
+  loadSavedTboRooming,
   resolveSavedTboChildAges,
+  tboRoomingKey,
 } from '../../hotels/utils/tbo-occupancy.util';
 
 export const HOTEL_BLOCK_STATUS = {
@@ -487,6 +490,7 @@ export class HotelBlockingService {
             itinerary_quote_ID: true,
             total_adult: true,
             total_children: true,
+            total_child_with_bed: true,
             preferred_room_count: true,
             nationality: true,
             agent_id: true,
@@ -710,22 +714,34 @@ export class HotelBlockingService {
           outcomes.push({ ...outcomeBase, success: true, status: 'ALREADY_HELD', requestId: result.id, holdStatus: result.status, cutoffAt: result.cutoffAt });
           continue;
         }
+        const childCount = Math.max(Number(itineraryPlan?.total_children || 0), 0);
+        const roomCount = Math.max(
+          Number(itineraryPlan?.preferred_room_count || selection.numberOfRooms || 1),
+          1,
+        );
+        const adultCount = Math.max(Number(itineraryPlan?.total_adult || 0), 1);
+        const hasChildWithBed = Number(itineraryPlan?.total_child_with_bed || 0) > 0;
+        const childWithBedRooming = hasChildWithBed
+          ? (await loadSavedTboRooming(this.prisma, planId, roomCount, adultCount, childCount)).occupancies
+          : undefined;
+        if ((hasChildWithBed || hasTboChildWithBed(snapshot.tboChildWithBedRooming)) &&
+            (!hasTboChildWithBed(childWithBedRooming) ||
+              tboRoomingKey(snapshot.tboChildWithBedRooming) !== tboRoomingKey(childWithBedRooming) ||
+              ![snapshot.bookingCode, snapshot.searchReference, first.selected_rate_option_id]
+                .some((code) => normalizeText(code) === normalizeText(selection.bookingCode)))) {
+          throw new BadRequestException('Check Availability and reselect the VSR rate for the current room and child-with-bed details.');
+        }
         const travellerModel = (this.prisma as any).dvi_itinerary_traveller_details;
-        const savedChildren = travellerModel?.findMany
+        const savedChildren = !childWithBedRooming && travellerModel?.findMany
           ? await travellerModel.findMany({
               where: { itinerary_plan_ID: planId, traveller_type: 2, deleted: 0 },
               orderBy: { traveller_details_ID: 'asc' },
               select: { traveller_age: true },
             })
           : [];
-        const childCount = Math.max(Number(itineraryPlan?.total_children || 0), 0);
-        const childAges = resolveSavedTboChildAges(savedChildren || [], childCount);
-        const roomCount = Math.max(
-          Number(itineraryPlan?.preferred_room_count || selection.numberOfRooms || 1),
-          1,
+        const occupancies = childWithBedRooming ?? distributeTboSearchOccupancies(
+          roomCount, adultCount, childCount, resolveSavedTboChildAges(savedChildren || [], childCount),
         );
-        const adultCount = Math.max(Number(itineraryPlan?.total_adult || 0), 1);
-        const occupancies = distributeTboSearchOccupancies(roomCount, adultCount, childCount, childAges);
         const childPassengerAges = occupancies.flatMap((occupancy) => occupancy.childrenAges || []);
         const childPassengers = (Array.isArray(selection.passengers) ? selection.passengers : [])
           .filter((passenger: BlockRow) => Number(passenger?.paxType) === 2);
@@ -736,7 +752,7 @@ export class HotelBlockingService {
         }
         let childPassengerIndex = 0;
         const passengers = (Array.isArray(selection.passengers) ? selection.passengers : []).map((passenger: BlockRow) => {
-          if (Number(passenger?.paxType) !== 2) return passenger;
+          if (childWithBedRooming || Number(passenger?.paxType) !== 2) return passenger;
           const age = childPassengerAges[childPassengerIndex] ?? DEFAULT_TBO_CHILD_AGE;
           childPassengerIndex += 1;
           return { ...passenger, age };
@@ -746,6 +762,7 @@ export class HotelBlockingService {
           numberOfRooms: roomCount,
           occupancies,
           passengers,
+          prebookContext: { ...selection.prebookContext, tboChildWithBedRooming: childWithBedRooming },
           isVoucherBooking: false,
         };
         const preBookResponse = await this.tboHotelBooking.preBookHotelForHold(selectionWithHoldMode);
@@ -1098,10 +1115,20 @@ export class HotelBlockingService {
     }
     // The selection was initially read before taking the normal booking/selection lock.
     const plan = await this.prisma.dvi_itinerary_plan_details.findUnique({
-      where: { itinerary_plan_ID: planId }, select: { quotation_status: true, preferred_room_count: true },
+      where: { itinerary_plan_ID: planId },
+      select: { quotation_status: true, preferred_room_count: true, total_adult: true, total_children: true, total_child_with_bed: true },
     });
     if (!plan || Number(plan.quotation_status) !== 0 || Number(plan.preferred_room_count) !== stay.roomCount) {
       throw new BadRequestException('The quote or room count changed. Reload the quote before holding.');
+    }
+    const searchedRooming = [...stay.batches]
+      .sort((left, right) => left.startRoomIndex - right.startRoomIndex)
+      .flatMap(batch => batch.occupancies);
+    if (Number(plan.total_child_with_bed) > 0 || hasTboChildWithBed(searchedRooming)) {
+      const { occupancies } = await loadSavedTboRooming(this.prisma, planId, stay.roomCount, plan.total_adult, plan.total_children);
+      if (tboRoomingKey(occupancies) !== tboRoomingKey(searchedRooming)) {
+        throw new BadRequestException('Check Availability and reselect the VSR rate for the current room and child-with-bed details.');
+      }
     }
     const current = await this.prisma.dvi_itinerary_plan_hotel_details.findMany({
       where: { itinerary_plan_id: planId, group_type: groupType, status: 1, deleted: 0, hotel_required: 1,
@@ -1162,6 +1189,7 @@ export class HotelBlockingService {
         hotelCode: stay.hotelCode, hotelName, bookingCode: batch.bookingCode, roomType: batch.roomType,
         checkInDate: stay.checkInDate, checkOutDate: stay.checkOutDate, numberOfRooms: batch.roomCount,
         batchIndex: batch.batchIndex, startRoomIndex: batch.startRoomIndex, occupancies: batch.occupancies,
+        ...(hasTboChildWithBed(batch.occupancies) ? { prebookContext: { tboChildWithBedRooming: batch.occupancies } } : {}),
         guestNationality: nationality, searchInitiatedAt: stay.searchVerifiedAt,
         netAmount: batch.supplierNetAmount, passengers: sent.passengers,
         roomPassengerIndices: sent.roomPassengerIndices, isVoucherBooking: false,
