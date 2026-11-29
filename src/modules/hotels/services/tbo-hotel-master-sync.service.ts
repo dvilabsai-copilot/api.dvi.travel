@@ -33,6 +33,7 @@ export class TboHotelMasterSyncService implements OnModuleInit, OnModuleDestroy 
   constructor(private readonly prisma: PrismaService) {}
 
   onModuleInit() {
+    if (process.env.DVI_BACKGROUND_JOBS_ENABLED === 'false') return;
     const enabled = String(process.env.TBO_STATIC_SYNC_ENABLED || 'true').toLowerCase() === 'true';
     if (!enabled) {
  this.logger.log(' TBO static sync scheduler is disabled by TBO_STATIC_SYNC_ENABLED=false');

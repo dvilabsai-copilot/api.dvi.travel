@@ -2,8 +2,6 @@
 set -Eeuo pipefail
 
 export PATH=/opt/node-v22.23.5-linux-x64/bin:/usr/bin:/bin
-export npm_config_cache=/srv/dvi-sb/app/.npm
-export PLAYWRIGHT_BROWSERS_PATH=/srv/dvi-sb/shared/playwright
 
 component="${1:?missing component}"
 request="${SSH_ORIGINAL_COMMAND:-}"
@@ -17,13 +15,29 @@ target="${BASH_REMATCH[2]}"
 case "$component:$target" in
     frontend:staging) app=/srv/dvi-travel-staging/app; host=staging.dvi.travel ;;
     frontend:apex) app=/srv/dvi-travel/app; host=dvi.travel ;;
-    backend:shared) app=/srv/dvi-sb/app ;;
+    backend:shared)
+        app=/srv/dvi-sb/app
+        shared=/srv/dvi-sb/shared
+        service=dvi-sb-api.service
+        port=4016
+        database=dvi_staging
+        ;;
+    staging-backend:staging)
+        component=backend
+        app=/srv/dvi-staging-api/app
+        shared=/srv/dvi-staging-api/shared
+        service=dvi-staging-api.service
+        port=4018
+        database=dvi_staging_preview
+        ;;
     *) echo 'This deployment key cannot publish that target' >&2; exit 64 ;;
 esac
 
 exec 9>>"$app/.$component.lock"
 flock 9
-[[ -L "$app/$component" && -d "$app/$component" ]]
+if [[ "$component:$target" != backend:staging || -e "$app/$component" || -L "$app/$component" ]]; then
+    [[ -L "$app/$component" && -d "$app/$component" ]]
+fi
 if [[ "$target" == apex ]]; then
     staged=$(cat /srv/dvi-travel-staging/app/frontend/.deployed-revision)
     if [[ "$staged" != "$revision" ]]; then
@@ -32,7 +46,10 @@ if [[ "$target" == apex ]]; then
     fi
 fi
 
-previous=$(readlink -f "$app/$component")
+previous=
+if [[ -L "$app/$component" ]]; then
+    previous=$(readlink -f "$app/$component")
+fi
 previous_alias=$(readlink "$app/$component-previous" || true)
 release=$(mktemp -d "$app/releases/$component-$revision.XXXXXXXX")
 swap_link() {
@@ -44,9 +61,14 @@ cleanup() {
     local status=$?
     if ((status == 0)); then return; fi
     if [[ "$(readlink -f "$app/$component" || true)" == "$release" ]]; then
-        swap_link "$previous" "$component"
-        if [[ "$component" == backend ]]; then
-            sudo -n /usr/bin/systemctl restart dvi-sb-api.service
+        if [[ -n "$previous" ]]; then
+            swap_link "$previous" "$component"
+            if [[ "$component" == backend ]]; then
+                sudo -n /usr/bin/systemctl restart "$service"
+            fi
+        else
+            unlink "$app/$component"
+            sudo -n /usr/bin/systemctl stop "$service"
         fi
     fi
     if [[ "$component" == frontend && "$(readlink "$app/frontend-previous" || true)" != "$previous_alias" ]]; then
@@ -65,7 +87,8 @@ chmod 0755 "$release"
 cd "$release"
 
 if [[ "$component" == backend ]]; then
-    shared=/srv/dvi-sb/shared
+    export npm_config_cache="$app/.npm"
+    export PLAYWRIGHT_BROWSERS_PATH="$shared/playwright"
     test -s package-lock.json
     test -r "$shared/backend.env"
     test -e "$shared/.uploads-restored"
@@ -85,21 +108,22 @@ if [[ "$component" == backend ]]; then
     ./node_modules/.bin/prisma validate
     npm run build
     test -s dist/src/main.js
-    node <<'CHECK_DATABASE'
+    node - "$database" <<'CHECK_DATABASE'
 const fs = require('fs');
 const dotenv = require('dotenv');
 const mysql = require('mysql2/promise');
 (async () => {
   const env = dotenv.parse(fs.readFileSync('.env'));
-  if (new URL(env.DATABASE_URL).pathname !== '/dvi_staging') throw new Error();
+  const expected = process.argv[2];
+  if (new URL(env.DATABASE_URL).pathname !== '/' + expected) throw new Error();
   const connection = await mysql.createConnection(env.DATABASE_URL);
   try {
     const [[row]] = await connection.query('SELECT DATABASE() AS name, @@GLOBAL.sql_mode AS mode');
-    if (row.name !== 'dvi_staging' || !row.mode.split(',').includes('STRICT_TRANS_TABLES')) throw new Error();
+    if (row.name !== expected || !row.mode.split(',').includes('STRICT_TRANS_TABLES')) throw new Error();
   } finally {
     await connection.end();
   }
-})().catch(() => { console.error('Expected the shared dvi_staging database in strict mode'); process.exitCode = 1; });
+})().catch(() => { console.error('Expected the deployment database in strict mode'); process.exitCode = 1; });
 CHECK_DATABASE
 else
     test -s index.html
@@ -120,17 +144,19 @@ https_get() {
 }
 
 if [[ "$component" == backend ]]; then
-    sudo -n /usr/bin/systemctl restart dvi-sb-api.service
+    sudo -n /usr/bin/systemctl restart "$service"
     for attempt in $(seq 1 24); do
-        if curl -fsS --connect-timeout 2 --max-time 4 http://127.0.0.1:4016/api/v1/docs-json >/dev/null 2>&1; then
+        if curl -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:$port/api/v1/docs-json" >/dev/null 2>&1; then
             break
         fi
-        if (( attempt == 24 )); then echo 'Shared API readiness check failed' >&2; exit 1; fi
+        if (( attempt == 24 )); then echo "$service readiness check failed" >&2; exit 1; fi
         sleep 2
     done
-    for domain in staging.dvi.travel dvi.travel; do
-        https_get "$domain" /api/v1/docs-json >/dev/null
-    done
+    if [[ "$target" == staging ]]; then
+        https_get staging.dvi.travel /api/v1/docs-json >/dev/null
+    else
+        https_get dvi.travel /api/v1/docs-json >/dev/null
+    fi
 else
     https_get "$host" / | cmp -s - "$release/index.html"
     https_get "$host" /api/v1/docs-json >/dev/null

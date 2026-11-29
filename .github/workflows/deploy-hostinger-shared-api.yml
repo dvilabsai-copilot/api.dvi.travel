@@ -1,4 +1,4 @@
-name: Verify and deploy Hostinger shared API
+name: Deploy Hostinger APIs
 
 on:
   push:
@@ -49,13 +49,18 @@ jobs:
           npm run test:payments
           bash -n scripts/deploy/hostinger-receive.sh
 
-      - name: Publish shared API to Hostinger
-        if: github.ref_type == 'tag'
+      - name: Publish API to Hostinger
         env:
-          DEPLOY_KEY: ${{ secrets.SB_DEPLOY_SSH_KEY }}
+          DEPLOY_KEY: ${{ github.ref_type == 'tag' && secrets.SB_DEPLOY_SSH_KEY || secrets.HOSTINGER_STAGING_API_DEPLOY_KEY }}
         run: |
           revision=$(git rev-parse HEAD)
-          target=shared
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            target=shared
+            user=dvi-sb
+          else
+            target=staging
+            user=dvi-staging
+          fi
           set -euo pipefail
           umask 077
           test -n "$DEPLOY_KEY"
@@ -67,4 +72,4 @@ jobs:
             ssh -T -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
               -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" \
               -o ConnectTimeout=20 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 \
-              dvi-sb@189.72.156.212 "deploy $revision $target"
+              "$user@189.72.156.212" "deploy $revision $target"

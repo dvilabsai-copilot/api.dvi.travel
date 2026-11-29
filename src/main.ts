@@ -185,7 +185,7 @@ async function bootstrap() {
   await prisma.enableShutdownHooks(app);
 
   const port = Number(process.env.PORT) || 4006;
-  await app.listen(port,'0.0.0.0');
+  await app.listen(port, process.env.LISTEN_HOST || '0.0.0.0');
  console.log(`Server running on http://localhost:${port}`);
  console.log(`Swagger docs at http://localhost:${port}/api/v1/docs`);
 
