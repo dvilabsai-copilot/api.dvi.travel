@@ -15,12 +15,12 @@ import {
   ReadOfflineHotelContactsDto, RespondToOfflineVoucherDto, SaveOfflineHotelBookingDto, SendOfflineVouchersDto,
 } from './dto/offline-hotel-booking.dto';
 import { ItineraryAccessService, ItineraryViewer } from './services/itinerary-access.service';
-import { loadOfflineHotelContacts } from './services/offline-hotel-contacts';
+import { loadOfflineHotelAddresses, loadOfflineHotelContacts } from './services/offline-hotel-contacts';
 import { HotelBlockEmailService } from './services/hotel-block-email.service';
 import { HotelBlockingService } from './services/hotel-blocking.service';
 import { renderOfflineHotelVoucher } from './templates/offline-hotel-voucher.template';
 import { readOfflineHotelVoucherScope } from './utils/offline-hotel-voucher-link';
-import { supplierVoucherLink } from './services/supplier-voucher-links';
+import { supplierVoucherLink, supplierVoucherPublicOrigin } from './services/supplier-voucher-links';
 
 type BookingRequest = Request & { user?: ItineraryViewer & { userId?: number | string } };
 
@@ -164,8 +164,13 @@ export class OfflineHotelBookingController {
     this.assertScope(request, planId, groupType);
     await this.access.assertCanViewPlan(planId, request.user);
     assertRoomNightsWithinStay(body.stay, body.details);
-    const voucher = await this.getVoucherContext(planId);
-    const { subject, html } = renderOfflineHotelVoucher(voucher, body.stay, body.details);
+    const [voucher, addresses] = await Promise.all([
+      this.getVoucherContext(planId),
+      loadOfflineHotelAddresses(this.prisma, [body.stay.hotelKey]),
+    ]);
+    const { subject, html } = renderOfflineHotelVoucher(voucher, body.stay, body.details, {
+      hotelAddress: addresses.get(body.stay.hotelKey),
+    });
     return { subject, html };
   }
 
@@ -184,7 +189,7 @@ export class OfflineHotelBookingController {
 
     const stays = [...new Map(body.stays.map((stay) => [stayKey(stay), stay])).values()];
     const routeIds = [...new Set(stays.map((stay) => stay.routeId))];
-    const [voucher, bookings, routes, expert] = await Promise.all([
+    const [voucher, bookings, routes, addresses] = await Promise.all([
       this.getVoucherContext(planId),
       this.prisma.dvi_itinerary_offline_hotel_booking.findMany({
         where: { itinerary_plan_id: planId, group_type: groupType, route_id: { in: routeIds } },
@@ -193,10 +198,9 @@ export class OfflineHotelBookingController {
         where: { itinerary_plan_ID: planId, itinerary_route_ID: { in: routeIds }, deleted: 0 },
         select: { itinerary_route_ID: true, itinerary_route_date: true },
       }),
-      this.getAssignedTravelExpert(planId),
+      loadOfflineHotelAddresses(this.prisma, stays.map((stay) => stay.hotelKey)),
     ]);
-    const expertEmail = expert?.staff_email?.trim();
-    const assignedExpertEmail = expertEmail && isEmail(expertEmail) ? expertEmail : undefined;
+    const assignedExpertEmail = voucher.travelExpert.email;
     const bookedByKey = new Map(bookings.map((row) => {
       const booking = bookingResponse(row);
       return [stayKey(booking), booking] as const;
@@ -233,7 +237,10 @@ export class OfflineHotelBookingController {
         });
         const outcome = await this.email.dispatchOfflineVoucher(
           recipients,
-          renderOfflineHotelVoucher(voucher, stay, details, confirmationUrl),
+          renderOfflineHotelVoucher(voucher, stay, details, {
+            confirmationUrl,
+            hotelAddress: addresses.get(stay.hotelKey),
+          }),
           assignedExpertEmail,
           Boolean(confirmationUrl),
           assignedExpertEmail,
@@ -331,7 +338,7 @@ export class OfflineHotelBookingController {
   }
 
   private async getVoucherContext(planId: number) {
-    const [plan, settings, confirmedPlan] = await Promise.all([
+    const [plan, settings, confirmedPlan, expert] = await Promise.all([
       this.prisma.dvi_itinerary_plan_details.findUnique({
         where: { itinerary_plan_ID: planId, deleted: 0 },
         select: { itinerary_quote_ID: true },
@@ -339,21 +346,34 @@ export class OfflineHotelBookingController {
       this.prisma.dvi_global_settings.findFirst({
         where: { status: 1, deleted: 0 },
         orderBy: { global_settings_ID: 'asc' },
-        select: { site_title: true },
+        select: { site_title: true, company_logo: true },
       }),
       this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
         where: { itinerary_plan_ID: planId, deleted: 0 },
         orderBy: { confirmed_itinerary_plan_ID: 'desc' },
         select: { confirmed_itinerary_plan_ID: true, itinerary_quote_ID: true },
       }),
+      this.getAssignedTravelExpert(planId),
     ]);
     if (!plan) throw new BadRequestException('The itinerary is no longer available.');
     const { name, salutation } = await this.hotelBlocking.getLeadGuest(planId, confirmedPlan?.confirmed_itinerary_plan_ID ?? null);
+    const logo = settings?.company_logo?.trim();
+    const logoPath = logo && /^[\w-][\w. -]*\.(png|jpe?g|gif|webp)$/i.test(logo)
+      ? '/uploads/logo/' + encodeURIComponent(logo)
+      : '/assets/img/DVi-Logo1-2048x1860.png';
+    const origin = supplierVoucherPublicOrigin();
+    const expertEmail = expert?.staff_email?.trim();
     return {
       quote: confirmedPlan?.itinerary_quote_ID?.trim() || plan.itinerary_quote_ID?.trim() || String(planId),
       siteTitle: settings?.site_title?.trim() || 'DVi Travel',
       customerName: name,
       customerSalutation: salutation,
+      logoUrl: origin ? origin + logoPath : undefined,
+      travelExpert: {
+        name: expert?.staff_name?.trim(),
+        phone: expert?.staff_mobile?.trim(),
+        email: expertEmail && isEmail(expertEmail) ? expertEmail : undefined,
+      },
     };
   }
 
@@ -372,7 +392,7 @@ export class OfflineHotelBookingController {
 
     return this.prisma.dvi_staff_details.findFirst({
       where: { staff_id: agent.travel_expert_id, deleted: 0 },
-      select: { staff_name: true, staff_email: true },
+      select: { staff_name: true, staff_email: true, staff_mobile: true },
     });
   }
 
