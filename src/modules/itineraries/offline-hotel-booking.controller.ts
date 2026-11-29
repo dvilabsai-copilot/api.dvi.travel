@@ -17,6 +17,7 @@ import {
 import { ItineraryAccessService, ItineraryViewer } from './services/itinerary-access.service';
 import { loadOfflineHotelContacts } from './services/offline-hotel-contacts';
 import { HotelBlockEmailService } from './services/hotel-block-email.service';
+import { HotelBlockingService } from './services/hotel-blocking.service';
 import { renderOfflineHotelVoucher } from './templates/offline-hotel-voucher.template';
 import { readOfflineHotelVoucherScope } from './utils/offline-hotel-voucher-link';
 import { supplierVoucherLink } from './services/supplier-voucher-links';
@@ -95,6 +96,7 @@ export class OfflineHotelBookingController {
     private readonly prisma: PrismaService,
     private readonly access: ItineraryAccessService,
     private readonly email: HotelBlockEmailService,
+    private readonly hotelBlocking: HotelBlockingService,
   ) {}
 
   @Get()
@@ -345,22 +347,12 @@ export class OfflineHotelBookingController {
       }),
     ]);
     if (!plan) throw new BadRequestException('The itinerary is no longer available.');
-    const customer = await this.prisma.dvi_confirmed_itinerary_customer_details.findFirst({
-      where: {
-        primary_customer: 1,
-        deleted: 0,
-        OR: [
-          { itinerary_plan_ID: planId },
-          ...(confirmedPlan ? [{ confirmed_itinerary_plan_ID: confirmedPlan.confirmed_itinerary_plan_ID }] : []),
-        ],
-      },
-      orderBy: { confirmed_itinerary_customer_ID: 'asc' },
-      select: { customer_name: true },
-    });
+    const { name, salutation } = await this.hotelBlocking.getLeadGuest(planId, confirmedPlan?.confirmed_itinerary_plan_ID ?? null);
     return {
       quote: confirmedPlan?.itinerary_quote_ID?.trim() || plan.itinerary_quote_ID?.trim() || String(planId),
       siteTitle: settings?.site_title?.trim() || 'DVi Travel',
-      customerName: customer?.customer_name?.trim(),
+      customerName: name,
+      customerSalutation: salutation,
     };
   }
 

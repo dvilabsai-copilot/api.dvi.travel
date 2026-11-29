@@ -7,6 +7,7 @@ import { OfflineHotelBookingDetailsDto, RespondToOfflineVoucherDto } from '../sr
 import { HotelVoucherConfirmationController, OfflineHotelBookingController } from '../src/modules/itineraries/offline-hotel-booking.controller';
 import { offlineHotelVoucherConfirmationUrl } from '../src/modules/itineraries/utils/offline-hotel-voucher-link';
 import { readSupplierVoucherScope } from '../src/modules/itineraries/services/supplier-voucher-links';
+import { HotelBlockingService } from '../src/modules/itineraries/services/hotel-blocking.service';
 
 const previousOrigin = process.env.PUBLIC_ITINERARY_BASE_URL;
 const previousSupplierSecret = process.env.SUPPLIER_VOUCHER_SIGNING_SECRET;
@@ -59,12 +60,14 @@ test('voucher preview preserves exact dated room rates and rejects dates outside
 });
 
 function setup({
-  status = 'pending', delivery = 'sent', withSecondStay = false, expertEmail,
+  status = 'pending', delivery = 'sent', withSecondStay = false, expertEmail, savedGuest, noConfirmedGuest = false,
 }: {
   status?: keyof typeof statusLabels;
   delivery?: 'sent' | 'demo' | 'partial' | 'failed';
   withSecondStay?: boolean;
   expertEmail?: string;
+  savedGuest?: { name: string; salutation: string };
+  noConfirmedGuest?: boolean;
 } = {}) {
   const row = {
     route_id: stay.routeId, hotel_key: stay.hotelKey, check_in: new Date(stay.checkIn), check_out: new Date(stay.checkOut),
@@ -79,8 +82,13 @@ function setup({
   const rows = withSecondStay ? [row, secondRow] : [row];
   const calls: string[] = [];
   const messages: string[] = [];
+  const messageTexts: string[] = [];
   const copies: Array<string | undefined> = [];
   const prisma = {
+    $queryRawUnsafe: async (_sql: string, planId: number) => {
+      assert.equal(planId, 42);
+      return savedGuest ? [{ guest_payload: JSON.stringify(savedGuest) }] : [];
+    },
     tbo_hotel_booking_confirmation: {
       findFirst: async () => ({ tbo_hotel_booking_confirmation_ID: 12 }),
     },
@@ -95,7 +103,9 @@ function setup({
     } },
     dvi_global_settings: { findFirst: async () => ({ site_title: 'DVi Holidays' }) },
     dvi_confirmed_itinerary_plan_details: { findFirst: async () => ({ confirmed_itinerary_plan_ID: 5 }) },
-    dvi_confirmed_itinerary_customer_details: { findFirst: async () => ({ customer_name: 'Sample Customer' }) },
+    dvi_confirmed_itinerary_customer_details: {
+      findFirst: async () => noConfirmedGuest ? null : { customer_name: 'Sample Customer', customer_salutation: 'Ms.' },
+    },
     dvi_itinerary_route_details: {
       findMany: async () => rows.map((entry) => ({ itinerary_route_ID: entry.route_id, itinerary_route_date: entry.check_in })),
       findFirst: async () => ({ itinerary_route_ID: stay.routeId }),
@@ -129,15 +139,17 @@ function setup({
   const mail = {
     isDispatchEnabled: () => true,
     logFailure: () => {},
-    dispatchOfflineVoucher: async (recipients: string[], message: { subject: string; html: string }, replyTo: unknown, scoped: boolean, cc?: string) => {
+    dispatchOfflineVoucher: async (recipients: string[], message: { subject: string; html: string; text: string }, replyTo: unknown, scoped: boolean, cc?: string) => {
       calls.push('send');
       messages.push(message.html);
+      messageTexts.push(message.text);
       copies.push(cc);
       assert.equal(replyTo, cc);
       const booked = rows.find((entry) => entry.details.emails[0] === recipients[0]);
       assert.ok(booked);
       assert.deepEqual(recipients, booked.details.emails);
-      assert.equal(message.subject, 'DVi Holidays - Hotel Voucher of Itinerary #QUOTE-001 (Sample Customer)');
+      const guestName = savedGuest?.name ?? (noConfirmedGuest ? '' : 'Sample Customer');
+      assert.equal(message.subject, `DVi Holidays - Hotel Voucher of Itinerary #QUOTE-001${guestName ? ` (${guestName})` : ''}`);
       assert.ok(message.html.includes(`Hotel Voucher - ${statusLabels[booked.details.status]}`));
       assert.equal(scoped, booked.details.status !== 'cancelled');
       if (delivery === 'failed') throw new Error('SMTP rejected delivery');
@@ -148,11 +160,12 @@ function setup({
     prisma as unknown as ConstructorParameters<typeof OfflineHotelBookingController>[0],
     access as unknown as ConstructorParameters<typeof OfflineHotelBookingController>[1],
     mail as unknown as ConstructorParameters<typeof OfflineHotelBookingController>[2],
+    new HotelBlockingService(prisma as never, mail as never),
   );
   const confirmation = new HotelVoucherConfirmationController(
     prisma as unknown as ConstructorParameters<typeof HotelVoucherConfirmationController>[0],
   );
-  return { controller, confirmation, calls, row, messages, copies };
+  return { controller, confirmation, calls, row, messages, messageTexts, copies };
 }
 
 test('Hotel Stays rejects a manual Cancelled status for an active VSR booking', async () => {
@@ -171,6 +184,7 @@ test('voucher delivery uses the saved status, while Save Booking changes it and 
   const preview = await controller.previewVoucher(42, 1, { template: body.template, stay, details: bookingDetails }, request);
   assert.equal(preview.subject, 'DVi Holidays - Hotel Voucher of Itinerary #QUOTE-001 (Sample Customer)');
   assert.match(preview.html, /Hotel Voucher - Awaiting/);
+  assert.match(preview.html, /Guest Name<\/td><td[^>]*>Ms\. Sample Customer/);
   assert.deepEqual(calls, []);
   const { results: [result] } = await controller.sendVouchers(42, 1, body, request);
   assert.deepEqual(calls, ['send']);
@@ -185,6 +199,29 @@ test('voucher delivery uses the saved status, while Save Booking changes it and 
   assert.deepEqual(calls, ['send', 'save', 'send']);
   assert.equal(row.details.status, 'confirmed');
   assert.equal(row.version, 4);
+});
+
+test('one saved lead guest is used in the preview and in every voucher before confirmation', async () => {
+  const savedGuest = { name: 'Taylor & Lane', salutation: 'Dr' };
+  const { controller, calls, messages, messageTexts } = setup({ savedGuest, noConfirmedGuest: true, withSecondStay: true });
+  const preview = await controller.previewVoucher(42, 1, { template: body.template, stay, details: bookingDetails }, request);
+  assert.match(preview.subject, /\(Taylor & Lane\)$/);
+  assert.match(preview.html, /Guest Name<\/td><td[^>]*>Dr\. Taylor &amp; Lane/);
+  const { results } = await controller.sendVouchers(42, 1, { ...body, stays: [stay, secondStay] }, request);
+  assert.deepEqual(results.map(({ status }) => status), ['sent', 'sent']);
+  assert.deepEqual(calls, ['send', 'send']);
+  for (const message of messages) assert.match(message, /Guest Name<\/td><td[^>]*>Dr\. Taylor &amp; Lane/);
+  for (const message of messageTexts) assert.match(message, /Guest Name: Dr\. Taylor & Lane/);
+});
+
+test('a voucher can still be previewed and sent for a plan without a lead guest', async () => {
+  const { controller, messages } = setup({ noConfirmedGuest: true });
+  const preview = await controller.previewVoucher(42, 1, { template: body.template, stay, details: bookingDetails }, request);
+  assert.equal(preview.subject, 'DVi Holidays - Hotel Voucher of Itinerary #QUOTE-001');
+  assert.doesNotMatch(preview.html, /Guest Name/);
+  const { results } = await controller.sendVouchers(42, 1, body, request);
+  assert.equal(results[0].status, 'sent');
+  assert.doesNotMatch(messages[0], /Guest Name/);
 });
 
 test('the six legacy statuses are valid for booking edits and hotel responses', () => {

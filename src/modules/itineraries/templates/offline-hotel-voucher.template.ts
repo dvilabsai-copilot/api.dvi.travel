@@ -9,7 +9,9 @@ const moneyFormat = new Intl.NumberFormat('en-IN', { style: 'currency', currency
 const date = (value: string) => dateFormat.format(new Date(value));
 
 export function renderOfflineHotelVoucher(
-  { quote, siteTitle, customerName }: { quote: string; siteTitle: string; customerName?: string },
+  { quote, siteTitle, customerName, customerSalutation }: {
+    quote: string; siteTitle: string; customerName: string; customerSalutation: string;
+  },
   stay: OfflineVoucherStayDto,
   details: OfflineHotelBookingDetailsDto,
   confirmationUrl?: string,
@@ -26,8 +28,9 @@ export function renderOfflineHotelVoucher(
     room.childrenWithoutBed, moneyFormat.format(room.childWithoutBedRate),
   ]);
   const policies = details.cancellationPolicies.map((policy) => [date(policy.beforeDate), `${policy.percentage}%`]);
+  const guestName = customerName && (customerSalutation ? `${customerSalutation}. ${customerName}` : customerName);
   const fields = [
-    ['Quotation', quote], ['Hotel', stay.hotelName], ['Location', stay.destination],
+    ['Quotation', quote], ['Guest Name', guestName], ['Hotel', stay.hotelName], ['Location', stay.destination],
     ['Check-in', date(stay.checkIn)], ['Check-out', date(stay.checkOut)], ['Status', status],
     ['Confirmed by', details.confirmedBy], ['Hotel phone', details.phone],
   ].filter(([, value]) => value);

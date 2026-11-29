@@ -1,4 +1,4 @@
-import { Body, Controller, ForbiddenException, Get, Param, ParseIntPipe, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Param, ParseIntPipe, Post, Put, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Request } from 'express';
 import { Public } from '../../auth/public.decorator';
@@ -55,6 +55,27 @@ export class HotelBlockingController {
   getPolicy(@Query('checkIn') checkIn: string, @Req() request: Request) {
     this.assertStaffOrAgent(request);
     return this.hotelBlocking.getHoldPolicyDecision(checkIn);
+  }
+
+  @Get('lead-guest/:planId')
+  @ApiOperation({ summary: 'Load the itinerary lead guest for hotel vouchers' })
+  async getLeadGuest(@Param('planId', ParseIntPipe) planId: number, @Req() request: Request) {
+    this.assertStaffOrAgent(request);
+    await this.itineraryAccessService.assertCanViewPlan(planId, (request as any).user);
+    return this.hotelBlocking.getLeadGuest(planId);
+  }
+
+  @Put('lead-guest/:planId')
+  @ApiOperation({ summary: 'Save the itinerary lead guest name and salutation' })
+  async saveLeadGuest(
+    @Param('planId', ParseIntPipe) planId: number,
+    @Body() body: { name?: unknown; salutation?: unknown },
+    @Req() request: Request,
+  ) {
+    this.assertStaffOrAgent(request);
+    const user = (request as any).user;
+    await this.itineraryAccessService.assertCanEditPlan(planId, user);
+    return this.hotelBlocking.saveLeadGuest(planId, body, user?.userId);
   }
 
   @Get('guest-details/:planId')
