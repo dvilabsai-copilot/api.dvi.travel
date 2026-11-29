@@ -139,12 +139,16 @@ function setup({
   const mail = {
     isDispatchEnabled: () => true,
     logFailure: () => {},
-    dispatchOfflineVoucher: async (recipients: string[], message: { subject: string; html: string; text: string }, replyTo: unknown, scoped: boolean, cc?: string) => {
+    dispatchOfflineVoucher: async (
+      recipients: string[], message: { subject: string; html: string; text: string }, replyTo: unknown, scoped: boolean,
+      cc?: string, routing?: string,
+    ) => {
       calls.push('send');
       messages.push(message.html);
       messageTexts.push(message.text);
       copies.push(cc);
       assert.equal(replyTo, cc);
+      assert.equal(routing, 'intended-recipients');
       const booked = rows.find((entry) => entry.details.emails[0] === recipients[0]);
       assert.ok(booked);
       assert.deepEqual(recipients, booked.details.emails);

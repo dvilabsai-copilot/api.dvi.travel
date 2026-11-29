@@ -101,6 +101,7 @@ export class HotelBlockEmailService {
     replyTo?: string,
     recipientScoped = false,
     ccAddress?: string,
+    routing: 'configured' | 'intended-recipients' = 'configured',
   ) {
     const cc = ccAddress && !recipients.some((recipient) =>
       recipient.trim().toLowerCase() === ccAddress.toLowerCase())
@@ -116,8 +117,10 @@ export class HotelBlockEmailService {
       ...message,
       ...(replyTo ? { replyTo } : {}),
     };
-    const delivery = prepareVoucherEmail(recipientScoped ? options : await withGlobalSettingsCc(this.prisma, options));
-    const relayPort = delivery.demo ? process.env.HOTEL_VOUCHER_SMTP_RELAY_PORT?.trim() : undefined;
+    const addressed = recipientScoped ? options : await withGlobalSettingsCc(this.prisma, options);
+    const useIntendedRecipients = routing === 'intended-recipients';
+    const delivery = useIntendedRecipients ? { options: addressed, demo: false } : prepareVoucherEmail(addressed);
+    const relayPort = useIntendedRecipients || delivery.demo ? process.env.HOTEL_VOUCHER_SMTP_RELAY_PORT?.trim() : undefined;
     const info = await this.getTransporter(relayPort).sendMail(delivery.options);
     return { demo: delivery.demo, partial: Boolean(info.rejected?.length) };
   }
