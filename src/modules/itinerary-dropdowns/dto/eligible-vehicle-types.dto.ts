@@ -1,5 +1,21 @@
-import { IsArray, IsOptional, IsString, IsNumber } from 'class-validator';
+import { IsArray, IsOptional, IsString, IsNumber, Matches, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
+
+export class VehicleEligibilityRouteDto {
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  date!: string;
+
+  @IsString()
+  source!: string;
+
+  @IsString()
+  destination!: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  via?: string[];
+}
 
 /**
  * DTO for requesting eligible vehicle types
@@ -30,6 +46,12 @@ export class EligibleVehicleTypesDto {
   @IsArray()
   @IsString({ each: true })
   nextVisitingLocation: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => VehicleEligibilityRouteDto)
+  routes?: VehicleEligibilityRouteDto[];
 }
 
 /**

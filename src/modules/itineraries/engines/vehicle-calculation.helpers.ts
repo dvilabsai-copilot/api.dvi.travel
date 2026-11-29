@@ -275,7 +275,7 @@ async function findVisibleLocalPricebookPrice(
   return toNum(sorted[0]?.[dayColumn]);
 }
 
-function normalizeCityToken(value: string): string {
+export function normalizeCityToken(value: string): string {
   const base = String(value || '').trim();
   if (!base) return '';
   const firstPart = base.split(',')[0] || base;
@@ -1559,7 +1559,7 @@ export function determineTravelType(
   }
 
 
-  function sameCityViaRoutesRemainLocal(
+  export function sameCityViaRoutesRemainLocal(
     sourceCity: string,
     destinationCity: string,
     viaRouteNames: string[],
@@ -1624,7 +1624,7 @@ export async function getKmsLimitId(
   prisma: any,
   vendor_id: number,
   vendor_vehicle_type_ID: number,
-  itinerary_plan_ID?: number,
+  itinerary_plan_ID?: number | null,
 ): Promise<number> {
   try {
  // Reuse a saved detail only from this itinerary, and only while its KMS
@@ -1640,7 +1640,7 @@ export async function getKmsLimitId(
       existingDetailsWhere.itinerary_plan_id = Number(itinerary_plan_ID);
     }
 
-    const existingVehicleDetails = await prisma.dvi_itinerary_plan_vendor_vehicle_details.findFirst({
+    const existingVehicleDetails = itinerary_plan_ID === null ? null : await prisma.dvi_itinerary_plan_vendor_vehicle_details.findFirst({
       where: existingDetailsWhere,
       select: {
         kms_limit_id: true,
