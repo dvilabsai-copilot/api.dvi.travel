@@ -14,7 +14,7 @@ function candidate(typeId: number, vendorId: number) {
     occupancy: typeId === 52 ? 15 : 4,
     vendor_id: vendorId,
     vendor_branch_id: vendorId + 30,
-    vendor_vehicle_type_id: vendorId + 100,
+    vendor_vehicle_type_id: String(vendorId + 100),
     vehicle_location_id: 0,
     branch_city: 'Chennai',
     branch_location: null,
@@ -37,10 +37,12 @@ function dropdown(
       { time_limit_id: 16, hours_limit: 8, km_limit: 80, time_limit_title: '8 hours' },
     ] },
     dvi_vehicle_outstation_price_book: {
-      findFirst: async ({ where }) => outstationRates[where.vendor_id] ?? null,
+      findFirst: async ({ where }) =>
+        typeof where.vehicle_type_id === 'number' ? outstationRates[where.vendor_id] ?? null : null,
     },
     dvi_vehicle_local_pricebook: {
-      findFirst: async ({ where }) => localRates[where.vendor_id] ?? null,
+      findFirst: async ({ where }) =>
+        typeof where.vehicle_type_id === 'number' ? localRates[where.vendor_id] ?? null : null,
     },
   } as never);
   return Object.assign(service, {

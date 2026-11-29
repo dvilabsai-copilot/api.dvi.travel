@@ -62,7 +62,7 @@ type VehicleTypeCandidate = {
   occupancy: number | null;
   vendor_id: number;
   vendor_branch_id: number;
-  vendor_vehicle_type_id: number;
+  vendor_vehicle_type_id: number | string;
   vehicle_location_id: number;
   branch_city: string | null;
   branch_location: string | null;
@@ -131,7 +131,8 @@ export class ItineraryDropdownsService {
 
     for (const candidate of candidates) {
       if (pricedTypes.has(candidate.vehicle_type_id)) continue;
-      const { vendor_id, vendor_branch_id, vendor_vehicle_type_id, vehicle_type_id } = candidate;
+      const { vendor_id, vendor_branch_id, vehicle_type_id } = candidate;
+      const vendorVehicleTypeId = Number(candidate.vendor_vehicle_type_id);
       const originKey = `${vendor_branch_id}:${candidate.vehicle_location_id}`;
       let originCity = originCities.get(originKey);
       if (originCity === undefined) {
@@ -159,22 +160,22 @@ export class ItineraryDropdownsService {
         let rate: number;
         if (travelType === 1) {
           const slab = await getPricedLocalTimeLimitId(
-            this.prisma, vendor_id, vendor_branch_id, vendor_vehicle_type_id, day, year, month, 0, 0,
+            this.prisma, vendor_id, vendor_branch_id, vendorVehicleTypeId, day, year, month, 0, 0,
           );
           rate = slab.price;
           if (rate <= 0) {
-            const timeLimitId = await getTimeLimitId(this.prisma, vendor_id, vendor_vehicle_type_id, 0, 0);
+            const timeLimitId = await getTimeLimitId(this.prisma, vendor_id, vendorVehicleTypeId, 0, 0);
             if (timeLimitId > 0) {
               rate = await getLocalVehiclePricingByDate(
                 this.prisma, day, year, month, vendor_id, vendor_branch_id,
-                vendor_vehicle_type_id, timeLimitId, vehicle_type_id,
+                vendorVehicleTypeId, timeLimitId, vehicle_type_id,
               );
             }
           }
         } else {
-          kmsLimitId ??= await getKmsLimitId(this.prisma, vendor_id, vendor_vehicle_type_id, itineraryPlanId);
+          kmsLimitId ??= await getKmsLimitId(this.prisma, vendor_id, vendorVehicleTypeId, itineraryPlanId);
           rate = await getOutstationVehiclePricingByDate(
-            this.prisma, day, year, month, vendor_id, vendor_branch_id, vendor_vehicle_type_id, kmsLimitId,
+            this.prisma, day, year, month, vendor_id, vendor_branch_id, vendorVehicleTypeId, kmsLimitId,
           );
         }
         if (rate <= 0) {
