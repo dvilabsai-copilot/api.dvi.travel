@@ -237,6 +237,7 @@ export class OfflineHotelBookingController {
           assignedExpertEmail,
           Boolean(confirmationUrl),
           assignedExpertEmail,
+          'intended-recipients',
         );
         results.push({ key, status: outcome.partial ? 'partial' : outcome.demo ? 'demo' : 'sent' });
       } catch (error) {

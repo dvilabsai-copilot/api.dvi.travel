@@ -3,7 +3,7 @@ import test from 'node:test';
 import nodemailer from 'nodemailer';
 import { HotelBlockEmailService } from '../src/modules/itineraries/services/hotel-block-email.service';
 
-test('demo vouchers use the configured TLS relay while live vouchers use direct SMTP', async (t) => {
+test('demo and manual Hotel Stays vouchers can use the configured TLS relay', async (t) => {
   const settings = {
     SMTP_HOST: 'smtp.example.com',
     SMTP_PORT: '587',
@@ -49,22 +49,38 @@ test('demo vouchers use the configured TLS relay while live vouchers use direct 
     assert.equal(message.cc, undefined);
   }
 
+  const intended = ['hotel@example.com', 'reservations@example.com'];
+  assert.deepEqual(await service.dispatchOfflineVoucher(
+    intended, voucher, 'expert@example.com', true, 'expert@example.com', 'intended-recipients',
+  ), { demo: false, partial: false });
+  assert.equal(transports.length, 1);
+  assert.deepEqual(messages[2].to, intended);
+  assert.deepEqual(messages[2].cc, ['expert@example.com']);
+  assert.equal(messages[2].replyTo, 'expert@example.com');
+  assert.equal(messages[2].html, voucher.html);
+  assert.equal(messages[2].text, voucher.text);
+
   delete process.env.VOUCHER_EMAIL_DEMO_RECIPIENT;
   await service.dispatchOfflineVoucher(['hotel@example.com'], voucher, undefined, true);
   assert.equal(transports.length, 2);
   assert.equal((transports[1] as { host: string }).host, 'smtp.example.com');
-  assert.deepEqual(messages[2].to, ['hotel@example.com']);
+  assert.deepEqual(messages[3].to, ['hotel@example.com']);
 
   process.env.VOUCHER_EMAIL_DEMO_RECIPIENT = 'demo@example.com';
   delete process.env.HOTEL_VOUCHER_SMTP_RELAY_PORT;
   await service.dispatchOfflineVoucher(['hotel@example.com'], voucher, undefined, true);
   assert.equal(transports.length, 2);
-  assert.equal(messages[3].to, 'demo@example.com');
+  assert.equal(messages[4].to, 'demo@example.com');
+
+  await service.dispatchOfflineVoucher(['hotel@example.com'], voucher, undefined, true, undefined, 'intended-recipients');
+  assert.equal(transports.length, 2);
+  assert.deepEqual(messages[5].to, ['hotel@example.com']);
+  assert.equal(messages[5].html, voucher.html);
 
   process.env.HOTEL_VOUCHER_SMTP_RELAY_PORT = '65536';
   const invalid = new HotelBlockEmailService({} as any);
   await assert.rejects(invalid.dispatchOfflineVoucher(['hotel@example.com'], voucher, undefined, true), /relay port is invalid/);
-  assert.equal(messages.length, 4);
+  assert.equal(messages.length, 6);
 });
 
 test('offline voucher From header includes the configured sender name or the legacy default', async () => {
@@ -99,7 +115,7 @@ test('offline voucher From header includes the configured sender name or the leg
   }
 });
 
-test('the shared voucher setting controls manual voucher routing and shows the live recipients', async (t) => {
+test('the shared voucher setting redirects configured delivery and preserves live addressing', async (t) => {
   const previousInbox = process.env.VOUCHER_EMAIL_DEMO_RECIPIENT;
   const previousHotelDemo = process.env.DEMO_HOTEL_EMAIL;
   process.env.DEMO_HOTEL_EMAIL = 'true';
