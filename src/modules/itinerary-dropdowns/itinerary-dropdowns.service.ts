@@ -14,6 +14,7 @@ import {
   VehicleEligibilityRouteDto,
 } from './dto/eligible-vehicle-types.dto';
 import { normalizeCityName } from '../itineraries/utils/city-normalization.util';
+import { VehicleUpgradePricingService, type DraftQuoteResult } from './vehicle-upgrade-pricing.service';
 import {
   determineTravelType,
   getKmsLimitId,
@@ -30,6 +31,7 @@ import {
 export type SimpleOption = {
   id: string;
   label: string;
+  capacity?: number;
 };
 
 export type LocationOption = {
@@ -57,6 +59,7 @@ type ResolvedCityRow = {
 };
 
 type VehicleTypeCandidate = {
+  vehicle_id: number;
   vehicle_type_id: number;
   vehicle_type_title: string;
   occupancy: number | null;
@@ -95,12 +98,13 @@ function sortWithIndiaPinnedAndRetained(
 
 @Injectable()
 export class ItineraryDropdownsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly vehicleUpgradePricing: VehicleUpgradePricingService) {}
 
   private async filterPricedVehicleTypes(
     candidates: VehicleTypeCandidate[],
     routes: VehicleEligibilityRouteDto[],
     itineraryPlanId: number | null,
+    allCandidates = false,
   ): Promise<VehicleTypeCandidate[]> {
     if (!routes.length || !candidates.length) return [];
 
@@ -127,10 +131,11 @@ export class ItineraryDropdownsService {
     const forceLocal = startCity !== '' &&
       startCity === normalizeCityToken(routeDays[routeDays.length - 1].destination);
     const pricedTypes = new Map<number, VehicleTypeCandidate>();
+    const pricedCandidates: VehicleTypeCandidate[] = [];
     const originCities = new Map<string, string>();
 
     for (const candidate of candidates) {
-      if (pricedTypes.has(candidate.vehicle_type_id)) continue;
+      if (!allCandidates && pricedTypes.has(candidate.vehicle_type_id)) continue;
       const { vendor_id, vendor_branch_id, vehicle_type_id } = candidate;
       const vendorVehicleTypeId = Number(candidate.vendor_vehicle_type_id);
       const originKey = `${vendor_branch_id}:${candidate.vehicle_location_id}`;
@@ -173,8 +178,8 @@ export class ItineraryDropdownsService {
             }
           }
         } else {
-          kmsLimitId ??= await getKmsLimitId(this.prisma, vendor_id, vendorVehicleTypeId, itineraryPlanId);
-          rate = await getOutstationVehiclePricingByDate(
+          kmsLimitId ??= await getKmsLimitId(this.prisma, vendor_id, vendorVehicleTypeId, itineraryPlanId, allCandidates);
+          rate = allCandidates && kmsLimitId <= 0 ? 0 : await getOutstationVehiclePricingByDate(
             this.prisma, day, year, month, vendor_id, vendor_branch_id, vendorVehicleTypeId, kmsLimitId,
           );
         }
@@ -184,42 +189,16 @@ export class ItineraryDropdownsService {
         }
         checkedDays.add(rateKey);
       }
-      if (hasCompleteRates) pricedTypes.set(vehicle_type_id, candidate);
+      if (hasCompleteRates) {
+        pricedTypes.set(vehicle_type_id, candidate);
+        if (allCandidates) pricedCandidates.push(candidate);
+      }
     }
-    return [...pricedTypes.values()];
+    return allCandidates ? pricedCandidates : [...pricedTypes.values()];
   }
 
- /**
-   * Extract seating capacity from vehicle type title
-   * Fallback parsing if occupancy field is not available
-   * Examples:
-   * "INNOVA CRYSTA 7+1" → 8
-   * "Tempo Traveller 10 Seater" → 10
-   * "LEYLAND - 36 SEATER" → 36
-   * "Sedan" → 4
- */
-  private extractSeatCapacity(title: string): number {
-    if (!title) return 0;
-
- // Try to find "X SEATER" pattern
-    const seaterMatch = title.match(/(\d+)\s*(?:seater|seater)/i);
-    if (seaterMatch) {
-      return parseInt(seaterMatch[1], 10);
-    }
-
- // Try to find "X+Y" pattern (e.g., "7+1" = 8)
-    const plusMatch = title.match(/(\d+)\+(\d+)/);
-    if (plusMatch) {
-      const first = parseInt(plusMatch[1], 10);
-      const second = parseInt(plusMatch[2], 10);
-      return first + second;
-    }
-
- // Special cases
-    if (title.toLowerCase().includes('sedan')) return 4;
-    if (title.toLowerCase().includes('suv')) return 5;
-
- return 0; // default if cannot parse
+  private extractSeatCapacity(occupancy?: number | null): number {
+    return typeof occupancy === 'number' && Number.isSafeInteger(occupancy) && occupancy > 0 ? occupancy : 0;
   }
 
   private normalizeLocationKey(value: string): string {
@@ -635,6 +614,7 @@ export class ItineraryDropdownsService {
           VEHICLE_TYPES.vehicle_type_id,
           VEHICLE_TYPES.vehicle_type_title,
           VEHICLE_TYPES.occupancy,
+          VEHICLE.vehicle_id,
           VEHICLE.vendor_id,
           VEHICLE.vendor_branch_id,
           VEHICLE.vehicle_location_id,
@@ -680,9 +660,15 @@ export class ItineraryDropdownsService {
         ...queryParams,
       );
 
-      const distinctVehicleTypes = dto.routes
-        ? await this.filterPricedVehicleTypes(candidates, dto.routes, Number(dto.itineraryPlanId) || null)
-        : [...new Map(candidates.map(candidate => [candidate.vehicle_type_id, candidate])).values()];
+      const draft = !Number(dto.itineraryPlanId) ? dto.draftQuote : undefined;
+      const eligibilityRoutes = draft?.routes ?? dto.routes;
+      const eligibleCandidates = eligibilityRoutes
+        ? await this.filterPricedVehicleTypes(candidates, eligibilityRoutes, Number(dto.itineraryPlanId) || null, Boolean(draft))
+        : candidates;
+      const distinctVehicleTypes = [...new Map(eligibleCandidates.map(candidate => [candidate.vehicle_type_id, candidate])).values()];
+      const draftQuotes = draft
+        ? await this.vehicleUpgradePricing.previewDraft(draft, eligibleCandidates)
+        : new Map<number, DraftQuoteResult>();
  console.log('[getEligibleVehicleTypes] Query returned:', distinctVehicleTypes.length, 'vehicle types');
 
  // 4. Map to response format
@@ -694,7 +680,7 @@ export class ItineraryDropdownsService {
         }>
       )
         .map((vt) => {
-          const capacity = vt.occupancy ?? this.extractSeatCapacity(vt.vehicle_type_title);
+          const capacity = this.extractSeatCapacity(vt.occupancy);
           return {
             id: String(vt.vehicle_type_id),
             label: vt.vehicle_type_title || '',
@@ -774,6 +760,11 @@ if (
 const vehicleTypesWithCost = vehicleTypes.map(
   (vehicleType) => ({
     ...vehicleType,
+    ...(draft ? {
+      draftQuoteScope: draft.scope ?? ('route-only' as const),
+      draftQuoteCost: draftQuotes.get(Number(vehicleType.id))?.cost ?? null,
+      draftQuoteStatus: draftQuotes.get(Number(vehicleType.id))?.status ?? ('incomplete' as const),
+    } : {}),
     calculatedCost:
       calculatedCostByVehicleType.get(
         Number(vehicleType.id)
@@ -1174,6 +1165,7 @@ return mergedLocations.map((loc) => ({
       select: {
         vehicle_type_id: true,
         vehicle_type_title: true,
+        occupancy: true,
       },
       orderBy: [{ vehicle_type_title: 'asc' }],
     } as any);
@@ -1181,6 +1173,7 @@ return mergedLocations.map((loc) => ({
     return rows.map((r) => ({
       id: String(r.vehicle_type_id),
       label: r.vehicle_type_title ?? '',
+      capacity: this.extractSeatCapacity(r.occupancy),
     }));
   }
 
