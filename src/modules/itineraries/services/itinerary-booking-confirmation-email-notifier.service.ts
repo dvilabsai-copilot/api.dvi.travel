@@ -25,6 +25,8 @@ type DailyMomentVisitDetail = {
   statusText: string;
   reason: string;
 };
+type NotificationKind = 'booking confirmation' | 'Daily Moment';
+
 @Injectable()
 export class ItineraryBookingConfirmationEmailNotifierService {
   private readonly logger = new Logger(
@@ -32,6 +34,7 @@ export class ItineraryBookingConfirmationEmailNotifierService {
   );
 
   private transporter: Transporter | null = null;
+  private bookingRelayTransporter: Transporter | null = null;
   private warnedDisabled = false;
   private warnedMissingConfig = false;
 
@@ -40,9 +43,10 @@ constructor(
   private readonly moduleRef: ModuleRef,
 ) {}
 
-  private isEnabled(): boolean {
+  private isEnabled(kind: NotificationKind): boolean {
+    const dailyMomentOverride = kind === 'Daily Moment' ? process.env.DAILY_MOMENT_MAIL_ENABLED : undefined;
     const value = String(
-      process.env.BOOKING_CONFIRMATION_MAIL_ENABLED ??
+      dailyMomentOverride ?? process.env.BOOKING_CONFIRMATION_MAIL_ENABLED ??
         process.env.VEHICLE_VOUCHER_MAIL_ENABLED ??
         'false',
     )
@@ -171,11 +175,18 @@ private async resolveSupplierHotelVouchers(itineraryPlanId: number) {
   })));
 }
 
-private getTransporter(): Transporter | null {
-    if (!this.isEnabled()) {
+  private smtpSetting(suffix: string, useBookingRelay: boolean): string {
+    const shared = process.env[`SMTP_${suffix}`];
+    if (useBookingRelay) return shared ?? '';
+    return process.env[`BOOKING_CONFIRMATION_MAIL_${suffix}`] ||
+      process.env[`VEHICLE_VOUCHER_MAIL_${suffix}`] || shared || '';
+  }
+
+  private getTransporter(kind: NotificationKind): Transporter | null {
+    if (!this.isEnabled(kind)) {
       if (!this.warnedDisabled) {
         this.logger.warn(
-          'Booking confirmation email is disabled. Set BOOKING_CONFIRMATION_MAIL_ENABLED=true.',
+          `Email is disabled for ${kind}.`,
         );
 
         this.warnedDisabled = true;
@@ -184,57 +195,15 @@ private getTransporter(): Transporter | null {
       return null;
     }
 
-    if (this.transporter) {
-      return this.transporter;
-    }
+    const relayPort = kind === 'booking confirmation' ? process.env.BOOKING_CONFIRMATION_MAIL_RELAY_PORT?.trim() : undefined;
+    const useBookingRelay = Boolean(relayPort);
+    const existing = useBookingRelay ? this.bookingRelayTransporter : this.transporter;
+    if (existing) return existing;
 
-    const host = String(
-      process.env
-        .BOOKING_CONFIRMATION_MAIL_HOST ||
-        process.env
-          .VEHICLE_VOUCHER_MAIL_HOST ||
-        process.env.SMTP_HOST ||
-        '',
-    ).trim();
-
-    const port = Number(
-      process.env
-        .BOOKING_CONFIRMATION_MAIL_PORT ||
-        process.env
-          .VEHICLE_VOUCHER_MAIL_PORT ||
-        process.env.SMTP_PORT ||
-        587,
-    );
-
-    const secure =
-      String(
-        process.env
-          .BOOKING_CONFIRMATION_MAIL_SECURE ||
-          process.env
-            .VEHICLE_VOUCHER_MAIL_SECURE ||
-          process.env.SMTP_SECURE ||
-          'false',
-      )
-        .trim()
-        .toLowerCase() === 'true';
-
-    const user = String(
-      process.env
-        .BOOKING_CONFIRMATION_MAIL_USER ||
-        process.env
-          .VEHICLE_VOUCHER_MAIL_USER ||
-        process.env.SMTP_USER ||
-        '',
-    ).trim();
-
-    const pass = String(
-      process.env
-        .BOOKING_CONFIRMATION_MAIL_PASS ||
-        process.env
-          .VEHICLE_VOUCHER_MAIL_PASS ||
-        process.env.SMTP_PASS ||
-        '',
-    ).trim();
+    const host = this.smtpSetting('HOST', useBookingRelay).trim();
+    const port = Number(relayPort || this.smtpSetting('PORT', useBookingRelay) || 587);
+    const user = this.smtpSetting('USER', useBookingRelay).trim();
+    const pass = this.smtpSetting('PASS', useBookingRelay).trim();
 
     if (!host) {
       if (!this.warnedMissingConfig) {
@@ -248,21 +217,20 @@ private getTransporter(): Transporter | null {
       return null;
     }
 
-    this.transporter =
-      nodemailer.createTransport({
-        host,
-        port,
-        secure,
-        auth:
-          user && pass
-            ? {
-                user,
-                pass,
-              }
-            : undefined,
-      });
+    if (relayPort && (
+      !/^\d+$/.test(relayPort) || port < 1 || port > 65535 || !user || !pass || !this.smtpSetting('FROM', true).trim()
+    )) {
+      this.logger.warn('Booking confirmation SMTP relay requires a valid port, shared SMTP credentials, and a sender.');
+      return null;
+    }
 
-    return this.transporter;
+    const connection = useBookingRelay
+      ? { host: '127.0.0.1', port, secure: false, requireTLS: true, tls: { servername: host } }
+      : { host, port, secure: this.smtpSetting('SECURE', false).trim().toLowerCase() === 'true' };
+    const transporter = nodemailer.createTransport({ ...connection, auth: user && pass ? { user, pass } : undefined });
+    if (useBookingRelay) this.bookingRelayTransporter = transporter;
+    else this.transporter = transporter;
+    return transporter;
   }
 
   private resolveVoucherInformation(
@@ -452,7 +420,7 @@ async sendDailyMomentTripCompletedNotification(
       return;
     }
 
-    const transporter = this.getTransporter();
+    const transporter = this.getTransporter('Daily Moment');
 
     if (!transporter) {
       return;
@@ -1921,7 +1889,7 @@ async sendBookingConfirmationNotifications(
       }
 
       const transporter =
-        this.getTransporter();
+        this.getTransporter('booking confirmation');
 
       if (!transporter) {
         return;
@@ -2422,25 +2390,9 @@ if (toEmails.length === 0 && supplierVouchers.length === 0) {
         </div>
       `;
 
-      const smtpUser = String(
-        process.env
-          .BOOKING_CONFIRMATION_MAIL_USER ||
-          process.env
-            .VEHICLE_VOUCHER_MAIL_USER ||
-          process.env.SMTP_USER ||
-          '',
-      ).trim();
-
-      const fromAddress = String(
-        process.env
-          .BOOKING_CONFIRMATION_MAIL_FROM ||
-          process.env
-            .VEHICLE_VOUCHER_MAIL_FROM ||
-          process.env.SMTP_FROM ||
-          smtpUser ||
-          settings?.company_email_id ||
-          '',
-      ).trim();
+      const useBookingRelay = Boolean(process.env.BOOKING_CONFIRMATION_MAIL_RELAY_PORT?.trim());
+      const smtpUser = this.smtpSetting('USER', useBookingRelay).trim();
+      const fromAddress = String(this.smtpSetting('FROM', useBookingRelay) || smtpUser || settings?.company_email_id || '').trim();
 
       if (!fromAddress) {
         this.logger.warn(
@@ -2454,6 +2406,9 @@ if (toEmails.length === 0 && supplierVouchers.length === 0) {
         process.env.SMTP_FROM_NAME ||
           companyName,
       ).trim();
+      const routing = process.env.BOOKING_CONFIRMATION_MAIL_USE_INTENDED_RECIPIENTS?.trim().toLowerCase() === 'true'
+        ? 'intended-recipients'
+        : 'configured';
 
       for (const supplier of supplierVouchers) {
         try {
@@ -2465,7 +2420,7 @@ if (toEmails.length === 0 && supplierVouchers.length === 0) {
             from: { address: fromAddress, name: fromName }, to: supplier.email,
             ...linkedVoucherEmail('DVi Travel | Hotel Voucher | ' + quotationNumber,
               supplier.name + ' · Booking ' + quotationNumber, url, 'View Voucher'),
-          });
+          }, routing);
           await transporter.sendMail(delivery.options);
         } catch (error) {
           this.logger.error('Supplier voucher delivery failed for itinerary ' + itineraryPlanId + ', hotel ' + supplier.hotelId);
@@ -2496,7 +2451,7 @@ if (toEmails.length === 0 && supplierVouchers.length === 0) {
         cc: ccEmails.length ? ccEmails : undefined,
         subject, text, html,
         attachments: voucherAttachments.length ? voucherAttachments : undefined,
-      }));
+      }), routing);
       await transporter.sendMail(delivery.options);
       this.logger.log('Booking confirmation email sent for itinerary ' + itineraryPlanId);
     } catch (error: any) {

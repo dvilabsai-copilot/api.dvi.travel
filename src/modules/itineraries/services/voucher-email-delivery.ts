@@ -13,7 +13,11 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[character]!);
 }
 
-export function prepareVoucherEmail(options: VoucherEmail): { options: VoucherEmail; demo: boolean } {
+export function prepareVoucherEmail(
+  options: VoucherEmail,
+  routing: 'configured' | 'intended-recipients' = 'configured',
+): { options: VoucherEmail; demo: boolean } {
+  if (routing === 'intended-recipients') return { options, demo: false };
   const inbox = process.env.VOUCHER_EMAIL_DEMO_RECIPIENT?.trim();
   if (!inbox) return { options, demo: false };
   if (!isEmail(inbox)) throw new Error('VOUCHER_EMAIL_DEMO_RECIPIENT must be a single email address.');
