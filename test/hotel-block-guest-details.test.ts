@@ -29,3 +29,27 @@ test('guest details specify the update timestamp for both insert and repeat save
   await assert.rejects(service.saveGuestDetails(42, { ...guest, emailId: '' }), /Lead guest name/);
   assert.equal(writes.length, 2);
 });
+
+test('lead guest save patches the booking form payload and validates partial input', async () => {
+  let stored = { name: 'Previous Guest', salutation: 'Mr', age: '40', emailId: 'guest@example.test' };
+  const service = new HotelBlockingService({
+    $queryRawUnsafe: async (_sql: string, planId: number) => {
+      assert.equal(planId, 42);
+      return [{ guest_payload: JSON.stringify(stored) }];
+    },
+    $executeRawUnsafe: async (sql: string, planId: number, patch: string, userId: number) => {
+      assert.match(sql, /ON DUPLICATE KEY UPDATE[\s\S]*JSON_MERGE_PATCH/);
+      assert.equal(planId, 42);
+      assert.equal(userId, 12);
+      stored = { ...stored, ...JSON.parse(patch) };
+    },
+  } as never, {} as never);
+
+  const guest = { name: "Zoë D'Costa", salutation: 'Dr' };
+  assert.deepEqual(await service.saveLeadGuest(42, { name: " Zoë D'Costa ", salutation: 'Dr.' }, 12), guest);
+  assert.deepEqual(await service.getLeadGuest(42), guest);
+  assert.deepEqual(await service.getGuestDetails(42), { ...guest, age: '40', emailId: 'guest@example.test' });
+  await assert.rejects(service.saveLeadGuest(42, { name: '  ', salutation: 'Dr' }, 12), /lead guest name/);
+  await assert.rejects(service.saveLeadGuest(42, { name: guest.name, salutation: '' }, 12), /salutation/);
+  assert.deepEqual(await service.getLeadGuest(42), guest);
+});

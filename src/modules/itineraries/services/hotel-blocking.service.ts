@@ -1398,6 +1398,62 @@ export class HotelBlockingService {
     return payload ? parseJson(payload, {}) : null;
   }
 
+  async getLeadGuest(planId: number, confirmedPlanId?: number | null) {
+    const saved = await this.getGuestDetails(planId);
+    const name = typeof saved?.name === 'string' ? saved.name.trim() : '';
+    if (name) return { name, salutation: normalizeText(saved.salutation).replace(/\.+$/, '') };
+
+    if (confirmedPlanId === undefined) {
+      const confirmed = await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
+        where: { itinerary_plan_ID: planId, deleted: 0 },
+        orderBy: { confirmed_itinerary_plan_ID: 'desc' },
+        select: { confirmed_itinerary_plan_ID: true },
+      });
+      confirmedPlanId = confirmed?.confirmed_itinerary_plan_ID;
+    }
+    const customer = await this.prisma.dvi_confirmed_itinerary_customer_details.findFirst({
+      where: {
+        primary_customer: 1,
+        deleted: 0,
+        OR: [
+          { itinerary_plan_ID: planId },
+          ...(confirmedPlanId ? [{ confirmed_itinerary_plan_ID: confirmedPlanId }] : []),
+        ],
+      },
+      orderBy: { confirmed_itinerary_customer_ID: 'asc' },
+      select: { customer_name: true, customer_salutation: true },
+    });
+    return {
+      name: customer?.customer_name?.trim() ?? '',
+      salutation: normalizeText(customer?.customer_salutation).replace(/\.+$/, ''),
+    };
+  }
+
+  async saveLeadGuest(planId: number, input: { name?: unknown; salutation?: unknown } | undefined, userId?: number | string) {
+    const name = typeof input?.name === 'string' ? input.name.trim() : '';
+    const salutation = typeof input?.salutation === 'string' ? input.salutation.trim().replace(/\.+$/, '') : '';
+    if (!name || name.length > 250 || /[\r\n]/.test(name)) {
+      throw new BadRequestException('Enter a lead guest name of up to 250 characters.');
+    }
+    if (!salutation || salutation.length > 20 || /[\r\n]/.test(salutation)) {
+      throw new BadRequestException('Enter a salutation of up to 20 characters.');
+    }
+
+    const guest = { name, salutation };
+    await this.prisma.$executeRawUnsafe(
+      `INSERT INTO dvi_hotel_block_guest_details
+        (itinerary_plan_id, guest_payload, created_by, updated_at)
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+       ON DUPLICATE KEY UPDATE
+         guest_payload = JSON_MERGE_PATCH(IF(JSON_VALID(guest_payload), guest_payload, '{}'), VALUES(guest_payload)),
+         created_by = VALUES(created_by), updated_at = CURRENT_TIMESTAMP`,
+      planId,
+      JSON.stringify(guest),
+      Number(userId || 0) || null,
+    );
+    return guest;
+  }
+
   async saveGuestDetails(planId: number, payload: Record<string, unknown>, actor?: Actor) {
     const normalizedPlanId = Number(planId);
     if (!Number.isInteger(normalizedPlanId) || normalizedPlanId <= 0) {
