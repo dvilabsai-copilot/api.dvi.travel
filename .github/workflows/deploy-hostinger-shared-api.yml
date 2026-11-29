@@ -57,12 +57,24 @@ jobs:
         run: bash scripts/deploy/hostinger-publish-api.sh staging
 
   deploy-production:
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'hostinger-api-')
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'hostinger-api-') && !github.event.deleted
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: hostinger-production-api
     steps:
+      - name: Require a repository admin to initiate the production deploy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCTION_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$PRODUCTION_ACTOR/permission" --jq '.permission')
+          if [[ "$permission" != admin ]]; then
+            echo 'Only repository admins can deploy the production API.' >&2
+            exit 1
+          fi
       - name: Checkout verified release
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
