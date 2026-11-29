@@ -6854,6 +6854,7 @@ const hasRequiredVehicleSelection =
  // night. The stored hotel amount is the normal stay amount, so the
  // extra-payment flow must bill one additional room night.
       const earlyCheckInBillingMultiplier =
+        Boolean(confirmedPlan) &&
         Number((h as any).early_checkin || 0) === 1 &&
         Number((h as any).early_checkin_extra_payment_applicable || 0) === 1
           ? 2

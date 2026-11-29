@@ -1288,3 +1288,25 @@ test('a single valid MAP rate remains selectable for every group', () => {
   assert.ok(packages.slice(0, 4).every((pkg) => pkg.stayResults[0].state !== 'UNAVAILABLE'));
   assert.ok(packages.slice(0, 4).every((pkg) => pkg.stayResults[0].hotel?.mealPlan === 'MAP'));
 });
+test('requires an actual full-stay rate for a confirmed previous night', () => {
+  const earlyRoutes = [{
+    ...oneRoute()[0],
+    hotelCheckInDate: '2026-08-01',
+  }];
+  const regular = option('Only Arrival Night', 2900, 'CP', {
+    checkInDate: '2026-08-02', checkOutDate: '2026-08-03', numberOfNights: 1,
+  });
+  const verified = option('Two Nights Available', 6000, 'CP', {
+    checkInDate: '2026-08-01', checkOutDate: '2026-08-03', numberOfNights: 2,
+    earlyArrivalCheckInDate: '2026-08-01',
+  });
+
+  const recommend = (rates: typeof regular[]) => service().generate({
+    routes: earlyRoutes, hotelsByRoute: new Map([[1, rates]]), preferredMealPlanCode: 'CP',
+  })[0];
+  assert.equal(recommend([regular]).totalPrice, null);
+  assert.equal(recommend([regular]).stayResults[0].state, 'UNAVAILABLE');
+  assert.equal(recommend([regular, verified]).totalPrice, 6000);
+  assert.equal(recommend([regular, verified]).stayResults[0].hotel?.hotelName, 'Two Nights Available');
+  assert.equal(recommend([regular, verified]).stayResults[0].checkInDate, '2026-08-01');
+});

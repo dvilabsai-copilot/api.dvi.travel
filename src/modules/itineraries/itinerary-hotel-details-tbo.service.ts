@@ -1,3 +1,4 @@
+import { hotelDatesBetween, withEarlyArrivalHotelCheckIn } from './utils/early-arrival-hotel-window.util';
 // FILE: src/modules/itineraries/itinerary-hotel-details-tbo.service.ts
 
 import { Injectable, NotFoundException, Logger, BadRequestException } from '@nestjs/common';
@@ -1584,8 +1585,9 @@ const itineraryRoutes = await this.prisma.dvi_itinerary_route_details.findMany({
   orderBy: { itinerary_route_date: 'asc' },
 });
 
+const hotelSearchRoutes = await withEarlyArrivalHotelCheckIn(this.prisma, plan.itinerary_plan_ID, itineraryRoutes);
 const stayBlock = this.buildStayBlocks(
-  itineraryRoutes,
+  hotelSearchRoutes,
   Number((plan as any).no_of_nights || 0),
 ).find((block) => block.routeIds.includes(Number(routeId)));
 
@@ -1596,7 +1598,7 @@ if (!stayBlock) {
 const checkInDate = stayBlock.checkInDate;
 const checkOutDate = stayBlock.checkOutDate;
 
-const numberOfNights = stayBlock.routeIds.length;
+const numberOfNights = hotelDatesBetween(checkInDate, checkOutDate);
 
 // Resolve the destination using the existing TBO city-mapping logic.
 const destination = String(
@@ -1678,7 +1680,7 @@ const selectedHotelRooming = normalizedProvider === 'tbo'
           ? multiBatchSelectedHotelRows
         : normalizedProvider === 'offline'
           ? await this.offlineHotelCatalogService.fetchSelectedHotelRates({
-              routes: itineraryRoutes,
+              routes: hotelSearchRoutes,
               routeId: Number(routeId),
               noOfNights: Number(plan.no_of_nights || 0),
               hotelCode: normalizedHotelCode,
@@ -2359,6 +2361,10 @@ this.logger.log(
       occupancies: planOccupancies || null,
     })}`);
 
+    const hotelSearchRoutes = await withEarlyArrivalHotelCheckIn(this.prisma, planId, routes);
+    const earlyArrivalBlock = hotelSearchRoutes[0]?.hotelCheckInDate ? this.buildStayBlocks(hotelSearchRoutes, noOfNights).find(
+      block => hotelDatesBetween(block.checkInDate, block.checkOutDate) > block.routeIds.length,
+    ) : undefined;
     const restrictedHotelsByRoute = new Map<number, HotelSearchResult[]>();
     const houseboatRouteIds = await getHouseboatCityRouteIds(this.prisma, routes, houseboatCities);
     const houseboatPreferenceByRoute = new Map(routes
@@ -2385,7 +2391,7 @@ this.logger.log(
 
       if (includeOffline) {
         const offlineHotelsByRoute = await this.offlineHotelCatalogService.fetchOfflineHotelsForRoutes(
-          routes,
+          hotelSearchRoutes,
           noOfNights,
           guestNationality,
           planRoomCount,
@@ -2436,7 +2442,7 @@ this.logger.log(
     } else {
  // Step 3: Fetch hotels from TBO for each route (except last route if it's departure day)
       hotelsByRoute = await measureStage('tbo-search', () => this.fetchHotelsForRoutesWithRetry(
-        routes,
+        hotelSearchRoutes,
         noOfNights,
         guestNationality,
         planRoomCount,
@@ -2479,7 +2485,7 @@ this.logger.log(
       } else {
         if (includeOffline) {
           const offlineHotelsByRoute = await measureStage('offline-fetch-in-supplier-service', () => this.offlineHotelCatalogService.fetchOfflineHotelsForRoutes(
-            routes,
+            hotelSearchRoutes,
             noOfNights,
             guestNationality,
             planRoomCount,
@@ -2768,11 +2774,21 @@ this.logger.log(
     // preference-filtered projection is only a UI compatibility artifact;
     // using it for selection can hide a valid lower-category live hotel when
     // an offline/category-matching row survives the projection.
+    if (earlyArrivalBlock) {
+      for (const routeId of earlyArrivalBlock.routeIds) {
+        const rows = completeHotelsByRoute.get(routeId);
+        if (!rows) continue;
+        completeHotelsByRoute.set(routeId, rows.filter(row =>
+          hotelDateOnly((row as any).checkInDate) === earlyArrivalBlock.checkInDate &&
+          hotelDateOnly((row as any).checkOutDate) === earlyArrivalBlock.checkOutDate,
+        ));
+      }
+    }
     const recommendationHotelsByRoute = planRoomCount > 6
       ? await this.withSplitVsrRecommendationDistances(completeHotelsByRoute, routes)
       : completeHotelsByRoute;
     const packages = this.hotelRecommendationPackageService.generate({
-      routes: routes as any,
+      routes: hotelSearchRoutes as any,
       // Recommendation eligibility must use the same current, complete,
       // route-keyed inventory that is exposed to the shared picker.  The
       // preference-filtered map is a presentation/recommendation projection;
@@ -2831,6 +2847,7 @@ this.logger.log(
       noOfNights,
       allAvailabilityPackages,
       ignorePersistedSelections,
+      earlyArrivalBlock,
     );
 
     const duration = Date.now() - startTime;
@@ -2974,15 +2991,17 @@ this.logger.log(
             // route-night. Preserve the block boundary while copying the
             // result into each route bucket so a supplier TotalFare is not
             // mistaken for a one-night amount during aggregation.
-            const blockHotels = (hotels || []).map((hotel) => block.routeIds.length > 1
+            const nights = hotelDatesBetween(block.checkInDate, block.checkOutDate);
+            const blockHotels = (hotels || []).map((hotel) => nights > 1
               ? {
                   ...hotel,
                   routeIds: [...block.routeIds],
                   completeStayRouteIds: [...block.routeIds],
                   checkInDate: block.checkInDate,
                   checkOutDate: block.checkOutDate,
-                  numberOfNights: block.routeIds.length,
-                  nights: block.routeIds.length,
+                  numberOfNights: nights,
+                  nights,
+                  ...(nights > block.routeIds.length ? { earlyArrivalCheckInDate: block.checkInDate } : {}),
                 }
               : hotel);
             block.routeIds.forEach((routeId) => hotelsByRoute.set(routeId, blockHotels));
@@ -3048,7 +3067,7 @@ this.logger.log(
       if (!currentBlock) {
         currentBlock = {
           destination,
-          checkInDate,
+          checkInDate: hotelDateOnly(route.hotelCheckInDate) || checkInDate,
           checkOutDate,
           routeIds: [routeId],
           lastDate: routeDate,
@@ -6013,6 +6032,7 @@ this.logger.log(
     noOfNights: number,
     allAvailabilityPackages: Array<{ groupType: number; hotels: any[] }> = packages,
     ignorePersistedSelections = false,
+    earlyArrivalBlock?: { routeIds: number[]; checkInDate: string; checkOutDate: string },
   ): Promise<ItineraryHotelDetailsResponseDto> {
     const plan = await this.prisma.dvi_itinerary_plan_details.findFirst({
       where: { itinerary_plan_ID: planId, deleted: 0 },
@@ -6293,6 +6313,10 @@ this.logger.log(
     const getRouteNightHotel = (hotel: any, projectedRouteId?: number): { hotel: any; nights: number } => {
       const routeId = Number(projectedRouteId || hotel?.routeId || hotel?.itineraryRouteId || 0);
       const route = routes.find((candidate: any) => Number(candidate?.itinerary_route_ID || 0) === routeId);
+      const earlyBlock = earlyArrivalBlock?.routeIds.includes(routeId) ? earlyArrivalBlock : undefined;
+      if (earlyBlock && hotelDateOnly(hotel?.checkInDate) === earlyBlock.checkInDate) {
+        return { hotel, nights: hotelDatesBetween(earlyBlock.checkInDate, earlyBlock.checkOutDate) };
+      }
       const routeNight = Array.isArray(hotel?.nightlyRates)
         ? hotel.nightlyRates.find((night: any) => {
             const date = hotelDateOnly(
@@ -7299,12 +7323,10 @@ this.logger.log(
         const checkOutDate = earlyCheckIn
           ? toDateOnly(earlyArrival?.hotel_check_out_date) || addUtcDays(dateLabel, 1)
           : null;
-        const earlyCheckInExtraPaymentApplicable = earlyCheckIn && (
-          Number(earlyArrival?.early_checkin_extra_payment_applicable || 0) === 1 ||
-          Number(earlyArrival?.hotel_required || 0) === 2
-        );
+        const earlyCheckInExtraPaymentApplicable = earlyCheckIn &&
+          hotelDateOnly(hotel.checkInDate) === previousDayDate;
         const earlyCheckInPaymentStatus = earlyCheckIn
-          ? String(earlyArrival?.early_checkin_payment_status || 'EXTRA_PAYMENT_APPLICABLE')
+          ? earlyCheckInExtraPaymentApplicable ? 'RATE_VERIFIED' : 'RATE_PENDING'
           : null;
         const hotelierEarlyCheckInNote = earlyCheckIn
           ? String(earlyArrival?.early_checkin_note || '').trim() ||
@@ -7342,7 +7364,10 @@ this.logger.log(
           hotel?.amountIncludesHotelMargin === true;
         // This row is one route-night. The complete itinerary night count
         // must never leak into the row or its nested rate options.
-        const numberOfNights = 1;
+        const numberOfNights = earlyArrivalBlock?.routeIds.includes(routeId) &&
+          hotelDateOnly(hotel.checkInDate) === earlyArrivalBlock.checkInDate
+          ? hotelDatesBetween(earlyArrivalBlock.checkInDate, earlyArrivalBlock.checkOutDate)
+          : 1;
         const baseHotelCost = Number(
           hotel?.basePricePerNight ?? pricedHotel?.basePricePerNight ?? hotel?.price ?? 0,
         );
@@ -7360,8 +7385,8 @@ this.logger.log(
           : amountAlreadyIncludesMargin
             ? this.money(baseHotelCost)
             : this.applyInvisibleHotelMargin(baseHotelCost, pricedHotel, globalHotelMargin);
-        const billableHotelCost = earlyCheckInExtraPaymentApplicable
-          ? this.money(totalHotelCost * 2)
+        const billableHotelCost = numberOfNights > 1
+          ? Number(hotel.totalStayPrice ?? hotel.totalPrice ?? totalHotelCost)
           : totalHotelCost;
         const rawSearchReference = String(hotel.searchReference || '').trim();
         const parsedStaahReference = this.parseStaahSearchReference(
@@ -7433,14 +7458,14 @@ this.logger.log(
           mealPlan: hotel.mealPlan || '',
           baseHotelCost,
           hotelMarginPercentage: marginPercentage,
-          hotelMarginAmount: this.money(hotelMarginAmount * (earlyCheckInExtraPaymentApplicable ? 2 : 1)),
+          hotelMarginAmount: hotelMarginAmount,
           baseStayPrice: Number(hotel?.baseStayPrice ?? baseHotelCost * numberOfNights),
           hotelMarginStayAmount: this.money(
             Math.max(
               Number(hotel?.totalStayPrice ?? hotel?.totalPrice ?? payableHotelCost * numberOfNights) -
                 Number(hotel?.baseStayPrice ?? baseHotelCost * numberOfNights),
               0,
-            ) * (earlyCheckInExtraPaymentApplicable ? 2 : 1),
+            ),
           ),
           hotelMarginGstAmount: 0,
           hotelRoomGstAmount: 0,
@@ -7578,7 +7603,8 @@ this.logger.log(
           date: dateLabel,
           hotelCheckInDate,
           actualGuestArrivalAt,
-          checkOutDate,
+          checkInDate: hotelDateOnly(hotel.checkInDate) || undefined,
+          checkOutDate: hotelDateOnly(hotel.checkOutDate) || checkOutDate,
           earlyCheckIn,
           earlyCheckInExtraPaymentApplicable,
           earlyCheckInPaymentStatus,

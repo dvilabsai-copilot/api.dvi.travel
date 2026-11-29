@@ -958,6 +958,7 @@ export class HotelRecommendationPackageService {
         .filter(([routeId, date]) => routeId > 0 && Boolean(date)),
     );
 
+    const includesPreviousNight = stay.nights > stay.routeIds.length;
     for (const routeId of stay.routeIds) {
       const routeHotels = input.hotelsByRoute.get(routeId);
       if (!Array.isArray(routeHotels)) continue;
@@ -989,14 +990,19 @@ export class HotelRecommendationPackageService {
         if (stay.nights <= 1) {
           directCandidates.push(...this.expandRateOptions(source, stay, routeId));
         } else if (
-          (routeId === stay.parentRouteId && hasExplicitFullStayDates && this.hasFullStayNightlyRates(source, stay)) ||
+          (routeId === stay.parentRouteId && hasExplicitFullStayDates &&
+            (this.hasFullStayNightlyRates(source, stay) ||
+              (includesPreviousNight && (source as any).earlyArrivalCheckInDate === stay.checkInDate))) ||
           (declaresFullStay && !Array.isArray((source as any).routeIds))
         ) {
           directCandidates.push(...this.expandRateOptions(source, stay, routeId));
         }
       }
 
-      if (stay.nights <= 1) continue;
+      // A price for each physical route alone does not cover the preceding
+      // night. Only an actual provider/catalog result for the extra night can
+      // enter the recommendation.
+      if (stay.nights <= 1 || includesPreviousNight) continue;
 
       const oneNightStay: LogicalHotelStay = {
         stayKey: `${routeId}|${routeDate}|${this.addDays(routeDate, 1)}`,

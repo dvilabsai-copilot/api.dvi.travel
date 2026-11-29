@@ -496,7 +496,7 @@ export class OfflineHotelCatalogService {
       if (!currentBlock) {
         currentBlock = {
           destination,
-          checkInDate,
+          checkInDate: String(route.hotelCheckInDate || checkInDate),
           checkOutDate,
           routeIds: [routeId],
           lastDate: routeDate,

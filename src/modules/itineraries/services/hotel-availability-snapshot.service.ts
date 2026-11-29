@@ -9,6 +9,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'crypto';
 import { createConnection } from 'mysql2/promise';
+import { withEarlyArrivalHotelCheckIn } from '../utils/early-arrival-hotel-window.util';
 import { PrismaService } from '../../../prisma.service';
 import {
   ItineraryHotelDetailsService,
@@ -941,7 +942,7 @@ export class HotelAvailabilitySnapshotService {
       });
     const previousDayBillingByRouteGroup = this.buildPreviousDayBillingByRouteGroup(
       Number(plan.itinerary_plan_ID),
-      previousDayBillingMarkers,
+      [...previousDayBillingMarkers, ...(persisted.hotels || [])],
     );
     const earlyArrivalMarkers = this.buildEarlyArrivalMarkers(previousDayBillingMarkers, routes);
     const effectiveMarginPercentage = await this.hotelPricingService.resolveEffectiveHotelMarginPercentage({});
@@ -1391,10 +1392,8 @@ export class HotelAvailabilitySnapshotService {
           date,
           hotelCheckInDate: marker.hotelCheckInDate || marker.hotel_check_in_date || date,
           actualGuestArrivalAt: marker.actualGuestArrivalAt || marker.actual_guest_arrival_at || null,
-          earlyCheckInExtraPaymentApplicable: Boolean(
-            marker.earlyCheckInExtraPaymentApplicable ?? marker.early_checkin_extra_payment_applicable,
-          ),
-          earlyCheckInPaymentStatus: marker.earlyCheckInPaymentStatus || marker.early_checkin_payment_status || null,
+          earlyCheckInExtraPaymentApplicable: marker.earlyCheckInExtraPaymentApplicable === true,
+          earlyCheckInPaymentStatus: marker.earlyCheckInPaymentStatus || 'RATE_PENDING',
           hotelierEarlyCheckInNote: marker.hotelierEarlyCheckInNote || marker.early_checkin_note || null,
         });
       });
@@ -1528,6 +1527,7 @@ export class HotelAvailabilitySnapshotService {
         where: { itinerary_plan_ID: plan.itinerary_plan_ID, deleted: 0 },
         orderBy: { itinerary_route_date: 'asc' },
       });
+      const hotelSearchRoutes = await withEarlyArrivalHotelCheckIn(this.prisma, plan.itinerary_plan_ID, routes);
       const searchableRouteIds = this.getSearchableRouteIds(
         routes,
         Math.max(Number((plan as any).no_of_nights || 0), 0),
@@ -1566,7 +1566,7 @@ export class HotelAvailabilitySnapshotService {
           : (Array.isArray(liveResponse.hotels) ? liveResponse.hotels : []);
       const currentDatedLiveRows = this.normalizeRowsToCurrentRouteDates(
         liveInventoryRows,
-        routes,
+        hotelSearchRoutes,
       );
       let sourceRows = this.filterSearchableLiveRows(
         currentDatedLiveRows,
@@ -1576,7 +1576,7 @@ export class HotelAvailabilitySnapshotService {
       let authoritativeRecommendationRows = this.filterSearchableLiveRows(
         this.normalizeRowsToCurrentRouteDates(
           this.extractAuthoritativeRecommendationRows(liveResponse),
-          routes,
+          hotelSearchRoutes,
         ),
         searchableRouteIds,
       );
@@ -1668,7 +1668,7 @@ export class HotelAvailabilitySnapshotService {
             ? row.tboMultiBatchStay.routeIds.map((routeId: number) => projectTboBatchRecommendationNight(row, routeId))
             : [row],
         )],
-        routes,
+        hotelSearchRoutes,
       );
       if (String(process.env.HOTEL_RECOMMENDATION_TRACE || '').trim() === 'true') {
         const traceRows = (value: any[]) => value.filter((row: any) =>
@@ -5675,6 +5675,10 @@ export class HotelAvailabilitySnapshotService {
         this.toDate(lastStayRoute.itinerary_route_date),
         1,
       ).toISOString().slice(0, 10);
+      const earlyCheckIn = dateOnly(stayRoutes[0]?.hotelCheckInDate || parentRoute.hotelCheckInDate);
+      if (earlyCheckIn && dateOnly(row.checkInDate) === earlyCheckIn && dateOnly(row.checkOutDate) === currentCheckOut) {
+        checkInDate = earlyCheckIn;
+      }
       const splitOffer = !row.tboMultiBatchStay && getTboBatchSearchTotal(row) !== null;
       if (splitOffer) {
         // A raw batch rate is valid for the supplier's full date range.
@@ -5687,7 +5691,8 @@ export class HotelAvailabilitySnapshotService {
         const supplierCheckIn = dateOnly(row.checkInDate);
         const supplierCheckOut = dateOnly(row.checkOutDate);
         const expectedNightCount = (Date.parse(supplierCheckOut) - Date.parse(supplierCheckIn)) / 86400000;
-        if (!coveredRouteIds.includes(parentRouteId) || coveredDates.length !== coveredRouteIds.length ||
+        if (earlyCheckIn && supplierCheckIn === earlyCheckIn) coveredDates.unshift(earlyCheckIn);
+        if (!coveredRouteIds.includes(parentRouteId) || coveredDates.length !== coveredRouteIds.length + (earlyCheckIn && supplierCheckIn === earlyCheckIn ? 1 : 0) ||
             coveredDates.length !== expectedNightCount || coveredDates[0] !== supplierCheckIn ||
             this.addDays(this.toDate(coveredDates[coveredDates.length - 1]), 1).toISOString().slice(0, 10) !== supplierCheckOut) {
           return [];
@@ -6579,7 +6584,7 @@ export class HotelAvailabilitySnapshotService {
             ...rawRow,
             itineraryRouteId: authoritativeParentRouteId,
             routeId: authoritativeParentRouteId,
-            date: rawRow.authoritativeCheckInDate || rawRow.date || rawRow.checkInDate,
+            date: rawRow.date || rawRow.authoritativeCheckInDate || rawRow.checkInDate,
             checkInDate: rawRow.authoritativeCheckInDate || rawRow.checkInDate || rawRow.date,
             checkOutDate: rawRow.authoritativeCheckOutDate || rawRow.checkOutDate,
             routeIds: authoritativeRouteIds.length > 0 ? authoritativeRouteIds : rawRow.routeIds,

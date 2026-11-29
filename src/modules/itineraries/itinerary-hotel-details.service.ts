@@ -679,6 +679,7 @@ async getHotelRoomDetailsByQuoteId(
     plan: dvi_itinerary_plan_details,
   ): Promise<ItineraryHotelDetailsResponseDto> {
     const planId = plan.itinerary_plan_ID;
+    const isConfirmed = Number(plan.quotation_status) === 1;
 
  // 1) Visibility flag from plan (hotel_rates_visibility)
     const hotelRatesVisible: boolean =
@@ -745,10 +746,12 @@ async getHotelRoomDetailsByQuoteId(
           __actualHotelDate: actualRow.itinerary_route_date,
           __previousDayBillingSynthetic: true,
           __hasPreviousDayBillingMarker: true,
+          __previousNightDate: markerRow.itinerary_route_date,
         });
         hotelRowsExpanded.push({
           ...actualRow,
           __hasPreviousDayBillingMarker: true,
+          __previousNightDate: markerRow.itinerary_route_date,
         });
         return;
       }
@@ -994,6 +997,7 @@ const hotels: ItineraryHotelRowDto[] = hotelRowsExpanded.map((h) => {
  // guest's actual arrival/check-in date.
       const showEarlyCheckInDetails =
         isSyntheticPreviousDayBilling ||
+        Boolean((h as any).__hasPreviousDayBillingMarker) ||
         storedEarlyCheckIn;
 
       const toDateOnly = (value: unknown): string | null => {
@@ -1028,10 +1032,14 @@ const hotels: ItineraryHotelRowDto[] = hotelRowsExpanded.map((h) => {
       const checkOutDate = showEarlyCheckInDetails
         ? toDateOnly((h as any).hotel_check_out_date) || fallbackCheckOutDate
         : null;
+      const verifiedEarlyArrival = Boolean((h as any).__previousNightDate && (
+        toDateOnly(selectedPriceSnapshot.authoritativeCheckInDate) === toDateOnly((h as any).__previousNightDate) ||
+        toDateOnly(selectedPriceSnapshot.checkInDate) === toDateOnly((h as any).__previousNightDate)
+      ) && Number((h as any).selected_total_price ?? 0) > 0);
       const earlyCheckInExtraPaymentApplicable =
-        showEarlyCheckInDetails &&
+        showEarlyCheckInDetails && (isConfirmed || verifiedEarlyArrival) &&
         (Number((h as any).early_checkin_extra_payment_applicable ?? 0) === 1 ||
-          isSyntheticPreviousDayBilling);
+          isSyntheticPreviousDayBilling || verifiedEarlyArrival);
       const hasPreviousDayBillingMarker = Boolean(
         (h as any).__hasPreviousDayBillingMarker || isSyntheticPreviousDayBilling,
       );
@@ -1042,10 +1050,9 @@ const hotels: ItineraryHotelRowDto[] = hotelRowsExpanded.map((h) => {
       const earlyCheckInBillingMultiplier =
         earlyCheckInExtraPaymentApplicable && !hasPreviousDayBillingMarker ? 2 : 1;
       const earlyCheckInPaymentStatus = showEarlyCheckInDetails
-        ? String(
-            (h as any).early_checkin_payment_status ||
-              'EXTRA_PAYMENT_APPLICABLE',
-          )
+        ? isConfirmed
+          ? String((h as any).early_checkin_payment_status || 'EXTRA_PAYMENT_APPLICABLE')
+          : verifiedEarlyArrival ? 'RATE_VERIFIED' : 'RATE_PENDING'
         : null;
       const snapshotBaseTotal = Number(
         selectedPriceSnapshot.baseTotalPrice ?? selectedPriceSnapshot.base_total_price ?? 0,
@@ -1359,7 +1366,7 @@ const hotels: ItineraryHotelRowDto[] = hotelRowsExpanded.map((h) => {
           ? Number((hotelMarginBaseAmount * effectiveMarginPercentage / 100).toFixed(2))
           : storedHotelMarginAmount
       );
-      const routeNightPayableHotelCost = offlinePayablePricing
+      const regularPayableHotelCost = offlinePayablePricing
         ? offlinePayablePricing.totalPrice
         : shouldReconcileHotelRouteNightPayable({
             provider,
@@ -1374,6 +1381,9 @@ const hotels: ItineraryHotelRowDto[] = hotelRowsExpanded.map((h) => {
                 billingMultiplier: earlyCheckInBillingMultiplier,
               })
             : payableHotelCost;
+      const routeNightPayableHotelCost = !isConfirmed && isSyntheticPreviousDayBilling
+        ? 0
+        : verifiedEarlyArrival ? Number((h as any).selected_total_price) : regularPayableHotelCost;
       const extraBedRate = isDatabaseOccupancyProvider
         ? Number(extraBedCount > 0 ? extraBedCost / earlyCheckInBillingMultiplier / extraBedCount : 0)
         : Number((h as any).extra_bed_rate ?? selectedPriceSnapshot.extraBedRate ?? (extraBedCount > 0 ? extraBedCost / extraBedCount : 0));
@@ -1451,7 +1461,7 @@ const hotels: ItineraryHotelRowDto[] = hotelRowsExpanded.map((h) => {
         baseTotalPrice: isOffline
           ? Number((baseHotelCost * snapshotRoomCount).toFixed(2))
           : authoritativeBaseHotelCost,
-        totalHotelTaxAmount: storedTax * earlyCheckInBillingMultiplier,
+        totalHotelTaxAmount: !isConfirmed && isSyntheticPreviousDayBilling ? 0 : storedTax * earlyCheckInBillingMultiplier,
         baseHotelCost,
         totalRoomCost: isOffline
           ? Number((baseHotelCost * snapshotRoomCount).toFixed(2))
