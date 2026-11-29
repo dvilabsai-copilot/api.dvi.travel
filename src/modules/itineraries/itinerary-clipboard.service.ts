@@ -466,7 +466,11 @@ export class ItineraryClipboardService {
                             const hotelName = isDayZero
                 ? `${String(hotel.hotelName || '--')} (Early check-in room block)`
                 : String(hotel.hotelName || '--');
-              const displayPrice = `${this.formatCurrency(baseDayAmount + addMargin)}${isDayZero ? ' (included in Day 1total)' : ''}`;
+              const displayPrice = isDayZero && hotel.earlyCheckInPaymentStatus === 'RATE_PENDING'
+                ? 'Availability pending'
+                : isDayZero && hotel.earlyCheckInPaymentStatus === 'RATE_VERIFIED'
+                  ? 'Included in stay total'
+                  : `${this.formatCurrency(baseDayAmount + addMargin)}${isDayZero ? ' (included in Day 1 total)' : ''}`;
 
               const rawHotelCategory = String(hotel.category ?? '').trim();
               const hotelCategorySuffix =

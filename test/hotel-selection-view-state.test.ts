@@ -1021,3 +1021,37 @@ test('projects legacy selected snapshots to payable pricing for hard reload', ()
   assert.equal(selected?.selectedPriceSnapshot?.pricePerNight, 3025);
   assert.equal(selected?.selectedPriceSnapshot?.totalPrice, 3025);
 });
+test('keeps a verified early-arrival stay at its saved exact total', () => {
+  const stayed = selectedRow(27252, {
+    provider: 'tbo',
+    hotelName: 'Shilton Dee Cee',
+    date: '2027-01-01',
+    earlyCheckInPaymentStatus: 'RATE_VERIFIED',
+    totalHotelCost: 8143.75,
+    selectedTotalPrice: 8143.75,
+    selectedPriceSnapshot: {
+      provider: 'tbo',
+      authoritativeRouteIds: [27252],
+      authoritativeCheckInDate: '2026-12-31',
+      authoritativeCheckOutDate: '2027-01-02',
+      baseTotalPrice: 7755.95,
+      hotelMarginPercentage: 5,
+      totalPrice: 8143.75,
+      nightlyRates: [
+        { date: '2026-12-31', baseAmount: 3877.98, sellAmount: 4071.88 },
+        { date: '2027-01-01', baseAmount: 3877.97, sellAmount: 4071.87 },
+      ],
+    },
+  });
+  const state = buildHotelSelectionState({
+    tabs: [{ groupType: 1, totalAmount: 8143.75 }],
+    rows: [
+      stayed,
+      { ...stayed, date: '2026-12-31', previousDayBillingSynthetic: true, totalHotelCost: 0 },
+    ],
+    requiredRoutes: [{ routeId: 27252, routeDate: '2027-01-01' }],
+  });
+  assert.equal(state[0].totalAmount, 8143.75);
+  assert.equal(state[0].routes[0].selected?.totalPrice, 8143.75);
+  assert.equal(state[0].routes[0].selected?.selectedPriceSnapshot?.totalStayPrice, 8143.75);
+});

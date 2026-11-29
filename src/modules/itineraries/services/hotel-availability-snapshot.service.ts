@@ -7290,6 +7290,15 @@ export class HotelAvailabilitySnapshotService {
               option.price ??
               0,
            ), 0) * (provider === 'tbo' || provider === 'vsr' ? 1 : roomCount);
+      const earlierThanRoute = authoritativeRouteIds.length > 0 &&
+        this.toDateOnly(option.authoritativeCheckInDate) < this.toDateOnly(option.date) &&
+        Boolean(this.toDateOnly(option.authoritativeCheckInDate));
+      const pricedEarlyTboStay = provider === 'tbo' && earlierThanRoute &&
+        option.tboMapFallbackApplied !== true &&
+        Number(option.baseStayPrice) > 0 && Number(option.exactFullStayTotal) > 0;
+      if (pricedEarlyTboStay) {
+        baseTotalPrice = Number(option.baseStayPrice);
+      }
       const suppliedMarginPercentage = Number(
         option.hotelMarginPercentage ?? option.hotel_margin_percentage ?? 0,
       );
@@ -7399,7 +7408,21 @@ export class HotelAvailabilitySnapshotService {
             marginPercentage,
           )
         : undefined;
-      if (vsrFallbackPricing) {
+      if (pricedEarlyTboStay) {
+        totalPrice = Number(option.exactFullStayTotal);
+        pricePerNight = rawPricePerNight;
+        calculatedMargin = this.money(totalPrice - baseTotalPrice);
+        option = {
+          ...option,
+          baseTotalPrice,
+          totalRoomCost: baseTotalPrice,
+          hotelMarginAmount: calculatedMargin,
+          hotelMarginTotalAmount: calculatedMargin,
+          totalPrice,
+          totalStayPrice: totalPrice,
+          totalHotelCost: totalPrice,
+        };
+      } else if (vsrFallbackPricing) {
         option = vsrFallbackPricing;
         marginBaseTotal = option.hotelMarginBaseAmount;
         calculatedMargin = option.hotelMarginAmount;

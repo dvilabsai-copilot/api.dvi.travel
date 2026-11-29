@@ -367,7 +367,11 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
       selectedTotalPrice: payableTotal,
     };
   };
-  const logicalStayPayableTotal = roomTypeBreakdown.length === 0 && nightlyRates.length > 1 && !isLegacyContinuousOfflineSnapshot
+  const verifiedEarlyStay = row?.earlyCheckInPaymentStatus === 'RATE_VERIFIED';
+  const verifiedEarlyStayTotal = verifiedEarlyStay ? Number(row?.selectedTotalPrice ?? row?.totalHotelCost ?? 0) : 0;
+  const logicalStayPayableTotal = verifiedEarlyStayTotal > 0
+    ? verifiedEarlyStayTotal
+    : roomTypeBreakdown.length === 0 && nightlyRates.length > 1 && !isLegacyContinuousOfflineSnapshot
     ? Number(nightlyRates.reduce((sum: number, night: any) => sum + Number(projectRouteNight(night).totalPrice || 0), 0).toFixed(2))
     : 0;
   const routeNightProjection = roomTypeBreakdown.length === 0 && routeNight && Number(routeNight.baseAmount || 0) > 0
@@ -540,7 +544,7 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
           },
           Number(snapshot.hotelMarginPercentage ?? row?.hotelMarginPercentage ?? row?.marginPercentage ?? 0),
         );
-        if (routeNightProjection) {
+        if (routeNightProjection && !verifiedEarlyStay) {
           Object.assign(projected, {
             ...routeNightProjection,
             basePricePerNight: routeNightProjection.roomRate,
@@ -580,7 +584,16 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
       })()
     : {});
   const selectedPriceSnapshot = snapshot
-    ? { ...identity, hotelName: normalizeHotelDisplayName(identity.hotelName) || null }
+    ? {
+        ...identity,
+        hotelName: normalizeHotelDisplayName(identity.hotelName) || null,
+        ...(verifiedEarlyStayTotal > 0 ? {
+          totalPrice: verifiedEarlyStayTotal,
+          totalHotelCost: verifiedEarlyStayTotal,
+          totalStayPrice: verifiedEarlyStayTotal,
+          selectedTotalPrice: verifiedEarlyStayTotal,
+        } : {}),
+      }
     : null;
   const roomSelections = Array.isArray(row?.roomSelections)
     ? row.roomSelections
@@ -613,8 +626,8 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
         identity.selectedPricePerNight ?? identity.pricePerNight ?? row?.pricePerNight ?? payable),
   );
   const totalPrice = Number(
-    identity.totalPrice ?? identity.selectedTotalPrice ?? row?.totalPrice ??
-      row?.selected_total_price ?? row?.totalHotelCost ?? row?.total_hotel_cost ?? payable,
+    verifiedEarlyStayTotal || (identity.totalPrice ?? identity.selectedTotalPrice ?? row?.totalPrice ??
+      row?.selected_total_price ?? row?.totalHotelCost ?? row?.total_hotel_cost ?? payable),
   );
   const rateOptionId = String(
     row?.selectedRateOptionId ?? row?.selected_rate_option_id ?? row?.rateOptionId ??
