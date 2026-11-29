@@ -2406,6 +2406,9 @@ if (toEmails.length === 0 && supplierVouchers.length === 0) {
         process.env.SMTP_FROM_NAME ||
           companyName,
       ).trim();
+      const routing = process.env.BOOKING_CONFIRMATION_MAIL_USE_INTENDED_RECIPIENTS?.trim().toLowerCase() === 'true'
+        ? 'intended-recipients'
+        : 'configured';
 
       for (const supplier of supplierVouchers) {
         try {
@@ -2417,7 +2420,7 @@ if (toEmails.length === 0 && supplierVouchers.length === 0) {
             from: { address: fromAddress, name: fromName }, to: supplier.email,
             ...linkedVoucherEmail('DVi Travel | Hotel Voucher | ' + quotationNumber,
               supplier.name + ' · Booking ' + quotationNumber, url, 'View Voucher'),
-          });
+          }, routing);
           await transporter.sendMail(delivery.options);
         } catch (error) {
           this.logger.error('Supplier voucher delivery failed for itinerary ' + itineraryPlanId + ', hotel ' + supplier.hotelId);
@@ -2448,7 +2451,7 @@ if (toEmails.length === 0 && supplierVouchers.length === 0) {
         cc: ccEmails.length ? ccEmails : undefined,
         subject, text, html,
         attachments: voucherAttachments.length ? voucherAttachments : undefined,
-      }));
+      }), routing);
       await transporter.sendMail(delivery.options);
       this.logger.log('Booking confirmation email sent for itinerary ' + itineraryPlanId);
     } catch (error: any) {

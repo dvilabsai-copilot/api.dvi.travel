@@ -314,10 +314,12 @@ test('confirmed hotels receive separate signed links and only the agent and inte
   const previousAdmin = process.env.BOOKING_CONFIRMATION_ADMIN_EMAILS;
   const previousOps = process.env.BOOKING_CONFIRMATION_OPS_EMAILS;
   const previousDemoInbox = process.env.VOUCHER_EMAIL_DEMO_RECIPIENT;
+  const previousRouting = process.env.BOOKING_CONFIRMATION_MAIL_USE_INTENDED_RECIPIENTS;
   const previousTestInbox = process.env.BOOKING_CONFIRMATION_MAIL_TEST_RECIPIENT;
   process.env.BOOKING_CONFIRMATION_ADMIN_EMAILS = 'admin@example.com';
   process.env.BOOKING_CONFIRMATION_OPS_EMAILS = 'operations@example.com';
   delete process.env.VOUCHER_EMAIL_DEMO_RECIPIENT;
+  delete process.env.BOOKING_CONFIRMATION_MAIL_USE_INTENDED_RECIPIENTS;
   process.env.BOOKING_CONFIRMATION_MAIL_TEST_RECIPIENT = 'daily@example.com';
   t.after(() => {
     if (previousAdmin === undefined) delete process.env.BOOKING_CONFIRMATION_ADMIN_EMAILS;
@@ -328,6 +330,8 @@ test('confirmed hotels receive separate signed links and only the agent and inte
     else process.env.BOOKING_CONFIRMATION_MAIL_TEST_RECIPIENT = previousTestInbox;
     if (previousDemoInbox === undefined) delete process.env.VOUCHER_EMAIL_DEMO_RECIPIENT;
     else process.env.VOUCHER_EMAIL_DEMO_RECIPIENT = previousDemoInbox;
+    if (previousRouting === undefined) delete process.env.BOOKING_CONFIRMATION_MAIL_USE_INTENDED_RECIPIENTS;
+    else process.env.BOOKING_CONFIRMATION_MAIL_USE_INTENDED_RECIPIENTS = previousRouting;
   });
   const messages: Array<{ to: string | string[]; cc?: string[]; bcc?: string; text: string; html: string; attachments?: Array<{ content: Buffer }> }> = [];
   const pdf = Buffer.from('%PDF-1.4 fixture');
@@ -405,6 +409,14 @@ test('confirmed hotels receive separate signed links and only the agent and inte
   assert.deepEqual(messages[2].attachments?.[0]?.content, pdf);
 
   messages.length = 0;
+  process.env.BOOKING_CONFIRMATION_MAIL_USE_INTENDED_RECIPIENTS = 'true';
+  await notifier.sendBookingConfirmationNotifications(42);
+  assert.deepEqual(messages.map(message => message.to), ['a@example.com', 'b@example.com', ['agent@example.com']]);
+  assert.deepEqual(messages[2].cc, combined.cc);
+  assert.equal(process.env.VOUCHER_EMAIL_DEMO_RECIPIENT, 'qa@example.com');
+
+  messages.length = 0;
+  delete process.env.BOOKING_CONFIRMATION_MAIL_USE_INTENDED_RECIPIENTS;
   process.env.VOUCHER_EMAIL_DEMO_RECIPIENT = 'qa@example.com,other@example.com';
   await notifier.sendBookingConfirmationNotifications(42);
   assert.equal(messages.length, 0);
