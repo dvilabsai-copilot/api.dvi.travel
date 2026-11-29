@@ -380,7 +380,7 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
   // A continuous stay is persisted once at its anchor route. Its nightlyRates
   // array is the authoritative price source for each covered route; never
   // expose the anchor night's base total on a later night.
-  if (snapshot && routeNight && Number(routeNight.baseAmount || 0) > 0) {
+  if (snapshot && routeNightProjection && !verifiedEarlyStay) {
     snapshot = {
       ...snapshot,
       ...routeNightProjection,
@@ -588,6 +588,7 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
         ...identity,
         hotelName: normalizeHotelDisplayName(identity.hotelName) || null,
         ...(verifiedEarlyStayTotal > 0 ? {
+          earlyCheckInPaymentStatus: 'RATE_VERIFIED',
           totalPrice: verifiedEarlyStayTotal,
           totalHotelCost: verifiedEarlyStayTotal,
           totalStayPrice: verifiedEarlyStayTotal,

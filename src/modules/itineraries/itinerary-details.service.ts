@@ -7209,10 +7209,12 @@ if (isRepeatedNight) {
           const selectedNightlyRates = Array.isArray(selectedSnapshot.nightlyRates)
             ? selectedSnapshot.nightlyRates
             : [];
-          const selectedNightlyRate = selectedNightlyRates.find((rate: any) =>
-            String(rate?.date || rate?.itineraryRouteDate || '').slice(0, 10) ===
-            String(selected.routeDate || selected.date || '').slice(0, 10),
-          ) || (selectedNightlyRates.length === 1 ? selectedNightlyRates[0] : null);
+          const selectedNightlyRate = selectedSnapshot.earlyCheckInPaymentStatus === 'RATE_VERIFIED'
+            ? null
+            : selectedNightlyRates.find((rate: any) =>
+                String(rate?.date || rate?.itineraryRouteDate || '').slice(0, 10) ===
+                String(selected.routeDate || selected.date || '').slice(0, 10),
+              ) || (selectedNightlyRates.length === 1 ? selectedNightlyRates[0] : null);
           const firstPositiveAmount = (...values: unknown[]): number => {
             for (const value of values) {
               const amount = readAmount(value);

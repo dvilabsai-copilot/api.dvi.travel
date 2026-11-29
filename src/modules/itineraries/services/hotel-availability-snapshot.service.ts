@@ -9,7 +9,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'crypto';
 import { createConnection } from 'mysql2/promise';
-import { withEarlyArrivalHotelCheckIn } from '../utils/early-arrival-hotel-window.util';
+import { hotelDatesBetween, withEarlyArrivalHotelCheckIn } from '../utils/early-arrival-hotel-window.util';
 import { PrismaService } from '../../../prisma.service';
 import {
   ItineraryHotelDetailsService,
@@ -6592,7 +6592,8 @@ export class HotelAvailabilitySnapshotService {
         : rawRow;
       const rowProvider = String(row?.provider || row?.hotel_provider || '').trim().toLowerCase();
       const rowDate = String(row?.date || row?.checkInDate || row?.itineraryRouteDate || '').slice(0, 10);
-      const routeNight = rowProvider === 'offline' && Array.isArray(row?.nightlyRates)
+      const isEarlyArrivalStay = row.authoritativeCheckInDate && row.authoritativeCheckInDate < rowDate;
+      const routeNight = rowProvider === 'offline' && !isEarlyArrivalStay && Array.isArray(row?.nightlyRates)
         ? row.nightlyRates.find((night: any) => String(night?.date || '').slice(0, 10) === rowDate)
         : null;
       const routeRoomCount = Math.max(Number(row?.roomCount || row?.noOfRooms || row?.total_no_of_rooms || 1), 1);
@@ -7290,15 +7291,8 @@ export class HotelAvailabilitySnapshotService {
               option.price ??
               0,
            ), 0) * (provider === 'tbo' || provider === 'vsr' ? 1 : roomCount);
-      const earlierThanRoute = authoritativeRouteIds.length > 0 &&
-        this.toDateOnly(option.authoritativeCheckInDate) < this.toDateOnly(option.date) &&
-        Boolean(this.toDateOnly(option.authoritativeCheckInDate));
-      const pricedEarlyTboStay = provider === 'tbo' && earlierThanRoute &&
-        option.tboMapFallbackApplied !== true &&
-        Number(option.baseStayPrice) > 0 && Number(option.exactFullStayTotal) > 0;
-      if (pricedEarlyTboStay) {
-        baseTotalPrice = Number(option.baseStayPrice);
-      }
+      const stayCheckIn = this.toDateOnly(option.authoritativeCheckInDate);
+      const includesPreviousNight = Boolean(stayCheckIn && stayCheckIn < this.toDateOnly(option.date));
       const suppliedMarginPercentage = Number(
         option.hotelMarginPercentage ?? option.hotel_margin_percentage ?? 0,
       );
@@ -7400,7 +7394,7 @@ export class HotelAvailabilitySnapshotService {
       // A VSR fallback can span several nights while its legacy scalar base
       // describes just the anchor. Save the same nightly pricing used by
       // Choose and availability previews.
-      const vsrFallbackPricing = (provider === 'tbo' || provider === 'vsr') && tboMapFallbackApplied
+      const vsrPricing = (provider === 'tbo' || provider === 'vsr') && (tboMapFallbackApplied || includesPreviousNight)
         ? await this.priceVsrAvailabilityOption(
             { itinerary_route_date: option.date || option.checkInDate, selected_price_snapshot: option },
             option,
@@ -7408,22 +7402,10 @@ export class HotelAvailabilitySnapshotService {
             marginPercentage,
           )
         : undefined;
-      if (pricedEarlyTboStay) {
-        totalPrice = Number(option.exactFullStayTotal);
-        pricePerNight = rawPricePerNight;
-        calculatedMargin = this.money(totalPrice - baseTotalPrice);
-        option = {
-          ...option,
-          baseTotalPrice,
-          totalRoomCost: baseTotalPrice,
-          hotelMarginAmount: calculatedMargin,
-          hotelMarginTotalAmount: calculatedMargin,
-          totalPrice,
-          totalStayPrice: totalPrice,
-          totalHotelCost: totalPrice,
-        };
-      } else if (vsrFallbackPricing) {
-        option = vsrFallbackPricing;
+      if (includesPreviousNight && provider === 'tbo' && !vsrPricing) continue;
+      if (vsrPricing) {
+        option = vsrPricing;
+        if (includesPreviousNight) baseTotalPrice = option.baseTotalPrice;
         marginBaseTotal = option.hotelMarginBaseAmount;
         calculatedMargin = option.hotelMarginAmount;
         totalPrice = option.totalPrice;
@@ -7674,7 +7656,7 @@ export class HotelAvailabilitySnapshotService {
           hotel_approval_status: provider === 'offline' ? 'PENDING_APPROVAL' : 'NOT_REQUIRED',
           manual_confirmation_status: 'NOT_STARTED',
           total_no_of_rooms: roomCount,
-          total_room_cost: hotelStayTotal({
+          total_room_cost: includesPreviousNight && provider === 'tbo' ? baseTotalPrice : hotelStayTotal({
             ...option,
             totalStayPrice: provider === 'staah' && baseTotalPrice > 0
               ? baseTotalPrice
@@ -8255,11 +8237,20 @@ export class HotelAvailabilitySnapshotService {
     const prior = parseHotelSelectionSnapshot(selection) as any;
     const stayRouteIds = Array.isArray(prior.authoritativeRouteIds) ? prior.authoritativeRouteIds : [];
     const routeDate = this.toDateOnly(selection.itinerary_route_date || option.date || option.checkInDate);
-    const coversStay = stayRouteIds.length > 1;
-    const coveredDates = coversStay && Array.isArray(prior.nightlyRates)
-      ? prior.nightlyRates.map((night: any) => this.toDateOnly(night.date)).sort()
-      : [routeDate];
-    if (coversStay && (coveredDates.length !== stayRouteIds.length ||
+    const checkIn = this.toDateOnly(prior.authoritativeCheckInDate);
+    const checkOut = this.toDateOnly(prior.authoritativeCheckOutDate);
+    const includesPreviousNight = stayRouteIds.length > 0 && checkIn &&
+      hotelDatesBetween(checkIn, routeDate) === 1;
+    const coversStay = stayRouteIds.length > 1 || Boolean(includesPreviousNight);
+    const coveredDates = includesPreviousNight
+      ? Array.from({ length: stayRouteIds.length + 1 }, (_, index) =>
+          index === 0 ? checkIn : this.toDateOnly(this.addDays(this.toDate(checkIn), index)))
+      : coversStay && Array.isArray(prior.nightlyRates)
+        ? prior.nightlyRates.map((night: any) => this.toDateOnly(night.date)).sort()
+        : [routeDate];
+    if (includesPreviousNight && hotelDatesBetween(checkIn, checkOut) !== coveredDates.length) return undefined;
+    const expectedDates = stayRouteIds.length + (includesPreviousNight ? 1 : 0);
+    if (coversStay && (coveredDates.length !== expectedDates ||
       coveredDates.length !== dates.length || coveredDates.some((date, index) => date !== dates[index]))) {
       return undefined;
     }

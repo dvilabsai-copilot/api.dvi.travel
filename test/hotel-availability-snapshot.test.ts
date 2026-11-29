@@ -40,6 +40,7 @@ function makePrisma() {
     },
     dvi_itinerary_hotel_search_cache: cache,
     dvi_itinerary_plan_hotel_details: {
+      findFirst: async () => null,
       findMany: async () => [],
     },
   } as any;
@@ -1086,7 +1087,8 @@ test('fresh reset response keeps the Day 0 billing marker on the selected arriva
   assert.equal(rows.length, 2);
   assert.equal(rows[0].previousDayBilling.date, '2026-11-21');
   assert.equal(rows[0].earlyCheckIn, true);
-  assert.equal(rows[0].earlyCheckInExtraPaymentApplicable, true);
+  assert.equal(rows[0].earlyCheckInExtraPaymentApplicable, false);
+  assert.equal(rows[0].earlyCheckInPaymentStatus, 'RATE_PENDING');
   assert.equal(rows[0].totalHotelCost, 6366.8);
   assert.equal(rows[1].previousDayBilling, undefined);
   assert.equal(rows[1].totalHotelCost, 6366.8);
@@ -4653,4 +4655,30 @@ test('offline catalogue exposes both nights without reconciling hotel selections
   }
 
   await assert.rejects(service.readOfflineCatalogue('DVI20261117', 13), /Hotel stay route was not found/);
+});
+test('prices both supplier nights and both meal supplements for early arrival', async () => {
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, {} as any) as any;
+  const arrival = '2027-01-01';
+  const option = {
+    provider: 'tbo',
+    authoritativeRouteIds: [27252],
+    authoritativeCheckInDate: '2026-12-31',
+    authoritativeCheckOutDate: '2027-01-02',
+    tboMapFallbackApplied: true,
+    tboMapFallbackDinnerPerNight: 800,
+    tboRoomNightBreakdown: [
+      { date: '2026-12-31', roomNumber: 1, allInAmount: 3237.76, nightTotal: 3237.76 },
+      { date: arrival, roomNumber: 1, allInAmount: 3237.75, nightTotal: 3237.75 },
+    ],
+  };
+  const selection = { itinerary_route_date: arrival, selected_price_snapshot: JSON.stringify(option) };
+  const pricing = await service.priceVsrAvailabilityOption(selection, option, 1, 5);
+  assert.equal(pricing.baseTotalPrice, 6475.51);
+  assert.equal(pricing.tboMapFallbackDinnerTotal, 1600);
+  assert.equal(pricing.hotelMarginAmount, 403.78);
+  assert.equal(pricing.totalPrice, 8479.29);
+  assert.equal(pricing.nightlyRates.length, 2);
+  assert.equal(await service.priceVsrAvailabilityOption(selection, {
+    ...option, tboRoomNightBreakdown: option.tboRoomNightBreakdown.slice(1),
+  }, 1, 5), undefined);
 });
