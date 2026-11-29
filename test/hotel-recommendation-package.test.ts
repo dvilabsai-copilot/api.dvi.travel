@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { HotelRecommendationPackageService, mapHotelCategoryLabelToStar, resolveHotelRecommendationAlgorithm } from '../src/modules/itineraries/services/hotel-recommendation-package.service';
 import { HotelMealPlanPolicyService } from '../src/modules/itineraries/services/hotel-meal-plan-policy.service';
+import { ItineraryHotelDetailsTboService } from '../src/modules/itineraries/itinerary-hotel-details-tbo.service';
+import { applyTboMapFallbackToRows } from '../src/modules/itineraries/utils/tbo-map-fallback.util';
 import {
   getCanonicalMealPlanFlags,
   inferCanonicalHotelRatePlanCodeFromMealFlags,
@@ -490,6 +492,39 @@ test('houseboat policy requires AP', () => {
   assert.equal(packages[0].hotels[0].hotelName, 'Houseboat AP');
 });
 
+test('each configured night auto-selects its preferred property type from mixed inventory', () => {
+  const firstNight = { ...oneRoute('Alleppey')[0], prefer_houseboats: true };
+  const secondNight = { ...firstNight, itinerary_route_ID: 2, itinerary_route_date: '2026-08-03', prefer_houseboats: false };
+  const boats = [
+    option('Southern Panorama Cruises', 90, 'AP', { isHouseboat: true, hotelCategoryCode: 'HOUSEBOAT' }),
+    option('Alleppey Resort', 50, 'CP', { isHouseboat: false }),
+  ];
+  const hotelsByRoute = new Map([[1, boats], [2, boats]]);
+  const [recommendation] = service().generate({
+    routes: [firstNight, secondNight],
+    hotelsByRoute,
+    preferredMealPlanCode: 'CP',
+    houseboatPreferenceByRoute: new Map([[1, true], [2, false]]),
+  });
+  assert.deepEqual(recommendation.stayResults.map(stay => [
+    stay.routeIds, stay.hotel?.hotelName, stay.hotel?.mealPlan,
+  ]), [
+    [[1], 'Southern Panorama Cruises', 'AP'],
+    [[2], 'Alleppey Resort', 'CP'],
+  ]);
+  assert.equal(hotelsByRoute.get(1)?.length, 2);
+});
+
+test('a configured stay leaves the recommendation empty when the preferred type has no rate', () => {
+  const [recommendation] = service().generate({
+    routes: oneRoute('Alleppey'),
+    hotelsByRoute: new Map([[1, [option('Alleppey Resort', 50, 'CP')]]]),
+    preferredMealPlanCode: 'CP',
+    houseboatPreferenceByRoute: new Map([[1, true]]),
+  });
+  assert.equal(recommendation.hotels.length, 0);
+});
+
 test('explicit Houseboat category is provider-agnostic and does not require a star category', () => {
   const packages = service().generate({
     routes: [{ itinerary_route_ID: 202, itinerary_route_date: '2026-08-02', next_visiting_location: 'Kumarakom' }],
@@ -837,7 +872,7 @@ test('live inventory remains the first automatic selection over exact-category o
   assert.equal(packages[0].hotels[0].categoryFallbackApplied, true);
 });
 
-test('unused offline properties fill later groups after live properties are exhausted', () => {
+test('later groups reuse eligible online hotels before choosing offline hotels', () => {
   const packages = service().generate({
     routes: oneRoute('Kovalam'),
     hotelsByRoute: new Map([[1, [
@@ -876,14 +911,85 @@ test('unused offline properties fill later groups after live properties are exha
 
   assert.deepEqual(
     packages.map((pkg) => pkg.hotels[0]?.hotelName),
-    ['Live Hotel A', 'Live Hotel B', 'Offline Hotel C', 'Offline Hotel D'],
+    ['Live Hotel A', 'Live Hotel B', 'Live Hotel A', 'Live Hotel A'],
   );
   assert.deepEqual(
     packages.map((pkg) => pkg.hotels[0]?.provider),
-    ['tbo', 'axisrooms', 'offline', 'offline'],
+    ['tbo', 'axisrooms', 'tbo', 'tbo'],
   );
-  assert.equal(packages[2].hotels[0]?.requiresHotelApproval, true);
-  assert.equal(packages[3].hotels[0]?.requiresHotelApproval, true);
+});
+
+test('only a fresh, compatible VSR quote for every room and night outranks offline', () => {
+  const hotelCode = '1141249';
+  const batches = [6, 2].map((roomCount, batchIndex) => ({
+    hotelCode, roomType: 'Executive Room', mealPlan: 'EP', currency: 'INR', isRefundable: false,
+    batchIndex, startRoomIndex: batchIndex * 6, roomCount, bookingCode: hotelCode + '!TB!rate' + batchIndex,
+    supplierNetAmount: roomCount * 1100, supplierTotalFare: roomCount * 1250,
+    occupancies: Array.from({ length: roomCount }, () => ({ adults: 2, children: 0, childrenAges: [] })),
+  }));
+  const raw = option('Metro Plaza', 10000, 'EP', {
+    hotelCode, providerHotelCode: hotelCode, roomType: 'Executive Room', roomCount: 8,
+    isSelectable: false, isBookable: false, isLiveBookable: false, availabilityStatus: 'BATCH_SEARCH_MATCH',
+    checkInDate: '2026-08-02', checkOutDate: '2026-08-04', supplierSearchCompletedAt: new Date().toISOString(),
+    tboRoomBatches: batches,
+  });
+  const config = { enabled: true, breakfastRate: 400 };
+  const offlineRate = option('Offline hotel', 9000, 'CP', {
+    provider: 'offline', hotelId: 534, bookingMode: 'MANUAL_APPROVAL', requiresHotelApproval: true,
+    checkInDate: '2026-08-02', checkOutDate: '2026-08-04', numberOfNights: 2, routeIds: [101, 102],
+  });
+  const generate = (offer: typeof raw) => service().generate({
+    routes: routes.slice(0, 2),
+    hotelsByRoute: new Map([[101, [
+      offlineRate,
+      ...applyTboMapFallbackToRows([offer], {
+        preferredMealPlanCode: 'CP', adultCount: 16, childCount: 0, roomCount: 8, numberOfNights: 2,
+      }, config),
+    ] as any], [102, [offlineRate] as any]]),
+    preferredMealPlanCode: 'CP', preferredCategories: [3],
+    splitVsr: { roomCount: 8, margin: 5, config },
+  });
+
+  const complete = generate(raw)[0];
+  assert.equal(complete.hotels[0]?.hotelName, 'Metro Plaza');
+  assert.equal(complete.hotels[0]?.mealPlan, 'CP');
+  assert.equal(complete.totalPrice, 23300);
+  const snapshot = complete.hotels[0]?.tboMultiBatchStay;
+  assert.deepEqual(snapshot?.routeIds, [101, 102]);
+  assert.equal(snapshot?.dviMealSupplement?.breakfastPerNight, 6400);
+  assert.deepEqual(snapshot?.batches.map(row => row.bookingCode), [hotelCode + '!TB!rate0', hotelCode + '!TB!rate1']);
+
+  for (const invalid of [
+    { ...raw, tboRoomBatches: batches.slice(0, 1) },
+    { ...raw, tboRoomBatches: [batches[0], { ...batches[1], bookingCode: batches[0].bookingCode }] },
+    { ...raw, checkOutDate: '2026-08-03' },
+    { ...raw, supplierSearchCompletedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString() },
+    { ...raw, distanceKm: 400, distanceReference: 'ROUTE_DESTINATION' },
+  ]) {
+    assert.equal(generate(invalid)[0].hotels[0]?.provider, 'offline');
+  }
+});
+
+test('split recommendations check the actual hotel location against the requested stay', async () => {
+  const details = Object.assign(Object.create(ItineraryHotelDetailsTboService.prototype), {
+    prisma: { dvi_stored_locations: { findMany: async () => [{
+      location_ID: 44n, destination_location_city: 'Udupi',
+      destination_location_lattitude: '13.34', destination_location_longitude: '74.75',
+    }] } },
+  });
+  const local = { provider: 'tbo', tboRoomBatches: [], supplierHotelCity: 'Udipi', latitude: '13.35', longitude: '74.76' };
+  const otherCity = { ...local, supplierHotelCity: 'Gulbarga', latitude: '17.32', longitude: '76.82' };
+  const otherCityWithoutCoordinates = { ...otherCity, latitude: '', longitude: '' };
+  const offline = { provider: 'offline' };
+  const hotels = new Map([[10, [local, otherCity, otherCityWithoutCoordinates, offline]]]);
+  const result = await details.withSplitVsrRecommendationDistances(hotels, [
+    { itinerary_route_ID: 10, location_id: 44n, next_visiting_location: 'Udupi, Karnataka, India' },
+  ]);
+  const [nearby, farAway, differentCity, offlineRate] = result.get(10);
+  assert.ok(nearby.distanceKm < 15);
+  assert.ok(farAway.distanceKm > 15);
+  assert.equal(differentCity.distanceStatus, 'OUTSIDE_RADIUS');
+  assert.equal(offlineRate, offline);
 });
 
 test('VSR complete fare remains live when occupancy supplements are requested', () => {
@@ -1181,4 +1287,26 @@ test('a single valid MAP rate remains selectable for every group', () => {
 
   assert.ok(packages.slice(0, 4).every((pkg) => pkg.stayResults[0].state !== 'UNAVAILABLE'));
   assert.ok(packages.slice(0, 4).every((pkg) => pkg.stayResults[0].hotel?.mealPlan === 'MAP'));
+});
+test('requires an actual full-stay rate for a confirmed previous night', () => {
+  const earlyRoutes = [{
+    ...oneRoute()[0],
+    hotelCheckInDate: '2026-08-01',
+  }];
+  const regular = option('Only Arrival Night', 2900, 'CP', {
+    checkInDate: '2026-08-02', checkOutDate: '2026-08-03', numberOfNights: 1,
+  });
+  const verified = option('Two Nights Available', 6000, 'CP', {
+    checkInDate: '2026-08-01', checkOutDate: '2026-08-03', numberOfNights: 2,
+    earlyArrivalCheckInDate: '2026-08-01',
+  });
+
+  const recommend = (rates: typeof regular[]) => service().generate({
+    routes: earlyRoutes, hotelsByRoute: new Map([[1, rates]]), preferredMealPlanCode: 'CP',
+  })[0];
+  assert.equal(recommend([regular]).totalPrice, null);
+  assert.equal(recommend([regular]).stayResults[0].state, 'UNAVAILABLE');
+  assert.equal(recommend([regular, verified]).totalPrice, 6000);
+  assert.equal(recommend([regular, verified]).stayResults[0].hotel?.hotelName, 'Two Nights Available');
+  assert.equal(recommend([regular, verified]).stayResults[0].checkInDate, '2026-08-01');
 });

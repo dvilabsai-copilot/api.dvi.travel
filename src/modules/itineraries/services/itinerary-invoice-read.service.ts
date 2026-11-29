@@ -1,5 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
+import { getConfirmedHotelCatalogId, getConfirmedOfflinePropertyCategory } from '../utils/confirmed-hotel-catalog-id.util';
+import { getConfirmedHotelDestination, loadConfirmedHotelRouteDestinations } from '../utils/confirmed-hotel-destination.util';
 
 /** Owns confirmed itinerary pluck-card and invoice presentation reads. */
 @Injectable()
@@ -174,17 +176,17 @@ export class ItineraryInvoiceReadService {
           : Promise.resolve(null),
       ]);
 
-      const hotelIds = Array.from(new Set(hotels.map((row: any) => Number(row.hotel_id || 0)).filter((id) => id > 0)));
+      const hotelIds = Array.from(new Set(hotels.map(getConfirmedHotelCatalogId).filter((id) => id > 0)));
       const vendorIds = Array.from(new Set(vehicles.map((row: any) => Number(row.vendor_id || 0)).filter((id) => id > 0)));
       const vehicleTypeIds = Array.from(
         new Set(vehicles.map((row: any) => Number(row.vehicle_type_id || 0)).filter((id) => id > 0)),
       );
 
-      const [hotelMasters, vendorMasters, vehicleTypeMasters] = await Promise.all([
+      const [hotelMasters, vendorMasters, vehicleTypeMasters, hotelRouteDestinations] = await Promise.all([
         hotelIds.length
           ? this.prisma.dvi_hotel.findMany({
               where: { hotel_id: { in: hotelIds } as any },
-              select: { hotel_id: true, hotel_name: true },
+              select: { hotel_id: true, hotel_name: true, hotel_category: true },
             })
           : Promise.resolve([] as any[]),
         vendorIds.length
@@ -199,10 +201,10 @@ export class ItineraryInvoiceReadService {
               select: { vehicle_type_id: true, vehicle_type_title: true },
             })
           : Promise.resolve([] as any[]),
+        loadConfirmedHotelRouteDestinations(this.prisma, itineraryPlanId, hotels),
       ]);
 
-      const hotelNameById = new Map<number, string>();
-      hotelMasters.forEach((row: any) => hotelNameById.set(Number(row.hotel_id), String(row.hotel_name || 'Hotel')));
+      const hotelMasterById = new Map(hotelMasters.map(row => [Number(row.hotel_id), row]));
       const vendorNameById = new Map<number, string>();
       vendorMasters.forEach((row: any) => vendorNameById.set(Number(row.vendor_id), String(row.vendor_name || 'Vendor')));
       const vehicleTypeById = new Map<number, string>();
@@ -335,9 +337,17 @@ logoUrl:
             title: 'HOTEL BOOKING CHARGES ONLY A/C (GST PAID)',
             hsnSac: String(settings?.hotel_hsn || ''),
             amount: hotelBaseAmount,
-            notes: hotels.map((row: any) => ({
- label: `${row.itinerary_route_date ? new Date(row.itinerary_route_date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : ''} - ${String(row.itinerary_route_location || '').trim()} - ${hotelNameById.get(Number(row.hotel_id || 0)) || 'Hotel'}`.replace(/^\s*-\s*/, ''),
-            })),
+            notes: hotels.map((row) => {
+              const date = row.itinerary_route_date
+                ? new Date(row.itinerary_route_date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+                : '';
+              const location = getConfirmedHotelDestination(row, hotelRouteDestinations);
+              const hotelMaster = hotelMasterById.get(getConfirmedHotelCatalogId(row));
+              const hotelName = hotelMaster?.hotel_name || 'Hotel';
+              const hotelCategory = getConfirmedOfflinePropertyCategory(row, hotelMaster?.hotel_category);
+              const label = [date, location, hotelName].filter(Boolean).join(' - ');
+              return hotelCategory === undefined ? { label } : { label, hotelCategory };
+            }),
           },
           {
             key: 'hotel_margin',

@@ -27,7 +27,11 @@ export class HotelHoldExpiryScheduler implements OnModuleInit, OnModuleDestroy {
     private readonly tboHotels: TboHotelBookingService,
   ) {}
 
-  onModuleInit() { void this.runOnce(); this.timer = setInterval(() => void this.runOnce(), INTERVAL_MS); }
+  onModuleInit() {
+    if (process.env.DVI_BACKGROUND_JOBS_ENABLED === 'false') return;
+    void this.runOnce();
+    this.timer = setInterval(() => void this.runOnce(), INTERVAL_MS);
+  }
   onModuleDestroy() { if (this.timer) clearInterval(this.timer); this.timer = null; }
 
   async runOnce(now = new Date()) {

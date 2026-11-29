@@ -60,10 +60,12 @@ import { TimelineDay1CandidateGateService } from './timeline-day1-candidate-gate
 import { TimelineDay1CutoffMasterService } from './timeline-day1-cutoff-master.service';
 import { TimelineDay1TravelProjectionService } from './timeline-day1-travel-projection.service';
 import { TransportEarlyArrivalTimelineService } from './transport-early-arrival-timeline.service';
+import { isEarlyDirectTransportTransfer } from '../../transport-early-arrival';
 import {
   buildIntercityPhaseCandidateQueue,
   shouldAdvanceToPostSourceCandidate,
 } from './timeline-intercity-phase.service';
+import { TimelineRouteDirectionService, orderPriorityApproach, orderAdmittedCorridorStops } from './timeline-route-direction.service';
 import {
   buildSameCityRoutePolicyContexts,
   calculateSameCityPriorityLimit,
@@ -550,6 +552,7 @@ const reservedSameCityHotspotIdsByRoute =
         hotspot_name: h.hotspot_name,
         hotspot_location: h.hotspot_location,
         hotspot_to_location: h.hotspot_to_location,
+        hotspot_allow_reverse_auto_route: h.hotspot_allow_reverse_auto_route,
         hotspot_type: h.hotspot_type,
         hotspot_priority: h.hotspot_priority,
         hotspot_latitude: h.hotspot_latitude,
@@ -1225,7 +1228,11 @@ for (const route of scopedRoutes) {
  // PHP adds 1-hour refreshment at route start EXCEPT for last route
  // Last route starts directly with hotspots (order 2) and skips refreshment ROW
  // BUT PHP still advances currentTime by buffer amount for last route (without creating row)
+      const isEarlyDirectTransport = isFirstRoute && isEarlyDirectTransportTransfer(
+        plan.itinerary_preference, routeStartTime, route.location_name, route.next_visiting_location,
+      );
       const skipInitialRefreshment =
+        isEarlyDirectTransport ||
         transportEarlyArrivalResult.skipGenericRefreshment ||
         skipInitialRefreshmentForImmediateHotelCheckin;
       if (!isLastRoute && !skipInitialRefreshment) {
@@ -1272,7 +1279,7 @@ for (const route of scopedRoutes) {
             currentTime = firstSightseeingMovementTime;
           }
         }
-      } else if (isLastRoute && !transportEarlyArrivalResult.handled) {
+      } else if (isLastRoute && !isEarlyDirectTransport && !transportEarlyArrivalResult.handled) {
  // PHP BEHAVIOR: Last route doesn't create refreshment ROW but still advances time
         if (!isTransferOnlyLastRouteByReportDeadline) {
           const globalSettings = await (tx as any).dvi_global_settings?.findFirst({
@@ -1833,6 +1840,111 @@ selectedHotspots = applySameCityPriorityPolicy(
   'post-scoped-preservation',
 ) as SelectedHotspot[];
 
+// Both the Day-1 priority walk and the multi-pass scheduler use these policies.
+const directionRoads = new TimelineRouteDirectionService();
+const directionRejectedIds = new Set<number>();
+const priorityApproachIds = new Set<number>();
+let priorityApproachPrepared = false;
+let returnDetourKm = 0;
+let returnDetourSeconds = 0;
+const directionBucket = (hs: any) => String(hs?.matched_bucket || hs?.__bucket || '').toLowerCase();
+const directionIsCorridor = (hs: any) => ['en_route', 'source_to_destination'].includes(directionBucket(hs));
+const directionIsDestination = (hs: any) => ['destination', 'dest'].includes(directionBucket(hs));
+const useAutomaticCorridorOrder = this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity) &&
+  !!sourceCity && !!destinationCity &&
+  String(process.env.HOTSPOT_ROUTE_DIRECTION || 'true').toLowerCase() !== 'false' &&
+  !hasExplicitViaRouteOnCurrentRoute &&
+  !(options?.scopeToRouteId && options?.preserveExistingHotspots !== false) &&
+  !(selectedHotspots as any[]).some(h => h.isManualSelection || h.isManual);
+const useRouteDirectionPolicy = useAutomaticCorridorOrder && Number((route as any).direct_to_next_visiting_place || 0) !== 1;
+const directionCoords = (hs: any) => {
+  const master = hotspotMap.get(Number(hs.hotspot_ID)) as any;
+  return { lat: Number(master?.hotspot_latitude), lon: Number(master?.hotspot_longitude) };
+};
+const prepareAutomaticApproach = async (queue: SelectedHotspot[], candidates: SelectedHotspot[]) => {
+  if (useAutomaticCorridorOrder && this.hasUsableCoords(currentCoords)) {
+    queue = await orderAdmittedCorridorStops({ queue, from: currentCoords, coords: directionCoords, roads: directionRoads,
+      group: (hs: any) => {
+        const master = hotspotMap.get(Number(hs.hotspot_ID)) as any;
+        return directionIsCorridor(hs) && Number(master?.hotspot_allow_reverse_auto_route) === 1
+          ? `${String(master.hotspot_location || '').trim().toLowerCase()}|${String(master.hotspot_to_location || '').trim().toLowerCase()}`
+          : null;
+      },
+    });
+  }
+  if (!useRouteDirectionPolicy || priorityApproachPrepared || !this.hasUsableCoords(currentCoords)) return queue;
+  priorityApproachPrepared = true;
+  const prepared = await orderPriorityApproach({
+    queue, candidates: candidates.filter(hs => !isHotspotAlreadyPlanned(hs.hotspot_ID)),
+    id: (hs: any) => Number(hs.hotspot_ID), coords: directionCoords,
+    eligible: (hs: any) => Number(hs.hotspot_priority) > 0 && !isScopedProtectedHotspot(Number(hs.hotspot_ID)) &&
+      (directionIsCorridor(hs) || (directionIsDestination(hs) && Number(hs.hotspot_priority) <= 3)),
+    target: (hs: any) => directionIsDestination(hs) && Number(hs.hotspot_priority) >= 1 && Number(hs.hotspot_priority) <= 3,
+    targetPriority: (hs: any) => Number(hs.hotspot_priority),
+    shouldSkip: isDay1DifferentCities ? (hs: any) =>
+      !isScopedProtectedHotspot(Number(hs.hotspot_ID)) && this.day1CandidateGateService.shouldSkip({
+        route, hotspot: hs, currentTime, isRouteSourceTerminal, hasLaterOvernightInSourceCity,
+        isShoppingHotspot: this.isShoppingHotspotType(String(
+          (hotspotMap.get(Number(hs.hotspot_ID)) as any)?.hotspot_type || hs.hotspot_type || '',
+        )),
+        isHotspotAlreadyPlanned,
+        resolveTimelineBucket: (...args) => (this.resolveTimelineBucket as any)(...args),
+        isRouteMovementBucket: (...args) => (this.isRouteMovementBucket as any)(...args),
+        isSourceBucket: (...args) => (this.isSourceBucket as any)(...args),
+        logHotspotCandidateEvaluation: () => undefined,
+      }) : undefined,
+    from: currentCoords,
+    startSeconds: this.toAbsoluteSecondsForRoute(currentTime, routeStartSeconds), roads: directionRoads,
+    project: async (hs: any, from, startSeconds, roadSeconds) => {
+      const master = hotspotMap.get(Number(hs.hotspot_ID)) as any;
+      if (!master || !TimelineRouteDirectionService.usable(directionCoords(hs))) return null;
+      const estimated = timeToSeconds(await this.calculateTravelTimeWithCoords(
+        tx, currentLocationName, String(master.hotspot_location || ''), from, directionCoords(hs),
+      ));
+      const projected = await this.evaluateCandidateInsertion({
+        tx, route, isLastRoute, routeStartSeconds, routeEndSeconds: getTransportDay1CandidateEndSeconds(false),
+        currentTime: secondsToTime(startSeconds + Math.max(0, roadSeconds - estimated)),
+        currentLocationName, currentCoords: from, destinationCoords: destCityCoords,
+        dayOfWeek: (new Date(route.itinerary_route_date).getDay() + 6) % 7,
+        hotspotId: Number(hs.hotspot_ID), hotspotLocationName: String(master.hotspot_location || ''),
+        hotspotDuration: master.hotspot_duration || '01:00:00', hotspotCoords: directionCoords(hs),
+        hotspotPriority: Number(hs.hotspot_priority || 0), hotspotType: String(master.hotspot_type || ''),
+        timingMap, plan, destinationCity, lastRouteArrivalDeadlineSeconds,
+        allowWaitUntilOpen: true, rejectIfOutsideOperatingWindow: true,
+      });
+      return projected.feasible && projected.endSeconds != null ? projected.endSeconds : null;
+    },
+  });
+  prepared.approachIds.forEach(id => priorityApproachIds.add(id));
+  this.logBookingRule({ rule: 'PRIORITY_DESTINATION_ROAD_APPROACH', planId,
+    routeId: route.itinerary_route_ID, approachIds: [...priorityApproachIds],
+    candidateOrder: prepared.queue.map((hs: any) => Number(hs.hotspot_ID)) });
+  return prepared.queue;
+};
+const checkAutomaticCorridorReturn = async (hs: SelectedHotspot) => {
+  const hotspotId = Number(hs.hotspot_ID);
+  const isSourceReturn = ['source', 'source_fallback'].includes(directionBucket(hs));
+  if (directionRejectedIds.has(hotspotId)) return { allowed: false, detour: null };
+  if (!useRouteDirectionPolicy || isScopedProtectedHotspot(hotspotId) ||
+      !(directionIsCorridor(hs) || isSourceReturn) ||
+      !hotspotRows.some((row: any) => Number(row.itinerary_route_ID) === Number(route.itinerary_route_ID) &&
+        Number(row.item_type) === 4 && selectedHotspots.some(candidate =>
+          Number(candidate.hotspot_ID) === Number(row.hotspot_ID) &&
+          (directionIsDestination(candidate) || (isSourceReturn && directionIsCorridor(candidate)))))) {
+    return { allowed: true, detour: null };
+  }
+  const fit = this.hasUsableCoords(currentCoords) && this.hasUsableCoords(destCityCoords)
+    ? await directionRoads.insertion(currentCoords, directionCoords(hs), destCityCoords) : null;
+  if (TimelineRouteDirectionService.withinBudget(fit, returnDetourKm, returnDetourSeconds)) {
+    return { allowed: true, detour: fit };
+  }
+  directionRejectedIds.add(hotspotId);
+  this.logBookingRule({ rule: 'AUTO_ROUTE_BACKTRACK_REJECTED', planId, routeId: route.itinerary_route_ID, hotspotId,
+    reason: fit ? 'excessive_return_after_route_progress' : 'return_route_fit_unavailable',
+    extraKm: fit?.extraKm ?? null, extraMinutes: fit ? fit.extraSeconds / 60 : null });
+  return { allowed: false, detour: null };
+};
+
 const routeLoopStart = Date.now();
 let hotspotQueryCount = 0;
 let distanceCalcCount = 0;
@@ -1842,7 +1954,10 @@ if (isDay1DifferentCities) {
  // DAY-1 DIFFERENT CITIES: Strict priority walk with operating hour waiting
  // Process each hotspot in priority order, wait for next operating window if needed
 
+        selectedHotspots = await prepareAutomaticApproach(selectedHotspots, selectedHotspots);
         for (const sh of selectedHotspots) {
+          const returnDecision = await checkAutomaticCorridorReturn(sh);
+          if (!returnDecision.allowed) continue;
           const bucket = this.resolveTimelineBucket(sh);
           const hotspotPriority = Number((sh as any).hotspot_priority ?? 0);
           const preserveScopedHotspot =
@@ -2391,6 +2506,7 @@ if (isDay1DifferentCities) {
             routeId: route.itinerary_route_ID,
             order: currentOrder,
             hotspotId: sh.hotspot_ID,
+            selection: sh as any,
  startTime: timeAfterTravel, // Use wrapped time for builder input
             userId: createdByUserId,
             totalAdult: plan.total_adult,
@@ -2403,6 +2519,10 @@ if (isDay1DifferentCities) {
           });
 
           hotspotRows.push(hotspotRow);
+          if (returnDecision.detour) {
+            returnDetourKm += returnDecision.detour.extraKm;
+            returnDetourSeconds += returnDecision.detour.extraSeconds;
+          }
           markHotspotAsPlanned(sh.hotspot_ID);
           lastAddedHotspotId = sh.hotspot_ID;
           order++;
@@ -2444,7 +2564,8 @@ if (isDay1DifferentCities) {
         const enableDay1LegacyPrependGapFill = process.env.ENABLE_DAY1_LEGACY_PREPEND_GAP_FILL === '1';
 
  // GAP-FILLING: Try to insert skipped hotspots into time gaps before first hotspot
-        const skippedHotspots = selectedHotspots.filter(sh => !isHotspotAlreadyPlanned(sh.hotspot_ID));
+        const skippedHotspots = selectedHotspots.filter(sh => !isHotspotAlreadyPlanned(sh.hotspot_ID) &&
+          !directionRejectedIds.has(Number(sh.hotspot_ID)));
 
         if (!enableDay1LegacyPrependGapFill && skippedHotspots.length > 0) {
           this.logBookingRule({
@@ -2606,6 +2727,7 @@ for (const sh of skippedHotspots) {
                     routeId: route.itinerary_route_ID,
                     order: insertOrder,
                     hotspotId: sh.hotspot_ID,
+            selection: sh as any,
                     startTime: visitStartTime,
                     userId: createdByUserId,
                     totalAdult: plan.total_adult,
@@ -2788,6 +2910,7 @@ for (const sh of skippedHotspots) {
               masterLocation,
               masterToLocation,
               routeLegsForPhase,
+              Number(master.hotspot_allow_reverse_auto_route) === 1 && !hasExplicitViaRouteForPhase,
             );
 
             if (isIntercityRoute && routeChainMatch.matches) {
@@ -2884,6 +3007,7 @@ selectedHotspots = (
               masterLocation,
               masterToLocation,
               routeLegsForPhase,
+              Number(master.hotspot_allow_reverse_auto_route) === 1 && !hasExplicitViaRouteForPhase,
             );
             const isDirectRouteCorridorHotspot =
               isRouteSpecificMaster && routeChainMatchForDirect.matches;
@@ -2938,6 +3062,7 @@ selectedHotspots = (
             String(master?.hotspot_location || ''),
             String(master?.hotspot_to_location || master?.hotspot_location || ''),
             routeLegsForPhase,
+            Number(master?.hotspot_allow_reverse_auto_route) === 1 && !hasExplicitViaRouteForPhase,
           ).matches;
         };
       selectedHotspots = (
@@ -3065,13 +3190,13 @@ const strictHotspots = (
         const getPendingPositiveCorridorHotspots = (): Array<SelectedHotspot> => {
           return positiveCorridorHotspots.filter((hs: any) => {
             const id = Number(hs?.hotspot_ID || 0);
-            return id > 0 && !isHotspotAlreadyPlanned(id);
+            return id > 0 && !isHotspotAlreadyPlanned(id) && !directionRejectedIds.has(id);
           });
         };
         const getPendingOptionalCorridorHotspots = (): Array<SelectedHotspot> => {
           return optionalCorridorHotspots.filter((hs: any) => {
             const id = Number(hs?.hotspot_ID || 0);
-            return id > 0 && !isHotspotAlreadyPlanned(id);
+            return id > 0 && !isHotspotAlreadyPlanned(id) && !directionRejectedIds.has(id);
           });
         };
         this.logBookingRule({
@@ -3125,7 +3250,9 @@ const strictHotspots = (
         let strictPassHotspots = [...strictHotspots];
         const sourcePhaseEndSeconds = timeToSeconds('12:00:00');
         let priorityDestinationPreemption: SelectedHotspot | null = null;
-        if (isIntercityNonDirectRoute) {
+        // Direct routes also admit matching corridor visits. Keep those visits
+        // together before destination sightseeing so approach ordering can run.
+        if (isIntercityNonDirectRoute || (useAutomaticCorridorOrder && isIntercityDirectRoute)) {
           const destinationStrict = strictPassHotspots.filter((hs) => {
             const bucket = String((hs as any).matched_bucket || '').toLowerCase();
             return bucket === 'destination' || bucket === 'dest';
@@ -3847,7 +3974,9 @@ const PASS_STRICT = 1;
                   preservedCandidateIds: remainingSourceCandidates.map((hs: any) => Number(hs?.hotspot_ID || 0)),
                 });
               } else {
-                currentTime = secondsToTime(sourcePhaseEndSeconds);
+                if (!(useRouteDirectionPolicy && priorityDestinationPreemption)) {
+                  currentTime = secondsToTime(sourcePhaseEndSeconds);
+                }
                 hotspotsToTry = getPendingPostSourcePhaseCandidates(strictPassHotspots);
                 this.logBookingRule({
                   rule: 'SOURCE_PHASE_ADVANCED_TO_CORRIDOR_PHASE',
@@ -3922,7 +4051,8 @@ const PASS_STRICT = 1;
                       : null,
                   )
                 : sourceOnlyCandidates;
-            } else if (timeToSeconds(currentTime) < sourcePhaseEndSeconds) {
+            } else if (timeToSeconds(currentTime) < sourcePhaseEndSeconds &&
+              !(useRouteDirectionPolicy && priorityDestinationPreemption)) {
               this.logBookingRule({
                 rule: 'SOURCE_PHASE_ADVANCE_TO_NOON',
                 quoteId: (plan as any).quote_id ?? (plan as any).quoteId ?? (plan as any).quote_ID ?? null,
@@ -4050,6 +4180,8 @@ const PASS_STRICT = 1;
             });
           }
 
+          if (pass === PASS_STRICT) hotspotsToTry = await prepareAutomaticApproach(hotspotsToTry, strictPassHotspots);
+
  // Build travel + hotspot segments in order (NO LUNCH BREAKS OR CUTOFF CHECKS)
         for (let hsIdx = 0; hsIdx < hotspotsToTry.length; hsIdx++) {
         const sh = hotspotsToTry[hsIdx];
@@ -4067,6 +4199,12 @@ const hotspotId = Number(
 
 const preserveScopedHotspot =
   isScopedProtectedHotspot(hotspotId);
+
+        const returnDecision = await checkAutomaticCorridorReturn(sh);
+        if (!returnDecision.allowed) {
+          resolvedPositiveCorridorIds.add(hotspotId);
+          continue;
+        }
 
 const normalizedBucket = String(
   bucket || '',
@@ -4221,7 +4359,7 @@ const normalizedBucket = String(
             });
             continue;
           }
-          if (sourcePhaseActive && !isSourcePhaseEligibleCandidate(sh)) {
+          if (sourcePhaseActive && !isSourcePhaseEligibleCandidate(sh) && !priorityApproachIds.has(hotspotId)) {
             const isPriorityDestinationPreemption =
               pass === PASS_STRICT &&
               priorityDestinationPreemption !== null &&
@@ -5178,6 +5316,7 @@ if (!sharedFeasibility.feasible) {
             routeId: route.itinerary_route_ID,
  order: currentOrder, // Use same order as travel segment
             hotspotId: sh.hotspot_ID,
+            selection: sh as any,
             startTime: currentTime,
             userId: createdByUserId,
             totalAdult: plan.total_adult,
@@ -5190,6 +5329,10 @@ if (!sharedFeasibility.feasible) {
           });
 
           hotspotRows.push(hotspotRow);
+          if (returnDecision.detour) {
+            returnDetourKm += returnDecision.detour.extraKm;
+            returnDetourSeconds += returnDecision.detour.extraSeconds;
+          }
           if (positiveCorridorHotspots.some((h: any) => Number(h?.hotspot_ID || 0) === hotspotId)) {
             resolvedPositiveCorridorIds.add(hotspotId);
           }
@@ -5450,6 +5593,7 @@ if (!sharedFeasibility.feasible) {
             routeId: route.itinerary_route_ID,
             order: currentOrder,
             hotspotId: slot.hotspotId,
+            selection: selectedHotspots.find(h => Number(h.hotspot_ID) === slot.hotspotId) as any,
             startTime: alignStartTime,
             userId: createdByUserId,
             totalAdult: plan.total_adult,
@@ -5501,7 +5645,8 @@ if (!sharedFeasibility.feasible) {
         }
       }
 
-      const unscheduledStrictIds = Array.from(strictHotspotIdSet.values()).filter((id) => !isHotspotAlreadyPlanned(id));
+      const unscheduledStrictIds = Array.from(strictHotspotIdSet.values()).filter((id) =>
+        !isHotspotAlreadyPlanned(id) && !directionRejectedIds.has(id));
       const remainingFillerHotspotIds = (fillerHotspots as Array<SelectedHotspot>)
         .map((h) => Number((h as any).hotspot_ID || 0))
         .filter((id) => id > 0 && !isHotspotAlreadyPlanned(id));
@@ -5962,6 +6107,7 @@ if (!sharedCycle4Feasibility.feasible) {
               routeId: route.itinerary_route_ID,
               order: currentOrder,
               hotspotId: (sh as any).hotspot_ID,
+            selection: sh as any,
               startTime: currentTime,
               userId: createdByUserId,
               totalAdult: plan.total_adult,
@@ -6060,7 +6206,7 @@ if (!sharedCycle4Feasibility.feasible) {
           .filter((hs: any) => {
             const id = Number((hs as any).hotspot_ID || 0);
             const p = Number((hs as any).hotspot_priority ?? 0);
-            return id > 0 && p >= 1 && p < 9999 && !isHotspotAlreadyPlanned(id);
+            return id > 0 && p >= 1 && p < 9999 && !isHotspotAlreadyPlanned(id) && !directionRejectedIds.has(id);
           })
           .map((hs: any) => Number((hs as any).hotspot_ID || 0));
         if (isIntercityNonDirectRoute && pendingPositiveCorridorIds.length > 0) {

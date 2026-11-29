@@ -3,15 +3,17 @@
 import { Injectable, BadRequestException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { createConnection } from 'mysql2/promise';
 import { PrismaService } from '../../../prisma.service';
+import type { TboRoomOccupancy } from '../../hotels/utils/tbo-occupancy.util';
 import { RouteEngineService } from '../engines/route-engine.service';
 import { ItineraryVehiclesEngine } from '../engines/itinerary-vehicles.engine';
 import { ItineraryHotelDetailsTboService } from '../itinerary-hotel-details-tbo.service';
-import { OfflineHotelCatalogService } from './offline-hotel-catalog.service';
+import { OfflineHotelCatalogService, resolveOfflineRouteCharge } from './offline-hotel-catalog.service';
 import { filterActiveVendorCandidateRows } from '../utils/active-vendor-candidate.util';
 import { getVehicleRateAvailability } from '../utils/vehicle-rate-availability.util';
 import {
   hotelSelectionKey,
   hotelSelectionKeyFromRow,
+  hotelBookingTerms,
   normalizeSupplierRateIdentity,
   supplierRateIdentityMatches,
 } from '../utils/hotel-selection-identity.util';
@@ -22,6 +24,7 @@ import {
   inferCanonicalHotelRatePlanCodeFromMealFlags,
 } from '../../hotels/hotel-rate-plans';
 import {
+  type HotelOccupancyPricing,
   resolveHotelSelectionPricing,
   resolveHotelSupplementPricing,
   resolveOfflineHotelPayablePricing,
@@ -30,10 +33,21 @@ import { normalizeHotelStarRating } from '../utils/hotel-category.util';
 import { projectHotelPayablePricing } from '../utils/hotel-payable-pricing.util';
 import { HotelAvailabilitySnapshotService } from './hotel-availability-snapshot.service';
 import { toDatabaseBusinessDate } from '../utils/itinerary.utils';
+import { latestAxisRoomsOccupancyValues } from '../utils/axisrooms-occupancy-rate.util';
 
 const canonicalHotelProvider = (provider: unknown): string => {
   const normalized = String(provider ?? '').trim().toLowerCase();
   return normalized === 'vsr' ? 'tbo' : normalized;
+};
+
+export type AxisRoomsMealRoom = {
+  roomNumber: number;
+  roomId: number;
+  roomTypeId: number;
+  roomType: string;
+  rateId: string;
+  adultCount: number;
+  pricing: HotelOccupancyPricing;
 };
 
 @Injectable()
@@ -197,6 +211,10 @@ export class ItinerarySelectionWorkflowService {
     tboMapFallbackApplied?: boolean;
     tboMapFallbackSourceMealPlan?: string;
     tboMapFallbackTargetMealPlan?: string;
+    tboMapFallbackBreakfastRate?: number;
+    tboMapFallbackBreakfastPerPerson?: number;
+    tboMapFallbackBreakfastPerNight?: number;
+    tboMapFallbackBreakfastTotal?: number;
     tboMapFallbackLunchRate?: number;
     tboMapFallbackLunchPerPerson?: number;
     tboMapFallbackLunchPerNight?: number;
@@ -211,9 +229,15 @@ export class ItinerarySelectionWorkflowService {
     totalHotelMealPlanCost?: number;
     numberOfNights?: number;
     nightlyRates?: Array<Record<string, unknown>>;
+    tboRoomNightBreakdown?: Array<Record<string, unknown>>;
+    tboChildWithBedRooming?: TboRoomOccupancy[];
+    /** Server-validated complete TBO supplier batch stay, never from browser input. */
+    tboMultiBatchStay?: import('../../hotels/utils/tbo-multi-batch-stay.util').TboMultiBatchStaySnapshot;
     isRefundable?: boolean | number | string;
     IsRefundable?: boolean | number | string;
+    bookingTerms?: ReturnType<typeof hotelBookingTerms>;
     routeDate?: string;
+    axisRoomsMealRooms?: AxisRoomsMealRoom[];
      requestedBy?: number;
     /** Internal transaction client used by atomic multi-route saves. */
     transactionClient?: any;
@@ -371,6 +395,10 @@ export class ItinerarySelectionWorkflowService {
     });
     // VSR is a UI representation of TBO, not a second supplier path.
     const providerForPricing = canonicalHotelProvider(data.provider);
+    const axisRoomsMealRooms = options.selectionResolvedFromFreshSearch && data.transactionClient &&
+      providerForPricing === 'axisrooms' && data.selectionIntent === 'MEAL_PLAN'
+      ? data.axisRoomsMealRooms
+      : undefined;
     let tboMaster: any = null;
     if (providerForPricing === 'tbo' && persistedHotelCode) {
       try {
@@ -388,9 +416,11 @@ export class ItinerarySelectionWorkflowService {
       normalizeHotelStarRating((data as any).category) ?? null;
     let axisRoomsBasePrice = 0;
     let axisRoomsSupplementRates: { extraBedRate: number; childWithBedRate: number; childWithoutBedRate: number } | null = null;
-    if (String(data.provider || '').trim().toLowerCase() === 'axisrooms') {
+    if (axisRoomsMealRooms) {
+      axisRoomsBasePrice = Number(data.baseTotalPrice);
+    } else if (providerForPricing === 'axisrooms') {
       axisRoomsBasePrice = await this.resolveAxisRoomsSelectionBasePrice(data, route);
-      axisRoomsSupplementRates = await this.resolveAxisRoomsSelectionSupplementRates(data, route);
+      axisRoomsSupplementRates = await this.resolveAxisRoomsSelectionSupplementRates(data, route, plan);
     }
     // Selection requests intentionally contain identity, not occupancy
     // quantities. When a client omits them, use the itinerary plan as the
@@ -497,7 +527,9 @@ export class ItinerarySelectionWorkflowService {
       const axisRoomsMarginBase = Number((
         axisRoomsBasePrice + extraBedAmount + childWithBedAmount + childWithoutBedAmount
       ).toFixed(2));
-      const axisRoomsMargin = Number((axisRoomsMarginBase * hotelMarginPercentage / 100).toFixed(2));
+      const axisRoomsMargin = axisRoomsMealRooms
+        ? Number(data.hotelMarginAmount)
+        : Number((axisRoomsMarginBase * hotelMarginPercentage / 100).toFixed(2));
       const authoritativePayable = Number((axisRoomsMarginBase + axisRoomsMargin).toFixed(2));
       // AxisRooms selections must be priced from the matching ARI row, never
       // from a stale client payload that can combine another option's total.
@@ -525,6 +557,15 @@ export class ItinerarySelectionWorkflowService {
     const tboMapFallbackTargetMealPlan = tboMapFallbackApplied
       ? String(data.tboMapFallbackTargetMealPlan || data.mealPlanCode || data.mealPlan || 'MAP').trim().toUpperCase()
       : '';
+    const tboMapFallbackBreakfastRate = tboMapFallbackApplied
+      ? Math.max(Number(data.tboMapFallbackBreakfastRate || data.tboMapFallbackBreakfastPerPerson || 0), 0)
+      : 0;
+    const tboMapFallbackBreakfastPerNight = tboMapFallbackApplied
+      ? Math.max(Number(data.tboMapFallbackBreakfastPerNight || 0), 0)
+      : 0;
+    const tboMapFallbackBreakfastTotal = tboMapFallbackApplied
+      ? Math.max(Number(data.tboMapFallbackBreakfastTotal || 0), 0)
+      : 0;
     const tboMapFallbackLunchRate = tboMapFallbackApplied
       ? Math.max(Number(data.tboMapFallbackLunchRate || data.tboMapFallbackLunchPerPerson || 0), 0)
       : 0;
@@ -562,10 +603,13 @@ export class ItinerarySelectionWorkflowService {
     const suppliedMarginAmount = Math.max(Number(
       data.hotelMarginStayAmount ?? data.hotelMarginTotalAmount ?? data.hotelMarginAmount ?? 0,
     ), 0);
+    const isSplitStay = providerForPricing === 'tbo' && data.tboMultiBatchStay?.schemaVersion === 1;
     let hotelMarginBaseAmount = providerForPricing === 'axisrooms' && axisRoomsBasePrice > 0
       ? Number((axisRoomsBasePrice + extraBedAmount + childWithBedAmount + childWithoutBedAmount).toFixed(2))
       : Number((authoritativeBaseTotal + (tboMapFallbackApplied ? tboMapFallbackDinnerTotal : 0)).toFixed(2));
-    let hotelMarginRate = providerForPricing === 'axisrooms'
+    let hotelMarginRate = axisRoomsMealRooms || isSplitStay
+      ? suppliedMarginAmount
+      : providerForPricing === 'axisrooms'
       ? hotelMarginBaseAmount > 0
          ? Number((hotelMarginBaseAmount * hotelMarginPercentage / 100).toFixed(2))
         : 0
@@ -628,6 +672,10 @@ export class ItinerarySelectionWorkflowService {
         childWithoutBedAmount,
         tboMapFallbackApplied,
         tboMapFallbackTargetMealPlan,
+        tboMapFallbackBreakfastRate,
+        tboMapFallbackBreakfastPerPerson: tboMapFallbackBreakfastRate,
+        tboMapFallbackBreakfastPerNight,
+        tboMapFallbackBreakfastTotal,
         tboMapFallbackLunchRate,
         tboMapFallbackLunchPerNight,
         tboMapFallbackLunchTotal,
@@ -661,6 +709,21 @@ export class ItinerarySelectionWorkflowService {
       ? authoritativeBaseTotal
       : selectionPricing.totalPrice;
     const authoritativePricingSnapshot = {
+      ...(axisRoomsMealRooms ? {
+        roomCount: axisRoomsMealRooms.length,
+        totalRoomCost: persistedRoomCost,
+        roomSelections: axisRoomsMealRooms.map(({ roomNumber, roomId, roomTypeId, roomType, rateId }) => ({
+          roomNumber, roomIndex: roomNumber - 1, roomId, roomTypeId, roomType, rateId, mealPlan: data.mealPlanCode,
+        })),
+        roomTypeBreakdown: axisRoomsMealRooms.map(({ roomNumber, roomTypeId, roomType, adultCount, pricing }) => ({
+          roomNumber, roomTypeId, roomType, adultCount, roomCount: 1, roomOccupancy: pricing.roomOccupancy,
+          roomRate: pricing.roomRate, roomCost: pricing.baseTotalPrice,
+          extraBedCount: pricing.extraBedCount, extraBedRate: pricing.extraBedRate, extraBedCost: pricing.extraBedAmount,
+          childWithBedCount: pricing.childWithBedCount, childWithBedRate: pricing.childWithBedRate, childWithBedCost: pricing.childWithBedAmount,
+          childWithoutBedCount: pricing.childWithoutBedCount, childWithoutBedRate: pricing.childWithoutBedRate, childWithoutBedCost: pricing.childWithoutBedAmount,
+          subtotal: pricing.hotelMarginBaseAmount, marginAmount: pricing.hotelMarginAmount,
+        })),
+      } : {}),
       ...(authoritativeBasePricePerNight > 0 ? { basePricePerNight: authoritativeBasePricePerNight } : {}),
       ...(authoritativeBaseTotal > 0 ? { baseTotalPrice: authoritativeBaseTotal } : {}),
       ...(hotelMarginBaseAmount > 0 ? { hotelMarginBaseAmount } : {}),
@@ -671,10 +734,19 @@ export class ItinerarySelectionWorkflowService {
       } : {}),
       ...(Number(data.numberOfNights || 0) > 0 ? { numberOfNights: Number(data.numberOfNights) } : {}),
       ...(Array.isArray(data.nightlyRates) ? { nightlyRates: data.nightlyRates } : {}),
+      ...(Array.isArray(data.tboRoomNightBreakdown)
+        ? { tboRoomNightBreakdown: data.tboRoomNightBreakdown }
+        : {}),
+      tboChildWithBedRooming: data.tboChildWithBedRooming,
+      ...(data.tboMultiBatchStay ? { tboMultiBatchStay: data.tboMultiBatchStay } : {}),
       ...(tboMapFallbackApplied ? {
         tboMapFallbackApplied: true,
         tboMapFallbackSourceMealPlan: data.tboMapFallbackSourceMealPlan || 'CP',
         tboMapFallbackTargetMealPlan,
+        tboMapFallbackBreakfastRate,
+        tboMapFallbackBreakfastPerPerson: Math.max(Number(data.tboMapFallbackBreakfastPerPerson || tboMapFallbackBreakfastRate), 0),
+        tboMapFallbackBreakfastPerNight,
+        tboMapFallbackBreakfastTotal,
         tboMapFallbackLunchRate,
         tboMapFallbackLunchPerPerson: Math.max(Number(data.tboMapFallbackLunchPerPerson || tboMapFallbackLunchRate), 0),
         tboMapFallbackLunchPerNight,
@@ -690,21 +762,31 @@ export class ItinerarySelectionWorkflowService {
       } : {}),
     };
 
-    const tboMapMealPersistence = providerForPricing === 'tbo'
+    const selectedMealPersistence = providerForPricing === 'tbo'
       ? {
           // TBO meal supplements are represented in the selected price
           // snapshot. Clear the legacy meal columns when a later selection is
           // a genuine supplier MAP/CP rate, otherwise an old fallback dinner
           // amount survives the hotel change and appears in Overall Cost.
-          hotel_breakfast_cost: 0,
+          hotel_breakfast_cost: isSplitStay ? tboMapFallbackBreakfastTotal : 0,
           hotel_lunch_cost: tboMapFallbackTargetMealPlan === 'AP' ? tboMapFallbackLunchTotal : 0,
           hotel_dinner_cost: tboMapFallbackApplied
-            ? (tboMapFallbackDinnerComponentTotal || tboMapFallbackDinnerTotal)
+            ? (isSplitStay ? tboMapFallbackDinnerComponentTotal : tboMapFallbackDinnerComponentTotal || tboMapFallbackDinnerTotal)
             : 0,
           total_hotel_meal_plan_cost: tboMapFallbackApplied ? tboMapFallbackDinnerTotal : 0,
           total_hotel_meal_plan_cost_gst_amount: 0,
         }
-      : {};
+      : providerForPricing === 'axisrooms'
+        ? {
+            // The selected ARI plan includes its meals. A charge from the
+            // previous hotel must not survive and be added again on reload.
+            hotel_breakfast_cost: 0,
+            hotel_lunch_cost: 0,
+            hotel_dinner_cost: 0,
+            total_hotel_meal_plan_cost: 0,
+            total_hotel_meal_plan_cost_gst_amount: 0,
+          }
+        : {};
 
     const rawMealBreakfast = data.mealPlan?.breakfast || data.mealPlan?.all ? 1 : 0;
     const rawMealLunch = data.mealPlan?.lunch || data.mealPlan?.all ? 1 : 0;
@@ -743,7 +825,7 @@ export class ItinerarySelectionWorkflowService {
  group_type: data.groupType || 1, // Save groupType
           updatedon: new Date(),
           ...liveRateMetadata,
-          ...tboMapMealPersistence,
+          ...selectedMealPersistence,
           selected_rate_option_id: data.rateOptionId || data.optionKey || null,
           selected_price_per_night: selectionPricing.totalPrice || null,
           selected_total_price: selectionPricing.totalPrice,
@@ -780,6 +862,7 @@ export class ItinerarySelectionWorkflowService {
             searchReference: data.searchReference || null,
             roomId: data.roomId || null,
             rateId: data.rateId || null,
+            bookingTerms: data.bookingTerms,
             ...(selectedRateIsRefundable !== undefined
               ? { isRefundable: selectedRateIsRefundable, IsRefundable: selectedRateIsRefundable }
               : {}),
@@ -842,7 +925,7 @@ export class ItinerarySelectionWorkflowService {
           status: 1,
           deleted: 0,
           ...liveRateMetadata,
-          ...tboMapMealPersistence,
+          ...selectedMealPersistence,
           selected_rate_option_id: data.rateOptionId || data.optionKey || null,
           selected_price_per_night: selectionPricing.totalPrice || null,
           selected_total_price: selectionPricing.totalPrice,
@@ -879,6 +962,7 @@ export class ItinerarySelectionWorkflowService {
             searchReference: data.searchReference || null,
             roomId: data.roomId || null,
             rateId: data.rateId || null,
+            bookingTerms: data.bookingTerms,
             ...(selectedRateIsRefundable !== undefined
               ? { isRefundable: selectedRateIsRefundable, IsRefundable: selectedRateIsRefundable }
               : {}),
@@ -908,8 +992,11 @@ export class ItinerarySelectionWorkflowService {
       hotelDetailsId = created.itinerary_plan_hotel_details_ID;
     }
 
- // Check if room details already exist
-    const existingRoomDetails = await (db as any).dvi_itinerary_plan_hotel_room_details.findFirst({
+    const roomMetadata = providerForPricing === 'axisrooms' ? {
+      ...(route?.itinerary_route_date ? { itinerary_route_date: route.itinerary_route_date } : {}),
+      group_type: data.groupType,
+    } : {};
+    const existingRoomDetails = axisRoomsMealRooms ? null : await (db as any).dvi_itinerary_plan_hotel_room_details.findFirst({
       where: {
         itinerary_plan_hotel_details_id: hotelDetailsId,
         deleted: 0,
@@ -918,12 +1005,49 @@ export class ItinerarySelectionWorkflowService {
       orderBy: { itinerary_plan_hotel_room_details_ID: 'desc' },
     });
 
-    if (existingRoomDetails) {
+    if (axisRoomsMealRooms) {
+      // The header meal edit prices a complete physical allocation. Replace
+      // the prior rows together inside the existing multi-night transaction.
+      const roomDetails = (db as any).dvi_itinerary_plan_hotel_room_details;
+      const now = new Date();
+      await roomDetails.updateMany({
+        where: { itinerary_plan_hotel_details_id: hotelDetailsId, deleted: 0, status: 1 },
+        data: { status: 0, deleted: 1, updatedon: now },
+      });
+      await roomDetails.createMany({
+        data: axisRoomsMealRooms.map(({ roomId, roomTypeId, pricing }) => ({
+          ...roomMetadata,
+          itinerary_plan_hotel_details_id: hotelDetailsId,
+          itinerary_plan_id: data.planId,
+          itinerary_route_id: data.routeId,
+          hotel_id: persistedHotelId,
+          room_id: roomId,
+          room_type_id: roomTypeId,
+          room_qty: 1,
+          room_rate: pricing.roomRate,
+          total_room_cost: pricing.baseTotalPrice,
+          extra_bed_count: pricing.extraBedCount,
+          extra_bed_rate: pricing.extraBedCount ? pricing.extraBedRate : 0,
+          child_with_bed_count: pricing.childWithBedCount,
+          child_with_bed_charges: pricing.childWithBedRate,
+          child_without_bed_count: pricing.childWithoutBedCount,
+          child_without_bed_charges: pricing.childWithoutBedRate,
+          breakfast_required: mealBreakfast,
+          lunch_required: mealLunch,
+          dinner_required: mealDinner,
+          createdby: userId,
+          createdon: now,
+          status: 1,
+          deleted: 0,
+        })),
+      });
+    } else if (existingRoomDetails) {
  // Update existing room details
       await (db as any).dvi_itinerary_plan_hotel_room_details.update({
         where: { itinerary_plan_hotel_room_details_ID: existingRoomDetails.itinerary_plan_hotel_room_details_ID },
         data: {
           hotel_id: persistedHotelId,
+          ...roomMetadata,
           room_type_id: data.roomTypeId,
           room_qty: selectionPricing.roomCount,
            room_rate: authoritativeBasePricePerNight > 0
@@ -963,6 +1087,7 @@ export class ItinerarySelectionWorkflowService {
           itinerary_plan_id: data.planId,
           itinerary_route_id: data.routeId,
           hotel_id: persistedHotelId,
+          ...roomMetadata,
           room_type_id: data.roomTypeId,
           room_qty: selectionPricing.roomCount,
            room_rate: authoritativeBasePricePerNight > 0
@@ -1080,7 +1205,11 @@ export class ItinerarySelectionWorkflowService {
     );
     const now = new Date();
     const resolvedRouteId = Number(resolvedRate.routeId || data.routeId);
-    const routeNight = resolvedRate.nightlyRates.find((night: any) => night.date === resolvedRate.routeDate);
+    const routeNight = resolveOfflineRouteCharge(
+      resolvedRate.nightlyRates,
+      resolvedRate.routeDate,
+      resolvedRate.earlyArrivalCheckInDate,
+    );
     if (!routeNight) {
       throw new BadRequestException('Offline hotel pricing does not contain the selected route night');
     }
@@ -1123,6 +1252,12 @@ export class ItinerarySelectionWorkflowService {
       nightlyRates: [routeNight],
       mealPlanBreakdown: routeMealPlan,
       nightlyMealPlanBreakdown: routeMealPlan ? [routeMealPlan] : [],
+      ...(resolvedRate.earlyArrivalCheckInDate ? {
+        checkInDate: resolvedRate.earlyArrivalCheckInDate,
+        nightlyRates: resolvedRate.nightlyRates.filter(night =>
+          night.date === resolvedRate.earlyArrivalCheckInDate || night.date === resolvedRate.routeDate,
+        ),
+      } : {}),
     };
     const snapshot = JSON.stringify(routeSnapshot);
     const checkInDate = resolvedRate.routeDate || routeNight.date || null;
@@ -1191,8 +1326,8 @@ export class ItinerarySelectionWorkflowService {
         hotel_dinner_cost: Number(routeMealPlan?.totalDinnerCost || 0),
         total_hotel_meal_plan_cost: Number(routeMealPlan?.totalMealPlanCost || 0),
         total_hotel_meal_plan_cost_gst_amount: 0,
-        total_extra_bed_cost: Number(resolvedRate.extraBedAmount || 0),
-        total_childwith_bed_cost: Number(resolvedRate.childWithBedAmount || 0),
+        total_extra_bed_cost: Number(routeNight.extraBedAmount ?? resolvedRate.extraBedAmount ?? 0),
+        total_childwith_bed_cost: Number(routeNight.childWithBedAmount ?? resolvedRate.childWithBedAmount ?? 0),
         hotel_margin_percentage: resolvedRate.hotelMarginPercentage,
         hotel_margin_rate: routeMarginAmount,
         hotel_margin_rate_tax_amt: 0,
@@ -1214,7 +1349,7 @@ export class ItinerarySelectionWorkflowService {
         updatedon: now,
         status: 1,
         deleted: 0,
-        ...(checkInDate ? { hotel_check_in_date: toDatabaseBusinessDate(checkInDate) } : {}),
+        ...(checkInDate ? { hotel_check_in_date: toDatabaseBusinessDate(resolvedRate.earlyArrivalCheckInDate || checkInDate) } : {}),
         ...(checkOutDate ? { hotel_check_out_date: checkOutDate } : {}),
       };
       const selection = existingHotel
@@ -1410,6 +1545,7 @@ export class ItinerarySelectionWorkflowService {
             roomId: hotel.roomId,
             rateId: hotel.rateId,
             isRefundable: hotel.isRefundable ?? hotel.IsRefundable,
+            bookingTerms: selectionResolvedFromFreshSearch ? hotel.bookingTerms : undefined,
             roomCount: hotel.roomCount,
             // selectHotel owns the database write. Preserve the canonical
             // server-resolved pricing calculated by selectHotelIntent instead
@@ -1417,6 +1553,12 @@ export class ItinerarySelectionWorkflowService {
             // amount after this handoff.
             basePricePerNight: hotel.basePricePerNight,
             baseTotalPrice: hotel.baseTotalPrice,
+            // Keep the selected VSR rate's server-resolved room/night prices
+            // in the persistence handoff so selectHotel can include them in
+            // the saved price snapshot. Do not infer them from another rate.
+            tboRoomNightBreakdown: hotel.tboRoomNightBreakdown,
+            tboChildWithBedRooming: hotel.tboChildWithBedRooming,
+            tboMultiBatchStay: hotel.tboMultiBatchStay,
             hotelMarginPercentage: hotel.hotelMarginPercentage,
             hotelMarginAmount: hotel.hotelMarginAmount,
              hotelMarginTotalAmount: hotel.hotelMarginTotalAmount,
@@ -1429,6 +1571,10 @@ export class ItinerarySelectionWorkflowService {
              tboMapFallbackApplied: hotel.tboMapFallbackApplied,
              tboMapFallbackSourceMealPlan: hotel.tboMapFallbackSourceMealPlan,
              tboMapFallbackTargetMealPlan: hotel.tboMapFallbackTargetMealPlan,
+             tboMapFallbackBreakfastRate: hotel.tboMapFallbackBreakfastRate,
+             tboMapFallbackBreakfastPerPerson: hotel.tboMapFallbackBreakfastPerPerson,
+             tboMapFallbackBreakfastPerNight: hotel.tboMapFallbackBreakfastPerNight,
+             tboMapFallbackBreakfastTotal: hotel.tboMapFallbackBreakfastTotal,
              tboMapFallbackLunchRate: hotel.tboMapFallbackLunchRate,
              tboMapFallbackLunchPerPerson: hotel.tboMapFallbackLunchPerPerson,
              tboMapFallbackLunchPerNight: hotel.tboMapFallbackLunchPerNight,
@@ -1445,6 +1591,13 @@ export class ItinerarySelectionWorkflowService {
             extraBedRate: hotel.extraBedRate,
             extraBedAmount: hotel.extraBedAmount,
             extraBedGstAmount: hotel.extraBedGstAmount,
+            ...(hotel.axisRoomsMealRooms && selectionResolvedFromFreshSearch ? {
+              axisRoomsMealRooms: hotel.axisRoomsMealRooms,
+              childWithBedCount: hotel.childWithBedCount,
+              childWithBedAmount: hotel.childWithBedAmount,
+              childWithoutBedCount: hotel.childWithoutBedCount,
+              childWithoutBedAmount: hotel.childWithoutBedAmount,
+            } : {}),
             requestedBy,
             transactionClient: tx,
           }, { selectionResolvedFromFreshSearch });
@@ -1551,10 +1704,10 @@ export class ItinerarySelectionWorkflowService {
     const candidateRows = groupScopedRows.flatMap((row: any) => {
       const rateOptions = Array.isArray(row?.rateOptions) ? row.rateOptions : [];
       if (rateOptions.length === 0) return [row];
-      // A hotel row is a container for its room/rate options. Prefer the
-      // concrete option when validating a selection so a parent row cannot
-      // hide the selected option's price and room identity.
-      return [...rateOptions.map((option: any) => normalizeSupplierRateIdentity({
+      // A hotel row with room/rate options is only a container. Validate its
+      // concrete options so the parent price cannot override the selected
+      // room's amount or pass as an independently selectable rate.
+      return rateOptions.map((option: any) => normalizeSupplierRateIdentity({
         ...row,
         ...option,
         provider: option.provider || row.provider,
@@ -1570,7 +1723,7 @@ export class ItinerarySelectionWorkflowService {
         optionKey: option.optionKey || option.option_key || row.optionKey,
         roomId: option.roomId || option.room_id || row.roomId,
         rateId: option.rateId || option.rate_id || option.rateOptionId || row.rateId,
-      })), normalizeSupplierRateIdentity(row)];
+      }));
     });
     const propertyMatches = (candidate: any): boolean => {
         if (String(candidate.provider || '').trim().toLowerCase() !== provider) return false;
@@ -1791,7 +1944,7 @@ export class ItinerarySelectionWorkflowService {
         end_date: { gte: toDatabaseBusinessDate(routeDate) },
       },
       select: { occupancy_rates: true, start_date: true, end_date: true, received_at: true },
-      orderBy: [{ start_date: 'desc' }, { received_at: 'desc' }],
+      orderBy: [{ received_at: 'desc' }, { start_date: 'desc' }],
     });
     if (!Array.isArray(rows) || rows.length === 0) return 0;
     const plan = await this.prisma.dvi_itinerary_plan_details.findUnique({
@@ -1812,18 +1965,15 @@ export class ItinerarySelectionWorkflowService {
     // A later-starting legacy row may contain only EXTRABED/child
     // supplements. Do not let that row become the room price. Select the
     // most recent matching row that actually contains SINGLE/DOUBLE.
-    const rateRow = rows.find((row: any) =>
-      this.extractAxisroomsRate(row.occupancy_rates, rateContext) > 0,
-    );
-    const amount = rateRow
-      ? this.extractAxisroomsRate(rateRow.occupancy_rates, rateContext)
-      : 0;
+    const values = latestAxisRoomsOccupancyValues(rows, rateContext.adults <= roomCount ? 'SINGLE' : 'DOUBLE');
+    const amount = values ? this.extractAxisroomsRate(values, rateContext) : 0;
     return Number.isFinite(amount) && amount > 0 ? Number(amount.toFixed(2)) : 0;
   }
 
   private async resolveAxisRoomsSelectionSupplementRates(
     data: any,
     route?: any,
+    plan?: any,
   ): Promise<{ extraBedRate: number; childWithBedRate: number; childWithoutBedRate: number }> {
     const identity = this.parseAxisRoomsRateReference(data);
     const routeDate = this.toDateOnly(route?.itinerary_route_date);
@@ -1840,17 +1990,10 @@ export class ItinerarySelectionWorkflowService {
         end_date: { gte: toDatabaseBusinessDate(routeDate) },
       },
       select: { occupancy_rates: true, start_date: true, received_at: true },
-      orderBy: [{ start_date: 'desc' }, { received_at: 'desc' }],
+      orderBy: [{ received_at: 'desc' }, { start_date: 'desc' }],
     });
-    const matchingRow = (rows || []).find((row: any) => {
-      const values = row?.occupancy_rates && typeof row.occupancy_rates === 'object'
-        ? row.occupancy_rates as Record<string, unknown>
-        : {};
-      return ['SINGLE', 'DOUBLE'].some((key) => Number(values[key]) > 0);
-    });
-    const values = matchingRow?.occupancy_rates && typeof matchingRow.occupancy_rates === 'object'
-      ? matchingRow.occupancy_rates as Record<string, unknown>
-      : {};
+    const values = latestAxisRoomsOccupancyValues(rows,
+      Number(plan?.total_adult || 0) <= Math.max(Number(data.roomCount || 1), 1) ? 'SINGLE' : 'DOUBLE') || {};
     return {
       extraBedRate: Math.max(Number(values.EXTRABED ?? values.EXTRAADULT ?? values.EXTRACHILD ?? 0), 0),
       childWithBedRate: Math.max(Number(values.CHILD_WITH_BED ?? 0), 0),

@@ -2,6 +2,7 @@ import {
   Injectable,
   Logger,
   BadRequestException,
+  ConflictException,
   InternalServerErrorException,
 } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
@@ -9,13 +10,22 @@ import { HotelSearchService } from '../../hotels/services/hotel-search.service';
 import { TBOHotelProvider } from '../../hotels/providers/tbo-hotel.provider';
 import { SupplementNormalizerService } from '../../hotels/services/supplement-normalizer.service';
 import axios, { AxiosInstance } from 'axios';
+import { createHash } from 'crypto';
+import { allocateTboBatchPassengers } from '../../hotels/utils/tbo-batch-passenger-allocation.util';
 import {
   normalizePassengerTitle,
   resolveProviderPassengerTitle,
 } from '../../../common/utils/passenger-title.util';
 import { isTboInsufficientBalanceResponse } from '../utils/tbo-hold-eligibility.util';
+import { normalizeTboHoldAmount } from '../utils/tbo-hold-price-approval.util';
+import { TBO_SEARCH_SESSION_VALIDITY_MS } from '../../hotels/utils/tbo-search-session';
+import { toTboSupplierOccupancy, type TboRoomOccupancy } from '../../hotels/utils/tbo-occupancy.util';
 
 interface TboHotelSelection {
+  batchIndex?: number;
+  startRoomIndex?: number;
+  routeIds?: number[];
+  roomPassengerIndices?: number[][];
   hotelCode: string;
   hotelName?: string;
   bookingCode: string;
@@ -35,12 +45,6 @@ interface TboHotelSelection {
    * current voucher-booking behavior.
    */
   isVoucherBooking?: boolean;
-}
-
-interface TboRoomOccupancy {
-  adults: number;
-  children: number;
-  childrenAges?: number[];
 }
 
 interface TboHotelPassenger {
@@ -120,6 +124,11 @@ interface TboCancellationBookingRow {
   api_response: Record<string, any> | null;
 }
 
+export type VsrCancellationStay = {
+  itinerary_route_id: number;
+  hotel_code: string | null;
+};
+
 const normalizeMealTypeLabel = (value: any, inclusionFallbacks: any[] = []): string | null => {
   const raw = String(value ?? '').trim();
   const fallbackText = inclusionFallbacks
@@ -152,7 +161,7 @@ export class TboHotelBookingService {
   private static readonly MAX_ADULTS_PER_ROOM = 8;
   private static readonly MAX_CHILDREN_PER_ROOM = 4;
   private static readonly DEFAULT_CHILD_AGE = 5;
-  private static readonly SEARCH_SESSION_VALIDITY_MS = 35 * 60 * 1000;
+  private static readonly PREBOOK_TIMEOUT_MS = 75_000;
   private readonly logger = new Logger(TboHotelBookingService.name);
   private readonly client: AxiosInstance;
   private tokenId: string | null = null;
@@ -244,6 +253,7 @@ private readonly TBO_CLIENT_ID =
         this.PREBOOK_URL,
         payload,
         {
+          timeout: TboHotelBookingService.PREBOOK_TIMEOUT_MS,
           headers: {
             'Content-Type': 'application/json',
           },
@@ -268,7 +278,7 @@ private readonly TBO_CLIENT_ID =
         sampleCancelPolicy: prebookCancelPolicies[0] || null,
       };
  this.logger.log(` PreBook API snapshot: ${JSON.stringify(prebookSnapshot)}`);
- this.logger.log(` PreBook API raw response: ${JSON.stringify(response.data)}`);
+
 
       (response.data as any).__requestPayload = payload;
 
@@ -281,18 +291,27 @@ private readonly TBO_CLIENT_ID =
         ? (response.data.Status as any).Description || response.data.Message
         : response.data.Message;
 
+      if (response.data.IsAvailable === false || this.isPrebookUnavailable(statusMessage)) {
+        throw this.prebookUnavailable(selection);
+      }
+
  // TBO PreBook uses Status.Code = 200 for success, other endpoints use Status.Code = 1
-      const isHoldInsufficientBalance = allowInsufficientBalanceForHold
-        && isTboInsufficientBalanceResponse(response.data as any);
+      const insufficientBalance = isTboInsufficientBalanceResponse(response.data as any);
+      if (insufficientBalance && !allowInsufficientBalanceForHold) {
+        throw new BadRequestException({
+          code: 'VSR_PREBOOK_INSUFFICIENT_BALANCE',
+          message: 'PreBook failed: Insufficient Balance.',
+          hotelName: selection.hotelName,
+        });
+      }
+      const isHoldInsufficientBalance = insufficientBalance && allowInsufficientBalanceForHold;
       if (statusCode !== 1 && statusCode !== 200 && !isHoldInsufficientBalance) {
         const message = statusMessage || 'Unknown TBO error';
         const maybeSessionExpired = this.isSessionExpiredError(
           `${message} ${JSON.stringify(response.data || {})}`,
         );
-        if (maybeSessionExpired) {
-          throw new BadRequestException(
-            'This hotel session has expired or rates changed. Please refresh hotel selection and run prebook again.',
-          );
+        if (Number(statusCode) === 315 || maybeSessionExpired) {
+          throw this.prebookSessionExpired();
         }
  this.logger.error(` PreBook Status Code=${statusCode}: ${JSON.stringify(response.data)}`);
         throw new BadRequestException(
@@ -303,7 +322,7 @@ private readonly TBO_CLIENT_ID =
       if (isHoldInsufficientBalance) {
  this.logger.warn(' PreBook returned insufficient balance; continuing only for the explicit non-voucher hold flow.');
       } else {
- this.logger.log(` PreBook successful: ${JSON.stringify(response.data)}`);
+        this.logger.log('VSR PreBook successful');
       }
       return response.data;
     } catch (error: any) {
@@ -331,16 +350,35 @@ private readonly TBO_CLIENT_ID =
  this.logger.error(` HTTP Status: ${statusCode}`);
       }
 
-      if (this.isSessionExpiredError(errorMsg)) {
-        throw new BadRequestException(
-          'This hotel session has expired or rates changed. Please refresh hotel selection and run prebook again.',
-        );
+      if (this.isPrebookUnavailable(errorMsg)) throw this.prebookUnavailable(selection);
+      const supplierStatus = error?.response?.data?.Status;
+      if (Number(supplierStatus?.Code ?? supplierStatus) === 315 || this.isSessionExpiredError(errorMsg)) {
+        throw this.prebookSessionExpired();
       }
 
       throw new BadRequestException(
         `PreBook failed for hotel ${selection.hotelCode}: ${errorMsg}`,
       );
     }
+  }
+
+  private isPrebookUnavailable(message: unknown): boolean {
+    return /\b(?:sold out|no (?:rooms?|availability)|(?:hotel|room|rate) (?:is )?(?:not available|unavailable)|not available for (?:the )?(?:selected|requested) dates)\b/i.test(String(message || ''));
+  }
+
+  private prebookUnavailable(selection: TboHotelSelection): BadRequestException {
+    return new BadRequestException({
+      code: 'VSR_HOTEL_UNAVAILABLE',
+      hotelName: selection.hotelName,
+      message: 'Hotel is not available for the selected stay.',
+    });
+  }
+
+  private prebookSessionExpired(): BadRequestException {
+    return new BadRequestException({
+      code: 'VSR_PREBOOK_SESSION_EXPIRED',
+      message: 'This hotel session has expired or rates changed. Please refresh hotel selection and run prebook again.',
+    });
   }
 
  /**
@@ -350,21 +388,25 @@ private readonly TBO_CLIENT_ID =
     preBookResponse: PreBookResponse,
     selection: TboHotelSelection,
     endUserIp: string = process.env.TBO_END_USER_IP || '134.209.145.185',
+    supplierAttempt?: { claim: () => Promise<void>; reject: () => Promise<void> },
   ): Promise<BookResponse> {
     try {
       this.validateSelection(selection);
 
  // Check if using mock mode for development
       if (this.USE_MOCK_TBO) {
+        await supplierAttempt?.claim();
         return this.generateMockBookResponse(preBookResponse, selection);
       }
 
  // Map passengers to TBO format
-      const hotelRoomsDetails = this.mapPassengersToRooms(
-        selection.passengers,
-        selection.numberOfRooms,
-        selection.occupancies,
-      );
+      const childWithBedRooming: TboRoomOccupancy[] | undefined = selection.prebookContext?.tboChildWithBedRooming;
+      const actualHotelRoomsDetails = selection.batchIndex != null
+        ? this.mapBatchPassengersToRooms(selection)
+        : this.mapPassengersToRooms(selection.passengers, selection.numberOfRooms, childWithBedRooming ?? selection.occupancies);
+      const hotelRoomsDetails = childWithBedRooming
+        ? this.applyChildWithBedRooming(actualHotelRoomsDetails, childWithBedRooming, selection.passengers)
+        : actualHotelRoomsDetails;
 
       const prebookBookingCode = String(
         preBookResponse?.BookingCode ||
@@ -391,23 +433,14 @@ private readonly TBO_CLIENT_ID =
         HotelRoomsDetails: hotelRoomsDetails,
       };
 
- this.logger.log(
-        `📝 Booking: Hotel ${selection.hotelCode}, Payload: ${JSON.stringify(bookingPayload)}`,
-      );
+      this.logger.log('VSR Book request prepared for hotel ' + selection.hotelCode);
 
+      await supplierAttempt?.claim();
       const response = await this.client.post<BookResponse>(
         this.BOOK_URL,
         bookingPayload,
       );
 
-      (response.data as any).meta = {
-        ...(response.data as any).meta,
-        tokenId: tokenId,
-        requestPayload: bookingPayload,
-      };
-
- // Log full response for debugging
- this.logger.log(` Book API Response: ${JSON.stringify(response.data)}`);
 
  // Handle TBO status response - Book API returns BookResult.Status (1 for success)
       const bookResult = response.data.BookResult;
@@ -417,6 +450,10 @@ private readonly TBO_CLIENT_ID =
  // Check ResponseStatus (1 = success, 2 = error) or Status field
       if ((responseStatus && responseStatus !== 1) || (statusCode !== 1 && statusCode !== 200)) {
         const errorMessage = bookResult.Error?.ErrorMessage || 'Unknown error';
+        if (responseStatus === 2 && Number(bookResult.Error?.ErrorCode) > 0 &&
+            !bookResult.BookingId && !bookResult.BookingRefNo && !bookResult.ConfirmationNo) {
+          await supplierAttempt?.reject();
+        }
         const maybeSessionExpired = this.isSessionExpiredError(
           `${errorMessage} ${JSON.stringify(response.data || {})}`,
         );
@@ -431,12 +468,12 @@ private readonly TBO_CLIENT_ID =
         );
       }
 
- this.logger.log(` Booking successful: ${JSON.stringify(response.data)}`);
+      this.logger.log('VSR Book successful');
       return response.data;
     } catch (error: any) {
       const timeoutError = error?.code === 'ECONNABORTED' || /timeout/i.test(error?.message || '');
       if (timeoutError) {
-        const recovered = await this.tryRecoverBookingAfterTimeout(error);
+        const recovered = await this.tryRecoverBookingAfterTimeout(error, selection.isVoucherBooking ?? true);
         if (recovered) {
           return recovered;
         }
@@ -475,11 +512,13 @@ private readonly TBO_CLIENT_ID =
     preBookResponse: PreBookResponse,
     selection: TboHotelSelection,
     endUserIp: string = process.env.TBO_END_USER_IP || '134.209.145.185',
+    supplierAttempt?: { claim: () => Promise<void>; reject: () => Promise<void> },
   ): Promise<BookResponse> {
     return this.bookHotel(
       preBookResponse,
       { ...selection, isVoucherBooking: false },
       endUserIp,
+      supplierAttempt,
     );
   }
 
@@ -547,6 +586,19 @@ private readonly TBO_CLIENT_ID =
    * IMPORTANT: TBO requires passenger count to match what was searched
    * If user searched for 2 adults but only provides 1 passenger, duplicate it
  */
+  private mapBatchPassengersToRooms(selection: TboHotelSelection) {
+    const { occupancies, roomPassengerIndices, passengers, numberOfRooms } = selection;
+    if (!occupancies || !roomPassengerIndices) {
+      throw new BadRequestException('Split VSR bookings require the saved occupancy and named passengers for each room.');
+    }
+    allocateTboBatchPassengers(passengers, occupancies, roomPassengerIndices, [
+      { batchIndex: 0, startRoomIndex: 0, roomCount: numberOfRooms },
+    ]);
+    return roomPassengerIndices.map((indices) => ({
+      HotelPassenger: indices.map((index, indexInRoom) => this.mapPassenger(passengers[index], indexInRoom)),
+    }));
+  }
+
   private mapPassengersToRooms(
     passengers: TboHotelPassenger[],
     numberOfRooms: number,
@@ -664,6 +716,42 @@ private readonly TBO_CLIENT_ID =
     };
   }
 
+  private applyChildWithBedRooming(
+    rooms: Array<{ HotelPassenger: Array<ReturnType<TboHotelBookingService['mapPassenger']>> }>,
+    rooming: TboRoomOccupancy[],
+    passengers: TboHotelPassenger[],
+  ) {
+    if (rooms.length !== rooming.length ||
+        passengers.filter((passenger) => passenger.paxType === 1).length !== rooming.reduce((count, room) => count + room.adults, 0) ||
+        passengers.filter((passenger) => passenger.paxType === 2).length !== rooming.reduce((count, room) => count + room.children, 0)) {
+      throw new BadRequestException('Named guests must match the itinerary rooming before VSR can book an extra bed.');
+    }
+    return rooms.map((room, index) => {
+      const actual = rooming[index];
+      const adults = room.HotelPassenger.filter((passenger) => passenger.PaxType === 1);
+      const children = room.HotelPassenger.filter((passenger) => passenger.PaxType === 2);
+      if (adults.length !== actual.adults || children.length !== actual.children ||
+          children.some((child, childIndex) => child.Age !== actual.childrenAges?.[childIndex])) {
+        throw new BadRequestException(`Guest details do not match the saved VSR Search for room ${index + 1}.`);
+      }
+      const supplier = toTboSupplierOccupancy(actual);
+      const extraAdults = Array.from({ length: supplier.adults - actual.adults }, () => ({
+        ...adults[0],
+        LastName: `${adults[0].LastName.trim()} Junior`,
+        LeadPassenger: false,
+        PassportNo: null,
+        PassportIssueDate: null,
+        PassportExpDate: null,
+        PAN: null,
+      }));
+      return { HotelPassenger: [
+        ...adults,
+        ...extraAdults,
+        ...children.filter((_, childIndex) => !actual.childWithBedIndices?.includes(childIndex)),
+      ] };
+    });
+  }
+
  /**
    * Save TBO booking confirmation to database
  */
@@ -679,12 +767,6 @@ private readonly TBO_CLIENT_ID =
     userId: number,
   ) {
     try {
-      const bookingMeta = (bookingResponse as any)?.meta || {};
-      const tokenId =
-        typeof bookingMeta.tokenId === 'string' && bookingMeta.tokenId.trim().length > 0
-          ? bookingMeta.tokenId.trim()
-          : null;
-
       const childAges = this.getChildAgesFromSelection(selection);
       const passengerSnapshot = selection.passengers.map((p) => ({
         title: this.resolveTboPassengerTitle(p.title),
@@ -714,10 +796,13 @@ private readonly TBO_CLIENT_ID =
           api_response: {
             preBookResponse: preBookResponse as Record<string, any>,
             preBookMeta: preBookMeta as Record<string, any>,
-            bookResponse: bookingResponse as unknown as Record<string, any>,
-            tokenId,
-            tokenSource: tokenId ? 'authenticate' : 'unavailable',
+            bookResponse: { BookResult: bookingResponse.BookResult },
             persistenceSnapshot: {
+              ...(selection.batchIndex != null ? {
+                batchIndex: selection.batchIndex,
+                startRoomIndex: selection.startRoomIndex,
+                routeIds: selection.routeIds,
+              } : {}),
               childAges,
               passengerSnapshot,
               prebookAmount: preBookMeta?.prebookNetAmount ?? null,
@@ -785,7 +870,24 @@ private readonly TBO_CLIENT_ID =
       }
     >();
 
+    for (const { selection } of selections) {
+      if (selection.batchIndex == null) continue;
+      this.validateSelection(selection);
+      this.mapBatchPassengersToRooms(selection);
+      const amount = normalizeTboHoldAmount(selection.prebookContext?.prebookNetAmount);
+      if (!String(selection.prebookContext?.bookingCode || '').includes('!TB!') ||
+          amount === null || amount !== normalizeTboHoldAmount(selection.netAmount) ||
+          amount !== normalizeTboHoldAmount(selection.prebookContext?.savedSupplierAmount)) {
+        throw new BadRequestException('Each split VSR batch requires its own verified PreBook rate.');
+      }
+    }
+
     for (const { routeId, selection } of selections) {
+      const batchIndex = selection.batchIndex;
+      let attemptId: number | undefined;
+      let rejectionVerified = false;
+      let supplierId: string | undefined;
+      let claimedByAnotherRequest = false;
       try {
         this.validateSelection(selection);
 
@@ -833,12 +935,13 @@ private readonly TBO_CLIENT_ID =
         const priceChangedAtPreBook =
           preBookMeta?.finalPrice !== null &&
           preBookMeta?.finalPrice !== undefined &&
-          Number(preBookMeta.finalPrice) !== Number(selection.netAmount);
+          Number(preBookMeta.finalPrice) !== Number(selection.prebookContext?.savedSupplierAmount ?? selection.netAmount);
 
-        const shouldReconfirmPrice =
+        const shouldReconfirmPrice = batchIndex == null && (
           priceChangedAtPreBook ||
           Boolean(preBookMeta?.isPriceChanged) ||
-          Boolean(preBookMeta?.isCancellationPolicyChanged);
+          Boolean(preBookMeta?.isCancellationPolicyChanged)
+        );
 
         if (
           preBookMeta?.prebookNetAmount === null ||
@@ -865,7 +968,62 @@ private readonly TBO_CLIENT_ID =
         const alreadyProcessed = processedBookingMap.get(dedupeKey);
         let bookResponse: BookResponse;
 
-        if (alreadyProcessed) {
+        if (batchIndex != null) {
+          const key = { confirmed_itinerary_plan_ID: confirmedPlanId, itinerary_route_ID: routeId, batch_index: batchIndex };
+          const bookingCodeHash = createHash('sha256').update(selection.bookingCode).digest('hex');
+          bookResponse = await this.bookHotel(preBookResponse, bookingSelection, endUserIp, {
+            claim: async () => {
+              const attempts = this.prisma.tbo_hotel_booking_attempt;
+              try {
+                const attempt = await attempts.create({
+                  data: {
+                    ...key,
+                    itinerary_plan_ID: itineraryPlanId,
+                    start_room_index: selection.startRoomIndex ?? 0,
+                    number_of_rooms: selection.numberOfRooms,
+                    booking_code_hash: bookingCodeHash,
+                    state: 'CLAIMED',
+                  },
+                  select: { id: true },
+                });
+                attemptId = attempt.id;
+              } catch (error: any) {
+                if (error?.code !== 'P2002') throw error;
+                const where = { ...key, booking_code_hash: bookingCodeHash, state: 'REJECTED' };
+                const attempt = await attempts.findFirst({ where, select: { id: true } });
+                if (!attempt || (await attempts.updateMany({
+                  where: { ...where, id: attempt.id }, data: { state: 'CLAIMED' },
+                })).count !== 1) {
+                  claimedByAnotherRequest = true;
+                  throw new BadRequestException('This VSR batch already has an active or unresolved supplier attempt.');
+                }
+                attemptId = attempt.id;
+              }
+            },
+            reject: async () => {
+              if (attemptId === undefined) return;
+              await this.prisma.tbo_hotel_booking_attempt.update({
+                where: { id: attemptId }, data: { state: 'REJECTED' },
+              });
+              rejectionVerified = true;
+            },
+          });
+          const id = Number(bookResponse.BookResult?.BookingId);
+          if (!Number.isSafeInteger(id) || id <= 0) {
+            throw new BadRequestException('VSR returned an invalid BookingId. Reconcile the supplier outcome before retrying.');
+          }
+          supplierId = String(id);
+          if (attemptId !== undefined) {
+            await this.prisma.tbo_hotel_booking_attempt.update({
+              where: { id: attemptId },
+              data: {
+                state: 'BOOKED_UNPERSISTED',
+                supplier_booking_id: supplierId,
+                supplier_booking_reference: bookResponse.BookResult.BookingRefNo || null,
+              },
+            });
+          }
+        } else if (alreadyProcessed) {
  this.logger.warn(
             `↻ Reusing existing booking for duplicate BookingCode/TraceId on route ${routeId} (hotel ${selection.hotelCode})`,
           );
@@ -895,17 +1053,23 @@ private readonly TBO_CLIENT_ID =
           bookResponse,
           preBookResponse,
           preBookMeta,
-          bookingSelection,
+          batchIndex == null ? bookingSelection : { ...bookingSelection, netAmount: selection.netAmount },
           userId,
         );
 
+        if (attemptId !== undefined) {
+          await this.prisma.tbo_hotel_booking_attempt.update({
+            where: { id: attemptId },
+            data: { state: 'CONFIRMED', confirmation_id: savedConfirmation.tbo_hotel_booking_confirmation_ID },
+          });
+        }
         results.push({
           routeId,
           hotelCode: selection.hotelCode,
+          ...(batchIndex != null ? { batchIndex, bookingCode: selection.bookingCode } : {}),
           bookingId: String(bookResponse.BookResult.BookingId),
           status: 'confirmed',
           preBook: preBookMeta,
-          bookingRequest: (bookResponse as any)?.meta?.requestPayload || null,
           priceChanged: shouldReconfirmPrice || Boolean(bookResponse.BookResult.IsPriceChanged),
           priceChangedMessage:
             shouldReconfirmPrice || bookResponse.BookResult.IsPriceChanged
@@ -922,13 +1086,18 @@ private readonly TBO_CLIENT_ID =
           `✅ Hotel booking completed for route ${routeId}: ${bookResponse.BookResult.BookingId}`,
         );
       } catch (error) {
- this.logger.error(
-          `❌ Failed to book hotel for route ${routeId}: ${error.message}`,
-        );
+        if (attemptId !== undefined && !rejectionVerified && !supplierId) {
+          await this.prisma.tbo_hotel_booking_attempt.update({
+            where: { id: attemptId }, data: { state: 'UNKNOWN' },
+          }).catch((updateError: unknown) => this.logger.error('Unable to record the VSR supplier outcome', updateError));
+        }
+        const needsReconciliation = claimedByAnotherRequest || (attemptId !== undefined && !rejectionVerified);
+        this.logger.error('Failed to book hotel for itinerary route ' + routeId + ': ' + error.message);
         results.push({
           routeId,
           hotelCode: selection.hotelCode,
-          status: 'failed',
+          ...(batchIndex != null ? { batchIndex, bookingCode: selection.bookingCode, retryAllowed: !needsReconciliation } : {}),
+          status: needsReconciliation ? 'requires_reconciliation' : 'failed',
           error: error.message,
         });
       }
@@ -1186,10 +1355,11 @@ private readonly TBO_CLIENT_ID =
     }
 
     const elapsedMs = Date.now() - parsed.getTime();
-    if (elapsedMs > TboHotelBookingService.SEARCH_SESSION_VALIDITY_MS) {
-      throw new BadRequestException(
-        'VSR search session exceeded 35 minutes. Please run a fresh hotel search before prebook/booking.',
-      );
+    if (elapsedMs > TBO_SEARCH_SESSION_VALIDITY_MS) {
+      throw new BadRequestException({
+        code: 'VSR_PREBOOK_SESSION_EXPIRED',
+        message: 'VSR search session exceeded 35 minutes. Please run a fresh hotel search before prebook/booking.',
+      });
     }
   }
 
@@ -1392,7 +1562,7 @@ private async authenticate(endUserIp: string): Promise<string> {
     }
   }
 
-  private async tryRecoverBookingAfterTimeout(error: any): Promise<BookResponse | null> {
+  private async tryRecoverBookingAfterTimeout(error: any, isVoucherBooking: boolean): Promise<BookResponse | null> {
     const bookingRef =
       error?.response?.data?.BookResult?.BookingRefNo ||
       error?.response?.data?.BookingRefNo ||
@@ -1405,14 +1575,15 @@ private async authenticate(endUserIp: string): Promise<string> {
     }
 
     try {
-      const detail = await this.tboProvider.getConfirmation(String(bookingRef));
-      const normalizedStatus = (detail?.status || '').toLowerCase();
-      const confirmed =
-        normalizedStatus.includes('confirm') ||
-        normalizedStatus.includes('booked') ||
-        normalizedStatus.includes('voucher');
-
-      if (!confirmed) {
+      const responseId = Number(error?.response?.data?.BookResult?.BookingId);
+      const responseBookingId = Number.isSafeInteger(responseId) && responseId > 0 ? responseId : undefined;
+      const detail = await this.tboProvider.getConfirmation(String(bookingRef), responseBookingId);
+      const bookingId = Number(detail?.bookingId || responseBookingId);
+      const status = String(detail?.status || '').toLowerCase();
+      const verified = /^(confirmed|booked|voucher(ed| generated)?)$/.test(status) ||
+        (!isVoucherBooking && /^(hold|held|on[ -]hold|blocked)$/.test(status));
+      if (!verified || !Number.isSafeInteger(bookingId) || bookingId <= 0 ||
+          (responseBookingId && responseBookingId !== bookingId)) {
         return null;
       }
 
@@ -1423,7 +1594,7 @@ private async authenticate(endUserIp: string): Promise<string> {
       return {
         BookResult: {
           TBOReferenceNo: null,
-          VoucherStatus: true,
+          VoucherStatus: detail.voucherStatus === true,
           ResponseStatus: 1,
           Error: {
             ErrorCode: 0,
@@ -1434,7 +1605,7 @@ private async authenticate(endUserIp: string): Promise<string> {
           HotelBookingStatus: detail.status || 'Confirmed',
           ConfirmationNo: String(bookingRef),
           BookingRefNo: String(bookingRef),
-          BookingId: Number(bookingRef) || 0,
+          BookingId: bookingId,
           IsPriceChanged: false,
           IsCancellationPolicyChanged: false,
         },
@@ -1570,136 +1741,107 @@ private async authenticate(endUserIp: string): Promise<string> {
   }
 
  /**
-   * Cancel TBO hotel bookings for specific routes only
+   * Cancel VSR bookings for selected hotels without affecting other stays on those routes.
  */
-  async cancelItineraryHotelsByRoutes(
+  async cancelSelectedStays(
     itineraryPlanId: number,
-    routeIds: number[],
-    reason: string = 'Itinerary cancelled by user',
+    stays: VsrCancellationStay[],
+    reason: string,
   ) {
-    try {
-      if (!routeIds || routeIds.length === 0) {
- this.logger.log(`No route IDs provided for cancellation`);
-        return [];
-      }
-
-      const bookings = await this.fetchActiveCancellationBookings(itineraryPlanId, routeIds);
-
-      if (bookings.length === 0) {
- this.logger.log(
-          `No active TBO bookings found for itinerary ${itineraryPlanId} and routes [${routeIds.join(',')}]`,
-        );
-        return [];
-      }
-
- this.logger.log(
-        `Found ${bookings.length} TBO booking(s) to cancel for routes [${routeIds.join(',')}]`,
-      );
-
-      const results = [];
-
-      for (const booking of bookings) {
-        try {
- // Call TBO provider to cancel the booking
- // IMPORTANT: Pass tbo_booking_id (the numeric ID from TBO) not the reference
-          const cancellationResult = await this.tboProvider.cancelBooking(
-            booking.tbo_booking_id,
-            reason,
-          );
-
- // Update booking status in database
-          await this.prisma.tbo_hotel_booking_confirmation.update({
-            where: {
-              tbo_hotel_booking_confirmation_ID: booking.tbo_hotel_booking_confirmation_ID,
-            },
-            data: {
- status: 0, // Mark as cancelled
-              updatedon: new Date(),
-              api_response: {
-                ...(booking.api_response as Record<string, any>),
-                cancellation: cancellationResult as Record<string, any>,
-                cancelledAt: new Date().toISOString(),
-                cancelReason: reason,
-              },
-            },
-            select: {
-              tbo_hotel_booking_confirmation_ID: true,
-            },
-          });
-
-          results.push({
-            bookingId: booking.tbo_hotel_booking_confirmation_ID,
-            routeId: booking.itinerary_route_ID,
-            tboBookingRef: booking.tbo_booking_reference_number,
-            status: 'cancelled',
-            cancellationRef: cancellationResult.cancellationRef,
-            refundAmount: cancellationResult.refundAmount,
-            charges: cancellationResult.charges,
-          });
-
- this.logger.log(
-            `✅ Cancelled TBO booking ${booking.tbo_booking_reference_number} (Route ${booking.itinerary_route_ID}): ` +
-            `Refund: ${cancellationResult.refundAmount}, Charges: ${cancellationResult.charges}`,
-          );
-        } catch (error) {
- this.logger.error(
-            `❌ Failed to cancel TBO booking ${booking.tbo_booking_reference_number} (Route ${booking.itinerary_route_ID}): ${error.message}`,
-          );
-
-          results.push({
-            bookingId: booking.tbo_hotel_booking_confirmation_ID,
-            routeId: booking.itinerary_route_ID,
-            tboBookingRef: booking.tbo_booking_reference_number,
-            status: 'failed',
-            error: error.message,
-          });
-        }
-      }
-
-      return results;
-    } catch (error) {
- this.logger.error(` Error cancelling TBO hotel routes: ${error.message}`);
-      throw new BadRequestException(
-        `Failed to cancel VSR hotel routes: ${error.message}`,
-      );
+    if (!stays.length) return [];
+    const scopes = stays.map((stay) => ({
+      itinerary_route_ID: stay.itinerary_route_id,
+      tbo_hotel_code: stay.hotel_code?.trim(),
+    }));
+    if (scopes.some((scope) => !scope.itinerary_route_ID || !scope.tbo_hotel_code)) {
+      throw new ConflictException('The selected VSR stay is missing its supplier hotel or route code.');
     }
+    const bookings = await this.prisma.tbo_hotel_booking_confirmation.findMany({
+      where: { itinerary_plan_ID: itineraryPlanId, deleted: 0, OR: scopes },
+      select: {
+        itinerary_route_ID: true, tbo_hotel_code: true, tbo_booking_id: true,
+        tbo_hotel_booking_confirmation_ID: true, tbo_booking_reference_number: true, api_response: true, status: true,
+      },
+    });
+    const matches = (scope: typeof scopes[number], booking: typeof bookings[number]) =>
+      booking.itinerary_route_ID === scope.itinerary_route_ID &&
+      booking.tbo_hotel_code.toLowerCase() === scope.tbo_hotel_code?.toLowerCase();
+    if (scopes.some((scope) => !bookings.some((booking) =>
+      matches(scope, booking) && (booking.status === 1 ||
+        (booking.status === 0 && (booking.api_response as Record<string, unknown> | null)?.cancellation)),
+    ))) {
+      throw new ConflictException('No supplier confirmation was found for the selected VSR stay.');
+    }
+    const active = bookings.filter((booking) => booking.status === 1);
+    if (!active.length) return [];
+    if (active.some((booking) => !booking.tbo_booking_id)) {
+      throw new ConflictException('The selected VSR stay is missing its supplier booking ID.');
+    }
+    const allActiveBookingRows = await this.prisma.tbo_hotel_booking_confirmation.findMany({
+      where: {
+        itinerary_plan_ID: itineraryPlanId, deleted: 0, status: 1,
+        tbo_booking_id: { in: active.map((booking) => booking.tbo_booking_id!) },
+      },
+      select: { tbo_hotel_booking_confirmation_ID: true },
+    });
+    const selectedBookingRows = new Set(active.map((booking) => booking.tbo_hotel_booking_confirmation_ID));
+    if (allActiveBookingRows.some((booking) => !selectedBookingRows.has(booking.tbo_hotel_booking_confirmation_ID))) {
+      throw new ConflictException('Select the entire VSR stay before cancelling its supplier booking.');
+    }
+
+    // A supplier booking can cover several nightly rows. Confirm it once per booking ID.
+    const results: Array<{
+      bookingId: number;
+      routeId: number;
+      tboBookingRef: string | null;
+      status: 'cancelled';
+      cancellationRef: string;
+      refundAmount: number;
+      charges: number;
+    }> = [];
+    for (const bookingId of new Set(active.map((booking) => booking.tbo_booking_id!))) {
+      let cancellation: Awaited<ReturnType<TBOHotelProvider['cancelBooking']>>;
+      try {
+        cancellation = await this.tboProvider.cancelBooking(bookingId, reason);
+      } catch {
+        throw new ConflictException({
+          code: 'VSR_CANCELLATION_NOT_CONFIRMED',
+          message: 'VSR did not confirm the hotel cancellation. Check the supplier booking status before retrying.',
+        });
+      }
+      const now = new Date();
+      const bookingRows = active.filter((booking) => booking.tbo_booking_id === bookingId);
+      await this.prisma.$transaction(bookingRows.map((booking) =>
+        this.prisma.tbo_hotel_booking_confirmation.update({
+          where: { tbo_hotel_booking_confirmation_ID: booking.tbo_hotel_booking_confirmation_ID },
+          data: {
+            status: 0, updatedon: now,
+            api_response: {
+              ...(booking.api_response as Record<string, any>),
+              cancellation: { ...cancellation }, cancelledAt: now.toISOString(), cancelReason: reason,
+            },
+          },
+        }),
+      ));
+      for (const row of bookingRows) {
+        results.push({
+          bookingId: row.tbo_hotel_booking_confirmation_ID, routeId: row.itinerary_route_ID,
+          tboBookingRef: row.tbo_booking_reference_number, status: 'cancelled',
+          cancellationRef: cancellation.cancellationRef, refundAmount: cancellation.refundAmount, charges: cancellation.charges,
+        });
+      }
+    }
+    return results;
   }
 
-  private async fetchActiveCancellationBookings(
-    itineraryPlanId: number,
-    routeIds?: number[],
-  ): Promise<TboCancellationBookingRow[]> {
+  private async fetchActiveCancellationBookings(itineraryPlanId: number): Promise<TboCancellationBookingRow[]> {
     const safePlanId = Number(itineraryPlanId);
-    if (!Number.isFinite(safePlanId) || safePlanId <= 0) {
-      return [];
-    }
-
-    if (!routeIds || routeIds.length === 0) {
-      const rows = await this.prisma.$queryRawUnsafe(
-        `SELECT tbo_hotel_booking_confirmation_ID, itinerary_route_ID, tbo_booking_id, tbo_booking_reference_number, api_response
-         FROM tbo_hotel_booking_confirmation
-         WHERE itinerary_plan_ID = ? AND status = 1 AND deleted = 0`,
-        safePlanId,
-      );
-      return rows as TboCancellationBookingRow[];
-    }
-
-    const safeRouteIds = routeIds
-      .map((id) => Number(id))
-      .filter((id) => Number.isFinite(id) && id > 0);
-
-    if (safeRouteIds.length === 0) {
-      return [];
-    }
-
-    const placeholders = safeRouteIds.map(() => '?').join(',');
-    const rows = await this.prisma.$queryRawUnsafe(
+    if (!Number.isFinite(safePlanId) || safePlanId <= 0) return [];
+    return this.prisma.$queryRawUnsafe<TboCancellationBookingRow[]>(
       `SELECT tbo_hotel_booking_confirmation_ID, itinerary_route_ID, tbo_booking_id, tbo_booking_reference_number, api_response
        FROM tbo_hotel_booking_confirmation
-       WHERE itinerary_plan_ID = ? AND itinerary_route_ID IN (${placeholders}) AND status = 1 AND deleted = 0`,
+       WHERE itinerary_plan_ID = ? AND status = 1 AND deleted = 0`,
       safePlanId,
-      ...safeRouteIds,
     );
-    return rows as TboCancellationBookingRow[];
   }
 }

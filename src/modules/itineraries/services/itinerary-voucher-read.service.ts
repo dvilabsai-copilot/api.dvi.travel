@@ -4,6 +4,12 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { TransportVoucherDetails } from '../dto/transport-voucher-details.dto';
 import { getTransportEarlyArrivalMessage } from '../transport-early-arrival';
+import { assertTboMultiBatchStay, type TboMultiBatchStaySnapshot } from '../../hotels/utils/tbo-multi-batch-stay.util';
+import { getHotelHoldSelectionCoverage, getHotelHoldSelectionIds } from '../utils/hotel-hold-selection-coverage.util';
+import { getConfirmedHotelCatalogId, getConfirmedOfflinePropertyCategory } from '../utils/confirmed-hotel-catalog-id.util';
+import { getConfirmedHotelDestination, getHotelLocationLabel, loadConfirmedHotelRouteDestinations } from '../utils/confirmed-hotel-destination.util';
+
+const CONFIRMED_HOTEL_VOUCHER_STATUS = 4;
 
 type VoucherReadCallbacks = Partial<Record<
   'toDateOnly'
@@ -131,19 +137,20 @@ export class ItineraryVoucherReadService {
         : Promise.resolve([] as any[]),
     ]);
 
-    const hotelIds = Array.from(new Set(hotels.map((h: any) => Number(h.hotel_id || 0)).filter((id) => id > 0)));
+    const hotelIds = Array.from(new Set(hotels.map(getConfirmedHotelCatalogId).filter((id) => id > 0)));
     const hotelRoomTypeIds = Array.from(new Set(hotelRooms.map((r: any) => Number(r.room_type_id || 0)).filter((id) => id > 0)));
     const vendorIds = Array.from(new Set(vehicles.map((v: any) => Number(v.vendor_id || 0)).filter((id) => id > 0)));
     const vendorBranchIds = Array.from(new Set(vehicles.map((v: any) => Number(v.vendor_branch_id || 0)).filter((id) => id > 0)));
     const vehicleTypeIds = Array.from(new Set(vehicles.map((v: any) => Number(v.vehicle_type_id || 0)).filter((id) => id > 0)));
 
-    const [hotelMasters, roomTypes, vendorMasters, vendorBranches, vehicleTypes] = await Promise.all([
+    const [hotelMasters, roomTypes, vendorMasters, vendorBranches, vehicleTypes, hotelRouteDestinations] = await Promise.all([
       hotelIds.length > 0
         ? this.prisma.dvi_hotel.findMany({
             where: { hotel_id: { in: hotelIds } as any },
             select: {
               hotel_id: true,
               hotel_name: true,
+              hotel_category: true,
               hotel_email: true,
               hotel_city: true,
               hotel_state: true,
@@ -174,6 +181,7 @@ export class ItineraryVoucherReadService {
             select: { vehicle_type_id: true, vehicle_type_title: true },
           })
         : Promise.resolve([] as any[]),
+      loadConfirmedHotelRouteDestinations(this.prisma, itineraryPlanId, hotels),
     ]);
 
     const hotelById = new Map<number, any>();
@@ -327,6 +335,7 @@ for (const hotel of hotels as any[]) {
 
  const dateKey = this.toDateOnly(hotel.itinerary_route_date);
 const hotelMaster = hotelById.get(hotelId);
+const catalogHotel = hotelById.get(getConfirmedHotelCatalogId(hotel));
 
 const staahBooking =
   provider === 'staah'
@@ -340,9 +349,27 @@ const hotelRoomsForRow =
     Number(hotel.confirmed_itinerary_plan_hotel_details_ID || 0),
   ) || [];
 
+const splitStay = priceSnapshot.tboMultiBatchStay as TboMultiBatchStaySnapshot | undefined;
+const vsrRoomCounts = new Map<string, number>();
+if ((provider === 'tbo' || provider === 'vsr') && splitStay?.hotelCode === hotelCode) {
+  try {
+    assertTboMultiBatchStay(splitStay);
+    if (splitStay.routeIds.includes(Number(hotel.itinerary_route_id))) {
+      for (const batch of splitStay.batches) {
+        const roomType = batch.roomType.trim();
+        vsrRoomCounts.set(roomType, (vsrRoomCounts.get(roomType) || 0) + batch.roomCount);
+      }
+    }
+  } catch {
+    // Older or incomplete snapshots still use the saved local room labels.
+  }
+}
+
 const roomTypesForRow =
-  provider === 'staah' && staahBooking?.roomTypes?.length
-    ? staahBooking.roomTypes
+  vsrRoomCounts.size > 0
+    ? [...vsrRoomCounts.keys()]
+    : provider === 'staah' && staahBooking?.roomTypes?.length
+      ? staahBooking.roomTypes
     : Array.from(
         new Set(
           hotelRoomsForRow
@@ -361,25 +388,35 @@ if (!hotelGroupMap.has(groupKey)) {
     provider,
 hotelName: String(
   staahBooking?.hotelName ||
-  hotelMaster?.hotel_name ||
+  catalogHotel?.hotel_name ||
   priceSnapshot.hotelName ||
   priceSnapshot.hotel_name ||
   `${provider.toUpperCase()} Hotel ${hotelCode}`
 ),
+          hotelCategory: getConfirmedOfflinePropertyCategory(hotel, catalogHotel?.hotel_category, priceSnapshot),
           hotelEmail: String(hotelMaster?.hotel_email || ''),
-          hotelStateCity: [hotelMaster?.hotel_state, hotelMaster?.hotel_city].filter(Boolean).join(', '),
+          hotelStateCity: [getHotelLocationLabel(hotelMaster?.hotel_state), getHotelLocationLabel(hotelMaster?.hotel_city)]
+            .filter(Boolean).join(', '),
           routeDates: [] as string[],
           dayNumbers: [] as number[],
           hotelDetailsIds: [] as number[],
           confirmedHotelDetailsIds: [] as number[],
           destinations: [] as string[],
           roomTypes: [] as string[],
+          roomTypeQuantities: [] as Array<{ roomType: string; roomCount: number }>,
+          dviFullBoardDates: [] as string[],
           hotelRequired: Number(hotel.hotel_required || 0) === 1,
           hotelCancellationStatus: Number(hotel.hotel_cancellation_status || 0),
         });
       }
 
       const group = hotelGroupMap.get(groupKey)!;
+      if (dateKey && (provider === 'tbo' || provider === 'vsr') &&
+          (splitStay?.dviMealSupplement?.mealPlan === 'AP' ||
+            (priceSnapshot.tboMapFallbackApplied === true && priceSnapshot.tboMapFallbackTargetMealPlan === 'AP')) &&
+          !group.dviFullBoardDates.includes(dateKey)) {
+        group.dviFullBoardDates.push(dateKey);
+      }
       if (dateKey && !group.routeDates.includes(dateKey)) {
         group.routeDates.push(dateKey);
       }
@@ -395,7 +432,7 @@ hotelName: String(
       if (confirmedHotelDetailsId > 0 && !group.confirmedHotelDetailsIds.includes(confirmedHotelDetailsId)) {
         group.confirmedHotelDetailsIds.push(confirmedHotelDetailsId);
       }
-      const destination = String(hotel.itinerary_route_location || '').trim();
+      const destination = getConfirmedHotelDestination(hotel, hotelRouteDestinations);
       if (destination && !group.destinations.includes(destination)) {
         group.destinations.push(destination);
       }
@@ -404,10 +441,39 @@ hotelName: String(
           group.roomTypes.push(roomType);
         }
       });
+      for (const [roomType, roomCount] of vsrRoomCounts) {
+        if (!group.roomTypeQuantities.some((item: { roomType: string; roomCount: number }) =>
+          item.roomType === roomType && item.roomCount === roomCount)) {
+          group.roomTypeQuantities.push({ roomType, roomCount });
+        }
+      }
       group.hotelCancellationStatus = Math.max(group.hotelCancellationStatus, Number(hotel.hotel_cancellation_status || 0));
     }
 
-    const hotelVoucherGroups = Array.from(hotelGroupMap.values())
+    const hotelGroups = Array.from(hotelGroupMap.values());
+    const paidSupplierHolds = hotelGroups.some(group => group.roomTypeQuantities.length > 0)
+      ? await this.prisma.dvi_hotel_block_request.findMany({
+          where: {
+            itinerary_plan_id: itineraryPlanId,
+            provider: 'VSR',
+            confirmation_channel: 'TBO_BOOK_HOLD',
+            status: 'CONFIRMED',
+            paid_confirmed_at: { not: null },
+          },
+          select: {
+            hotel_code: true,
+            group_type: true,
+            selection_ids: true,
+            request_payload: true,
+            room_count: true,
+            room_type: true,
+            meal_plan: true,
+            voucher_status: true,
+          },
+        })
+      : [];
+    let existingHotelVoucherCount = hotelVouchers.length;
+    const hotelVoucherGroups = hotelGroups
       .map((group) => {
         const matchedVouchers = hotelVouchers.filter((voucher: any) => {
           const hotelDetailsId = Number(voucher.itinerary_plan_hotel_details_ID || 0);
@@ -432,14 +498,32 @@ hotelName: String(
         const voucherCancelled =
           matchedVouchers.some((voucher: any) => Number(voucher.hotel_voucher_cancellation_status || 0) === 1) ||
           Number(group.hotelCancellationStatus || 0) === 1;
+        let bookingStatusCode = Number(latestVoucher?.hotel_booking_status || 0);
+        let supplierVoucherCount = 0;
+        if (!voucherCancelled && group.roomTypeQuantities.length > 0) {
+          const selectedRows = hotels.filter(hotel => group.confirmedHotelDetailsIds.includes(hotel.confirmed_itinerary_plan_hotel_details_ID));
+          const groupTypes = new Set(selectedRows.map(hotel => hotel.group_type));
+          const selectionIds = new Set(group.hotelDetailsIds);
+          const holds = paidSupplierHolds.filter(hold => hold.hotel_code === group.hotelCode &&
+            groupTypes.has(hold.group_type) && getHotelHoldSelectionIds(hold.selection_ids).some(id => selectionIds.has(id)));
+          const coverage = getHotelHoldSelectionCoverage(selectedRows, holds);
+          if (coverage.matches && !coverage.invalidRequests.length) {
+            supplierVoucherCount = holds.filter(hold => hold.voucher_status === 'VOUCHERED').length;
+            if (!bookingStatusCode && supplierVoucherCount > 0 && supplierVoucherCount === holds.length) {
+              bookingStatusCode = CONFIRMED_HOTEL_VOUCHER_STATUS;
+            }
+          }
+        }
+        existingHotelVoucherCount += supplierVoucherCount;
 
         return {
           ...group,
+          hotelStateCity: group.destinations.join(', ') || group.hotelStateCity,
           routeDates: [...group.routeDates].sort(),
           dayNumbers: [...group.dayNumbers].sort((a: number, b: number) => a - b),
           roomTypes: [...group.roomTypes].sort(),
 hasVoucher: matchedVouchers.length > 0,
-voucherCount: matchedVouchers.length,
+voucherCount: matchedVouchers.length + supplierVoucherCount,
 cancellationPolicyCount: policyCount,
 voucherCancelled,
 canCreateVoucher:
@@ -460,10 +544,10 @@ canCreateVoucher:
       Number(hotel.hotel_cancellation_status || 0) !== 1 &&
       Number(hotel.hotel_required || 0) === 1,
     ),
-bookingStatusCode: Number(latestVoucher?.hotel_booking_status || 0),
+          bookingStatusCode,
 
           bookingStatusLabel: this.getVoucherStatusLabel(
-            Number(latestVoucher?.hotel_booking_status || 0),
+            bookingStatusCode,
             voucherCancelled,
           ),
           confirmedBy: String(latestVoucher?.hotel_confirmed_by || ''),
@@ -554,7 +638,7 @@ bookingStatusCode: Number(latestVoucher?.hotel_booking_status || 0),
         extraBed: Number(plan.total_extra_bed || 0),
         childWithBed: Number(plan.total_child_with_bed || 0),
         childWithoutBed: Number(plan.total_child_without_bed || 0),
-        existingHotelVoucherCount: hotelVouchers.length,
+        existingHotelVoucherCount,
         existingVehicleVoucherCount: vehicleVouchers.length,
       },
       customer: {

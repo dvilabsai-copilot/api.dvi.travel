@@ -1,4 +1,10 @@
-import { Injectable, InternalServerErrorException, Logger, Inject } from '@nestjs/common';
+import {
+  buildTboRoomBatches,
+  hasTboChildWithBed,
+  toTboSupplierOccupancy,
+  type TboRoomBatch,
+} from '../utils/tbo-occupancy.util';
+import { BadRequestException, Injectable, InternalServerErrorException, Logger, Inject } from '@nestjs/common';
 import axios, { AxiosInstance } from 'axios';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
@@ -19,15 +25,28 @@ import { resolveProviderPassengerTitle } from '../../../common/utils/passenger-t
 import { SupplementNormalizerService } from '../services/supplement-normalizer.service';
 import {
   getNormalizedMealPlanLabelFromMealSources,
+  getTboMealTypeForCanonicalHotelRatePlan,
 } from '../hotel-rate-plans';
 import { resolveCityRecordByName } from '../../itineraries/utils/city-normalization.util';
+import { inferTboHouseboat } from '../utils/tbo-houseboat.util';
 import { ReferenceDataCacheService } from '../../../common/cache/reference-data-cache.service';
 import { TboMasterGalleryService } from '../services/tbo-master-gallery.service';
+import { buildTboRoomNightBreakdown } from '../utils/tbo-room-night-pricing';
+import { isTboBookingCancelled } from '../utils/tbo-booking-status.util';
+import { TBO_SEARCH_SESSION_VALIDITY_MS } from '../utils/tbo-search-session';
+import { shouldKeepSupplierRateForMealPlan } from '../../itineraries/utils/tbo-map-fallback.util';
+import { normalizeHotelStarRating } from '../../itineraries/utils/hotel-category.util';
+
+export type TboSearchExchange = {
+  request: Record<string, unknown>;
+  response: { httpStatus: number; body: unknown } | null;
+};
 
 @Injectable()
 export class TBOHotelProvider implements IHotelProvider {
  // TBO API Constraints - Certification Required
   private static readonly MAX_ROOMS = 6;
+  private static readonly SPLIT_STAY_CANDIDATE_LIMIT = 1000;
   private static readonly MAX_ADULTS_PER_ROOM = 8;
   private static readonly MAX_CHILDREN_PER_ROOM = 4;
  // Production API Endpoints from Postman Collection
@@ -37,6 +56,9 @@ export class TBOHotelProvider implements IHotelProvider {
     process.env.TBO_SHARED_API_URL ||
     process.env.TBO_AUTH_BASE_URL ||
  'https://api.travelboutiqueonline.com/SharedAPI';
+  private readonly AUTH_URL = process.env.TBO_AUTH_URL || `${this.SHARED_API_URL}/SharedData.svc/rest/Authenticate`;
+  private readonly BOOKING_DETAIL_URL = process.env.TBO_GET_BOOKING_DETAIL_URL || this.bookingEndpoint('Getbookingdetail/');
+  private readonly CANCELLATION_URL = process.env.TBO_SEND_CHANGE_REQUEST_URL || this.bookingEndpoint('SendChangeRequest/');
  private readonly TBO_STATIC_API_URL = process.env.TBO_STATIC_API_URL || 'http://affiliate.travelboutiqueonline.com/TBOHolidays_HotelAPI';
   private readonly TBO_STATIC_USERNAME = process.env.TBO_STATIC_USERNAME || process.env.TBO_USERNAME || 'IXMD112';
   private readonly TBO_STATIC_PASSWORD = process.env.TBO_STATIC_PASSWORD || process.env.TBO_PASSWORD || 'api-11#M$new';
@@ -115,6 +137,52 @@ export class TBOHotelProvider implements IHotelProvider {
     return 'TBO';
   }
 
+  /**
+   * Search each supplier-sized room batch independently.
+   * Keeps the original supplier BookingCodes and prices per batch.
+   * Does not combine or claim availability across batches.
+   */
+  async searchRoomBatches(
+    criteria: HotelSearchCriteria,
+    preferences?: HotelPreferences,
+  ): Promise<Array<{
+    batch: TboRoomBatch;
+    hotels: HotelSearchResult[];
+  }>> {
+    const batches = buildTboRoomBatches(
+      criteria.occupancies ?? [],
+      TBOHotelProvider.MAX_ROOMS,
+    );
+
+    const results: Array<{
+      batch: TboRoomBatch;
+      hotels: HotelSearchResult[];
+    }> = [];
+
+    for (const batch of batches) {
+      const hotels = await this.search(
+        {
+          ...criteria,
+          roomCount: batch.roomCount,
+          guestCount: batch.guestCount,
+          occupancies: batch.occupancies,
+        },
+        {
+          ...preferences,
+          tboNoOfRooms: batch.roomCount,
+        },
+        { splitStaySearch: true },
+      );
+
+      results.push({
+        batch,
+        hotels,
+      });
+    }
+
+    return results;
+  }
+
  /**
    * Authenticate and get TokenId from TBO API
    * Required for all hotel operations
@@ -128,7 +196,7 @@ export class TBOHotelProvider implements IHotelProvider {
       }
 
  this.logger.log(` TBO Authentication Request:`);
- this.logger.log(` - Endpoint: POST ${this.SHARED_API_URL}/SharedData.svc/rest/Authenticate`);
+ this.logger.log(` - Endpoint: POST ${this.AUTH_URL}`);
  this.logger.log(` - Username: ${this.USERNAME}`);
 
       const authRequest = {
@@ -140,7 +208,7 @@ export class TBOHotelProvider implements IHotelProvider {
 
       const authStartTime = Date.now();
       const response = await this.http.post(
-        `${this.SHARED_API_URL}/SharedData.svc/rest/Authenticate`,
+        this.AUTH_URL,
         authRequest,
         {
           timeout: 30000,
@@ -183,6 +251,11 @@ export class TBOHotelProvider implements IHotelProvider {
   async search(
     criteria: HotelSearchCriteria,
     preferences?: HotelPreferences,
+    options: {
+      refreshSelectedRate?: boolean;
+      splitStaySearch?: boolean;
+      onSearchExchange?: (exchange: TboSearchExchange) => void;
+    } = {},
   ): Promise<HotelSearchResult[]> {
     const startTime = Date.now();
     if (!this.prisma) {
@@ -194,7 +267,15 @@ export class TBOHotelProvider implements IHotelProvider {
 
  // Step 1: Resolve TBO city code from existing schema fields.
  // Supports: direct TBO city code, dvi_cities.id, and fallback via dvi_hotel.tbo_city_code.
-      const resolvedCity = await this.resolveTboCityCode(criteria.cityCode);
+      const savedHotel = options.refreshSelectedRate && criteria.hotelCodes
+        ? await this.prisma.tbo_hotel_master.findUnique({
+            where: { tbo_hotel_code: criteria.hotelCodes },
+            select: { tbo_city_code: true },
+          })
+        : null;
+      const resolvedCity = savedHotel?.tbo_city_code
+        ? { tboCityCode: savedHotel.tbo_city_code, source: 'selected hotel master record' }
+        : await this.resolveTboCityCode(criteria.cityCode);
       if (!resolvedCity?.tboCityCode) {
         throw new Error(
           `Unable to resolve TBO city code for input: ${criteria.cityCode}. ` +
@@ -209,7 +290,9 @@ export class TBOHotelProvider implements IHotelProvider {
       );
 
       // Ensure DB has city/hotel master data for this TBO city before searching.
-      await this.ensureCityAndHotelsInDb(criteria.cityCode, resolvedTboCityCode);
+      if (!options.refreshSelectedRate) {
+        await this.ensureCityAndHotelsInDb(criteria.cityCode, resolvedTboCityCode);
+      }
 
  // Step 2: Get hotel codes from TBO SharedData API or master database
  // Instead of hardcoding, fetch from TBO's master hotel list
@@ -223,7 +306,10 @@ export class TBOHotelProvider implements IHotelProvider {
       } else {
  // Query database for hotel codes from tbo_hotel_master table
  // This table is synced daily from TBO's GetHotels API via cron/scheduler
-        hotelCodes = await this.getHotelCodesForCityFromDb(resolvedTboCityCode);
+        // Let a hotel outside the displayed card limit supply the 6+N rooms.
+        // The itinerary still applies the card cap after matching the batches.
+        hotelCodes = await this.getHotelCodesForCityFromDb(resolvedTboCityCode, options.splitStaySearch, preferences?.houseboatOnly);
+        if (!hotelCodes && preferences?.houseboatOnly) return [];
         if (!hotelCodes) {
  this.logger.warn(` No hotel codes in database for city ${resolvedTboCityCode} - trying static TBOHotelCodeList fallback`);
           hotelCodes = await this.fetchHotelCodesFromStaticApi(resolvedTboCityCode);
@@ -268,7 +354,13 @@ export class TBOHotelProvider implements IHotelProvider {
       const paxRooms = this.buildSearchPaxRooms(criteria);
       const guestNationality = this.normalizeNationality(criteria.guestNationality);
       const selectedMealPlanCode = String(preferences?.mealPlanCode || '').trim().toUpperCase();
-      const selectedTboMealType = String(preferences?.tboMealType || '').trim();
+      const requestedTboMealType = String(preferences?.tboMealType || '').trim();
+      const selectedTboMealType = getTboMealTypeForCanonicalHotelRatePlan(selectedMealPlanCode) === 'WithMeal' ||
+        ['breakfast', 'halfboard'].includes(requestedTboMealType.toLowerCase())
+        ? 'WithMeal'
+        : requestedTboMealType;
+      const includeRoomOnly = selectedTboMealType === 'WithMeal' &&
+        preferences?.preserveMealPlanFallbackSourceRates === true;
       const selectedStarRatings = Array.from(
         new Set(
           (preferences?.starRatings || [])
@@ -292,7 +384,7 @@ export class TBOHotelProvider implements IHotelProvider {
 
  // Step 4: Make parallel searches for each chunk
       const basicAuth = Buffer.from(`${this.SEARCH_USERNAME}:${this.SEARCH_PASSWORD}`).toString('base64');
-      const chunkPromises = requestChunks.map((chunk) =>
+      const searchByMealType = (mealType: string) => Promise.all(requestChunks.map((chunk) =>
         this.executeTBOSearch(
           {
             CheckIn: this.formatDateToISO(criteria.checkInDate),
@@ -306,19 +398,29 @@ export class TBOHotelProvider implements IHotelProvider {
             Filters: {
               Refundable: false,
               NoOfRooms: noOfRooms,
-              MealType: selectedTboMealType,
+              MealType: mealType,
               OrderBy: 0,
               StarRating: tboStarRatingFilter,
               HotelName: null,
             },
           },
           basicAuth,
-          chunk ? `(chunk: ${chunk.split(',').length} hotels)` : '(city-wide search)'
+          chunk ? `(chunk: ${chunk.split(',').length} hotels)` : '(city-wide search)',
+          options.onSearchExchange,
         )
-      );
+      ));
 
-      const chunkResponses = await Promise.all(chunkPromises);
-      const allHotels = chunkResponses.flat();
+      const allHotels = (await searchByMealType(selectedTboMealType)).flat();
+      if (includeRoomOnly) {
+        const roomOnlyHotels = (await searchByMealType('RoomOnly')).flat();
+        for (const hotel of roomOnlyHotels) {
+          // Some supplier responses contain other meal plans despite the filter.
+          const rooms = (hotel.Rooms || []).filter((room: any) =>
+            getNormalizedMealPlanLabelFromMealSources(room.Inclusion, room.MealType) === 'EP',
+          );
+          if (rooms.length) allHotels.push({ ...hotel, Rooms: rooms });
+        }
+      }
 
       this.logger.log(`[TBO_SEARCH_RESULT] ${JSON.stringify({
         requestedCityCode: String(criteria.cityCode),
@@ -326,7 +428,7 @@ export class TBOHotelProvider implements IHotelProvider {
         checkInDate: criteria.checkInDate,
         checkOutDate: criteria.checkOutDate,
         hotelCodeCount: hotelCodes ? hotelCodes.split(',').filter((code) => code.trim()).length : 0,
-        requestCount: requestChunks.length,
+        requestCount: requestChunks.length * (includeRoomOnly ? 2 : 1),
         tboHotelResultCount: allHotels.length,
         result: allHotels.length > 0 ? 'AVAILABLE' : 'NO_AVAILABILITY',
       })}`);
@@ -346,17 +448,37 @@ export class TBOHotelProvider implements IHotelProvider {
 
  // Step 7: Transform to standard format
  // TBO returns rooms within hotels, we need to flatten and deduplicate
- const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 min validity
-      const galleryByCode = await this.tboMasterGallery.getHotelImagesForCodes(
-        hotels.map((hotel: any) => String(hotel?.HotelCode || '').trim()),
-      );
+      const searchCompletedAt = Date.now();
+      const expiresAt = new Date(searchCompletedAt + 15 * 60_000);
+      const supplierSessionExpiresAt = new Date(startTime + TBO_SEARCH_SESSION_VALIDITY_MS).toISOString();
+      const returnedHotelCodes = [...new Set<string>(
+        hotels.map((hotel: any) => String(hotel?.HotelCode || '').trim()).filter(Boolean),
+      )];
+      const [galleryByCode, supplierMasters] = await Promise.all([
+        this.tboMasterGallery.getHotelImagesForCodes(returnedHotelCodes),
+        this.prisma.tbo_hotel_master.findMany({
+          where: { tbo_hotel_code: { in: returnedHotelCodes }, status: 1 },
+          select: {
+            tbo_hotel_code: true, hotel_name: true, hotel_address: true, star_rating: true,
+            hotel_latitude: true, hotel_longitude: true, hotel_image_url: true,
+          },
+        }).catch((error: Error) => {
+          this.logger.warn(`Unable to load TBO master hotels: ${error.message}`);
+          return [];
+        }),
+      ]);
+      const supplierMasterByCode = new Map(supplierMasters.map(master => [master.tbo_hotel_code, master] as const));
 
       const results: HotelSearchResult[] = [];
+      const seenBookingCodes = new Set<string>();
 
       for (const hotel of hotels) {
- // Fetch actual hotel name from database (synced from TBO GetHotels API)
-        const hotelMasterData = await this.getHotelMasterDataFromDb(hotel.HotelCode, resolvedTboCityCode);
-        const hotelRating = Number(hotelMasterData?.star_rating || 0);
+        const supplierMaster = supplierMasterByCode.get(String(hotel.HotelCode || '').trim());
+        const legacyHotel = await this.getLegacyHotelMasterData(hotel.HotelCode, resolvedTboCityCode);
+        const hotelMasterData = legacyHotel ?? supplierMaster;
+        // Use the same supplier star rating that identifies a saved VSR hotel.
+        const hotelRating = normalizeHotelStarRating(supplierMaster?.star_rating) ??
+          normalizeHotelStarRating(legacyHotel?.star_rating) ?? 0;
         if (selectedStarRatings.length > 0 && !selectedStarRatings.includes(hotelRating)) {
           continue;
         }
@@ -381,13 +503,23 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
     room.MealType,
   );
           const inferredMealPlanCode = mealPlan === 'UNKNOWN' ? null : mealPlan;
-          if (selectedMealPlanCode && inferredMealPlanCode !== selectedMealPlanCode) {
+          if (!shouldKeepSupplierRateForMealPlan(
+            selectedMealPlanCode,
+            inferredMealPlanCode,
+            preferences?.preserveMealPlanFallbackSourceRates === true,
+          )) {
             continue;
           }
           const netAmount = room.NetAmount || room.TotalFare || room.DayRates?.[0]?.[0]?.BasePrice || 0;
           const totalFare = room.TotalFare || room.NetAmount || room.DayRates?.[0]?.[0]?.BasePrice || 0;
           const formattedNetAmount = parseFloat(netAmount.toString());
           const formattedTotalFare = parseFloat(totalFare.toString());
+          const tboRoomNightBreakdown = buildTboRoomNightBreakdown({
+            dayRates: room.DayRates,
+            totalFare: formattedTotalFare,
+            checkInDate: criteria.checkInDate,
+            occupancies: criteria.occupancies,
+          });
           const roomName = room.Name?.[0] || 'Standard Room';
           const isRefundable = room.IsRefundable === true ||
             Number(room.IsRefundable) === 1 ||
@@ -409,7 +541,22 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
             : [];
 
  // Use REAL BookingCode from TBO Search API response (not generated)
-          const realBookingCode = room.BookingCode || `${hotel.HotelCode}_${room.TBORoomID}`;
+ const realBookingCode =
+  typeof room.BookingCode === 'string'
+    ? room.BookingCode.trim()
+    : '';
+
+if (!realBookingCode) {
+  this.logger.warn(
+    `Skipping TBO rate without supplier BookingCode: hotel=${String(hotel.HotelCode ?? '')}`,
+  );
+  continue;
+}
+          if (includeRoomOnly && formattedTotalFare > 0) {
+            if (seenBookingCodes.has(realBookingCode)) continue;
+            seenBookingCodes.add(realBookingCode);
+          }
+
           const tboBookingParts = String(realBookingCode).split('!TB!');
           const selectionKey = tboBookingParts.length >= 2
             ? `tbo:${String(hotel.HotelCode || '')}:${tboBookingParts[1]}`
@@ -456,7 +603,7 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
               hotelMasterData?.hotel_longitude ??
               (hotel?.Longitude != null ? String(hotel.Longitude).trim() : null),
             rating: hotelRating,
-            category: hotelMasterData?.star_rating ? `${hotelMasterData.star_rating}-Star` : '-',
+            category: hotelRating ? `${hotelRating}-Star` : '-',
             facilities: Array.from(new Set([...inclusions, ...amenities])),
             amenities,
             inclusions,
@@ -469,6 +616,10 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
             roomCount: criteria.roomCount,
             totalNoOfRooms: noOfRooms > 0 ? noOfRooms : undefined,
             amountIncludesRoomCount: noOfRooms > 0,
+            ...(tboRoomNightBreakdown ? { tboRoomNightBreakdown } : {}),
+            ...(hasTboChildWithBed(criteria.occupancies)
+              ? { tboChildWithBedRooming: criteria.occupancies }
+              : {}),
             currency: hotel.Currency || 'INR',
  roomType: roomName, // Room type name for display
             isRefundable,
@@ -488,6 +639,8 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
             isSelectable: Boolean(realBookingCode && formattedTotalFare > 0),
             availabilityStatus: realBookingCode && formattedTotalFare > 0 ? 'LIVE_AVAILABLE' : 'NO_AVAILABILITY',
             expiresAt: expiresAt,
+            supplierSessionExpiresAt,
+            supplierSearchCompletedAt: new Date(searchCompletedAt).toISOString(),
  // Add hotel-level supplement summary
             supplementSummary: {
               hasSupplements: supplementSummary.rawSupplements.length > 0,
@@ -503,7 +656,9 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
 
  this.logger.log(` Successfully transformed ${results.length} hotels`);
  this.logger.debug(` Hotel search output size: ${results.length}`);
-      this.tboMasterGallery.enqueueMissingFromSearchResults(results);
+      if (!options.refreshSelectedRate) {
+        this.tboMasterGallery.enqueueMissingFromSearchResults(results);
+      }
 
       return results;
     } catch (error: any) {
@@ -998,6 +1153,7 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
           tbo_hotel_code: hotelCode,
           tbo_city_code: tboCityCode,
           hotel_name: hotelName,
+          is_houseboat: inferTboHouseboat(hotelName),
           hotel_address: hotelAddress,
           city_name: cityName,
           star_rating: rating,
@@ -1212,9 +1368,9 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
       const tokenId = await this.authenticate();
 
  // Step 2: Build GetBookingDetail request (from Postman collection)
+      const id = Number(bookingId);
       const request = {
-        ...(Number(bookingId) > 0 ? { BookingId: Number(bookingId) } : {}),
-        BookingRefId: confirmationRef,
+        ...(Number.isSafeInteger(id) && id > 0 ? { BookingId: id } : { BookingRefId: confirmationRef }),
         EndUserIp: process.env.TBO_END_USER_IP || '134.209.145.185',
         TokenId: tokenId,
       };
@@ -1224,7 +1380,7 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
  // Step 3: Call GetBookingDetail API
       const response = await this.http
         .post(
-          this.bookingEndpoint('Getbookingdetail'),
+          this.BOOKING_DETAIL_URL,
           request,
           {
             timeout: 30000,
@@ -1236,8 +1392,12 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
 
       const result = response.data?.GetBookingDetailResult || response.data;
       const envelopeStatusCode = Number(response.data?.Status?.Code || response.data?.Status || 0);
-      const resultStatus = Number(result?.Status || result?.ResponseStatus || 0);
-      if (![200, 1].includes(envelopeStatusCode) && resultStatus !== 1) {
+      const responseStatus = Number(result?.ResponseStatus || 0);
+      const bookingStatusCode = Number(result?.Status || 0);
+      const succeeded = responseStatus
+        ? responseStatus === 1
+        : [1, 200].includes(envelopeStatusCode) || bookingStatusCode === 1;
+      if (!succeeded) {
         throw new Error(
           `Failed to fetch booking: ${result?.Error?.ErrorMessage || response.data?.Status?.Description || 'Unknown error'}`
         );
@@ -1247,12 +1407,15 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
 
       return {
         confirmationRef: confirmationRef,
+        bookingId: Number(result.BookingId) || undefined,
         hotelName: result.HotelName || '',
         checkIn: result.CheckInDate,
         checkOut: result.CheckOutDate,
         roomCount: result.RoomCount || result.NoOfRooms || 1,
         totalPrice: parseFloat(result.TotalPrice || result.TotalAmount) || 0,
-        status: result.BookingStatus || result.HotelBookingStatus || 'confirmed',
+        status: bookingStatusCode === 6
+          ? 'Cancelled'
+          : String(result.HotelBookingStatus || result.BookingStatus || 'confirmed'),
         voucherStatus: result.VoucherStatus === true || Number(result.VoucherStatus) === 1,
         bookingDeadline:
           result.HoldUntil
@@ -1278,6 +1441,12 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
     confirmationRef: string,
     reason: string,
   ): Promise<CancellationResult> {
+    const bookingId = Number(confirmationRef);
+    if (!Number.isSafeInteger(bookingId) || bookingId <= 0) {
+      throw new BadRequestException('A valid VSR booking ID is required to cancel this hotel.');
+    }
+    let changeRequestResult: any;
+    let requestError: any;
     try {
  this.logger.log(
         `❌ Cancelling booking: ${confirmationRef}, Reason: ${reason}`
@@ -1291,7 +1460,7 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
         BookingMode: 5,
  RequestType: 4, // 4 = HotelCancel
         Remarks: reason,
- BookingId: parseInt(confirmationRef), // Must be Integer from Book Response
+        BookingId: bookingId,
         EndUserIp: process.env.TBO_END_USER_IP || '134.209.145.185',
         TokenId: tokenId,
       };
@@ -1301,7 +1470,7 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
  // Step 3: Call SendChangeRequest API
       const response = await this.http
         .post(
-          this.bookingEndpoint('SendChangeRequest'),
+          this.CANCELLATION_URL,
           request,
           {
             timeout: 30000,
@@ -1313,74 +1482,42 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
 
  this.logger.debug(` TBO Cancel Response: ${JSON.stringify(response.data)}`);
 
-      const result = response.data?.HotelChangeRequestResult;
-      if (!result || result.ResponseStatus !== 1) {
- this.logger.error(` TBO Cancel Error Details: ${JSON.stringify(result)}`);
-        const recovered = await this.tryRecoverCancellationStatus(confirmationRef, result);
-        if (recovered) {
-          return recovered;
-        }
+      changeRequestResult = response.data?.HotelChangeRequestResult;
+      if (changeRequestResult?.ResponseStatus !== 1) {
         throw new Error(
-          `Cancellation failed: ${result?.Error?.ErrorMessage || 'Unknown error'}`
+          `Cancellation failed: ${changeRequestResult?.Error?.ErrorMessage || 'Unknown error'}`
         );
       }
-
- this.logger.log(` Booking cancelled successfully - ChangeRequestId: ${result.ChangeRequestId}`);
-
-      return {
-        cancellationRef: result.ChangeRequestId?.toString() || confirmationRef,
- refundAmount: 0, // TBO doesn't return refund in this response
-        charges: 0,
-        refundDays: 0,
-      };
     } catch (error) {
- // Log detailed error response from TBO
-      if (error.response) {
- this.logger.error(` TBO API Error Response Status: ${error.response.status}`);
- this.logger.error(` TBO API Error Response Body: ${JSON.stringify(error.response.data)}`);
-      }
-
-      const recovered = await this.tryRecoverCancellationStatus(confirmationRef, error);
-      if (recovered) {
-        return recovered;
-      }
-
- this.logger.error(
-        `❌ Cancel Booking Error: ${error.message}`,
-        error.stack
-      );
-      throw new InternalServerErrorException('Failed to cancel booking');
+      requestError = error;
+      this.logger.warn(`VSR cancellation request for booking ${bookingId} did not succeed: ${error.message}`);
     }
+
+    // A successful change request acknowledges receipt. Verify the final booking state.
+    const cancellation = await this.verifyCancellationStatus(confirmationRef, bookingId, changeRequestResult ?? requestError);
+    if (cancellation) return cancellation;
+    throw new InternalServerErrorException('Failed to cancel booking: VSR did not confirm cancellation.');
   }
 
-  private async tryRecoverCancellationStatus(
+  private async verifyCancellationStatus(
     confirmationRef: string,
+    bookingId: number,
     context: any,
   ): Promise<CancellationResult | null> {
     try {
+      const detail = await this.getConfirmation(confirmationRef, bookingId);
+      if (!isTboBookingCancelled(detail.status)) {
  this.logger.warn(
-        `⚠️ Cancel request did not return success for booking ${confirmationRef}. Verifying final status via GetBookingDetail...`,
-      );
-
-      const detail = await this.getConfirmation(String(confirmationRef));
-      const status = String(detail?.status || '').toLowerCase();
-      const isCancelled =
-        status.includes('cancel') ||
-        status.includes('void') ||
-        status.includes('refunded');
-
-      if (!isCancelled) {
- this.logger.warn(
-          `⚠️ Recovery check completed but booking is not cancelled. status=${detail?.status || 'unknown'}`,
+          `VSR booking ${confirmationRef} is still ${detail.status || 'unconfirmed'} after the cancellation request.`,
         );
         return null;
       }
 
       const fallbackRef =
-        String(context?.ChangeRequestId || context?.data?.HotelChangeRequestResult?.ChangeRequestId || confirmationRef);
+        String(context?.ChangeRequestId || context?.response?.data?.HotelChangeRequestResult?.ChangeRequestId || confirmationRef);
 
- this.logger.warn(
-        `✅ Cancellation recovered via BookingDetail for booking ${confirmationRef}. status=${detail.status}`,
+ this.logger.log(
+        `VSR cancellation verified for booking ${confirmationRef}. Status: ${detail.status}`,
       );
 
       return {
@@ -1479,31 +1616,54 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
       );
     }
 
- // Validate each occupancy before building PaxRooms payload
-    for (let i = 0; i < criteria.occupancies.length; i++) {
-      const occ = criteria.occupancies[i];
+ const occupancies = criteria.occupancies.map(toTboSupplierOccupancy);
+ // Validate supplier occupancy after applying any child-with-bed changes.
+ for (let i = 0; i < occupancies.length; i++) {
+ const occ = occupancies[i];
+  if (
+    !Number.isSafeInteger(occ.adults) ||
+    occ.adults < 1 ||
+    occ.adults > TBOHotelProvider.MAX_ADULTS_PER_ROOM
+  ) {
+    throw new InternalServerErrorException(
+      `Occupancy[${i}].adults must be between 1 and ${TBOHotelProvider.MAX_ADULTS_PER_ROOM}.`,
+    );
+  }
 
-      if (occ.adults > TBOHotelProvider.MAX_ADULTS_PER_ROOM || occ.adults < 0) {
-        throw new InternalServerErrorException(
-          `Occupancy[${i}].adults (${occ.adults}) violates TBO limit. ` +
-          `Must be 0-${TBOHotelProvider.MAX_ADULTS_PER_ROOM}.`,
-        );
-      }
+  if (
+    !Number.isSafeInteger(occ.children) ||
+    occ.children < 0 ||
+    occ.children > TBOHotelProvider.MAX_CHILDREN_PER_ROOM
+  ) {
+    throw new InternalServerErrorException(
+      `Occupancy[${i}].children must be between 0 and ${TBOHotelProvider.MAX_CHILDREN_PER_ROOM}.`,
+    );
+  }
 
-      if (occ.children > TBOHotelProvider.MAX_CHILDREN_PER_ROOM || occ.children < 0) {
-        throw new InternalServerErrorException(
-          `Occupancy[${i}].children (${occ.children}) violates TBO limit. ` +
-          `Must be 0-${TBOHotelProvider.MAX_CHILDREN_PER_ROOM}.`,
-        );
-      }
-    }
+  const ages = occ.childrenAges ?? [];
 
- // Build PaxRooms with validated occupancies
-    return criteria.occupancies.map((occ) => ({
-      Adults: Math.max(occ.adults || 1, 1),
-      Children: Math.max(occ.children || 0, 0),
-      ChildrenAges: (occ.childrenAges || []).map((age) => Number(age)).filter((age) => !Number.isNaN(age)),
-    }));
+  if (
+    !Array.isArray(ages) ||
+    ages.length !== occ.children ||
+    ages.some(
+      (age) =>
+        !Number.isSafeInteger(age) ||
+        age < 0 ||
+        age > 11,
+    )
+  ) {
+    throw new InternalServerErrorException(
+      `Occupancy[${i}].childrenAges must contain one valid age per child.`,
+    );
+  }
+}
+
+ return occupancies.map((occ) => ({
+  Adults: occ.adults,
+  Children: occ.children,
+  ChildrenAges: [...(occ.childrenAges ?? [])],
+}));
+
   }
 
  /**
@@ -1642,12 +1802,14 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
    * 2. If DB empty, return empty string (error handling)
    * 3. No hardcoding - database must be synced via POST /hotels/sync/all
  */
-  private async getHotelCodesForCityFromDb(tboCityCode: string): Promise<string> {
+  private async getHotelCodesForCityFromDb(tboCityCode: string, splitStaySearch = false, houseboatOnly = false): Promise<string> {
     try {
       this.logger.log(` PRIMARY: Querying tbo_hotel_master for city ${tboCityCode}`);
-      const candidateLimit = await this.getVsrHotelCardLimit();
+      const candidateLimit = splitStaySearch
+        ? TBOHotelProvider.SPLIT_STAY_CANDIDATE_LIMIT
+        : await this.getVsrHotelCardLimit();
       const cacheKey = `tbo-master:${tboCityCode}:${candidateLimit}`;
-      const cachedCodes = await this.referenceCache?.get<string>(cacheKey);
+      const cachedCodes = houseboatOnly ? undefined : await this.referenceCache?.get<string>(cacheKey);
       if (cachedCodes !== null && cachedCodes !== undefined) return cachedCodes;
 
       if (!this.prisma) {
@@ -1660,6 +1822,7 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
         where: {
           tbo_city_code: tboCityCode,
           status: 1,
+          ...(houseboatOnly ? { is_houseboat: true } : {}),
           tbo_hotel_code: {
             not: '',
           },
@@ -1677,6 +1840,7 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
       });
 
       if (!hotels || hotels.length === 0) {
+        if (houseboatOnly) return '';
  this.logger.warn(
           `⚠️ PRIMARY: No hotels in tbo_hotel_master for city ${tboCityCode}. ` +
           `Will try dvi_hotel fallback. If this city should be in master, sync city: POST /api/v1/hotels/sync/city/${tboCityCode}`
@@ -1729,7 +1893,7 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
         ` PRIMARY SUCCESS: Found ${hotels.length} hotels in tbo_hotel_master (candidate limit ${candidateLimit}; no percentage mix)`,
       );
 
-      await this.referenceCache?.set(cacheKey, hotelCodes);
+      if (!houseboatOnly) await this.referenceCache?.set(cacheKey, hotelCodes);
       return hotelCodes;
     } catch (error: any) {
       const errorMsg = error instanceof Error ? error.message : String(error);
@@ -1782,12 +1946,9 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
   }
 
  /**
-   * Get hotel master data from database
-   * Queries dvi_hotel table for specific hotel
-   * Matches PHP structure from cron_tbo_hotel_details_core_data.php
-   * Returns: hotel_name, hotel_address, hotel_category (star rating)
+   * Look up the legacy hotel linked to this supplier code, preferring its city mapping.
  */
-  private async getHotelMasterDataFromDb(hotelCode: string, cityCode?: string) {
+  private async getLegacyHotelMasterData(hotelCode: string, cityCode?: string) {
     try {
  // Database stores tbo_hotel_code as base code (e.g., "1035259")
  // Search by tbo_hotel_code and optionally by tbo_city_code for city-aware lookup
@@ -1814,6 +1975,7 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
             hotel_latitude: hotel.hotel_latitude ?? null,
             hotel_longitude: hotel.hotel_longitude ?? null,
             star_rating: hotel.hotel_category || 0,
+            hotel_image_url: null,
           };
         }
 
@@ -1840,37 +2002,10 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
           hotel_latitude: hotel.hotel_latitude ?? null,
           hotel_longitude: hotel.hotel_longitude ?? null,
           star_rating: hotel.hotel_category || 0,
+          hotel_image_url: null,
         };
       }
 
- // Strategy 3: Fallback to tbo_hotel_master table (synced from TBO GetHotels API)
-      if (this.verboseHotelLookupLogs) {
- this.logger.log(` Hotel ${hotelCode} not found in dvi_hotel, checking tbo_hotel_master...`);
-      }
-
-      const tboHotel: any = await this.prisma.tbo_hotel_master.findFirst({
-        where: {
-          tbo_hotel_code: hotelCode,
-          ...(cityCode ? { tbo_city_code: cityCode } : {}),
-          status: 1,
-        },
-      });
-
-      if (tboHotel) {
-        if (this.verboseHotelLookupLogs) {
- this.logger.log(` Found hotel in tbo_hotel_master: ${hotelCode} -> ${tboHotel.hotel_name}`);
-        }
-        return {
-          hotel_name: tboHotel.hotel_name || `Hotel ${hotelCode}`,
-          hotel_address: tboHotel.hotel_address || '',
-          hotel_latitude: tboHotel.hotel_latitude ?? null,
-          hotel_longitude: tboHotel.hotel_longitude ?? null,
-          star_rating: tboHotel.star_rating || 0,
-          hotel_image_url: tboHotel.hotel_image_url || null,
-        };
-      }
-
- this.logger.warn(` Hotel ${hotelCode} not found in any database table`);
       return null;
     } catch (error) {
       const err = error as Error;
@@ -1926,7 +2061,8 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
   private async executeTBOSearch(
     searchRequest: any,
     basicAuth: string,
-    description: string = ''
+    description = '',
+    onSearchExchange?: (exchange: TboSearchExchange) => void,
   ): Promise<any[]> {
     const requestStartedAt = Date.now();
     const requestUrl = `${this.SEARCH_API_URL}/Search`;
@@ -1975,6 +2111,18 @@ for (let idx = 0; idx < (hotel.Rooms || []).length; idx++) {
           'Content-Type': 'application/json',
           'Authorization': `Basic ${basicAuth}`,
         },
+      }).catch((error) => {
+        onSearchExchange?.({
+          request: searchRequest,
+          response: error?.response
+            ? { httpStatus: error.response.status, body: error.response.data }
+            : null,
+        });
+        throw error;
+      });
+      onSearchExchange?.({
+        request: searchRequest,
+        response: { httpStatus: response.status, body: response.data },
       });
 
       const responseTime = Date.now() - startTime;

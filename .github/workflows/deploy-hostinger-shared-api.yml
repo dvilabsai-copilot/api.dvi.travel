@@ -1,0 +1,86 @@
+name: Deploy Hostinger APIs
+
+on:
+  push:
+    branches: [staging]
+    tags: ['hostinger-api-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hostinger-backend-${{ github.ref_type }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: mysql://build:build@127.0.0.1:3306/build
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release belongs to staging
+        if: github.ref_type == 'tag'
+        run: git merge-base --is-ancestor "$(git rev-parse HEAD)" origin/staging
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.5'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Generate and validate Prisma client
+        run: |
+          npx --no-install prisma generate
+          npx --no-install prisma validate
+
+      - name: Build and run payments tests
+        run: |
+          npm run build
+          npm run test:payments
+          bash -n scripts/deploy/hostinger-receive.sh
+          bash -n scripts/deploy/hostinger-publish-api.sh
+
+      - name: Deploy API to staging.dvi.travel
+        if: github.ref == 'refs/heads/staging'
+        env:
+          DEPLOY_KEY: ${{ secrets.HOSTINGER_STAGING_API_DEPLOY_KEY }}
+        run: bash scripts/deploy/hostinger-publish-api.sh staging
+
+  deploy-production:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'hostinger-api-') && !github.event.deleted
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: hostinger-production-api
+    steps:
+      - name: Require a repository admin to initiate the production deploy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCTION_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$PRODUCTION_ACTOR/permission" --jq '.permission')
+          if [[ "$permission" != admin ]]; then
+            echo 'Only repository admins can deploy the production API.' >&2
+            exit 1
+          fi
+      - name: Checkout verified release
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Deploy API to dvi.travel
+        env:
+          DEPLOY_KEY: ${{ secrets.HOSTINGER_PRODUCTION_API_DEPLOY_KEY }}
+        run: bash scripts/deploy/hostinger-publish-api.sh shared

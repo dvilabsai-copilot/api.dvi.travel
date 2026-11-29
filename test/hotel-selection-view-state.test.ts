@@ -5,6 +5,8 @@ import {
   resolveHotelRequiredRoutes,
   synchronizeHotelTabTotals,
 } from '../src/modules/itineraries/utils/hotel-selection-view-state.util';
+import { makeTboMultiBatchStay } from '../src/modules/hotels/utils/tbo-multi-batch-stay.util';
+import { shouldSkipRepeatedHotelNight } from '../src/modules/itineraries/utils/hotel-route-total.util';
 
 const routes = [
   { routeId: 10145, routeDate: '2026-08-12' },
@@ -40,6 +42,55 @@ const selectedRow = (routeId: number, overrides: Record<string, unknown> = {}) =
     totalPrice: 5040,
   },
   ...overrides,
+});
+
+test('reads each saved split VSR night at its exact price even when the two legacy totals round identically', () => {
+  const routeIds = routes.map(({ routeId }) => routeId);
+  const batches = [6, 6, 6, 6, 1].map((roomCount, batchIndex) => ({
+    batchIndex, startRoomIndex: batchIndex * 6, roomCount,
+    bookingCode: '6437125!TB!fixture-' + batchIndex,
+    hotelCode: '6437125', roomType: batchIndex < 4 ? 'Deluxe Twin Room' : 'Deluxe Double Room',
+    mealPlan: batchIndex < 4 ? 'CP' : 'EP', currency: 'INR', isRefundable: true,
+    supplierNetAmount: batchIndex < 4 ? 48000 : 8002.14,
+    supplierTotalFare: batchIndex < 4 ? 48000 : 8002.14,
+    occupancies: Array.from({ length: roomCount }, () => ({ adults: 2, children: 0, childrenAges: [] })),
+  }));
+  const stay = makeTboMultiBatchStay({
+    hotelCode: '6437125', roomType: 'Deluxe Twin Room + Deluxe Double Room', mealPlan: 'EP',
+    currency: 'INR', isRefundable: true, anchorRouteId: routeIds[0], routeIds,
+    checkInDate: '2026-08-12', checkOutDate: '2026-08-14', roomCount: 25, batches,
+    dviMealSupplement: { mealPlan: 'CP', breakfastRate: 400, breakfastPerNight: 800, dinnerRate: 0, dinnerPerNight: 0 },
+  }, '2026-08-01T12:00:00Z');
+  const rows = routes.map(({ routeId }, index) => selectedRow(routeId, {
+    groupType: 2, provider: 'tbo', hotelCode: stay.hotelCode, providerHotelCode: stay.hotelCode,
+    hotelName: 'Fortune Plaza Hotel', roomType: stay.roomType,
+    rateOptionId: 'shared-split-rate', pricePerNight: 105801.1, totalHotelCost: 105801.1,
+    selectedPriceSnapshot: JSON.stringify({
+      provider: 'tbo', hotelCode: stay.hotelCode, roomCount: 25,
+      hotelMarginPercentage: 5, rateOptionId: 'shared-split-rate',
+      baseTotalPrice: 100001.07, totalPrice: index === 0 ? 105801.13 : 105801.12,
+      tboMultiBatchStay: stay, tboMapFallbackBreakfastPerNight: 800,
+      checkInDate: stay.checkInDate, checkOutDate: stay.checkOutDate, isLiveBookable: true,
+    }),
+  }));
+  const tabs = [{ groupType: 2, totalAmount: 105801.12 }];
+  const [group] = buildHotelSelectionState({ tabs, rows, requiredRoutes: routes });
+  const selected = group.routes.map(route => route.selected!);
+  assert.equal(group.totalAmount, 211602.25);
+  assert.equal(synchronizeHotelTabTotals(tabs, [group])[0].totalAmount, 211602.25);
+  assert.deepEqual(selected.map(hotel => hotel.totalPrice), [105801.13, 105801.12]);
+  assert.deepEqual(selected.map(hotel => hotel.pricePerNight), [105801.13, 105801.12]);
+  assert.deepEqual(selected.map(hotel => hotel.selectedPriceSnapshot?.tboMapFallbackBreakfastPerNight), [800, 800]);
+  for (const hotel of selected) {
+    assert.deepEqual(hotel.selectedPriceSnapshot?.tboMultiBatchStay, stay);
+    assert.equal(hotel.selectedPriceSnapshot?.checkInDate, stay.checkInDate);
+    assert.equal(hotel.selectedPriceSnapshot?.checkOutDate, stay.checkOutDate);
+    assert.equal(hotel.selectedPriceSnapshot?.isLiveBookable, true);
+  }
+  assert.equal(shouldSkipRepeatedHotelNight(
+    selected[1], Date.parse(routes[0].routeDate), Date.parse(routes[1].routeDate),
+  ), false);
+  assert.deepEqual(buildHotelSelectionState({ tabs, rows, requiredRoutes: routes }), [group]);
 });
 
 test('builds a complete two-night authoritative group without recalculating its tab total', () => {
@@ -127,7 +178,7 @@ test('adds a previous-day billing marker once beside a selected two-night TBO st
   assert.equal(withoutMarker[0].totalAmount, 12733.6);
 });
 
-test('DVI20260891 aligns hotelTabs with hotelSelectionState and deduplicates Day 1/2', () => {
+test('DVI20260891 counts each route night once and aligns hotelTabs with hotelSelectionState', () => {
   const dviRoutes = [
     { routeId: 1, routeDate: '2026-08-31' },
     { routeId: 2, routeDate: '2026-09-01' },
@@ -142,7 +193,21 @@ test('DVI20260891 aligns hotelTabs with hotelSelectionState and deduplicates Day
   ];
   const state = buildHotelSelectionState({
     tabs: [{ groupType: 1, label: 'Recommended #1', totalAmount: 81537.5 }],
-    rows,
+    // Equal room/meal identities do not make different nights free. Duplicate
+    // projections of the same route, however, must not add another charge.
+    rows: [...rows, { ...rows[0] }].map((row, index) => ({
+      ...row,
+      provider: row.selectedPriceSnapshot.provider,
+      providerHotelCode: row.selectedPriceSnapshot.providerHotelCode || String(row.canonicalHotelId),
+      hotelCode: row.selectedPriceSnapshot.providerHotelCode || String(row.canonicalHotelId),
+      rateOptionId: row.selectedPriceSnapshot.rateOptionId,
+      date: dviRoutes[index === rows.length ? 0 : index].routeDate,
+      selectedPriceSnapshot: {
+        ...row.selectedPriceSnapshot,
+        providerHotelCode: row.selectedPriceSnapshot.providerHotelCode || String(row.canonicalHotelId),
+        pricingScope: 'ROUTE_NIGHT',
+      },
+    })),
     requiredRoutes: dviRoutes,
   });
   const tabs = synchronizeHotelTabTotals(
@@ -151,8 +216,9 @@ test('DVI20260891 aligns hotelTabs with hotelSelectionState and deduplicates Day
   );
 
   assert.equal(state[0].routes[2].selected?.hotelName, 'MGM Beach Resorts');
-  assert.equal(state[0].totalAmount, 953303.23);
-  assert.equal(tabs[0].totalAmount, 953303.23);
+  assert.deepEqual(state[0].routes.slice(0, 2).map((route) => route.selected?.pricePerNight), [60637.5, 60637.5]);
+  assert.equal(state[0].totalAmount, 60637.5 * 2 + 871765.73 + 20900);
+  assert.equal(tabs[0].totalAmount, 1013940.73);
 });
 
 test('route-night offline MAP is included for each physical night', () => {
@@ -188,6 +254,30 @@ test('route-night offline MAP is included for each physical night', () => {
     [13508.1, 13508.1, 13508.1],
   );
   assert.equal(state[0].totalAmount, 40524.3);
+});
+
+test('a saved VSR MAP night price takes precedence over the legacy route price', () => {
+  const dates = ['2027-01-10', '2027-01-11'];
+  const state = buildHotelSelectionState({
+    tabs: [{ groupType: 4, label: 'Recommended #4' }],
+    rows: [{
+      groupType: 4, itineraryRouteId: 26685, provider: 'tbo', hotelCode: '1089764',
+      hotelName: 'Tea Castle', roomType: 'Executive Room', mealPlan: 'MAP',
+      isSelected: true, selectedPricePerNight: 7820.84,
+      selectedPriceSnapshot: {
+        provider: 'tbo', hotelCode: '1089764', pricePerNight: 12545.84,
+        tboMapFallbackApplied: true, tboMapFallbackDinnerPerNight: 4500,
+        authoritativeRouteIds: [26685, 26686],
+        nightlyRates: dates.map(date => ({
+          date, baseAmount: 7448.42, marginAmount: 597.42, sellAmount: 12545.84,
+          pricingIncludesHotelMargin: true,
+        })),
+      },
+    }],
+    requiredRoutes: dates.map((routeDate, index) => ({ routeDate, routeId: 26685 + index })),
+  });
+  assert.deepEqual(state[0].routes.map(route => route.selected?.pricePerNight), [12545.84, 12545.84]);
+  assert.equal(state[0].totalAmount, 25091.68);
 });
 
 test('TBO MAP fallback dinner is included in each projected route night', () => {
@@ -248,7 +338,7 @@ test('TBO MAP fallback dinner is included in each projected route night', () => 
   assert.equal(state[0].totalAmount, 105031.95);
 });
 
-test('DVI20260891 projects a complete MGM stay through Day 3 without double counting it', () => {
+test('DVI20260891 projects an explicit three-night Mamalla stay without double counting its stay total', () => {
   const state = buildHotelSelectionState({
     tabs: [{ groupType: 1, label: 'Recommended #1', totalAmount: 41112.5 }],
     rows: [
@@ -256,7 +346,12 @@ test('DVI20260891 projects a complete MGM stay through Day 3 without double coun
         groupType: 1,
         provider: 'offline',
         canonicalHotelId: 277,
+        providerHotelCode: '277',
+        hotelCode: '277',
         hotelName: 'MAMALLA HERITAGE',
+        date: '2026-08-31',
+        numberOfNights: 3,
+        pricePerNight: 6737.5,
         completeStayBookable: true,
         completeStayRouteIds: [11045, 11046, 11047],
         selectionKey: 'offline:277:cp:2026-08-31:2026-09-03',
@@ -264,21 +359,30 @@ test('DVI20260891 projects a complete MGM stay through Day 3 without double coun
         selectedPriceSnapshot: {
           provider: 'offline',
           canonicalHotelId: 277,
+          providerHotelCode: '277',
           hotelName: 'MAMALLA HERITAGE',
           rateOptionId: 'offline:277:733:445:2026-08-31:2026-09-03',
+          pricingScope: 'FULL_STAY',
+          numberOfNights: 3,
+          baseTotalPrice: 20212.5,
           totalPrice: 20212.5,
-          pricePerNight: 20212.5,
+          pricePerNight: 6737.5,
         },
       }),
       selectedRow(11048, {
         groupType: 1,
         provider: 'offline',
         canonicalHotelId: 315,
+        providerHotelCode: '315',
+        hotelCode: '315',
         hotelName: 'GREEN PALACE',
+        date: '2026-09-03',
+        pricePerNight: 20900,
         selectionKey: 'offline:315:cp',
         totalPrice: 20900,
         selectedPriceSnapshot: {
           provider: 'offline', canonicalHotelId: 315, hotelName: 'GREEN PALACE',
+          providerHotelCode: '315',
           rateOptionId: 'offline:315:cp', totalPrice: 20900, pricePerNight: 20900,
         },
       }),
@@ -297,6 +401,8 @@ test('DVI20260891 projects a complete MGM stay through Day 3 without double coun
   assert.deepEqual(state[0].routes.slice(0, 3).map((route) => route.selected?.hotelName), [
     'MAMALLA HERITAGE', 'MAMALLA HERITAGE', 'MAMALLA HERITAGE',
   ]);
+  assert.deepEqual(state[0].routes.slice(0, 3).map((route) => route.selected?.pricePerNight), [6737.5, 6737.5, 6737.5]);
+  assert.deepEqual(state[0].routes.slice(0, 3).map((route) => route.selected?.selectedTotalPrice), [20212.5, 20212.5, 20212.5]);
   assert.equal(state[0].totalAmount, 41112.5);
 });
 
@@ -914,4 +1020,38 @@ test('projects legacy selected snapshots to payable pricing for hard reload', ()
   assert.equal(selected?.totalPrice, 3025);
   assert.equal(selected?.selectedPriceSnapshot?.pricePerNight, 3025);
   assert.equal(selected?.selectedPriceSnapshot?.totalPrice, 3025);
+});
+test('keeps a verified early-arrival stay at its saved exact total', () => {
+  const stayed = selectedRow(27252, {
+    provider: 'tbo',
+    hotelName: 'Shilton Dee Cee',
+    date: '2027-01-01',
+    earlyCheckInPaymentStatus: 'RATE_VERIFIED',
+    totalHotelCost: 8143.75,
+    selectedTotalPrice: 8143.75,
+    selectedPriceSnapshot: {
+      provider: 'tbo',
+      authoritativeRouteIds: [27252],
+      authoritativeCheckInDate: '2026-12-31',
+      authoritativeCheckOutDate: '2027-01-02',
+      baseTotalPrice: 7755.95,
+      hotelMarginPercentage: 5,
+      totalPrice: 8143.75,
+      nightlyRates: [
+        { date: '2026-12-31', baseAmount: 3877.98, sellAmount: 4071.88 },
+        { date: '2027-01-01', baseAmount: 3877.97, sellAmount: 4071.87 },
+      ],
+    },
+  });
+  const state = buildHotelSelectionState({
+    tabs: [{ groupType: 1, totalAmount: 8143.75 }],
+    rows: [
+      stayed,
+      { ...stayed, date: '2026-12-31', previousDayBillingSynthetic: true, totalHotelCost: 0 },
+    ],
+    requiredRoutes: [{ routeId: 27252, routeDate: '2027-01-01' }],
+  });
+  assert.equal(state[0].totalAmount, 8143.75);
+  assert.equal(state[0].routes[0].selected?.totalPrice, 8143.75);
+  assert.equal(state[0].routes[0].selected?.selectedPriceSnapshot?.totalStayPrice, 8143.75);
 });

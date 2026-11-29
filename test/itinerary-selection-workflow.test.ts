@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ItinerariesService } from '../src/modules/itineraries/itineraries.service';
 import { ItinerarySelectionWorkflowService } from '../src/modules/itineraries/services/itinerary-selection-workflow.service';
 import {
   normalizeSupplierRateIdentity,
@@ -7,14 +8,93 @@ import {
   hotelDisplaySnapshot,
 } from '../src/modules/itineraries/utils/hotel-selection-identity.util';
 
-function createService(prisma: any = {}) {
+function createService(prisma: any = {}, freshLookup = async (..._args: any[]): Promise<{ hotels: any[] }> => {
+  throw new Error('Unexpected fresh hotel lookup: supply the provider fixture explicitly');
+}) {
   return new ItinerarySelectionWorkflowService(
     prisma,
     null as any,
     null as any,
-    null as any,
+    { getSelectedHotelRates: freshLookup } as any,
   );
 }
+
+test('a recommendation save writes only the active group of the editable draft', async () => {
+  const service = Object.create(ItinerariesService.prototype) as ItinerariesService;
+  const writes: unknown[] = [];
+  let revision: { plan_id: number; status: string; superseded_at: Date | null } | null = {
+    plan_id: 42, status: 'READY', superseded_at: null,
+  };
+  let pending = false;
+  let hasRecommendation = true;
+  const tx = {
+    $queryRaw: async () => [{ itinerary_plan_ID: 42 }],
+    dvi_itinerary_quote_revision: {
+      findUnique: async () => revision,
+      findFirst: async () => pending ? { plan_id: 43 } : null,
+    },
+    dvi_itinerary_plan_details: {
+      findUnique: async () => ({ itinerary_quote_ID: 'TEST-V3', itinerary_preference: 3, quotation_status: 0 }),
+      update: async (args: unknown) => writes.push(args),
+    },
+    dvi_confirmed_itinerary_plan_details: { findFirst: async () => null },
+    dvi_itinerary_plan_hotel_details: {
+      findFirst: async ({ where }: any) => {
+        assert.equal(where.itinerary_plan_id, 42);
+        assert.equal(where.group_type, 2);
+        return hasRecommendation ? { itinerary_plan_hotel_details_ID: 1 } : null;
+      },
+    },
+  };
+  Object.assign(service, { prisma: { $transaction: async (action: (value: typeof tx) => Promise<string>) => action(tx) } });
+  const expectedWrite = { where: { itinerary_plan_ID: 42 }, data: { selected_hotel_group_type: 2 } };
+
+  assert.equal(await service.saveHotelRecommendation(42, 2), 'TEST-V3');
+  assert.deepEqual(writes, [expectedWrite]);
+  await assert.rejects(service.saveHotelRecommendation(42, 2.5), /valid hotel recommendation/);
+  pending = true;
+  await assert.rejects(service.saveHotelRecommendation(42, 2), /revision is being saved/);
+  pending = false;
+  revision.superseded_at = new Date();
+  await assert.rejects(service.saveHotelRecommendation(42, 2), /read-only/);
+  revision = null;
+  hasRecommendation = false;
+  await assert.rejects(service.saveHotelRecommendation(42, 2), /unavailable/);
+  assert.deepEqual(writes, [expectedWrite]);
+  hasRecommendation = true;
+  assert.equal(await service.saveHotelRecommendation(42, 2), 'TEST-V3');
+  assert.deepEqual(writes, [expectedWrite, expectedWrite]);
+});
+
+test('switching to an AX inclusive rate clears the previous hotel meal charge on reload', async () => {
+  let saved: any = { itinerary_plan_hotel_details_ID: 61872, hotel_id: 1,
+    itinerary_plan_id: 1, itinerary_route_id: 10, group_type: 1,
+    itinerary_route_date: new Date('2026-12-20T00:00:00Z'),
+    total_hotel_meal_plan_cost: 800, hotel_dinner_cost: 800 };
+  const db: any = {
+    dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_quote_ID: 'TEST', preferred_room_count: 1 }) },
+    dvi_itinerary_route_details: { findFirst: async () => ({ itinerary_route_date: new Date('2026-12-20T00:00:00Z') }) },
+    dvi_itinerary_plan_hotel_details: {
+      findFirst: async () => null, findMany: async () => [saved],
+      update: async ({ data }: any) => (saved = { ...saved, ...data }),
+      updateMany: async () => ({ count: 0 }), findUnique: async () => saved,
+    },
+    dvi_itinerary_plan_hotel_room_details: { findFirst: async () => null, create: async () => ({}) },
+    dvi_hotel: { findUnique: async () => ({ hotel_margin: 7 }) },
+  };
+  const service = createService(db);
+  (service as any).shouldValidateLiveSelection = () => false;
+  (service as any).resolveAxisRoomsSelectionBasePrice = async () => 6200;
+  (service as any).resolveAxisRoomsSelectionSupplementRates = async () => ({ extraBedRate: 0, childWithBedRate: 0, childWithoutBedRate: 0 });
+  await service.selectHotel({ planId: 1, routeId: 10, groupType: 1,
+    hotelId: 95, roomTypeId: 1, provider: 'axisrooms', hotelCode: '95', roomType: 'Deluxe',
+    mealPlanCode: 'CP', pricePerNight: 6634, totalPrice: 6634, roomCount: 1,
+    transactionClient: db,
+  });
+  assert.equal(saved.selected_total_price, 6634);
+  assert.equal(saved.total_hotel_meal_plan_cost, 0);
+  assert.equal(saved.hotel_dinner_cost, 0);
+});
 
 test('hotel availability preserves the empty result when the route is absent', async () => {
   const service = createService({
@@ -50,7 +130,7 @@ test('AxisRooms supplier references normalize canonical meal plans before persis
   }).mealPlan, 'MAP');
 });
 
-test('TBO identity preserves a real booking code while accepting a fresh session for the same commercial room', () => {
+test('TBO identity preserves the exact booking code and rejects another session for the same commercial room', () => {
   const current = '1114182!TB!1!TB!current-search!TB!N!TB!AFF!';
   const normalized = normalizeSupplierRateIdentity({
     provider: 'tbo', hotelCode: '1114182',
@@ -65,11 +145,15 @@ test('TBO identity preserves a real booking code while accepting a fresh session
   const stale = '1114182!TB!1!TB!stale-search!TB!N!TB!AFF!';
   assert.equal(supplierRateIdentityMatches(normalized, {
     ...normalized, rateOptionId: stale, bookingCode: stale, searchReference: stale,
-  }), true);
+  }), false);
   const differentCommercialRoom = '1114182!TB!2!TB!stale-room!TB!N!TB!AFF!';
   assert.equal(supplierRateIdentityMatches(normalized, {
     ...normalized, rateOptionId: differentCommercialRoom, bookingCode: differentCommercialRoom, searchReference: differentCommercialRoom,
   }), false);
+  // Commercial identity is a fallback only when the request has no exact token.
+  assert.equal(supplierRateIdentityMatches(
+    { provider: 'tbo', selectionKey: 'tbo:1114182:1' }, normalized,
+  ), true);
 });
 
 test('only server-resolved TBO selections skip the duplicate live-rate lookup', () => {
@@ -232,7 +316,7 @@ test('AxisRooms accepts a current ARI database rate when the snapshot has no mat
   );
 });
 
-test('live selection tolerates a rebuilt route id when the latest snapshot has the same stay date', async () => {
+test('live selection uses a fresh lookup for a rebuilt route id on the same stay date', async () => {
   const currentSnapshotPayload = {
     itineraryRouteId: 10208,
     provider: 'axisrooms',
@@ -248,15 +332,11 @@ test('live selection tolerates a rebuilt route id when the latest snapshot has t
     date: '2026-08-12',
     groupType: 1,
   };
-  const prisma: any = {
-    dvi_itinerary_hotel_search_cache: {
-      findFirst: async () => ({ synced_at: new Date('2026-07-31T17:35:22.000Z') }),
-      findMany: async (args: any) => args.where.route_id
-        ? []
-        : [{ full_payload: JSON.stringify(currentSnapshotPayload) }],
-    },
-  };
-  const service = createService(prisma);
+  const calls: any[][] = [];
+  const service = createService({}, async (...args: any[]) => {
+    calls.push(args);
+    return { hotels: [currentSnapshotPayload] };
+  });
 
   await (service as any).validateLiveSelectionAgainstSnapshot(
     {
@@ -278,6 +358,7 @@ test('live selection tolerates a rebuilt route id when the latest snapshot has t
     'DVI202607282',
     { itinerary_route_date: new Date('2026-08-12T00:00:00.000Z') },
   );
+  assert.deepEqual(calls, [['DVI202607282', 10214, 'axisrooms', '95', 1]]);
 });
 
 test('live selection validates the selected nested rate option before its parent hotel row', async () => {
@@ -301,13 +382,11 @@ test('live selection validates the selected nested rate option before its parent
     totalPrice: 9999,
     rateOptions: [selectedRate],
   };
-  const prisma: any = {
-    dvi_itinerary_hotel_search_cache: {
-      findFirst: async () => ({ synced_at: new Date('2026-08-04T08:00:00.000Z') }),
-      findMany: async () => [{ full_payload: JSON.stringify(parentHotelRow) }],
-    },
-  };
-  const service = createService(prisma);
+  const calls: any[][] = [];
+  const service = createService({}, async (...args: any[]) => {
+    calls.push(args);
+    return { hotels: [parentHotelRow] };
+  });
 
   await (service as any).validateLiveSelectionAgainstSnapshot(
     {
@@ -331,7 +410,7 @@ test('live selection validates the selected nested rate option before its parent
     { itinerary_route_date: new Date('2026-08-11T00:00:00.000Z') },
   );
 
-  await assert.rejects(
+  for (const invalidTotal of [30150, parentHotelRow.totalPrice]) await assert.rejects(
     () => (service as any).validateLiveSelectionAgainstSnapshot(
       {
         planId: 10060,
@@ -347,13 +426,34 @@ test('live selection validates the selected nested rate option before its parent
         optionKey: 'tbo|TBO-123|CP|2026-08-11',
         bookingCode: tboBookingCode,
         searchReference: tboBookingCode,
-        totalPrice: 30150,
+        totalPrice: invalidTotal,
       },
       { itinerary_plan_ID: 10060 },
       'DVI202607280',
       { itinerary_route_date: new Date('2026-08-11T00:00:00.000Z') },
     ),
     /selected hotel price changed/,
+  );
+  assert.deepEqual(calls, [
+    ['DVI202607280', 10203, 'tbo', 'TBO-123', 0],
+    ['DVI202607280', 10203, 'tbo', 'TBO-123', 0],
+    ['DVI202607280', 10203, 'tbo', 'TBO-123', 0],
+  ]);
+});
+
+test('a parent-only supplier identity cannot bypass the nested room options', async () => {
+  const parentToken = '123!TB!1!TB!parent!TB!N!TB!AFF!';
+  const childToken = '123!TB!2!TB!child!TB!N!TB!AFF!';
+  const service = createService({}, async () => ({ hotels: [{
+    provider: 'tbo', hotelCode: '123', bookingCode: parentToken, totalPrice: 100,
+    rateOptions: [{ bookingCode: childToken, totalPrice: 200 }],
+  }] }));
+  await assert.rejects(
+    () => (service as any).validateLiveSelectionAgainstSnapshot(
+      { planId: 1, routeId: 10, provider: 'tbo', hotelCode: '123', bookingCode: parentToken, totalPrice: 100 },
+      { itinerary_plan_ID: 1 }, 'TEST', {},
+    ),
+    /stale or unavailable/,
   );
 });
 
@@ -369,14 +469,10 @@ test('live selection ignores same-hotel rates belonging to another recommendatio
     groupType: 4, itineraryRouteId: 10719, bookingCode, searchReference: bookingCode,
     rateOptionId: bookingCode, totalPrice: 2056.89,
   };
-  const service = createService({
-    dvi_itinerary_hotel_search_cache: {
-      findFirst: async () => ({ synced_at: new Date('2026-08-18T00:00:00.000Z') }),
-      findMany: async () => [
-        { full_payload: JSON.stringify(groupThreeRow) },
-        { full_payload: JSON.stringify(groupFourRow) },
-      ],
-    },
+  const calls: any[][] = [];
+  const service = createService({}, async (...args: any[]) => {
+    calls.push(args);
+    return { hotels: [groupThreeRow, groupFourRow] };
   });
 
   await (service as any).validateLiveSelectionAgainstSnapshot(
@@ -390,10 +486,10 @@ test('live selection ignores same-hotel rates belonging to another recommendatio
     'DVI20260847',
     { itinerary_route_date: new Date('2026-08-22T00:00:00.000Z') },
   );
+  assert.deepEqual(calls, [['DVI20260847', 10719, 'tbo', '1130403', 4]]);
 });
 
 test('current TBO supplier booking identity passes while stale and different hotels fail', async () => {
-  const syncedAt = new Date('2026-08-11T14:02:55.000Z');
   const currentBookingCode = '1114182!TB!1!TB!current-search!TB!N!TB!AFF!';
   const snapshot = {
     provider: 'tbo', hotelCode: '1114182', hotelName: 'Mountain Club Resort',
@@ -406,11 +502,10 @@ test('current TBO supplier booking identity passes while stale and different hot
       searchReference: currentBookingCode, pricePerNight: 14541.83, totalPrice: 14541.83,
     }],
   };
-  const service = createService({
-    dvi_itinerary_hotel_search_cache: {
-      findFirst: async () => ({ synced_at: syncedAt }),
-      findMany: async () => [{ full_payload: JSON.stringify(snapshot) }],
-    },
+  const calls: any[][] = [];
+  const service = createService({}, async (...args: any[]) => {
+    calls.push(args);
+    return { hotels: [snapshot] };
   });
   const currentSelection = {
     planId: 10040, routeId: 10145, provider: 'tbo', hotelCode: '1114182',
@@ -438,6 +533,11 @@ test('current TBO supplier booking identity passes while stale and different hot
     ),
     /stale or unavailable/,
   );
+  assert.deepEqual(calls, [
+    ['DVI2026082', 10145, 'tbo', '1114182', 0],
+    ['DVI2026082', 10145, 'tbo', '1114182', 0],
+    ['DVI2026082', 10145, 'tbo', '9999999', 0],
+  ]);
 });
 
 test('bulk hotel persistence forwards provider hotel code into atomic validation', async () => {
@@ -452,11 +552,16 @@ test('bulk hotel persistence forwards provider hotel code into atomic validation
     forwardedOptions = options;
   };
   (service as any).hotelDetailsTboService = { clearCacheForQuote: () => undefined };
+  const roomNightBreakdown = [
+    { date: '2026-08-12', roomNumber: 1, adults: 2, children: 0, allInAmount: 1250.5 },
+  ];
   await service.bulkSaveHotels(10040, [{
     routeId: 10145, groupType: 1, provider: 'tbo', hotelCode: '1114182',
     rateOptionId: '1114182!TB!1!TB!current-search!TB!N!TB!AFF!',
+    tboRoomNightBreakdown: roomNightBreakdown,
   }], 1, true, true, true);
   assert.equal(forwarded.hotelCode, '1114182');
+  assert.deepEqual(forwarded.tboRoomNightBreakdown, roomNightBreakdown);
   assert.deepEqual(forwardedOptions, { selectionResolvedFromFreshSearch: true });
 });
 

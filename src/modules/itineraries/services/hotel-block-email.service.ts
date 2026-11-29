@@ -3,6 +3,7 @@ import nodemailer, { Transporter } from 'nodemailer';
 import { PrismaService } from '../../../prisma.service';
 import { withGlobalSettingsCc } from '../../../common/utils/default-email-cc.util';
 import { renderHotelBlockEmailHtml, type HotelBlockEmailTemplateInput } from '../templates/hotel-block-email.template';
+import { prepareVoucherEmail } from './voucher-email-delivery';
 import type { HoldNotificationRecipient } from '../utils/hotel-hold-recipient.util';
 
 type HoldRequest = {
@@ -30,6 +31,7 @@ type HoldRequest = {
 export class HotelBlockEmailService {
   private readonly logger = new Logger(HotelBlockEmailService.name);
   private transporter: Transporter | null = null;
+  private voucherRelayTransporter: Transporter | null = null;
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -65,14 +67,21 @@ export class HotelBlockEmailService {
       : '--';
   }
 
-  private getTransporter() {
-    if (this.transporter) return this.transporter;
+  private getTransporter(relayPort?: string) {
+    const existing = relayPort ? this.voucherRelayTransporter : this.transporter;
+    if (existing) return existing;
     const host = String(process.env.SMTP_HOST || '').trim();
     const from = String(process.env.SMTP_FROM || '').trim();
     if (!host || !from) throw new Error('Hotel block SMTP is not configured.');
-    this.transporter = nodemailer.createTransport({
-      host,
-      port: Number(process.env.SMTP_PORT || 587),
+    const port = Number(relayPort || process.env.SMTP_PORT || 587);
+    if (relayPort && (!/^\d+$/.test(relayPort) || port < 1 || port > 65535)) {
+      throw new Error('Hotel voucher SMTP relay port is invalid.');
+    }
+    const connection = relayPort
+      ? { host: '127.0.0.1', port, requireTLS: true, tls: { servername: host } }
+      : { host, port };
+    const transporter = nodemailer.createTransport({
+      ...connection,
       secure: ['1', 'true', 'yes'].includes(String(process.env.SMTP_SECURE || '').toLowerCase()),
       auth: process.env.SMTP_USER
         ? {
@@ -81,7 +90,39 @@ export class HotelBlockEmailService {
           }
         : undefined,
     });
-    return this.transporter;
+    if (relayPort) this.voucherRelayTransporter = transporter;
+    else this.transporter = transporter;
+    return transporter;
+  }
+
+  async dispatchOfflineVoucher(
+    recipients: string[],
+    message: { subject: string; text: string; html: string },
+    replyTo?: string,
+    recipientScoped = false,
+    ccAddress?: string,
+    routing: 'configured' | 'intended-recipients' = 'configured',
+  ) {
+    const cc = ccAddress && !recipients.some((recipient) =>
+      recipient.trim().toLowerCase() === ccAddress.toLowerCase())
+      ? [ccAddress]
+      : undefined;
+    const options = {
+      from: {
+        address: String(process.env.SMTP_FROM || '').trim(),
+        name: process.env.SMTP_FROM_NAME?.trim() || 'Do View Holidays',
+      },
+      to: recipients,
+      cc,
+      ...message,
+      ...(replyTo ? { replyTo } : {}),
+    };
+    const addressed = recipientScoped ? options : await withGlobalSettingsCc(this.prisma, options);
+    const useIntendedRecipients = routing === 'intended-recipients';
+    const delivery = useIntendedRecipients ? { options: addressed, demo: false } : prepareVoucherEmail(addressed);
+    const relayPort = useIntendedRecipients || delivery.demo ? process.env.HOTEL_VOUCHER_SMTP_RELAY_PORT?.trim() : undefined;
+    const info = await this.getTransporter(relayPort).sendMail(delivery.options);
+    return { demo: delivery.demo, partial: Boolean(info.rejected?.length) };
   }
 
   async dispatch(input: { recipient: string; quotationReference: string; request: HoldRequest }) {

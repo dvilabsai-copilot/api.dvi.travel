@@ -8,6 +8,8 @@ import {
 import { HotelMealPlanPolicyService } from './hotel-meal-plan-policy.service';
 import { hotelStayTotal } from '../utils/hotel-stay-pricing.util';
 import { isHouseboatHotel, normalizeHotelCategoryLabel, normalizeHotelCategory } from '../utils/hotel-category.util';
+import { matchesHouseboatPreference, sameHouseboatPreference } from '../utils/houseboat-city-policy.util';
+import { prepareTboBatchRecommendation, type TboMapFallbackConfig } from '../utils/tbo-map-fallback.util';
 
 export type RecommendationAvailabilityState =
   | 'AVAILABLE'
@@ -19,6 +21,7 @@ export type RecommendationAvailabilityState =
 
 export type RecommendationRoute = {
   itinerary_route_ID: number;
+  prefer_houseboats?: boolean;
   itinerary_route_date: string | Date;
   location_name?: string | null;
   next_visiting_location?: string | null;
@@ -117,6 +120,8 @@ export type RecommendationPackageInput = {
   noOfNights?: number;
   preferredMealPlanCode?: string | null;
   preferredCategories?: number[];
+  houseboatPreferenceByRoute?: ReadonlyMap<number, boolean>;
+  splitVsr?: { roomCount: number; margin: number; config: TboMapFallbackConfig };
   /** Occupancy counts used to reject rates that cannot price the request. */
   occupancy?: {
     extraBedCount?: number;
@@ -522,31 +527,10 @@ export class HotelRecommendationPackageService {
 
   private selectCategoryOption(options: StayOption[], slot: CategorySlot, used: Set<string>): StayOption | undefined {
     const orderedCategories = this.categoryFallbackOrder(slot.category);
-    // Live inventory remains the preferred source for automatic selection, but
-    // it must not be reused merely because offline inventory was classified as
-    // a fallback. Once live physical properties are exhausted, unused offline
-    // properties fill the remaining recommendation slots.
     const liveOptions = options.filter((option) => !option.fallback);
-    const offlineOptions = options.filter((option) => option.fallback);
-
-    // Pass 1: use every unused live physical property before considering
-    // offline inventory. Category preference remains stronger than meal-plan
-    // preference: for each category, first look only at unused properties,
-    // then rank their rates.
-    const unusedLive = this.selectFromCategoryPool(liveOptions, orderedCategories, slot, used, false);
-    if (unusedLive) return unusedLive;
-
-    const unusedOffline = this.selectFromCategoryPool(offlineOptions, orderedCategories, slot, used, false);
-    if (unusedOffline) return unusedOffline;
-
-    // Pass 2: no unused live or offline property exists anywhere for this
-    // stay. Reuse is now allowed, retaining the live-before-offline rule.
-    const reusedLive = this.selectFromCategoryPool(liveOptions, orderedCategories, slot, used, true);
-    if (reusedLive) return reusedLive;
-
-    const reusedOffline = this.selectFromCategoryPool(offlineOptions, orderedCategories, slot, used, true);
-    if (reusedOffline) return reusedOffline;
-    return undefined;
+    const eligible = liveOptions.length ? liveOptions : options;
+    return this.selectFromCategoryPool(eligible, orderedCategories, slot, used, false) ||
+      this.selectFromCategoryPool(eligible, orderedCategories, slot, used, true);
   }
 
   private selectFromCategoryPool(
@@ -803,7 +787,7 @@ export class HotelRecommendationPackageService {
     const stays: LogicalHotelStay[] = [];
     let current: (LogicalHotelStay & { lastDate: string; stableGroup: string; destinationKey: string }) | null = null;
 
-    for (const route of ordered) {
+    for (const [index, route] of ordered.entries()) {
       const routeId = Number(route.itinerary_route_ID || 0);
       const date = this.dateOnly(route.itinerary_route_date);
       if (!routeId || !date) continue;
@@ -839,6 +823,7 @@ export class HotelRecommendationPackageService {
       );
       const canMerge = Boolean(
         current &&
+        sameHouseboatPreference(route, ordered[index - 1]) &&
         (stableGroup
           ? current.stableGroup === stableGroup
           : linkedToCurrentStay || current.destinationKey === destinationKey) &&
@@ -901,8 +886,16 @@ export class HotelRecommendationPackageService {
       return index >= 0 ? index : permittedPlans.length;
     };
 
+    const preferHouseboats = input.houseboatPreferenceByRoute?.get(stay.parentRouteId);
     for (const candidate of this.buildStayCandidates(stay, input)) {
         const optionKey = this.optionKey(candidate);
+        if (!matchesHouseboatPreference(candidate, preferHouseboats)) {
+          rejectedCandidates.push({
+            optionKey,
+            reason: preferHouseboats ? 'This stay prefers a houseboat.' : 'This stay prefers a regular hotel.',
+          });
+          continue;
+        }
 
         if (Number((candidate as any).totalStayPrice || 0) <= 0) {
           rejectedCandidates.push({ optionKey, reason: 'Rate does not cover the full logical stay.' });
@@ -936,10 +929,7 @@ export class HotelRecommendationPackageService {
         (fallback ? offline : live).push(option);
     }
 
-    // Provider availability is not a category preference. Keep live and
-    // offline/local offers in one comparable pool so category fallback is
-    // evaluated across all providers. A live 4* must not displace a usable
-    // offline 2* when the requested category is 3*.
+    // Retain both pools for category selection and the houseboat meal policy.
     const selected = [...live, ...offline].sort((a, b) =>
       mealRank(a) - mealRank(b) ||
       a.priceCents - b.priceCents ||
@@ -968,6 +958,7 @@ export class HotelRecommendationPackageService {
         .filter(([routeId, date]) => routeId > 0 && Boolean(date)),
     );
 
+    const includesPreviousNight = stay.nights > stay.routeIds.length;
     for (const routeId of stay.routeIds) {
       const routeHotels = input.hotelsByRoute.get(routeId);
       if (!Array.isArray(routeHotels)) continue;
@@ -978,6 +969,13 @@ export class HotelRecommendationPackageService {
       // Keep genuine supplier full-stay candidates. Their normal validation
       // still decides whether they really cover this complete stay.
       for (const source of routeHotels) {
+        if (Array.isArray((source as any).tboRoomBatches)) {
+          if (routeId === stay.parentRouteId && input.splitVsr) {
+            const prepared = prepareTboBatchRecommendation(source, stay, input.splitVsr);
+            if (prepared) directCandidates.push(prepared);
+          }
+          continue;
+        }
         // A one-night row can incorrectly carry the complete logical stay in
         // copied metadata. Only accept an explicit full-stay row from the
         // anchor route; rows from later routes are aggregated below from
@@ -992,14 +990,19 @@ export class HotelRecommendationPackageService {
         if (stay.nights <= 1) {
           directCandidates.push(...this.expandRateOptions(source, stay, routeId));
         } else if (
-          (routeId === stay.parentRouteId && hasExplicitFullStayDates && this.hasFullStayNightlyRates(source, stay)) ||
+          (routeId === stay.parentRouteId && hasExplicitFullStayDates &&
+            (this.hasFullStayNightlyRates(source, stay) ||
+              (includesPreviousNight && (source as any).earlyArrivalCheckInDate === stay.checkInDate))) ||
           (declaresFullStay && !Array.isArray((source as any).routeIds))
         ) {
           directCandidates.push(...this.expandRateOptions(source, stay, routeId));
         }
       }
 
-      if (stay.nights <= 1) continue;
+      // A price for each physical route alone does not cover the preceding
+      // night. Only an actual provider/catalog result for the extra night can
+      // enter the recommendation.
+      if (stay.nights <= 1 || includesPreviousNight) continue;
 
       const oneNightStay: LogicalHotelStay = {
         stayKey: `${routeId}|${routeDate}|${this.addDays(routeDate, 1)}`,
@@ -1012,7 +1015,7 @@ export class HotelRecommendationPackageService {
         nights: 1,
       };
 
-      const nightly = routeHotels.flatMap((source) => {
+      const nightly = routeHotels.filter(source => !Array.isArray((source as any).tboRoomBatches)).flatMap((source) => {
         // A row can contain copied logical-stay dates/routeIds. Override the
         // date boundary for this physical route-night before expansion so
         // copied metadata cannot fabricate coverage.
@@ -1702,7 +1705,9 @@ export class HotelRecommendationPackageService {
     if (!hasExplicitAvailability && !hasExplicitBookability) {
       return { ok: false, reason: 'Live rate has no explicit availability or bookability signal.' };
     }
-    if (candidate.isLiveBookable === false || candidate.isBookable === false) return { ok: false, reason: 'Live rate is not bookable.' };
+    if (!candidate.tboMultiBatchStay && (candidate.isLiveBookable === false || candidate.isBookable === false)) {
+      return { ok: false, reason: 'Live rate is not bookable.' };
+    }
     return { ok: true };
   }
 
@@ -1734,9 +1739,9 @@ export class HotelRecommendationPackageService {
       categoryFallbackApplied: (candidate as any).categoryFallbackApplied,
       categoryFallbackReason: (candidate as any).categoryFallbackReason,
       requiresHotelApproval: fallback || candidate.requiresHotelApproval,
-      isLiveBookable: fallback ? false : candidate.isLiveBookable !== false,
+      isLiveBookable: !fallback && candidate.isLiveBookable !== false,
       isSelectable: candidate.isSelectable !== false,
-      availabilityStatus: fallback ? 'OFFLINE_APPROVAL_REQUIRED' : 'AVAILABLE',
+      availabilityStatus: fallback ? 'OFFLINE_APPROVAL_REQUIRED' : candidate.tboMultiBatchStay ? 'BATCH_SEARCH_MATCH' : 'AVAILABLE',
     };
   }
 

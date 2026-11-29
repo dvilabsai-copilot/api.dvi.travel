@@ -2025,6 +2025,7 @@ model dvi_confirmed_itinerary_plan_vehicle_voucher_details {
   vehicle_confirmed_mobile_no                   String?   @db.VarChar(100)
   invoice_to                                    Int       @default(0)
   vehicle_booking_status                        Int       @default(0)
+  supplier_confirmation_version                 Int       @default(1)
   vehicle_voucher_terms_condition               String?   @db.Text
   vehicle_confirmed_reservation                 String?   @db.VarChar(100)
   vehicle_confirmation_verified_by              String?   @db.VarChar(100)
@@ -2973,12 +2974,14 @@ model dvi_global_settings {
   show_ep_hotels                         Int       @default(0) @db.TinyInt
   show_hobse_ep_hotels                   Int       @default(1) @db.TinyInt
   tbo_map_fallback_enabled               Int       @default(1) @db.TinyInt
+  tbo_map_breakfast_rate                 Float     @default(400) @db.Float
   tbo_map_dinner_rate_3_star             Float     @default(900) @db.Float
   tbo_map_dinner_rate_4_star             Float     @default(1500) @db.Float
   tbo_map_dinner_rate_5_star             Float     @default(2500) @db.Float
   tbo_map_lunch_rate_3_star              Float     @default(900) @db.Float
   tbo_map_lunch_rate_4_star              Float     @default(1500) @db.Float
   tbo_map_lunch_rate_5_star              Float     @default(2500) @db.Float
+  houseboat_only_city_ids               Json?
   hotel_blocked_cutoff_time              Float     @default(1) @db.Float
   hotel_hold_no_block_before_hours       Float     @default(48) @db.Float
   hotel_hold_min_lead_days               Int       @default(1)
@@ -2994,6 +2997,7 @@ model dvi_global_settings {
   hotel_hold_reminder_milestones         String?   @db.LongText
   hotel_hold_final_reminder_minutes      Int       @default(15)
   tbo_hold_lcd_buffer_days                Int       @default(1)
+  hotel_choose_rate_reuse_minutes         Int       @default(30)
   same_city_hotspot_rank_enabled         Int       @default(0) @db.TinyInt
   same_city_hotspot_max_rank             Int       @default(30)
   same_city_hotspot_base_increment       Int       @default(10)
@@ -3821,6 +3825,7 @@ model dvi_hotspot_place {
   hotspot_landmark                  String?   @db.TinyText
   hotspot_location                  String?   @db.Text
   hotspot_to_location               String?   @db.Text
+  hotspot_allow_reverse_auto_route  Int       @default(0) @db.TinyInt
   hotspot_priority                  Int       @default(0)
   hotspot_adult_entry_cost          Float     @default(0) @db.Float
   hotspot_child_entry_cost          Float     @default(0) @db.Float
@@ -4001,6 +4006,7 @@ transport_early_arrival_location_name String? @db.VarChar(255)
   transport_early_arrival_rest_minutes Int?
   pick_up_date_and_time                DateTime? @db.DateTime(0)
   hotel_rates_visibility               Int       @default(0)
+  selected_hotel_group_type            Int?      @db.TinyInt
   quotation_status                     Int       @default(0)
   agent_margin                         Int       @default(0)
   createdby                            Int       @default(0)
@@ -4009,6 +4015,7 @@ transport_early_arrival_location_name String? @db.VarChar(255)
   status                               Int       @default(0)
   deleted                              Int       @default(0) @db.TinyInt
   meal_plan_code                       String?   @db.VarChar(16)
+  quote_revision                       dvi_itinerary_quote_revision?
 
   @@index([agent_id], map: "idx_itinerary_plan_agent_id")
   @@index([arrival_location(length: 768)], map: "idx_itinerary_plan_arrival_location")
@@ -4053,6 +4060,43 @@ transport_early_arrival_location_name String? @db.VarChar(255)
 }
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model dvi_itinerary_quote_revision {
+  plan_id              Int      @id
+  original_plan_id     Int
+  parent_plan_id       Int?
+  revision_number     Int
+  quote_id              String   @unique(map: "uq_itinerary_revision_quote") @db.VarChar(191)
+  status                String   @db.VarChar(12)
+  edit_key              String?  @db.Char(64)
+  reasons               Json
+  changed_by            Int
+  changed_at            DateTime @default(now()) @db.DateTime(3)
+  search_run_id         String?  @db.VarChar(191)
+  superseded_at         DateTime? @db.DateTime(3)
+  overall_cost          Decimal? @db.Decimal(16, 2)
+  frozen_cost_breakdown Json?
+  frozen_hotels         Json?
+  plan                  dvi_itinerary_plan_details @relation(fields: [plan_id], references: [itinerary_plan_ID], onDelete: Restrict)
+
+  @@unique([original_plan_id, revision_number], map: "uq_itinerary_revision_number")
+  @@index([parent_plan_id], map: "idx_itinerary_revision_parent")
+}
+
+model dvi_itinerary_offline_hotel_booking {
+  itinerary_plan_id Int
+  group_type        Int
+  route_id          Int
+  hotel_key         String   @db.VarChar(300)
+  check_in          DateTime @db.Date
+  check_out         DateTime @db.Date
+  details           Json
+  version           Int      @default(1)
+  updated_by        Int
+  updated_at        DateTime @updatedAt
+
+  @@id([itinerary_plan_id, group_type, route_id, hotel_key, check_in, check_out])
+}
+
 model dvi_itinerary_plan_hotel_details {
   itinerary_plan_hotel_details_ID        Int       @id @default(autoincrement())
   group_type                             Int       @default(0)
@@ -4633,6 +4677,7 @@ model dvi_itinerary_route_details {
   no_of_days                    Int       @default(0)
   no_of_km                      String?   @db.VarChar(100)
   direct_to_next_visiting_place Int       @default(0)
+  prefer_houseboats             Boolean   @default(false)
   next_visiting_location        String?   @db.VarChar(500)
   route_start_time              DateTime? @db.Time(0)
   route_end_time                DateTime? @db.Time(0)
@@ -5459,6 +5504,8 @@ model dvi_vehicle {
   vendor_branch_id        Int       @default(0)
   vehicle_location_id     Int       @default(0)
   vehicle_origin          String?   @db.VarChar(255)
+  vehicle_origin_latitude  Float?    @db.Double
+  vehicle_origin_longitude Float?    @db.Double
   vehicle_type_id         Int?
   registration_number     String?   @db.VarChar(50)
   registration_date       DateTime? @db.Date
@@ -5943,6 +5990,8 @@ model dvi_vendor_details {
   vendor_margin_gst_type           Int       @default(0)
   vendor_margin_gst_percentage     Float     @default(0) @db.Float
   vendor_address                   String?   @db.Text
+  vendor_origin_latitude           Float?    @db.Double
+  vendor_origin_longitude          Float?    @db.Double
   invoice_gstin_number             String?   @db.VarChar(50)
   invoice_pan_number               String?   @db.VarChar(20)
   invoice_mobile_number            String?   @db.VarChar(20)
@@ -6116,6 +6165,7 @@ model tbo_hotel_master {
   city_name         String?   @db.VarChar(100)
   star_rating       Int?      @default(0)
   hotel_category_id Int       @default(0)
+  is_houseboat      Boolean?
   hotel_image_url   String?   @db.VarChar(500)
   hotel_email       String?   @db.VarChar(255)
   hotel_mobile      String?   @db.VarChar(50)
@@ -6136,6 +6186,7 @@ model tbo_hotel_master {
   @@index([dvi_city_id], map: "idx_tbo_hotel_master_dvi_city_id")
   @@index([star_rating], map: "idx_tbo_hotel_master_star_rating")
   @@index([hotel_category_id], map: "idx_tbo_hotel_master_category_id")
+  @@index([tbo_city_code, is_houseboat, status], map: "idx_tbo_hotel_houseboat_city")
   @@index([created_at], map: "idx_tbo_hotel_master_created_at")
   @@index([hotel_name], map: "idx_tbo_hotel_master_hotel_name")
   @@index([is_priority], map: "idx_tbo_hotel_master_priority")
@@ -6226,6 +6277,25 @@ model tbo_hotel_booking_confirmation {
   @@index([createdon], map: "idx_tbo_booking_createdon")
   @@index([status], map: "idx_tbo_booking_status")
   @@index([deleted], map: "idx_tbo_booking_deleted")
+}
+model tbo_hotel_booking_attempt {
+  id                          Int       @id @default(autoincrement())
+  confirmed_itinerary_plan_ID Int
+  itinerary_plan_ID           Int
+  itinerary_route_ID          Int
+  batch_index                 Int
+  start_room_index            Int
+  number_of_rooms             Int
+  booking_code_hash           String    @db.Char(64)
+  state                       String    @default("PREPARED") @db.VarChar(32)
+  supplier_booking_id         String?   @db.VarChar(100)
+  supplier_booking_reference  String?   @db.VarChar(100)
+  confirmation_id             Int?
+  createdon                   DateTime  @default(now())
+  updatedon                   DateTime  @updatedAt
+    @@unique([confirmed_itinerary_plan_ID, itinerary_route_ID, batch_index], map: "uniq_tbo_booking_attempt_batch")
+  @@index([itinerary_plan_ID])
+  @@index([state])
 }
 
 /// ResAvenue Hotel Booking Confirmations
@@ -7037,6 +7107,7 @@ model public_itinerary_links {
   firstAccessedAt  DateTime? @db.DateTime(0)
   lastAccessedAt   DateTime? @db.DateTime(0)
   accessCount      Int       @default(0)
+  issuedItinerary  Json?     @map("issued_itinerary")
 
   @@index([itineraryPlanId], map: "idx_public_itinerary_plan")
   @@index([expiresAt], map: "idx_public_itinerary_expires")
@@ -7188,4 +7259,28 @@ model dvi_itinerary_agent_pricing {
   agent_profit        Decimal  @default(0.00) @db.Decimal(14, 2)
   final_selling_price Decimal? @db.Decimal(14, 2)
   updated_at          DateTime @default(now()) @updatedAt @db.Timestamp(0)
+}
+
+
+enum TransportAvailabilityKind {
+  maintenance
+  reserved
+  driver_leave
+  blocked
+}
+
+model dvi_transport_availability_period {
+  id              Int                       @id @default(autoincrement())
+  kind            TransportAvailabilityKind
+  resourceId      Int
+  vehicleKey      String?                   @db.VarChar(50)
+  startsAt        DateTime                  @db.DateTime(3)
+  endsAt          DateTime                  @db.DateTime(3)
+  reason          String                    @db.VarChar(255)
+  active          Boolean                   @default(true)
+  createdAt       DateTime                  @default(now())
+  updatedAt       DateTime                  @updatedAt
+
+@@index([kind, resourceId, active, startsAt, endsAt], map: "idx_transport_period_resource")
+@@index([vehicleKey, active, startsAt, endsAt], map: "idx_transport_period_vehicle")
 }

@@ -3,6 +3,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { getTransportEarlyArrivalMessage } from '../transport-early-arrival';
+import { getConfirmedHotelCatalogId, getConfirmedOfflinePropertyCategory } from '../utils/confirmed-hotel-catalog-id.util';
 
 type ConfirmedItineraryDetailsCallbacks = Record<string, (...args: any[]) => any>;
 
@@ -125,10 +126,12 @@ export class ItineraryConfirmedItineraryDetailsService {
       roomTypeMap.set(Number(row.room_type_id || 0), String(row.room_type_title || '').trim());
     });
 
+    const getPersistedProvider = (hotel?: (typeof confirmedHotels)[number]) =>
+      String(hotel?.hotel_provider || '').trim().toLowerCase();
     const hotelIds = Array.from(
       new Set(
         confirmedHotels
-          .map((row) => Number(row.hotel_id || 0))
+          .map(getConfirmedHotelCatalogId)
           .filter((id) => id > 0),
       ),
     );
@@ -320,27 +323,63 @@ export class ItineraryConfirmedItineraryDetailsService {
       }
     };
 
-    tboRows.forEach((row: any) => setProviderBooking(Number(row.itinerary_route_ID || 0), {
-      provider: 'tbo',
-      providerDisplayName: 'VSR',
-      hotelCode: String(row.tbo_hotel_code || '').trim(),
-      bookingCode: String(row.booking_code || '').trim(),
-      hotelName:
-        String(
-          row?.api_response?.HotelName ||
-          row?.api_response?.hotel_name ||
-          row?.api_response?.HotelDetails?.HotelName ||
+    const splitBookingsByRoute = new Map<number, Map<number, {
+      batchIndex: number;
+      bookingId: string;
+      bookingRef: string;
+      numberOfRooms: number;
+      netAmount: number;
+    }>>();
+    tboRows.forEach((row) => {
+      const routeId = Number(row.itinerary_route_ID || 0);
+      const saved = (row.api_response as any)?.persistenceSnapshot;
+      if (Number.isInteger(saved?.batchIndex) && row.tbo_booking_id) {
+        const batches = splitBookingsByRoute.get(routeId) || new Map();
+        if (!batches.has(saved.batchIndex)) {
+          batches.set(saved.batchIndex, {
+            batchIndex: saved.batchIndex,
+            bookingId: row.tbo_booking_id,
+            bookingRef: row.tbo_booking_reference_number || '',
+            numberOfRooms: Number(row.number_of_rooms || 0),
+            netAmount: Number(row.net_amount || 0),
+          });
+        }
+        splitBookingsByRoute.set(routeId, batches);
+      }
+    });
+    tboRows.forEach((row: any) => {
+      const routeId = Number(row.itinerary_route_ID || 0);
+      const supplierBatches = Array.from(splitBookingsByRoute.get(routeId)?.values() || [])
+        .sort((left, right) => left.batchIndex - right.batchIndex);
+      const netAmount = supplierBatches.length
+        ? supplierBatches.reduce((cents, batch) => cents + Math.round(batch.netAmount * 100), 0) / 100
+        : Number(row.net_amount || row.booked_amount || 0);
+      setProviderBooking(routeId, {
+        provider: 'tbo',
+        providerDisplayName: 'VSR',
+        hotelCode: String(row.tbo_hotel_code || '').trim(),
+        bookingCode: String(row.booking_code || '').trim(),
+        hotelName:
+          String(
+            row?.api_response?.HotelName ||
+            row?.api_response?.hotel_name ||
+            row?.api_response?.HotelDetails?.HotelName ||
+            '',
+          ).trim() || null,
+        checkInDate: row.check_in_date,
+        checkOutDate: row.check_out_date,
+        netAmount,
+        ...(supplierBatches.length ? {
+          supplierBatches,
+          numberOfRooms: supplierBatches.reduce((total, batch) => total + batch.numberOfRooms, 0),
+        } : {}),
+        roomType: String(
+          row?.api_response?.HotelRoomsDetails?.[0]?.RoomTypeName ||
+          row?.api_response?.HotelRoomsDetails?.[0]?.RoomName ||
           '',
         ).trim() || null,
-      checkInDate: row.check_in_date,
-      checkOutDate: row.check_out_date,
-      netAmount: Number(row.net_amount || row.booked_amount || 0),
-      roomType: String(
-        row?.api_response?.HotelRoomsDetails?.[0]?.RoomTypeName ||
-        row?.api_response?.HotelRoomsDetails?.[0]?.RoomName ||
-        '',
-      ).trim() || null,
-    }));
+      });
+    });
     resavenueRows.forEach((row: any) => setProviderBooking(Number(row.itinerary_route_ID || 0), {
       provider: 'resavenue',
       hotelCode: String(row.resavenue_hotel_code || '').trim(),
@@ -446,19 +485,25 @@ export class ItineraryConfirmedItineraryDetailsService {
       const matchedRoom = confirmedHotelRooms.find(
         (room) => Number(room.itinerary_route_id || 0) === routeId,
       );
-      const provider = String(providerBooking?.provider || 'tbo').trim().toLowerCase();
+      const provider = providerBooking?.provider || getPersistedProvider(matchedConfirmedHotel) || 'tbo';
+      const storedHotelId = Number(matchedConfirmedHotel?.hotel_id || 0);
+      const offlineHotelId = provider === 'offline' && !storedHotelId
+        ? getConfirmedHotelCatalogId(matchedConfirmedHotel)
+        : 0;
       const persistedHotelCode = String((matchedConfirmedHotel as any)?.hotel_code || '').trim();
       const fallbackHotelCode = String((matchedConfirmedHotel as any)?.hotel_id || '').trim();
       const hotelCode = String(providerBooking?.hotelCode || persistedHotelCode || fallbackHotelCode || '').trim();
-      const tboMaster = tboMasterByCode.get(hotelCode);
+      const tboMaster = provider === 'offline' ? undefined : tboMasterByCode.get(hotelCode);
       const hotelMaster =
         hotelMasterByProviderCode.get(`${provider}|${hotelCode}`) ||
-        hotelMasterById.get(Number((matchedConfirmedHotel as any)?.hotel_id || 0));
+        hotelMasterById.get(storedHotelId);
+      const legacyOfflineHotel = hotelMasterById.get(offlineHotelId);
       const resolvedHotelName = String(
         providerBooking?.hotelName ||
         (matchedConfirmedHotel as any)?.hotel_name ||
         (matchedConfirmedHotel as any)?.hotelName ||
         (hotelMaster as any)?.hotel_name ||
+        legacyOfflineHotel?.hotel_name ||
         (tboMaster as any)?.hotel_name ||
         '',
       ).trim();
@@ -517,9 +562,15 @@ export class ItineraryConfirmedItineraryDetailsService {
       const confirmedCategory = Number((matchedConfirmedHotel as any)?.hotel_category_id || 0);
       const hotelMasterCategory = Number((hotelMaster as any)?.hotel_category || 0);
       const tboStarRating = Number((tboMaster as any)?.star_rating || 0);
-      const category = confirmedCategory > 0
-        ? confirmedCategory
-        : (tboStarRating > 0 ? tboStarRating : hotelMasterCategory);
+      const offlinePropertyCategory = provider === 'offline'
+        ? getConfirmedOfflinePropertyCategory(
+          { hotel_id: storedHotelId || offlineHotelId, hotel_provider: provider },
+          legacyOfflineHotel?.hotel_category,
+          selectedSnapshot,
+        )
+        : undefined;
+      const category = offlinePropertyCategory ??
+        (confirmedCategory > 0 ? confirmedCategory : (tboStarRating > 0 ? tboStarRating : hotelMasterCategory));
 
       const originalHotelDetailsId = Number(
         (matchedConfirmedHotel as any)?.itinerary_plan_hotel_details_ID || 0,
@@ -543,7 +594,7 @@ export class ItineraryConfirmedItineraryDetailsService {
         day: `Day ${dayNumber} | ${formatDateLabel(route.itinerary_route_date)}`,
         destination,
 
-        hotelId: Number((matchedConfirmedHotel as any)?.hotel_id || 0),
+        hotelId: storedHotelId || legacyOfflineHotel?.hotel_id || 0,
         hotelCode,
         hotelName: resolvedHotelName || 'Booked hotel name missing',
         category,
@@ -554,6 +605,7 @@ export class ItineraryConfirmedItineraryDetailsService {
         noOfRooms: Number(providerBooking?.numberOfRooms || (matchedConfirmedHotel as any)?.total_no_of_rooms || 1),
         provider,
         bookingCode: String(providerBooking?.bookingCode || '').trim() || undefined,
+        ...(providerBooking?.supplierBatches ? { supplierBatches: providerBooking.supplierBatches } : {}),
         checkInDate: formatDateLabel(providerBooking?.checkInDate || route.itinerary_route_date),
         checkOutDate: formatDateLabel(providerBooking?.checkOutDate),
         searchReference:

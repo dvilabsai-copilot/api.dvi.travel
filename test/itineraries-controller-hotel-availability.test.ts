@@ -210,6 +210,7 @@ assert.equal(response.hotelTabs[0].totalAmount, 500);
 
 test('reset endpoint returns only a reset acknowledgement', async () => {
   const controller = Object.create(ItinerariesController.prototype) as ItinerariesController;
+  (controller as any).itineraryAccessService = { assertQuoteRevisionEditable: async () => undefined };
   let resetQuoteId = '';
   (controller as any).hotelAvailabilitySnapshotService = {
     resetSelectionsOnly: async (quoteId: string) => {
@@ -232,9 +233,17 @@ const response = await controller.resetItineraryHotelAvailability(
 
 test('acknowledgement returns accepted selections and financial totals without another supplier search', async () => {
   const controller = Object.create(ItinerariesController.prototype) as ItinerariesController;
+  (controller as any).itineraryAccessService = {
+    assertQuoteRevisionEditable: async (quoteId: string) => assert.equal(quoteId, 'DVI-ACK'),
+    assertVehicleAgentHotelMutation: () => undefined,
+    getQuoteAccessDecision: async () => ({ exists: true, allowed: true }),
+  };
   let acceptedIds: number[] = [];
   (controller as any).hotelAvailabilitySnapshotService = {
-    applyAcceptedSelectionChanges: async (_quoteId: string, selectionIds: number[]) => {
+    applyAcceptedSelectionChanges: async (quoteId: string, selectionIds: number[], userId: number, previewId: string) => {
+      assert.equal(quoteId, 'DVI-ACK');
+      assert.equal(userId, 7);
+      assert.equal(previewId, 'approved-preview');
       acceptedIds = selectionIds;
       return { appliedCount: selectionIds.length, selectionIds };
     },
@@ -253,7 +262,7 @@ test('acknowledgement returns accepted selections and financial totals without a
 
   const response = await controller.acknowledgeItineraryHotelAvailabilityChanges(
     'DVI-ACK',
-    { selectionIds: [10, 11] },
+    { selectionIds: [10, 11], previewId: 'approved-preview' },
     { user: { userId: 7, role: 1 } },
   );
 
@@ -263,8 +272,32 @@ test('acknowledgement returns accepted selections and financial totals without a
   assert.equal(response.financialSummary.overallCost, 725);
 });
 
+test('ordinary availability check exposes its approval preview with the legacy reconciliation flag disabled', async () => {
+  const controller = Object.create(ItinerariesController.prototype) as ItinerariesController;
+  (controller as any).itineraryAccessService = { assertQuoteRevisionEditable: async () => undefined };
+  let requestedReconciliation: boolean | undefined;
+  (controller as any).hotelAvailabilitySnapshotService = {
+    searchAndPersist: async (...args: any[]) => {
+      requestedReconciliation = args[4];
+      return {
+        response: { hotels: [], hotelTabs: [], hotelSelectionState: [] },
+        changeSummary: { hasChanges: true, totalChanges: 1, changes: [] },
+        previewId: 'plain-check-preview',
+      };
+    },
+  };
+  (controller as any).logger = { log: () => undefined };
+  (controller as any).detailsService = { getItineraryDetails: async () => ({ overallCost: 100 }) };
+  const result = await controller.checkItineraryHotelAvailability('DVI-CHECK', {}, { user: { userId: 7 } });
+  assert.equal(requestedReconciliation, false);
+  assert.equal(result.reconciliationEnabled, true);
+  assert.equal(result.previewId, 'plain-check-preview');
+  assert.equal(result.changeSummary.hasChanges, true);
+});
+
 test('reconciliation check forwards the preview flag without applying changes', async () => {
   const controller = Object.create(ItinerariesController.prototype) as ItinerariesController;
+  (controller as any).itineraryAccessService = { assertQuoteRevisionEditable: async () => undefined };
   const previousFlag = process.env.HOTEL_RECONCILE;
   process.env.HOTEL_RECONCILE = 'true';
   let received: unknown[] = [];
@@ -272,7 +305,13 @@ test('reconciliation check forwards the preview flag without applying changes', 
     searchAndPersist: async (...args: unknown[]) => {
       received = args;
       return {
-        response: { hotels: [], hotelTabs: [], hotelSelectionState: [] },
+        response: {
+          hotels: [], hotelTabs: [{ groupType: 2 }], hotelSelectionState: [],
+          hotelAvailability: {
+            inventorySearchRunId: 'test-run',
+            sharedHotelInventory: [{ routeId: 10, groupType: 0, hotelName: 'Fortune Plaza Hotel', provider: 'tbo' }],
+          },
+        },
         changeSummary: { hasChanges: true, totalChanges: 1, changes: [] },
         previewId: 'hotel-preview-test',
       };
@@ -293,6 +332,33 @@ test('reconciliation check forwards the preview flag without applying changes', 
   assert.equal(response.previewId, 'hotel-preview-test');
   assert.equal(response.changeSummary.hasChanges, true);
   assert.equal(response.hotelDetails.hotelAvailability.sharedHotelInventory, undefined);
+  assert.equal(response.hotelDetails.hotelAvailability.inventorySearchRunId, 'test-run');
+  assert.equal(response.hotelDetails.hotelIndex[0].hotelName, 'Fortune Plaza Hotel');
+  assert.equal(response.hotelDetails.routePagination['2-10'].total, 1);
   if (previousFlag === undefined) delete process.env.HOTEL_RECONCILE;
   else process.env.HOTEL_RECONCILE = previousFlag;
+});
+
+test('offline catalogue requires quote access before reading its stay rates', async () => {
+  const controller = Object.create(ItinerariesController.prototype) as ItinerariesController;
+  const req = { user: { userId: 17 } };
+  const lookups: Array<[string, number]> = [];
+  (controller as any).itineraryAccessService = {
+    getQuoteAccessDecision: async (quote: string, user: unknown) => {
+      assert.equal(user, req.user);
+      return { exists: quote !== 'missing', allowed: quote === 'allowed' };
+    },
+  };
+  (controller as any).hotelAvailabilitySnapshotService = {
+    readOfflineCatalogue: async (quote: string, routeId: number) => {
+      lookups.push([quote, routeId]);
+      return { hotels: [] };
+    },
+  };
+
+  await assert.rejects(controller.readOfflineItineraryHotelCatalogue('missing', 10, req), /Itinerary not found/);
+  await assert.rejects(controller.readOfflineItineraryHotelCatalogue('private', 10, req), /not allowed to access/);
+  await assert.rejects(controller.readOfflineItineraryHotelCatalogue('allowed', 0, req), /Hotel stay route was not found/);
+  assert.deepEqual(await controller.readOfflineItineraryHotelCatalogue('allowed', 10, req), { hotels: [] });
+  assert.deepEqual(lookups, [['allowed', 10]]);
 });

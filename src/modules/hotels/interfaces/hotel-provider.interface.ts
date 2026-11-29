@@ -1,3 +1,6 @@
+import type { TboMultiBatchStaySnapshot } from '../utils/tbo-multi-batch-stay.util';
+import type { TboRoomOccupancy } from '../utils/tbo-occupancy.util';
+
 export interface IHotelProvider {
   getName(): string;
 
@@ -21,7 +24,9 @@ export interface IHotelProvider {
 }
 
 export interface HotelSearchResult {
+  tboChildWithBedRooming?: TboRoomOccupancy[];
   provider: string;
+  tboMultiBatchStay?: TboMultiBatchStaySnapshot;
  /** User-facing provider label; keep provider unchanged for internal routing. */
   providerDisplayName?: string;
   isPriority?: boolean;
@@ -52,6 +57,7 @@ export interface HotelSearchResult {
   hotelCategoryName?: string | null;
   hotelCategoryCode?: string | null;
   isHouseboat?: boolean;
+  houseboatOnly?: boolean;
   facilities: string[];
   amenities?: string[];
   inclusions?: string[];
@@ -74,6 +80,8 @@ export interface HotelSearchResult {
  searchReference: string; // Used for confirmation
   bookingCode?: string;
  expiresAt: Date; // When search result expires
+  supplierSessionExpiresAt?: string;
+  supplierSearchCompletedAt?: string;
   pricePerNight?: number;
   totalStayPrice?: number;
   /** Requested room count used to obtain the supplier amount. */
@@ -81,6 +89,18 @@ export interface HotelSearchResult {
   totalNoOfRooms?: number;
   /** TBO Search returned an aggregate amount for the requested rooms. */
   amountIncludesRoomCount?: boolean;
+  /** Server-calculated TBO all-in room/night rates allocated from TotalFare. */
+  tboRoomNightBreakdown?: Array<{
+    roomNumber: number;
+    date: string;
+    adults: number;
+    children: number;
+    childrenAges: number[];
+    baseAmount: number;
+    fareAdjustment: number;
+    allInAmount: number;
+    nightTotal: number;
+  }>;
   numberOfNights?: number;
   extraBedCount?: number;
   extraBedRate?: number;
@@ -124,7 +144,7 @@ export interface HotelSearchResult {
   };
   isBookable?: boolean;
   externalStay?: boolean;
-  availabilityStatus?: 'AVAILABLE' | 'LIVE_AVAILABLE' | 'OFFLINE_APPROVAL_REQUIRED' | 'NO_SUPPLIER_AVAILABILITY' | 'NO_AVAILABILITY' | 'NOT_BOOKABLE' | 'UNAVAILABLE' | 'RESTRICTED' | 'STALE' | 'UNKNOWN';
+  availabilityStatus?: 'AVAILABLE' | 'LIVE_AVAILABLE' | 'BATCH_SEARCH_MATCH' | 'OFFLINE_APPROVAL_REQUIRED' | 'NO_SUPPLIER_AVAILABILITY' | 'NO_AVAILABILITY' | 'NOT_BOOKABLE' | 'UNAVAILABLE' | 'RESTRICTED' | 'STALE' | 'UNKNOWN';
   availabilityMessage?: string | null;
   availableAgainFrom?: string | null;
 }
@@ -164,11 +184,7 @@ export interface HotelSearchCriteria {
  hotelCodes?: string; // Optional: specific hotel codes to search (comma-separated)
 }
 
-export interface RoomOccupancy {
-  adults: number;
-  children: number;
-  childrenAges?: number[];
-}
+export type RoomOccupancy = TboRoomOccupancy;
 
 export interface HotelPreferences {
   minRating?: number;
@@ -180,6 +196,10 @@ export interface HotelPreferences {
   tboMealType?: string;
   /** Optional TBO Search room-count override for flows that require an exact room quote. */
   tboNoOfRooms?: number;
+  /** Internal flag: retain VSR EP rates as inputs to the requested CP/MAP fallback. */
+  preserveMealPlanFallbackSourceRates?: boolean;
+  /** Internal itinerary city policy. Restrict TBO Search to classified houseboats. */
+  houseboatOnly?: boolean;
 }
 
 export interface HotelConfirmationDTO {
@@ -239,6 +259,7 @@ export interface HotelConfirmationResult {
 
 export interface HotelConfirmationDetails {
   confirmationRef: string;
+  bookingId?: number;
   hotelName: string;
   checkIn: string;
   checkOut: string;

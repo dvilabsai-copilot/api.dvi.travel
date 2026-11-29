@@ -1,9 +1,20 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import { PrismaService } from '../../../prisma.service';
-import { TBOHotelProvider } from '../providers/tbo-hotel.provider';
+import { TBOHotelProvider, type TboSearchExchange } from '../providers/tbo-hotel.provider';
 import { TboMasterPricePreviewDto, UpdateTboMasterHotelDto } from '../dto/tbo-master.dto';
 import { TboMasterGalleryService } from './tbo-master-gallery.service';
+
+function redactTboPreviewPayload(payload: unknown) {
+  if (!payload || typeof payload !== 'object') return null;
+
+  return JSON.parse(JSON.stringify(payload, (key, value) => {
+    const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+    return /authorization|cookie|credential|username|password|secret|token|apikey|bookingcode|sessionid/.test(normalizedKey)
+      ? '[redacted]'
+      : value;
+  }));
+}
 
 export const normalizeTboMasterImportHeader = (value: unknown) =>
   String(value ?? '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -80,7 +91,7 @@ export class TboMasterHotelService {
     private readonly gallery: TboMasterGalleryService,
   ) {}
 
-  async exportBulk(query: { search?: string; cityCode?: string; priority?: string; region?: string } = {}) {
+  async exportBulk(query: { search?: string; cityCode?: string; priority?: string; region?: string; categoryId?: string } = {}) {
     const where = await this.buildListWhere(query);
     const [items, categories] = await Promise.all([
       this.prisma.tbo_hotel_master.findMany({ where, orderBy: { id: 'asc' } }),
@@ -275,13 +286,32 @@ export class TboMasterHotelService {
     return { success: true, updated: rows.length };
   }
 
-  private async buildListWhere(query: { search?: string; cityCode?: string; priority?: string; region?: string }) {
+  private async buildListWhere(query: { search?: string; cityCode?: string; priority?: string; region?: string; categoryId?: string }) {
     const search = String(query.search || '').trim();
     const cityCode = String(query.cityCode || '').trim();
     const priority = query.priority === undefined || query.priority === '' ? undefined : Number(query.priority) ? 1 : 0;
-    const region = String(query.region || '').trim().toLowerCase();
-    const filters: Record<string, unknown>[] = [];
-    const selectedStateNames = SOUTH_INDIAN_REGION_STATE_NAMES[region];
+  const region = String(query.region || '').trim().toLowerCase();
+const filters: Record<string, unknown>[] = [];
+
+if (query.categoryId !== undefined && query.categoryId !== '') {
+  const rawCategoryId = String(query.categoryId);
+  const selectedCategoryId = Number(rawCategoryId);
+
+  if (
+    !/^\d+$/.test(rawCategoryId) ||
+    !Number.isSafeInteger(selectedCategoryId) ||
+    selectedCategoryId < 0 ||
+    selectedCategoryId > 2147483647
+  ) {
+    throw new BadRequestException('Invalid hotel category');
+  }
+
+  filters.push({
+    hotel_category_id: selectedCategoryId,
+  });
+}
+
+const selectedStateNames = SOUTH_INDIAN_REGION_STATE_NAMES[region];
     if (selectedStateNames) {
       const states = await this.prisma.dvi_states.findMany({
         where: { deleted: 0, name: { in: selectedStateNames } },
@@ -322,7 +352,7 @@ export class TboMasterHotelService {
     return where;
   }
 
-  async list(query: { search?: string; cityCode?: string; page?: number; limit?: number; priority?: string; region?: string }) {
+  async list(query: { search?: string; cityCode?: string; page?: number; limit?: number; priority?: string; region?: string; categoryId?: string }) {
     const page = Math.max(1, Number(query.page || 1));
     const limit = Math.min(100, Math.max(1, Number(query.limit || 20)));
     const where = await this.buildListWhere(query);
@@ -378,6 +408,7 @@ export class TboMasterHotelService {
     }
     if (dto.rating !== undefined) data.star_rating = dto.rating;
     if (dto.categoryId !== undefined) data.hotel_category_id = dto.categoryId || 0;
+    if (typeof dto.isHouseboat === 'boolean') data.is_houseboat = dto.isHouseboat;
     if (dto.imageUrl !== undefined) data.hotel_image_url = dto.imageUrl;
     if (dto.hotelEmail !== undefined) data.hotel_email = dto.hotelEmail?.trim() || null;
     if (dto.hotelMobile !== undefined) data.hotel_mobile = dto.hotelMobile?.trim() || null;
@@ -404,7 +435,7 @@ export class TboMasterHotelService {
     return this.get(code);
   }
 
-  async pricePreview(code: string, dto: TboMasterPricePreviewDto) {
+  async pricePreview(code: string, dto: TboMasterPricePreviewDto, includeProviderExchange = false) {
     const hotel = await this.prisma.tbo_hotel_master.findUnique({ where: { tbo_hotel_code: String(code).trim() } });
     if (!hotel) throw new NotFoundException('TBO master hotel not found');
     if (new Date(dto.checkOut) <= new Date(dto.checkIn)) throw new BadRequestException('Check-out must be after check-in');
@@ -422,6 +453,7 @@ export class TboMasterHotelService {
       // Keep the fallback for older API callers that only send a child count.
       childrenAges: childAges,
     }));
+    const providerExchanges: TboSearchExchange[] = [];
     const results = await this.tboProvider.search({
       cityCode: hotel.tbo_city_code,
       hotelCodes: hotel.tbo_hotel_code,
@@ -431,14 +463,23 @@ export class TboMasterHotelService {
       guestCount: (dto.adults + childCount) * dto.rooms,
       guestNationality: 'IN',
       occupancies,
-    }, { mealPlanCode: dto.mealPlanCode, tboNoOfRooms: dto.rooms });
+    }, { mealPlanCode: dto.mealPlanCode, tboNoOfRooms: dto.rooms }, includeProviderExchange ? {
+      onSearchExchange: ({ request, response }) => {
+        providerExchanges.push({
+          request,
+          response: response && { ...response, body: redactTboPreviewPayload(response.body) },
+        });
+      },
+    } : undefined);
+    const diagnostics = providerExchanges.length ? { providerExchanges } : {};
     const matches = results.filter((result) => String(result.providerHotelCode || result.hotelCode) === hotel.tbo_hotel_code);
-    if (!matches.length) return { status: 'NO_AVAILABILITY', hotelCode: hotel.tbo_hotel_code, options: [] };
+    if (!matches.length) return { status: 'NO_AVAILABILITY', hotelCode: hotel.tbo_hotel_code, options: [], ...diagnostics };
     return {
       status: 'AVAILABLE',
       hotelCode: hotel.tbo_hotel_code,
       checkIn: dto.checkIn,
       checkOut: dto.checkOut,
+      ...diagnostics,
       options: matches.map((result) => ({
         hotelName: result.hotelName,
         roomType: result.roomType,
@@ -489,6 +530,7 @@ export class TboMasterHotelService {
       address: item.hotel_address,
       rating: item.star_rating,
       categoryId: Number(item.hotel_category_id || 0),
+      isHouseboat: item.is_houseboat === true,
       imageUrl: item.hotel_image_url || images.find((image) => image.isPrimary)?.url || images[0]?.url || null,
       hotelEmail: item.hotel_email,
       hotelMobile: item.hotel_mobile,

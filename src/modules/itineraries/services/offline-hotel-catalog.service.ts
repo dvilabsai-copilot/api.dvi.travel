@@ -7,7 +7,9 @@ import { HotelAvailabilityTimingLogger } from './hotel-availability-timing.logge
 import { normalizeHotelDisplayName } from '../utils/hotel-selection-identity.util';
 import { ReferenceDataCacheService } from '../../../common/cache/reference-data-cache.service';
 import { HotelGalleryService } from '../../hotels/services/hotel-gallery.service';
+import { withEarlyArrivalHotelCheckIn } from '../utils/early-arrival-hotel-window.util';
 import { OfflineHotelMealPricingService } from './offline-hotel-meal-pricing.service';
+import { isHouseboatOnlyCity, loadHouseboatCities, sameHouseboatPreference } from '../utils/houseboat-city-policy.util';
 import {
   mealFlagsFromRoom,
   OfflineMealBreakdown,
@@ -142,8 +144,9 @@ export type OfflineRateResolution = {
   providerHotelCode: string;
   hotelName: string;
   category: number;
-  /** The route that was actually matched after stale UI route IDs are reconciled. */
+  /** The active route on the selected itinerary. */
   routeId: number;
+  earlyArrivalCheckInDate?: string;
   routeDate: string;
   rateOptionId: string;
   bookingCode: string;
@@ -179,15 +182,55 @@ export type OfflineRateResolution = {
   mealPlanBreakdown: OfflineMealBreakdown;
   nightlyMealPlanBreakdown: OfflineMealBreakdown[];
   currency: string;
-  nightlyRates: Array<{
-    date: string;
-    baseAmount: number;
-    marginPercentage: number;
-    marginAmount: number;
-    sellAmount: number;
-    mealPlanBreakdown?: OfflineMealBreakdown;
-  }>;
+  nightlyRates: OfflineRouteNight[];
 };
+
+type OfflineRouteNight = {
+  date: string;
+  baseAmount: number;
+  marginPercentage: number;
+  marginAmount: number;
+  sellAmount: number;
+  roomCost?: number;
+  extraBedAmount?: number;
+  childWithBedAmount?: number;
+  childWithoutBedAmount?: number;
+  mealPlanBreakdown?: OfflineMealBreakdown;
+};
+
+/** The first travel row carries both verified nights when early check-in adds a hotel-only night. */
+export function resolveOfflineRouteCharge(
+  nightlyRates: OfflineRouteNight[],
+  routeDate: string,
+  previousNightDate?: string,
+): OfflineRouteNight | undefined {
+  const arrival = nightlyRates.find(night => night.date === routeDate);
+  if (!previousNightDate || !arrival) return arrival;
+  const previousNight = nightlyRates.find(night => night.date === previousNightDate);
+  if (!previousNight || !(previousNight.sellAmount > 0 && arrival.sellAmount > 0)) return undefined;
+
+  const sum = (left?: number, right?: number) => Number(((left || 0) + (right || 0)).toFixed(2));
+  const earlyMeals = previousNight.mealPlanBreakdown;
+  const arrivalMeals = arrival.mealPlanBreakdown;
+  const meals = arrivalMeals || earlyMeals;
+  return {
+    ...arrival,
+    baseAmount: sum(previousNight.baseAmount, arrival.baseAmount),
+    roomCost: sum(previousNight.roomCost, arrival.roomCost),
+    sellAmount: sum(previousNight.sellAmount, arrival.sellAmount),
+    marginAmount: sum(previousNight.marginAmount, arrival.marginAmount),
+    extraBedAmount: sum(previousNight.extraBedAmount, arrival.extraBedAmount),
+    childWithBedAmount: sum(previousNight.childWithBedAmount, arrival.childWithBedAmount),
+    childWithoutBedAmount: sum(previousNight.childWithoutBedAmount, arrival.childWithoutBedAmount),
+    ...(meals ? { mealPlanBreakdown: {
+      ...meals,
+      totalBreakfastCost: sum(earlyMeals?.totalBreakfastCost, arrivalMeals?.totalBreakfastCost),
+      totalLunchCost: sum(earlyMeals?.totalLunchCost, arrivalMeals?.totalLunchCost),
+      totalDinnerCost: sum(earlyMeals?.totalDinnerCost, arrivalMeals?.totalDinnerCost),
+      totalMealPlanCost: sum(earlyMeals?.totalMealPlanCost, arrivalMeals?.totalMealPlanCost),
+    } } : {}),
+  };
+}
 
 type OfflineCatalogRows = {
   roomsByHotel: Map<number, any[]>;
@@ -310,6 +353,14 @@ export class OfflineHotelCatalogService {
     const startedAt = Date.now();
     const hotelsByRoute = new Map<number, HotelSearchResult[]>();
     const stayBlocks = this.buildStayBlocks(routes, noOfNights);
+    const houseboatCities = await loadHouseboatCities(this.prisma);
+    const houseboatBlocks = new Set(stayBlocks.filter(block => isHouseboatOnlyCity(block.destination, houseboatCities)));
+    const houseboatCategory = houseboatBlocks.size > 0
+      ? await this.prisma.dvi_hotel_category.findFirst({
+          where: { hotel_category_code: 'HOUSEBOAT', status: 1, deleted: 0 },
+          select: { hotel_category_id: true },
+        })
+      : null;
     HotelAvailabilityTimingLogger.log('OFFLINE_CATALOG_STAGE', {
       stage: 'build-stay-blocks',
       durationMs: Date.now() - startedAt,
@@ -353,17 +404,27 @@ export class OfflineHotelCatalogService {
 
     const offerBuildStartedAt = Date.now();
     for (const block of stayBlocks) {
-      const fetchedHotels = await this.fetchOfflineHotelsForStayBlock(
+      const properties = hotelsByBlock.get(this.blockCacheKey(block, roomCount, occupancyKey)) || [];
+      const houseboats = houseboatBlocks.has(block) && houseboatCategory
+        ? properties.filter(hotel => hotel.hotel_category === houseboatCategory.hotel_category_id)
+        : [];
+      const fetchOffers = (hotels: typeof properties, mealPlan: string, requireMealPlan = false) => this.fetchOfflineHotelsForStayBlock(
         block,
         roomCount,
         occupancyKey,
         adultCount,
         childCount,
         catalogRows,
-        hotelsByBlock.get(this.blockCacheKey(block, roomCount, occupancyKey)),
-        requestedMealPlanCode,
+        hotels,
+        mealPlan,
         supplementCounts,
+        requireMealPlan,
       );
+      const fetchedHotels = await fetchOffers(
+        houseboats.length ? properties.filter(hotel => hotel.hotel_category !== houseboatCategory?.hotel_category_id) : properties,
+        requestedMealPlanCode,
+      );
+      const houseboatOffers = houseboats.length ? await fetchOffers(houseboats, 'AP', true) : [];
       const preferredCategorySet = new Set(
         (preferredCategories || [])
           .map(Number)
@@ -372,6 +433,9 @@ export class OfflineHotelCatalogService {
       const hotels = preferredCategorySet.size > 0
         ? fetchedHotels.filter((hotel: any) => preferredCategorySet.has(Number(hotel.rating || hotel.category || 0)))
         : fetchedHotels;
+      hotels.push(...houseboatOffers.filter(hotel => hotel.mealPlanCode === 'AP').map(hotel => ({
+        ...hotel, hotelCategoryCode: 'HOUSEBOAT', isHouseboat: true, houseboatOnly: true,
+      })));
 
       for (const routeId of block.routeIds) {
         hotelsByRoute.set(routeId, hotels);
@@ -399,6 +463,45 @@ export class OfflineHotelCatalogService {
       routeCount: hotelsByRoute.size,
     });
     return hotelsByRoute;
+  }
+
+  async fetchSelectedHotelRates(params: {
+    routes: any[];
+    routeId: number;
+    noOfNights: number;
+    hotelCode: string;
+    roomCount: number;
+    adultCount: number;
+    childCount: number;
+    supplementCounts: Partial<SupplementCounts>;
+  }): Promise<HotelSearchResult[]> {
+    const block = this.buildStayBlocks(params.routes, params.noOfNights)
+      .find(stay => stay.routeIds.includes(params.routeId));
+    if (!block) return [];
+
+    const occupancyKey = 'selected-hotel';
+    const hotelsByBlock = await this.loadHotelsByStayBlock([block], params.roomCount, occupancyKey);
+    const numericHotelCode = params.hotelCode.match(/(?:^|[^0-9])(\d+)$/)?.[1];
+    const hotels = (hotelsByBlock.get(this.blockCacheKey(block, params.roomCount, occupancyKey)) || [])
+      .filter(hotel => [hotel.hotel_code, hotel.hotel_id].some(value => {
+        const code = String(value ?? '').trim();
+        return code === params.hotelCode || code === numericHotelCode;
+      }));
+    if (hotels.length === 0) return [];
+
+    const dates = this.getNightDates(block.checkInDate, block.checkOutDate);
+    const catalog = await this.loadCatalogRows(hotels, dates);
+    // Keep the default result for existing selections. Use the existing
+    // explicit-plan validation to expose other fully priced stay options.
+    // A legacy room reference is shared across plans, so keep separate
+    // parent results for each plan while retaining the existing reference.
+    const results = await Promise.all(['', 'CP', 'MAP', 'AP'].map(code =>
+      this.fetchOfflineHotelsForStayBlock(
+        block, params.roomCount, occupancyKey, params.adultCount, params.childCount,
+        catalog, hotels, code, params.supplementCounts,
+      ),
+    ));
+    return results.flat();
   }
 
   private buildStayBlocks(routes: any[], noOfNights: number): StayBlock[] {
@@ -435,7 +538,7 @@ export class OfflineHotelCatalogService {
       if (!currentBlock) {
         currentBlock = {
           destination,
-          checkInDate,
+          checkInDate: String(route.hotelCheckInDate || checkInDate),
           checkOutDate,
           routeIds: [routeId],
           lastDate: routeDate,
@@ -447,7 +550,7 @@ export class OfflineHotelCatalogService {
       const isConsecutiveDay =
         routeDate.getTime() - currentBlock.lastDate.getTime() === 24 * 60 * 60 * 1000;
 
-      if (isSameDestination && isConsecutiveDay) {
+      if (isSameDestination && isConsecutiveDay && sameHouseboatPreference(route, routes[routeIndex - 1])) {
         currentBlock.checkOutDate = checkOutDate;
         currentBlock.routeIds.push(routeId);
         currentBlock.lastDate = routeDate;
@@ -491,14 +594,15 @@ export class OfflineHotelCatalogService {
     prefetchedHotels?: any[],
     requestedMealPlanCode = '',
     supplementCounts: Partial<SupplementCounts> = {},
+    requireMealPlan = false,
   ): Promise<HotelSearchResult[]> {
     const dateList = this.getNightDates(block.checkInDate, block.checkOutDate);
     if (dateList.length === 0) {
       return [];
     }
 
-    const cityCandidates = await this.resolveCityCandidates(block.destination);
-    if (cityCandidates.length === 0) {
+    const cityCandidates = prefetchedHotels ? [] : await this.resolveCityCandidates(block.destination);
+    if (!prefetchedHotels && cityCandidates.length === 0) {
       return [];
     }
 
@@ -540,7 +644,10 @@ export class OfflineHotelCatalogService {
     const results: HotelSearchResult[] = [];
     for (const hotel of hotels as any[]) {
       const gallery = galleryByHotel?.get(Number(hotel.hotel_id)) || [];
-      const offers = await this.buildRoomOffers(hotel, dateList, roomCount, adultCount, childCount, catalogRows, requestedMealPlanCode, supplementCounts);
+      const allOffers = await this.buildRoomOffers(hotel, dateList, roomCount, adultCount, childCount, catalogRows, requestedMealPlanCode, supplementCounts);
+      const offers = requireMealPlan
+        ? allOffers.filter(offer => (offer.mealPlanBreakdown.mealPlanCode || offer.mealPlan) === requestedMealPlanCode)
+        : allOffers;
       if (offers.length === 0) {
         continue;
       }
@@ -633,13 +740,7 @@ const bestOffer = (
         totalChildWithBedCost: bestOffer.nightlyChildWithBedCost[0] || 0,
         totalChildWithoutBedCost: bestOffer.nightlyChildWithoutBedCost[0] || 0,
         nightlyMealPlanBreakdown: bestOffer.nightlyMealPlanBreakdown,
-        nightlyRates: dateList.map((date, index) => ({
-          date,
-          baseAmount: bestOffer.nightlyBase[index] || 0,
-          marginPercentage: bestOffer.hotelMarginPercentage,
-          marginAmount: bestOffer.nightlyMargin[index] || 0,
-          sellAmount: bestOffer.nightlySell[index] || 0,
-        })),
+        nightlyRates: this.getOfferNightlyRates(bestOffer, dateList),
         priceLabel: 'Price subject to hotel approval',
         priceSource: 'DATABASE',
         bookingMode: 'MANUAL_APPROVAL',
@@ -713,13 +814,7 @@ const bestOffer = (
             : `Not available on ${offer.unavailableDates.join(', ')}. The continuous stay is unavailable because rates are missing for another linked night.`,
           approvalStatus: 'NOT_REQUESTED',
           manualConfirmationStatus: 'NOT_STARTED',
-          nightlyRates: dateList.map((date, index) => ({
-            date,
-            baseAmount: offer.nightlyBase[index] || 0,
-            marginPercentage: offer.hotelMarginPercentage,
-            marginAmount: offer.nightlyMargin[index] || 0,
-            sellAmount: offer.nightlySell[index] || 0,
-          })),
+          nightlyRates: this.getOfferNightlyRates(offer, dateList),
         })),
         } as HotelSearchResult & Record<string, unknown>);
 
@@ -832,6 +927,21 @@ const bestOffer = (
       Math.max(Number(roomCount || 1), 1),
       occupancyKey,
     ].join('|').toLowerCase();
+  }
+
+  private getOfferNightlyRates(offer: OfflineRoomOffer, dates: string[]) {
+    return dates.map((date, index) => ({
+      date,
+      baseAmount: offer.nightlyBase[index],
+      roomCost: offer.nightlyRoomCost[index],
+      extraBedAmount: offer.nightlyExtraBedCost[index],
+      childWithBedAmount: offer.nightlyChildWithBedCost[index],
+      childWithoutBedAmount: offer.nightlyChildWithoutBedCost[index],
+      marginPercentage: offer.hotelMarginPercentage,
+      marginAmount: offer.nightlyMargin[index],
+      sellAmount: offer.nightlySell[index],
+      mealPlanBreakdown: offer.nightlyMealPlanBreakdown[index],
+    }));
   }
 
   /** Load hotel masters with SQL city predicates, once per logical stay block. */
@@ -1150,15 +1260,13 @@ const bestOffer = (
     for (const room of activeRooms) {
       const roomTypeId = Number(room.room_type_id || 0);
       const roomPlans = catalogRows.ratePlansByRoom.get(Number(room.room_ID || 0)) || [];
-      const matchingPlans = roomPlans.filter((plan: any) => {
-        const requested = inferCanonicalHotelRatePlanCode(requestedMealPlanCode);
-        return !requested || inferCanonicalHotelRatePlanCode(`${plan.rateplan_id || ''} ${plan.rateplan_name || ''} ${plan.meal_plan_description || ''}`) === requested;
-      });
-const requested = inferCanonicalHotelRatePlanCode(requestedMealPlanCode);
+      const requested = inferCanonicalHotelRatePlanCode(requestedMealPlanCode);
 
 // Check every configured rate plan matching the requested meal plan.
 // Existing per-plan pricing and full-stay validation remain unchanged.
-const plansToOffer = requested ? matchingPlans : roomPlans;
+const plansToOffer = requested
+  ? roomPlans.filter(plan => this.resolveCatalogRatePlanCode(plan) === requested)
+  : roomPlans;
 const seenRatePlanIds = new Set<string>();
 
 for (const plan of plansToOffer) {
@@ -1172,9 +1280,7 @@ for (const plan of plansToOffer) {
   // An alternative cannot be selected safely without its own identity.
   if (!isDefaultRatePlan && !ratePlanId.trim()) continue;
 
-  const planMealCode = inferCanonicalHotelRatePlanCode(
-    `${plan.rateplan_id || ''} ${plan.rateplan_name || ''} ${plan.meal_plan_description || ''}`,
-  ) || this.resolveMealPlan(
+  const planMealCode = this.resolveCatalogRatePlanCode(plan) || this.resolveMealPlan(
     room,
     requestedMealPlanCode,
     catalogRows.ratePlansByRoom,
@@ -1612,19 +1718,22 @@ nightlyBase,
       });
     }
 
-    const dateList = this.getNightDates(checkInDate, checkOutDate);
-    const requestedRouteDate = String(input.routeDate || '').slice(0, 10);
-    const routeDateOnly = requestedRouteDate || (() => {
-      const parsed = requestedRoute
-        ? new Date(requestedRoute.itinerary_route_date)
-        : null;
-      return parsed && !Number.isNaN(parsed.getTime()) ? parsed.toISOString().slice(0, 10) : '';
-    })();
+    const routes = await this.prisma.dvi_itinerary_route_details.findMany({
+      where: { itinerary_plan_ID: Number(input.planId), deleted: 0, status: 1 },
+      orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_ID: 'asc' }],
+    });
+    const hotelSearchRoutes = await withEarlyArrivalHotelCheckIn(this.prisma, Number(input.planId), routes);
+    const previousNight = hotelSearchRoutes[0]?.hotelCheckInDate;
+    const earlyStay = previousNight
+      ? this.buildStayBlocks(hotelSearchRoutes, Number(plan.no_of_nights || 0)).find(
+          block => block.checkInDate === previousNight && block.routeIds.includes(Number(input.routeId)),
+        )
+      : undefined;
+    if (earlyStay && (checkInDate !== earlyStay.checkInDate || checkOutDate !== earlyStay.checkOutDate)) {
+      throw new Error(`Offline rate must cover the full stay from ${earlyStay.checkInDate} through ${earlyStay.checkOutDate}.`);
+    }
 
-    // Availability rows can outlive an itinerary route edit. In that case the
-    // browser still has the old route ID, but it does have the current route
-    // date on the selected card. Reconcile that date to the current plan
-    // before persisting instead of rejecting a valid offline option.
+    const dateList = this.getNightDates(checkInDate, checkOutDate);
     const route = requestedRoute;
 
     const routeDate = new Date(route.itinerary_route_date);
@@ -1713,6 +1822,7 @@ if (
       category: Number(hotel.hotel_category || 0),
       routeId: Number(route.itinerary_route_ID),
       routeDate: resolvedRouteDateOnly,
+      ...(earlyStay?.routeIds[0] === Number(input.routeId) ? { earlyArrivalCheckInDate: earlyStay.checkInDate } : {}),
       rateOptionId: input.rateOptionId,
       bookingCode: input.rateOptionId,
       searchReference: input.rateOptionId,
@@ -1750,14 +1860,7 @@ if (
       childWithBedCount: Number(plan.total_child_with_bed || 0),
       childWithoutBedCount: Number(plan.total_child_without_bed || 0),
       currency: 'INR',
-      nightlyRates: dateList.map((date, index) => ({
-        date,
-        baseAmount: offer.nightlyBase[index] || 0,
-        marginPercentage: offer.hotelMarginPercentage,
-        marginAmount: offer.nightlyMargin[index] || 0,
-        sellAmount: offer.nightlySell[index] || 0,
-        mealPlanBreakdown: offer.nightlyMealPlanBreakdown[index],
-      })),
+      nightlyRates: this.getOfferNightlyRates(offer, dateList),
     };
   }
 
@@ -1768,10 +1871,7 @@ if (
   ): { extraBedRate: number; childWithBedRate: number; childWithoutBedRate: number } {
     const plans = ratePlansByRoom.get(Number(room?.room_ID || 0)) || [];
     const requested = inferCanonicalHotelRatePlanCode(requestedMealPlanCode);
-    const plan = plans.find((candidate: any) => {
-      const text = `${candidate.rateplan_id || ''} ${candidate.rateplan_name || ''} ${candidate.meal_plan_description || ''}`;
-      return requested ? inferCanonicalHotelRatePlanCode(text) === requested : true;
-    }) || plans[0];
+    const plan = plans.find(candidate => !requested || this.resolveCatalogRatePlanCode(candidate) === requested) || plans[0];
     const occupancy = this.parseJsonObject(plan?.occupancy);
     const extraBedRate = Number(occupancy.EXTRABED ?? occupancy.EXTRAADULT ?? occupancy.EXTRACHILD ?? 0);
     const childWithBedRate = Number(occupancy.CHILDWITHBED ?? occupancy.CHILD_WITH_BED ?? occupancy.CWB ?? 0);
@@ -1846,15 +1946,23 @@ return offer.isDefaultRatePlan === false && offer.ratePlanId
     }
   }
 
+  private resolveCatalogRatePlanCode(plan: {
+    rateplan_id?: string | null;
+    rateplan_name?: string | null;
+    meal_plan_description?: string | null;
+  }) {
+    const { rateplan_id, rateplan_name, meal_plan_description } = plan;
+    return inferCanonicalHotelRatePlanCode(rateplan_id) ||
+      inferCanonicalHotelRatePlanCode(rateplan_name) ||
+      inferCanonicalHotelRatePlanCode(meal_plan_description) ||
+      inferCanonicalHotelRatePlanCode(`${rateplan_id || ''} ${rateplan_name || ''} ${meal_plan_description || ''}`);
+  }
+
   private resolveMealPlan(room: any, requestedMealPlanCode = '', ratePlansByRoom?: Map<number, any[]>): string {
     const requested = inferCanonicalHotelRatePlanCode(requestedMealPlanCode);
     if (requested && ratePlansByRoom) {
       const roomPlans = ratePlansByRoom.get(Number(room?.room_ID || 0)) || [];
-      const hasRequestedPlan = roomPlans.some((plan: any) =>
-        inferCanonicalHotelRatePlanCode(
-          `${plan?.rateplan_id || ''} ${plan?.rateplan_name || ''} ${plan?.meal_plan_description || ''}`,
-        ) === requested,
-      );
+      const hasRequestedPlan = roomPlans.some(plan => this.resolveCatalogRatePlanCode(plan) === requested);
       if (hasRequestedPlan) return requested;
     }
 

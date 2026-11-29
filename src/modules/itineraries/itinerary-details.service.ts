@@ -25,6 +25,7 @@ import {
 } from './utils/entry-ticket-breakdown.util';
 import { ItineraryDetailsVehicleKmService } from './services/itinerary-details-vehicle-km.service';
 import { getFinalTerminalDepartureText } from './utils/final-terminal-departure-text.util';
+import { shouldOmitSyntheticDepartureStart } from './utils/departure-timeline-display.util';
 import { getTransportEarlyArrivalMessage } from './transport-early-arrival';
 import { ItineraryHotelDetailsTboService } from './itinerary-hotel-details-tbo.service';
 import { SystemRole } from '../auth/constants/system-role.constants';
@@ -435,8 +436,13 @@ export interface VehicleSelectionDto {
 
 // NOTE: Hotel fields removed hotels come from a separate endpoint now.
 export interface ItineraryDetailsResponseDto {
+  quoteRevision?: {
+    historical: boolean;
+    entries: Array<{ quoteId: string; number: number; reasons: string[]; changedAt: string; changedBy: string | null; overallCost: string | null; current: boolean }>;
+  };
   quoteId: string;
   planId: number;
+  selectedHotelGroupType?: number | null;
   agentSellingProfit?: number;
 
   // Continue Planning chain
@@ -471,7 +477,13 @@ export interface ItineraryDetailsResponseDto {
   preferredHotelCategory?: string | number[] | null;
   hotel_facilities?: string[] | string | null;
   hotelFacilities?: string[] | string | null;
-  isConfirmed?: boolean;
+    isConfirmed?: boolean;
+
+  confirmedVehiclePreviewRows?: Array<{
+    vehicleTypeId: number;
+    quantity: number;
+    amount: number;
+  }> | null;
  confirmed_itinerary_plan_ID?: number; // ID needed for /confirmed/:id endpoint
   special_instructions?: string | null;
   specialInstructions?: string | null;
@@ -2262,6 +2274,7 @@ const foodTypeMap: Record<string, string> = {
     const plan = await this.prisma.dvi_itinerary_plan_details.findFirst({
       where: { itinerary_quote_ID: quoteId, deleted: 0 },
       orderBy: { itinerary_plan_ID: 'desc' },
+      include: { quote_revision: true },
     });
 
  if (!plan) {
@@ -2269,6 +2282,8 @@ const foodTypeMap: Record<string, string> = {
 }
 
 const planId = plan.itinerary_plan_ID;
+ const revision = plan.quote_revision;
+ const historical = Boolean(revision?.superseded_at);
 
 const itineraryTextSettings = await this.globalSettingsService.getItineraryTextSettings();
 
@@ -2356,6 +2371,18 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
       entryTicketRowsByRouteHotspotId.set(routeHotspotId, rows);
     }
 
+    const allHotelRows = hotelCostOverride?.rows ?? await this.prisma.dvi_itinerary_plan_hotel_details.findMany({
+      where: { itinerary_plan_id: planId, deleted: 0, status: 1 },
+    });
+    const persistedHotelGroups = [...new Set(allHotelRows.map((row) => Number(row.group_type || 0)))]
+      .filter((value) => value > 0)
+      .sort((a, b) => a - b);
+    const savedHotelGroupType = plan.selected_hotel_group_type;
+    const selectedHotelGroupType = savedHotelGroupType && persistedHotelGroups.includes(savedHotelGroupType)
+      ? savedHotelGroupType
+      : null;
+    const activeHotelGroupType = groupType ?? selectedHotelGroupType ?? persistedHotelGroups[0];
+
  // ------------------------- HOTELS FOR TIMELINE ----------------------
     let timelineHotelRows: any[] = [];
 
@@ -2377,11 +2404,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
     } else {
  // If draft, fetch from draft hotels table
       const timelineHotelWhere: any = { itinerary_plan_id: planId, deleted: 0 };
-      if (groupType !== undefined) {
-        timelineHotelWhere.group_type = groupType;
-      } else {
- timelineHotelWhere.group_type = 1; // Default to first recommendation
-      }
+      timelineHotelWhere.group_type = groupType ?? selectedHotelGroupType ?? 1;
 
       timelineHotelRows = await this.prisma.dvi_itinerary_plan_hotel_details.findMany({
         where: timelineHotelWhere,
@@ -3027,7 +3050,9 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
         return false;
       })();
 
-      if (!(isLateArrivalDay1 && !hasAttractions)) {
+      if (!(isLateArrivalDay1 && !hasAttractions) && !shouldOmitSyntheticDepartureStart({
+        routeIndex: index, routeCount: routes.length, rows: routeHotspots,
+      })) {
         let startTimeRange: string | null = null;
 
         if (startHotspot) {
@@ -6065,9 +6090,32 @@ sightseeingDistance, // local sightseeing separately
         vendorMarginGstType === 2
           ? roundCurrency((vendorMarginAmount * vendorMarginGstPercentage) / 100)
           : 0;
-      const grandTotal = roundCurrency(
-        subtotal + vehicleGstAmount + vendorMarginAmount + vendorMarginGstAmount,
-      );
+   const recalculatedGrandTotal = roundCurrency(
+  subtotal + vehicleGstAmount + vendorMarginAmount + vendorMarginGstAmount,
+);
+
+// The saved eligible-row price is authoritative after Confirm Upgrade.
+const savedGrandTotal = Number(totalAmount);
+
+const grandTotal =
+  Number.isFinite(savedGrandTotal) && savedGrandTotal > 0
+    ? roundCurrency(savedGrandTotal)
+    : recalculatedGrandTotal;
+
+// Keep reporting the calculation discrepancy for investigation.
+if (
+  savedGrandTotal > 0 &&
+  Math.abs(recalculatedGrandTotal - grandTotal) > 0.01
+) {
+  console.warn("[VEHICLE_DETAILS_PRICE_DIFFERENCE]", {
+    planId,
+    vehicleTypeId,
+    eligibleId: eligible.itinerary_plan_vendor_eligible_ID,
+    savedGrandTotal,
+    recalculatedGrandTotal,
+    difference: roundCurrency(recalculatedGrandTotal - grandTotal),
+  });
+}
 
       if (process.env.DEBUG_VEHICLE_KM_SUMMARY === 'true') {
  console.log('[VEHICLE_DISTANCE_SUMMARY_SOURCE]', {
@@ -6647,21 +6695,6 @@ const hasRequiredVehicleSelection =
 
  // 1. Calculate Hotel Costs with detailed breakdown
  // Filter by group_type if provided (for hotel recommendation tabs)
-    const hotelWhere: any = { itinerary_plan_id: planId, deleted: 0, status: 1 };
-    const allHotelRows = hotelCostOverride?.rows ?? await this.prisma.dvi_itinerary_plan_hotel_details.findMany({
-      where: hotelWhere,
-    });
-    // The PHP page prices one recommendation at a time. The details page has
-    // no group query on its initial load, so use Recommended #1 and fall back
-    // to the first persisted group when that package is absent.
-    const persistedHotelGroups = Array.from(new Set(
-      (allHotelRows as any[])
-        .map((row) => Number(row?.group_type || 0))
-        .filter((value) => value > 0),
-    )).sort((a, b) => a - b);
-    const activeHotelGroupType = groupType ?? (persistedHotelGroups.includes(1)
-      ? 1
-      : persistedHotelGroups[0]);
     const hotelRows = hotelCostOverride?.rows ?? (
       activeHotelGroupType
         ? (allHotelRows as any[]).filter((row) => Number(row?.group_type || 0) === activeHotelGroupType)
@@ -6821,6 +6854,7 @@ const hasRequiredVehicleSelection =
  // night. The stored hotel amount is the normal stay amount, so the
  // extra-payment flow must bill one additional room night.
       const earlyCheckInBillingMultiplier =
+        Boolean(confirmedPlan) &&
         Number((h as any).early_checkin || 0) === 1 &&
         Number((h as any).early_checkin_extra_payment_applicable || 0) === 1
           ? 2
@@ -7175,10 +7209,12 @@ if (isRepeatedNight) {
           const selectedNightlyRates = Array.isArray(selectedSnapshot.nightlyRates)
             ? selectedSnapshot.nightlyRates
             : [];
-          const selectedNightlyRate = selectedNightlyRates.find((rate: any) =>
-            String(rate?.date || rate?.itineraryRouteDate || '').slice(0, 10) ===
-            String(selected.routeDate || selected.date || '').slice(0, 10),
-          ) || (selectedNightlyRates.length === 1 ? selectedNightlyRates[0] : null);
+          const selectedNightlyRate = selectedSnapshot.earlyCheckInPaymentStatus === 'RATE_VERIFIED'
+            ? null
+            : selectedNightlyRates.find((rate: any) =>
+                String(rate?.date || rate?.itineraryRouteDate || '').slice(0, 10) ===
+                String(selected.routeDate || selected.date || '').slice(0, 10),
+              ) || (selectedNightlyRates.length === 1 ? selectedNightlyRates[0] : null);
           const firstPositiveAmount = (...values: unknown[]): number => {
             for (const value of values) {
               const amount = readAmount(value);
@@ -7773,6 +7809,174 @@ const vehicleTermsCondition = resolveVehicleTermsCondition({
 // calls always pass req.user.role and are filtered by the role policy.
 const canViewCostBreakdown =
   viewerRole === undefined ? true : canViewItineraryCostBreakdown(viewerRole);
+
+let confirmedVehiclePreviewRows:
+  ItineraryDetailsResponseDto['confirmedVehiclePreviewRows'] =
+    confirmedPlan || Number(plan.quotation_status) === 1
+      ? null
+      : undefined;
+
+if (
+  confirmedPlan &&
+  shouldIncludeVehicles &&
+  !historical &&
+  confirmedPlan.status === 1 &&
+  confirmedPlan.itinerary_cancellation_status === 0 &&
+  confirmedPlan.trip_end_date_and_time &&
+  confirmedPlan.trip_end_date_and_time.getTime() > Date.now() &&
+  (canViewCostBreakdown || isAgentRole(viewerRole))
+) {
+  const [requirements, assignments] = await Promise.all([
+    this.prisma.dvi_confirmed_itinerary_plan_vehicle_details.findMany({
+      where: {
+        itinerary_plan_id: planId,
+        status: 1,
+        deleted: 0,
+        cancellation_status: 0,
+      },
+      select: {
+        vehicle_type_id: true,
+        vehicle_count: true,
+      },
+    }),
+
+    this.prisma.dvi_confirmed_itinerary_plan_vendor_eligible_list.findMany({
+      where: {
+        itinerary_plan_id: planId,
+        status: 1,
+        deleted: 0,
+        cancellation_status: 0,
+        itineary_plan_assigned_status: 1,
+      },
+      select: {
+        vehicle_type_id: true,
+        total_vehicle_qty: true,
+        vehicle_count: true,
+        vehicle_grand_total: true,
+      },
+    }),
+  ]);
+
+  const required = new Map<number, number>();
+
+  const priced = new Map<number, {
+    vehicleTypeId: number;
+    quantity: number;
+    amount: number;
+  }>();
+
+  let valid = assignments.length > 0;
+
+  for (const row of requirements) {
+    const id = Number(row.vehicle_type_id);
+    const qty = Number(row.vehicle_count);
+
+    if (
+      !Number.isSafeInteger(id) ||
+      id <= 0 ||
+      !Number.isSafeInteger(qty) ||
+      qty <= 0
+    ) {
+      valid = false;
+      break;
+    }
+
+    required.set(id, (required.get(id) ?? 0) + qty);
+  }
+
+  const assignmentCountByType = new Map<number, number>();
+
+  for (const row of assignments) {
+    const id = Number(row.vehicle_type_id);
+
+    assignmentCountByType.set(
+      id,
+      (assignmentCountByType.get(id) ?? 0) + 1,
+    );
+  }
+
+  for (const row of assignments) {
+    const id = Number(row.vehicle_type_id);
+
+    const storedQty = Number(
+      row.total_vehicle_qty || row.vehicle_count,
+    );
+
+    const requiredQty = required.get(id);
+
+    const qty =
+      assignmentCountByType.get(id) === 1 &&
+      requiredQty !== undefined
+        ? requiredQty
+        : storedQty;
+
+    const unit = Number(row.vehicle_grand_total);
+
+    if (
+      !Number.isSafeInteger(id) ||
+      id <= 0 ||
+      (requirements.length > 0 && !required.has(id)) ||
+      !Number.isSafeInteger(qty) ||
+      qty <= 0 ||
+      !Number.isFinite(unit) ||
+      unit <= 0
+    ) {
+      valid = false;
+      break;
+    }
+
+    const previous = priced.get(id) ?? {
+      vehicleTypeId: id,
+      quantity: 0,
+      amount: 0,
+    };
+
+    priced.set(id, {
+      vehicleTypeId: id,
+      quantity: previous.quantity + qty,
+      amount: money(
+        previous.amount + money(unit * qty),
+      ),
+    });
+  }
+
+  const confirmedTotal = Number(
+    confirmedPlan.total_vehicle_charges,
+  );
+
+  const previewTotal = money(
+    [...priced.values()].reduce(
+      (sum, row) => sum + row.amount,
+      0,
+    ),
+  );
+
+  const quantitiesMatch =
+    requirements.length === 0 ||
+    (
+      required.size === priced.size &&
+      [...required].every(
+        ([id, qty]) => priced.get(id)?.quantity === qty,
+      )
+    );
+
+  const savedTotalMatches =
+    Number.isFinite(confirmedTotal) &&
+    confirmedTotal > 0 &&
+    Math.abs(
+      Math.round(confirmedTotal * 100) -
+      Math.round(previewTotal * 100),
+    ) <= 1;
+
+  if (
+    valid &&
+    quantitiesMatch &&
+    savedTotalMatches
+  ) {
+    confirmedVehiclePreviewRows = [...priced.values()];
+  }
+}
+
 const vehiclesForAgent = isAgentRole(viewerRole)
   ? vehicles.filter((vehicle: any) => vehicle?.isAssigned === true)
   : vehicles;
@@ -7781,9 +7985,29 @@ const visibleVehicles = canViewCostBreakdown
   : isAgentRole(viewerRole)
     ? vehiclesForAgent.map(redactVehicleForAgent)
     : redactVehicleCostBreakdowns(vehicles);
-const visibleCostBreakdown = canViewCostBreakdown
-  ? costBreakdown
-  : redactItineraryCostBreakdown(costBreakdown);
+ const savedCostBreakdown = historical && revision?.frozen_cost_breakdown
+   ? revision.frozen_cost_breakdown as unknown as CostBreakdownDto
+   : costBreakdown;
+ const visibleCostBreakdown = canViewCostBreakdown
+   ? savedCostBreakdown
+   : redactItineraryCostBreakdown(savedCostBreakdown);
+ const overallCost = historical && revision?.overall_cost
+   ? revision.overall_cost.toFixed(2)
+   : netPayable.toFixed(2);
+ const revisions = revision?.status === 'READY'
+   ? await this.prisma.dvi_itinerary_quote_revision.findMany({
+       where: { original_plan_id: revision.original_plan_id, status: 'READY', plan: { deleted: 0 } },
+       orderBy: { revision_number: 'desc' },
+       select: { quote_id: true, revision_number: true, reasons: true, changed_at: true, changed_by: true, overall_cost: true, superseded_at: true },
+     })
+   : [];
+ const revisionUsers = revisions.length > 1
+   ? await this.prisma.dvi_users.findMany({
+     where: { userID: { in: [...new Set(revisions.map((entry) => entry.changed_by))] } },
+     select: { userID: true, username: true },
+   })
+   : [];
+ const revisionAuthors = new Map(revisionUsers.map((user) => [Number(user.userID), user.username]));
 
 // Agent Profit is visible only to Agent and Admin.
 const canViewAgentProfit =
@@ -7797,6 +8021,19 @@ const savedAgentProfit = canViewAgentProfit
 const response: ItineraryDetailsResponseDto = {
   quoteId: plan.itinerary_quote_ID ?? '',
   planId: plan.itinerary_plan_ID,
+  selectedHotelGroupType,
+   ...(historical || revisions.length > 1 ? { quoteRevision: {
+     historical,
+     entries: revisions.map((entry) => ({
+       quoteId: entry.quote_id,
+       number: entry.revision_number,
+       reasons: Array.isArray(entry.reasons) ? entry.reasons.filter((reason): reason is string => typeof reason === 'string') : [],
+       changedAt: entry.changed_at.toISOString(),
+       changedBy: revisionAuthors.get(entry.changed_by) ?? null,
+       overallCost: entry.quote_id === quoteId ? overallCost : entry.overall_cost?.toFixed(2) ?? null,
+       current: !entry.superseded_at,
+     })),
+   } } : {}),
 
   ...(canViewAgentProfit
     ? { agentSellingProfit: savedAgentProfit }
@@ -7827,8 +8064,9 @@ const response: ItineraryDetailsResponseDto = {
       preferredHotelCategory: (plan as any).preferred_hotel_category ?? null,
       hotel_facilities: (plan as any).hotel_facilities ?? null,
       hotelFacilities: (plan as any).hotel_facilities ?? null,
-      isConfirmed: !!confirmedPlan,
-      confirmed_itinerary_plan_ID: confirmedPlan?.confirmed_itinerary_plan_ID,
+     isConfirmed: !!confirmedPlan,
+confirmedVehiclePreviewRows,
+confirmed_itinerary_plan_ID: confirmedPlan?.confirmed_itinerary_plan_ID,
       special_instructions: specialInstructions,
       specialInstructions,
       special_instruction: specialInstructions,
@@ -7851,7 +8089,7 @@ transport_early_arrival_location_name: (plan as any).transport_early_arrival_loc
       adults: plan.total_adult ?? 0,
       children: plan.total_children ?? 0,
       infants: plan.total_infants ?? 0,
- overallCost: netPayable.toFixed(2), // Use calculated net payable
+ overallCost,
 meal_plan_code: (plan as any).meal_plan_code ?? null,
 mealPlanCode: (plan as any).meal_plan_code ?? null,
 
@@ -8148,6 +8386,7 @@ if (canViewAllLatestItineraries) {
       AND: [
         ...(roleOr ? [roleOr] : []),
         ...(s ? [{ OR: searchOr }] : []),
+        { OR: [{ quote_revision: { is: null } }, { quote_revision: { is: { status: 'READY', superseded_at: null } } }] },
       ],
     };
 

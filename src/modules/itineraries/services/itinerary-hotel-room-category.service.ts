@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../../../prisma.service';
 import { ItineraryHotelDetailsTboService } from '../itinerary-hotel-details-tbo.service';
 import { resolveHotelOccupancyPricing } from '../utils/hotel-selection-pricing.util';
+import { latestAxisRoomsOccupancyValues } from '../utils/axisrooms-occupancy-rate.util';
 
 @Injectable()
 export class ItineraryHotelRoomCategoryService {
@@ -156,53 +157,9 @@ export class ItineraryHotelRoomCategoryService {
         console.warn('[HOTEL_ROOM_CATEGORIES] selected-rate inventory refresh failed', error);
       }
     }
-    const hotelDetailsModel = (this.prisma as any).dvi_itinerary_plan_hotel_details;
-    const activeHotelDetails = hotelDetailsModel?.findFirst
-      ? await hotelDetailsModel.findFirst({
-        where: Number(params.itinerary_plan_hotel_details_ID || 0) > 0
-          ? {
-            itinerary_plan_hotel_details_ID: Number(params.itinerary_plan_hotel_details_ID),
-            itinerary_plan_id: params.itinerary_plan_id,
-            itinerary_route_id: params.itinerary_route_id,
-            deleted: 0,
-            status: 1,
-          }
-          : {
-            itinerary_plan_id: params.itinerary_plan_id,
-            itinerary_route_id: params.itinerary_route_id,
-            hotel_id: params.hotel_id,
-            group_type: params.group_type,
-            deleted: 0,
-            status: 1,
-          },
-        orderBy: { itinerary_plan_hotel_details_ID: 'desc' },
-        select: {
-          itinerary_plan_hotel_details_ID: true,
-          selected_price_snapshot: true,
-        },
-      })
-      : null;
-    const activeHotelDetailsByIdentity = !activeHotelDetails && hotelDetailsModel?.findMany
-      ? await this.findActiveParentByIdentity(hotelDetailsModel, {
-        ...params,
-        itinerary_plan_hotel_details_ID: 0,
-      })
-      : null;
-    const activeHotelDetailsId = Number(
-      activeHotelDetails?.itinerary_plan_hotel_details_ID ||
-      activeHotelDetailsByIdentity?.itinerary_plan_hotel_details_ID ||
-      0,
-    );
-    let selectedSnapshot: any = {};
-    try {
-      const rawSnapshot = activeHotelDetails?.selected_price_snapshot ||
-        activeHotelDetailsByIdentity?.selected_price_snapshot;
-      selectedSnapshot = rawSnapshot
-        ? (typeof rawSnapshot === 'string' ? JSON.parse(rawSnapshot) : rawSnapshot)
-        : {};
-    } catch {
-      selectedSnapshot = {};
-    }
+    const activeHotelDetails = await this.findPersistedHotelParent(params);
+    const activeHotelDetailsId = Number(activeHotelDetails?.itinerary_plan_hotel_details_ID || 0);
+    const selectedSnapshot = this.parseSelectedSnapshot(activeHotelDetails?.selected_price_snapshot);
     const selectedSnapshotRoomType = String(
       selectedSnapshot.roomType ||
       selectedSnapshot.roomTypeName ||
@@ -433,6 +390,13 @@ export class ItineraryHotelRoomCategoryService {
       ? { ...hotelRoom, ...selectedSnapshotOption }
       : hotelRoom;
 
+    const selectedMealPlan = String(
+      (selectedLiveRoomRow as any)?.mealPlan || persistedSnapshot.mealPlan || planDetails.meal_plan_code || '',
+    ).trim().toUpperCase() || null;
+    const axisRoomsRateplanId = ['axisrooms', 'ax'].includes(
+      String(params.provider || hotelRoom.provider || '').trim().toLowerCase(),
+    ) && selectedMealPlan ? `${selectedMealPlan}_PLAN` : undefined;
+
     const canonicalProvider = ['offline', 'axisrooms', 'ax'].includes(
       String(params.provider || hotelRoom.provider || '').trim().toLowerCase(),
     );
@@ -441,6 +405,8 @@ export class ItineraryHotelRoomCategoryService {
         params.hotel_id,
         Number(selectedRoomType.roomId || 0),
         route.itinerary_route_date,
+        axisRoomsRateplanId,
+        Number(planDetails.total_adult || 0) <= Math.max(Number(planDetails.preferred_room_count || 1), 1) ? 'SINGLE' : 'DOUBLE',
       )
       : null;
     if (canonicalProvider && !occupancyRates) {
@@ -475,12 +441,6 @@ export class ItineraryHotelRoomCategoryService {
       selectedPricePerNight ??
       0,
     ) || null;
-    const selectedMealPlan = String(
-      (selectedLiveRoomRow as any)?.mealPlan ||
-      persistedSnapshot.mealPlan ||
-      planDetails.meal_plan_code ||
-      '',
-    ).trim().toUpperCase() || null;
 
     const selectedProvider = String(
       params.provider ||
@@ -510,6 +470,13 @@ export class ItineraryHotelRoomCategoryService {
     // displayed room number before deciding to create, otherwise repeated
     // confirms can target the wrong child row and lose Room 2's selection.
     const roomDetailsModel = (this.prisma as any).dvi_itinerary_plan_hotel_room_details;
+    if (axisRoomsRateplanId && roomDetailsModel?.updateMany) {
+      await this.reconcileUndatedAxisRoomsRoom({
+        hotelDetailsId, planId: params.itinerary_plan_id, routeId: params.itinerary_route_id,
+        routeDate: route.itinerary_route_date, groupType: params.group_type,
+        roomCount: Number(planDetails.preferred_room_count), now,
+      });
+    }
     let roomDetailsId = Number(params.itinerary_plan_hotel_room_details_ID || 0);
     // The client can hold a child ID from a previous hotel-details parent
     // after reset/rebuild. Never re-parent that stale row as a side effect of
@@ -655,6 +622,24 @@ export class ItineraryHotelRoomCategoryService {
         occupancyByRoom.set(roomNumber, current);
       }
       const marginPercentage = selectionMarginPercentage;
+      const extraBeds: number[] = activeRoomRows.map((room: { extra_bed_count?: number }) => Number(room.extra_bed_count || 0));
+      // Automatic selections can have an itinerary-level extra bed but no
+      // child-room allocation. Recover only the missing beds once all rooms
+      // are materialized, preserving any assignment already on the child rows.
+      const completeAxisRoomsAllocation = Boolean(axisRoomsRateplanId) &&
+        activeRoomRows.length === Number(planDetails.preferred_room_count) &&
+        activeRoomRows.length === totalRooms;
+      if (completeAxisRoomsAllocation) {
+        let missing = Math.max(0, Number(planDetails.total_extra_bed || 0) - extraBeds.reduce((sum, count) => sum + count, 0));
+        const firstOccupiedRoom = extraBeds.findIndex((_, index) => (occupancyByRoom.get(index + 1)?.adults || 0) > 0);
+        for (let index = 0; index < extraBeds.length && missing > 0; index++) {
+          const adults = occupancyByRoom.get(index + 1)?.adults || 0;
+          const needed = Math.min(missing, Math.max(0, adults - 2 - extraBeds[index]));
+          extraBeds[index] += needed;
+          missing -= needed;
+        }
+        extraBeds[Math.max(0, firstOccupiedRoom)] += missing;
+      }
       const roomBreakdowns: Array<Record<string, unknown>> = [];
       const selectionRows: Array<Record<string, unknown>> = [];
       let aggregateBase = 0;
@@ -670,13 +655,14 @@ export class ItineraryHotelRoomCategoryService {
         const roomType = availableRoomTypes.find((candidate: any) => Number(candidate.roomTypeId) === roomTypeId);
         const roomTitle = String(roomType?.roomTypeTitle || room.room_type_title || `Room ${roomNumber}`).trim();
         const occupancy = occupancyByRoom.get(roomNumber) || { adults: 0, withBed: 0, withoutBed: 0 };
-        const rates = await this.resolveOccupancyRates(params.hotel_id, roomId, route.itinerary_route_date);
+        const rates = await this.resolveOccupancyRates(params.hotel_id, roomId, route.itinerary_route_date,
+          axisRoomsRateplanId, occupancy.adults <= 1 ? 'SINGLE' : 'DOUBLE');
         const pricing = rates
           ? resolveHotelOccupancyPricing({
             rates,
             roomCount: 1,
             adultCount: occupancy.adults,
-            extraBedCount: Number(room.extra_bed_count || 0),
+            extraBedCount: extraBeds[index],
             childWithBedCount: occupancy.withBed,
             childWithoutBedCount: occupancy.withoutBed,
             marginPercentage,
@@ -687,7 +673,7 @@ export class ItineraryHotelRoomCategoryService {
         const childWithBedRate = pricing?.childWithBedRate ?? Number(room.child_with_bed_charges || 0);
         const childWithoutBedRate = pricing?.childWithoutBedRate ?? Number(room.child_without_bed_charges || 0);
         const roomCost = pricing?.baseTotalPrice ?? roomRate;
-        const extraCost = pricing?.extraBedAmount ?? extraBedRate * Number(room.extra_bed_count || 0);
+        const extraCost = pricing?.extraBedAmount ?? extraBedRate * extraBeds[index];
         const withBedCost = pricing?.childWithBedAmount ?? childWithBedRate * occupancy.withBed;
         const withoutBedCost = pricing?.childWithoutBedAmount ?? childWithoutBedRate * occupancy.withoutBed;
         const subtotal = Number((roomCost + extraCost + withBedCost + withoutBedCost).toFixed(2));
@@ -697,6 +683,13 @@ export class ItineraryHotelRoomCategoryService {
         aggregateWithBed += withBedCost;
         aggregateWithoutBed += withoutBedCost;
         aggregateMargin += margin;
+        if (completeAxisRoomsAllocation && extraBeds[index] > 0 &&
+            (extraBeds[index] !== Number(room.extra_bed_count || 0) || extraBedRate !== Number(room.extra_bed_rate || 0))) {
+          await roomDetailsModel.update({
+            where: { itinerary_plan_hotel_room_details_ID: room.itinerary_plan_hotel_room_details_ID },
+            data: { extra_bed_count: extraBeds[index], extra_bed_rate: extraBedRate, updatedon: now },
+          });
+        }
         selectionRows.push({
           roomIndex: index,
           roomNumber,
@@ -714,7 +707,7 @@ export class ItineraryHotelRoomCategoryService {
           roomOccupancy: occupancy.adults <= 1 ? 'SINGLE' : 'DOUBLE',
           roomRate,
           roomCost,
-          extraBedCount: Number(room.extra_bed_count || 0),
+          extraBedCount: extraBeds[index],
           extraBedRate,
           extraBedCost: Number(extraCost.toFixed(2)),
           childWithBedCount: occupancy.withBed,
@@ -734,7 +727,7 @@ export class ItineraryHotelRoomCategoryService {
         roomOccupancy: 'DOUBLE',
         roomRate: Number((aggregateBase / totalRooms).toFixed(2)),
         baseTotalPrice: Number(aggregateBase.toFixed(2)),
-        extraBedCount: activeRoomRows.reduce((sum: number, room: any) => sum + Number(room.extra_bed_count || 0), 0),
+        extraBedCount: extraBeds.reduce((sum, count) => sum + count, 0),
         extraBedRate: 0,
         extraBedAmount: Number(aggregateExtra.toFixed(2)),
         childWithBedCount: travellerRows.filter((row: any) => Number(row.traveller_type) === 2 && Number(row.child_bed_type) === 2).length,
@@ -814,6 +807,7 @@ export class ItineraryHotelRoomCategoryService {
       ...(occupancyPricing ? {
         roomRate: occupancyPricing.roomRate,
         baseTotalPrice: occupancyPricing.baseTotalPrice,
+        totalRoomCost: occupancyPricing.baseTotalPrice,
         hotelMarginBaseAmount: occupancyPricing.hotelMarginBaseAmount,
         hotelMarginPercentage: occupancyPricing.hotelMarginPercentage,
         hotelMarginAmount: occupancyPricing.hotelMarginAmount,
@@ -827,6 +821,8 @@ export class ItineraryHotelRoomCategoryService {
         childWithoutBedCount: occupancyPricing.childWithoutBedCount,
         childWithoutBedRate: occupancyPricing.childWithoutBedRate,
         childWithoutBedAmount: occupancyPricing.childWithoutBedAmount,
+        pricePerNight: occupancyPricing.totalPrice,
+        selectedPricePerNight: occupancyPricing.totalPrice,
         totalPrice: occupancyPricing.totalPrice,
       } : {}),
     });
@@ -938,6 +934,7 @@ export class ItineraryHotelRoomCategoryService {
     }
     await this.propagateContinuousRoomCategories({
       ...params,
+      itinerary_plan_hotel_details_ID: batchParentId,
       rooms: rooms.map((room) => ({
         room_number: Number(room.room_number),
         room_type_id: Number(room.room_type_id),
@@ -949,6 +946,47 @@ export class ItineraryHotelRoomCategoryService {
       batch: true,
       updatedRoomCount: rooms.length,
     };
+  }
+
+  private async reconcileUndatedAxisRoomsRoom(params: {
+    hotelDetailsId: number;
+    planId: number;
+    routeId: number;
+    routeDate: Date | null;
+    groupType: number;
+    roomCount: number;
+    now: Date;
+  }) {
+    const { hotelDetailsId, planId, routeId, routeDate, groupType, roomCount, now } = params;
+    if (!routeDate || roomCount < 1) return;
+    const roomDetails = this.prisma.dvi_itinerary_plan_hotel_room_details;
+    const scope = {
+      itinerary_plan_hotel_details_id: hotelDetailsId,
+      itinerary_plan_id: planId,
+      itinerary_route_id: routeId,
+      status: 1,
+      deleted: 0,
+    };
+    // Older hotel intent writes omitted both the date and group for newly
+    // created child rows. These rows are invisible to date-scoped edits.
+    const legacyScope = { ...scope, itinerary_route_date: null, group_type: 0, room_id: 0 };
+    const legacy = await roomDetails.findMany({
+      where: legacyScope,
+      select: { itinerary_plan_hotel_room_details_ID: true, room_qty: true },
+    });
+    if (legacy.length === 0) return;
+    const dated = await roomDetails.findMany({
+      where: { ...scope, itinerary_route_date: routeDate },
+      select: { room_qty: true, room_id: true },
+    });
+    if (dated.length === roomCount && dated.every(room => room.room_qty === 1 && room.room_id > 0)) {
+      await roomDetails.updateMany({ where: legacyScope, data: { deleted: 1, status: 0, updatedon: now } });
+    } else if (dated.length === 0 && legacy.length === 1 && legacy[0].room_qty === roomCount) {
+      await roomDetails.updateMany({
+        where: { ...legacyScope, itinerary_plan_hotel_room_details_ID: legacy[0].itinerary_plan_hotel_room_details_ID },
+        data: { itinerary_route_date: routeDate, group_type: groupType, updatedon: now },
+      });
+    }
   }
 
   /**
@@ -994,8 +1032,14 @@ export class ItineraryHotelRoomCategoryService {
     });
 
     const currentDate = new Date(currentRoute.itinerary_route_date).getTime();
-    const provider = String(params.provider || '').trim().toLowerCase();
-    const code = this.normalizeText(params.hotel_code);
+    // Browser cards can carry the local hotel number in place of the
+    // supplier property code. Match siblings against the saved anchor.
+    const anchor = parents.find((parent: any) =>
+      Number(parent.itinerary_plan_hotel_details_ID) === params.itinerary_plan_hotel_details_ID &&
+      Number(parent.itinerary_route_id) === params.itinerary_route_id,
+    );
+    const provider = String(anchor?.hotel_provider || params.provider || '').trim().toLowerCase();
+    const code = this.normalizeText(anchor?.hotel_code || params.hotel_code);
     for (const parent of parents as any[]) {
       const routeId = Number(parent.itinerary_route_id || 0);
       if (!routeId || routeId === Number(params.itinerary_route_id)) continue;
@@ -1095,7 +1139,8 @@ export class ItineraryHotelRoomCategoryService {
    * Occupancy rates are the sole database source for canonical/offline room
    * pricing. Price-book rows are deliberately not consulted here.
    */
-  private async resolveOccupancyRates(hotelId: number, roomId: number, routeDate?: Date | null) {
+  private async resolveOccupancyRates(hotelId: number, roomId: number, routeDate?: Date | null,
+    rateplanId?: string, occupancy: 'SINGLE' | 'DOUBLE' = 'DOUBLE') {
     const occupancyModel = (this.prisma as any).dvi_hotel_occupancy_rate;
     if (!occupancyModel?.findMany || !hotelId || !roomId || !routeDate) return null;
     const date = new Date(routeDate);
@@ -1103,12 +1148,16 @@ export class ItineraryHotelRoomCategoryService {
       where: {
         hotel_id: hotelId,
         room_id: roomId,
+        ...(rateplanId ? { rateplan_id: rateplanId } : {}),
         start_date: { lte: date },
         end_date: { gte: date },
       },
       select: { occupancy_rates: true, start_date: true, received_at: true },
       orderBy: [{ start_date: 'desc' }, { received_at: 'desc' }],
     });
+    // AX category saves use the same exact meal and complete-row precedence
+    // as select-intent pricing. A supplement-only row cannot price a room.
+    if (rateplanId) return latestAxisRoomsOccupancyValues(rows || [], occupancy);
     const row = (rows || []).find((candidate: any) => {
       const rates = candidate?.occupancy_rates;
       return rates && typeof rates === 'object' &&
@@ -1156,40 +1205,12 @@ export class ItineraryHotelRoomCategoryService {
       throw new NotFoundException('Hotel details persistence is unavailable');
     }
 
-    const baseWhere = {
-      itinerary_plan_id: params.itinerary_plan_id,
-      itinerary_route_id: params.itinerary_route_id,
-      group_type: params.group_type,
-      deleted: 0,
-      status: 1,
-    };
-    const existing = requestedId > 0
-      ? await hotelDetailsModel.findFirst({
-        where: {
-          itinerary_plan_hotel_details_ID: requestedId,
-          itinerary_plan_id: params.itinerary_plan_id,
-          itinerary_route_id: params.itinerary_route_id,
-          deleted: 0,
-          status: 1,
-        },
-        select: { itinerary_plan_hotel_details_ID: true },
-      })
-      : await hotelDetailsModel.findFirst({
-        where: { ...baseWhere, hotel_id: params.hotel_id },
-        orderBy: { itinerary_plan_hotel_details_ID: 'desc' },
-        select: { itinerary_plan_hotel_details_ID: true },
-      });
+    const liveRoom = params.selectedLiveRoomRow || params.hotelRoom || {};
+    const existing = await this.findPersistedHotelParent(params, liveRoom);
     if (existing?.itinerary_plan_hotel_details_ID) {
       return Number(existing.itinerary_plan_hotel_details_ID);
     }
 
-    const liveRoom = params.selectedLiveRoomRow || params.hotelRoom || {};
-    if (requestedId === 0 && hotelDetailsModel.findMany) {
-      const identityMatch = await this.findActiveParentByIdentity(hotelDetailsModel, params, liveRoom);
-      if (identityMatch?.itinerary_plan_hotel_details_ID) {
-        return Number(identityMatch.itinerary_plan_hotel_details_ID);
-      }
-    }
     const provider = String(liveRoom.provider || 'staah').trim().toLowerCase();
     const totalPrice = params.selectedTotalPrice || params.selectedPricePerNight || 0;
     const created = await hotelDetailsModel.create({
@@ -1542,45 +1563,39 @@ export class ItineraryHotelRoomCategoryService {
     hotel_code?: string;
     provider?: string;
     hotel_name?: string;
-  }) {
+  }, liveRoom?: any) {
     const hotelDetailsModel = (this.prisma as any).dvi_itinerary_plan_hotel_details;
-    if (!hotelDetailsModel?.findFirst) return null;
+    if (!hotelDetailsModel) return null;
     const requestedId = Number(params.itinerary_plan_hotel_details_ID || 0);
-    const direct = requestedId > 0
-      ? await hotelDetailsModel.findFirst({
-        where: {
-          itinerary_plan_hotel_details_ID: requestedId,
-          itinerary_plan_id: params.itinerary_plan_id,
-          itinerary_route_id: params.itinerary_route_id,
-          deleted: 0,
-          status: 1,
-        },
-        select: { selected_price_snapshot: true, hotel_id: true },
-      })
-      : null;
-    if (direct) return direct;
-
-    const byHotel = await hotelDetailsModel.findFirst({
-      where: {
+    if (hotelDetailsModel.findFirst) {
+      const where = {
         itinerary_plan_id: params.itinerary_plan_id,
         itinerary_route_id: params.itinerary_route_id,
         hotel_id: params.hotel_id,
         group_type: params.group_type,
         deleted: 0,
         status: 1,
-      },
-      orderBy: { itinerary_plan_hotel_details_ID: 'desc' },
-      select: { selected_price_snapshot: true, hotel_id: true },
-    });
-    if (byHotel) return byHotel;
-
-    if (hotelDetailsModel.findMany) {
-      return this.findActiveParentByIdentity(hotelDetailsModel, {
-        ...params,
-        itinerary_plan_hotel_details_ID: 0,
-      });
+      };
+      const select = { itinerary_plan_hotel_details_ID: true, selected_price_snapshot: true, hotel_id: true };
+      // The browser may carry a parent from another recommendation group.
+      // Resolve the active hotel for the clicked group when that ID is stale.
+      const direct = requestedId > 0
+        ? await hotelDetailsModel.findFirst({
+          where: { ...where, itinerary_plan_hotel_details_ID: requestedId },
+          select,
+        })
+        : null;
+      if (direct) return direct;
+      const byHotel = params.hotel_id > 0
+        ? await hotelDetailsModel.findFirst({
+          where,
+          orderBy: { itinerary_plan_hotel_details_ID: 'desc' },
+          select,
+        })
+        : null;
+      if (byHotel) return byHotel;
     }
-    return null;
+    return this.findActiveParentByIdentity(hotelDetailsModel, params, liveRoom);
   }
 
   private matchHotelRooms(

@@ -6,6 +6,8 @@ import {
 } from './hotel-payable-pricing.util';
 import { resolveOfflineHotelPayablePricing } from './hotel-selection-pricing.util';
 import { isFullStayHotelSelection } from './hotel-route-total.util';
+import { projectTboBatchRecommendationNight } from './tbo-map-fallback.util';
+import { assertTboMultiBatchStay, type TboMultiBatchStaySnapshot } from '../../hotels/utils/tbo-multi-batch-stay.util';
 import {
   isTboSupplierBookingCode,
   normalizeHotelDisplayName,
@@ -186,13 +188,51 @@ const selectionPriority = (row: any): number => {
   return 0;
 };
 
-const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
+const selectedView = (row: any, routeId: number, routeDate: string): HotelSelectionSelectedView => {
   let snapshot = parseSnapshot(
     row?.selectedPriceSnapshot ??
     row?.selected_price_snapshot ??
     row?.selection?.selectedPriceSnapshot ??
     row?.selection?.selected_price_snapshot,
   );
+  let splitNight: ReturnType<typeof projectTboBatchRecommendationNight>;
+  const splitStay = snapshot?.tboMultiBatchStay as TboMultiBatchStaySnapshot | undefined;
+  if (snapshot && splitStay?.schemaVersion === 1) {
+    try {
+      assertTboMultiBatchStay(splitStay);
+      const night = projectTboBatchRecommendationNight({
+        ...snapshot,
+        hotelMarginPercentage: snapshot.hotelMarginPercentage ?? row?.hotelMarginPercentage,
+      }, routeId);
+      if (night && (!routeDate || night.date === routeDate)) {
+        // Each saved batch stay allocates an exact payable to each route.
+        // Preserve those cents and make the nightly scope explicit for totals.
+        splitNight = {
+          ...snapshot,
+          pricingScope: 'ROUTE_NIGHT',
+          basePricePerNight: night.basePricePerNight,
+          baseTotalPrice: night.baseTotalPrice,
+          roomRate: night.basePricePerNight,
+          totalRoomCost: night.totalRoomCost,
+          hotelMarginBaseAmount: night.hotelMarginBaseAmount,
+          hotelMarginPercentage: night.hotelMarginPercentage,
+          hotelMarginAmount: night.hotelMarginAmount,
+          hotelMarginTotalAmount: night.hotelMarginTotalAmount,
+          price: night.price,
+          pricePerNight: night.pricePerNight,
+          totalPrice: night.totalPrice,
+          totalStayPrice: night.totalStayPrice,
+          totalHotelCost: night.totalHotelCost,
+          totalAmount: night.totalAmount,
+          totalAmountAfterTax: night.totalAmountAfterTax,
+          selectedPricePerNight: night.selectedPricePerNight,
+          selectedTotalPrice: night.selectedTotalPrice,
+        };
+      }
+    } catch {
+      // Legacy or incomplete batch snapshots still use the saved row pricing.
+    }
+  }
   const roomTypeBreakdown = Array.isArray(snapshot?.roomTypeBreakdown)
     ? snapshot.roomTypeBreakdown.filter((item: any) => item && typeof item === 'object')
     : [];
@@ -206,16 +246,25 @@ const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
     (night: any) => String(night?.date || '').slice(0, 10) === String(routeDate || '').slice(0, 10),
   );
   const pricingScope = String(snapshot?.pricingScope || '').trim().toUpperCase();
-  const isLegacyContinuousOfflineSnapshot =
-    String(snapshot?.provider ?? row?.provider ?? '').trim().toLowerCase() === 'offline' &&
-    pricingScope !== 'ROUTE_NIGHT' &&
-    nightlyRates.length > 1;
+  const isOffline = String(snapshot?.provider ?? row?.provider ?? row?.hotel_provider ?? '')
+    .trim().toLowerCase() === 'offline';
+  const isLegacyContinuousOfflineSnapshot = isOffline && pricingScope !== 'ROUTE_NIGHT' && nightlyRates.length > 1;
   const projectRouteNight = (night: any) => {
     const nightIndex = nightlyRates.indexOf(night);
-    const roomCount = Math.max(Number(snapshot?.roomCount ?? snapshot?.totalRooms ?? row?.roomCount ?? row?.noOfRooms ?? 1), 1);
-    const roomRate = Number(night?.roomRate ?? snapshot?.roomRate ?? 0) > 0
-      ? Number(night?.roomRate ?? snapshot?.roomRate)
-      : Number((Number(night?.baseAmount ?? night?.totalRoomCost ?? 0) / roomCount).toFixed(2));
+    const legacyRoomCount = snapshot?.roomCount ?? snapshot?.totalRooms ?? row?.roomCount ?? row?.noOfRooms;
+    const roomCount = isOffline
+      ? [row?.total_no_of_rooms, row?.noOfRooms, night?.roomCount, snapshot?.roomCount,
+          snapshot?.totalRooms, row?.roomCount].map(Number).find(count => Number.isInteger(count) && count > 0) ?? 1
+      : Math.max(Number(legacyRoomCount ?? 1), 1);
+    // Offline stay snapshots can carry the anchor night's rate. Use each
+    // night's room-only amount when the catalog provides it.
+    const storedRoomRate = Number(night?.roomRate ?? (isOffline ? 0 : snapshot?.roomRate) ?? 0);
+    const nightlyRoomAmount = isOffline
+      ? Number(night?.roomCost ?? night?.totalRoomCost ?? night?.baseAmount ?? 0)
+      : Number(night?.baseAmount ?? night?.totalRoomCost ?? 0);
+    const roomRate = storedRoomRate > 0
+      ? storedRoomRate
+      : Number((nightlyRoomAmount / roomCount).toFixed(2));
     // For multi-night snapshots, parent totalRoomCost is the whole stay. Use
     // the nightly amount when a rate-level room total is absent; otherwise
     // every projected route would inherit the full-stay amount.
@@ -278,8 +327,11 @@ const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
       marginPercentage,
     });
     const marginBase = offlinePricing.subtotal;
-    const marginAmount = offlinePricing.marginAmount;
-    const payableTotal = offlinePricing.totalPrice;
+    const provider = String(snapshot?.provider ?? row?.provider ?? '').trim().toLowerCase();
+    const hasVsrNightPrice = (provider === 'tbo' || provider === 'vsr') &&
+      night?.pricingIncludesHotelMargin === true && night.marginAmount != null && Number(night.sellAmount) > 0;
+    const marginAmount = hasVsrNightPrice ? Number(night.marginAmount) : offlinePricing.marginAmount;
+    const payableTotal = hasVsrNightPrice ? Number(night.sellAmount) : offlinePricing.totalPrice;
     return {
       roomRate,
       roomCount,
@@ -315,7 +367,11 @@ const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
       selectedTotalPrice: payableTotal,
     };
   };
-  const logicalStayPayableTotal = roomTypeBreakdown.length === 0 && nightlyRates.length > 1 && !isLegacyContinuousOfflineSnapshot
+  const verifiedEarlyStay = row?.earlyCheckInPaymentStatus === 'RATE_VERIFIED';
+  const verifiedEarlyStayTotal = verifiedEarlyStay ? Number(row?.selectedTotalPrice ?? row?.totalHotelCost ?? 0) : 0;
+  const logicalStayPayableTotal = verifiedEarlyStayTotal > 0
+    ? verifiedEarlyStayTotal
+    : roomTypeBreakdown.length === 0 && nightlyRates.length > 1 && !isLegacyContinuousOfflineSnapshot
     ? Number(nightlyRates.reduce((sum: number, night: any) => sum + Number(projectRouteNight(night).totalPrice || 0), 0).toFixed(2))
     : 0;
   const routeNightProjection = roomTypeBreakdown.length === 0 && routeNight && Number(routeNight.baseAmount || 0) > 0
@@ -324,7 +380,7 @@ const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
   // A continuous stay is persisted once at its anchor route. Its nightlyRates
   // array is the authoritative price source for each covered route; never
   // expose the anchor night's base total on a later night.
-  if (snapshot && routeNight && Number(routeNight.baseAmount || 0) > 0) {
+  if (snapshot && routeNightProjection && !verifiedEarlyStay) {
     snapshot = {
       ...snapshot,
       ...routeNightProjection,
@@ -467,7 +523,7 @@ const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
   // before exposing it through hotelSelectionState; otherwise the tabs use
   // payable totals while the table hydrates its authoritative selected row
   // from a stale raw snapshot.
-  const identity: Record<string, any> = snapshot
+  const identity: Record<string, any> = splitNight ?? (snapshot
     ? (() => {
         const projected: Record<string, any> = projectHotelPayablePricing(
           {
@@ -488,7 +544,7 @@ const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
           },
           Number(snapshot.hotelMarginPercentage ?? row?.hotelMarginPercentage ?? row?.marginPercentage ?? 0),
         );
-        if (routeNightProjection) {
+        if (routeNightProjection && !verifiedEarlyStay) {
           Object.assign(projected, {
             ...routeNightProjection,
             basePricePerNight: routeNightProjection.roomRate,
@@ -526,9 +582,19 @@ const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
               : projected.selectedTotalPrice,
         };
       })()
-    : {};
+    : {});
   const selectedPriceSnapshot = snapshot
-    ? { ...identity, hotelName: normalizeHotelDisplayName(identity.hotelName) || null }
+    ? {
+        ...identity,
+        hotelName: normalizeHotelDisplayName(identity.hotelName) || null,
+        ...(verifiedEarlyStayTotal > 0 ? {
+          earlyCheckInPaymentStatus: 'RATE_VERIFIED',
+          totalPrice: verifiedEarlyStayTotal,
+          totalHotelCost: verifiedEarlyStayTotal,
+          totalStayPrice: verifiedEarlyStayTotal,
+          selectedTotalPrice: verifiedEarlyStayTotal,
+        } : {}),
+      }
     : null;
   const roomSelections = Array.isArray(row?.roomSelections)
     ? row.roomSelections
@@ -546,16 +612,23 @@ const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
       identity.canonicalHotelId ?? identity.hotelId ?? 0,
   );
   const payable = hotelCardPayableAmount({ ...row, ...identity });
+  // A saved VSR meal fallback has its exact payable on the priced night.
+  // The legacy route row may still expose the supplier base plus margin.
+  const vsrFallbackNightPayable = routeNightProjection?.tboMapFallbackApplied === true &&
+    ['tbo', 'vsr'].includes(String(identity.provider ?? row?.provider ?? '').trim().toLowerCase()) &&
+    routeNight?.pricingIncludesHotelMargin === true
+    ? routeNightProjection.pricePerNight
+    : undefined;
   const pricePerNight = Number(
-    roomTypeBreakdown.length > 0
+    splitNight?.pricePerNight ?? vsrFallbackNightPayable ?? (roomTypeBreakdown.length > 0
       ? snapshot?.selectedPricePerNight ?? snapshot?.pricePerNight ?? payable
       : row?.selectedPricePerNight ?? row?.selected_price_per_night ??
         row?.totalHotelCost ?? row?.total_hotel_cost ??
-        identity.selectedPricePerNight ?? identity.pricePerNight ?? row?.pricePerNight ?? payable,
+        identity.selectedPricePerNight ?? identity.pricePerNight ?? row?.pricePerNight ?? payable),
   );
   const totalPrice = Number(
-    identity.totalPrice ?? identity.selectedTotalPrice ?? row?.totalPrice ??
-      row?.selected_total_price ?? row?.totalHotelCost ?? row?.total_hotel_cost ?? payable,
+    verifiedEarlyStayTotal || (identity.totalPrice ?? identity.selectedTotalPrice ?? row?.totalPrice ??
+      row?.selected_total_price ?? row?.totalHotelCost ?? row?.total_hotel_cost ?? payable),
   );
   const rateOptionId = String(
     row?.selectedRateOptionId ?? row?.selected_rate_option_id ?? row?.rateOptionId ??
@@ -591,11 +664,11 @@ const selectedView = (row: any, routeDate = ''): HotelSelectionSelectedView => {
     pricePerNight: money(Number.isFinite(pricePerNight) ? pricePerNight : 0),
     totalPrice: money(Number.isFinite(totalPrice) ? totalPrice : payable),
     selectedPricePerNight: money(Number(pricePerNight || 0)),
-    selectedTotalPrice: roomTypeBreakdown.length > 0
+    selectedTotalPrice: splitNight?.selectedTotalPrice ?? (roomTypeBreakdown.length > 0
       ? money(Number(identity.selectedTotalPrice ?? totalPrice ?? 0))
       : logicalStayPayableTotal > 0
         ? money(logicalStayPayableTotal)
-        : money(Number(identity.selectedTotalPrice ?? totalPrice ?? 0)),
+        : money(Number(identity.selectedTotalPrice ?? totalPrice ?? 0))),
     roomRate: money(Number(identity.roomRate ?? 0)),
     totalRoomCost: money(Number(identity.totalRoomCost ?? 0)),
     hotelMarginBaseAmount: money(Number(identity.hotelMarginBaseAmount ?? 0)),
@@ -704,7 +777,7 @@ export function buildHotelSelectionState({
         return {
           ...requiredRoute,
           selectionStatus: 'SELECTED' as const,
-          selected: selectedView(selectedRow, requiredRoute.routeDate),
+          selected: selectedView(selectedRow, requiredRoute.routeId, requiredRoute.routeDate),
         };
       }
       // Keep a persisted manual choice visible even when the latest supplier
@@ -719,7 +792,7 @@ export function buildHotelSelectionState({
         return {
           ...requiredRoute,
           selectionStatus: 'UNAVAILABLE' as const,
-          selected: selectedView(unavailableUserRow, requiredRoute.routeDate),
+          selected: selectedView(unavailableUserRow, requiredRoute.routeId, requiredRoute.routeDate),
         };
       }
       if (unavailableRow) {

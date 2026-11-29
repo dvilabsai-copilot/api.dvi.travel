@@ -11,8 +11,21 @@ import {
 import {
   EligibleVehicleTypesDto,
   EligibleVehicleTypesResponseDto,
+  VehicleEligibilityRouteDto,
 } from './dto/eligible-vehicle-types.dto';
 import { normalizeCityName } from '../itineraries/utils/city-normalization.util';
+import {
+  determineTravelType,
+  getKmsLimitId,
+  getLocalVehiclePricingByDate,
+  getOutstationVehiclePricingByDate,
+  getPricedLocalTimeLimitId,
+  getStoredLocationCity,
+  getTimeLimitId,
+  getVehicleLocationDetails,
+  normalizeCityToken,
+  sameCityViaRoutesRemainLocal,
+} from '../itineraries/engines/vehicle-calculation.helpers';
 
 export type SimpleOption = {
   id: string;
@@ -43,6 +56,18 @@ type ResolvedCityRow = {
   name: string | null;
 };
 
+type VehicleTypeCandidate = {
+  vehicle_type_id: number;
+  vehicle_type_title: string;
+  occupancy: number | null;
+  vendor_id: number;
+  vendor_branch_id: number;
+  vendor_vehicle_type_id: number | string;
+  vehicle_location_id: number;
+  branch_city: string | null;
+  branch_location: string | null;
+};
+
 function isNonEmptyString(v: unknown): v is string {
   return typeof v === 'string' && v.trim().length > 0;
 }
@@ -71,6 +96,98 @@ function sortWithIndiaPinnedAndRetained(
 @Injectable()
 export class ItineraryDropdownsService {
   constructor(private readonly prisma: PrismaService) {}
+
+  private async filterPricedVehicleTypes(
+    candidates: VehicleTypeCandidate[],
+    routes: VehicleEligibilityRouteDto[],
+    itineraryPlanId: number | null,
+  ): Promise<VehicleTypeCandidate[]> {
+    if (!routes.length || !candidates.length) return [];
+
+    const dates = routes.map(({ date }) => new Date(`${date}T00:00:00Z`));
+    if (routes.some(({ date, source, destination }, index) =>
+      !source.trim() || !destination.trim() ||
+      !Number.isFinite(dates[index].getTime()) ||
+      dates[index].toISOString().slice(0, 10) !== date
+    )) return [];
+
+    const locations = [...new Set(routes.flatMap(({ source, destination }) => [source, destination]))];
+    const cities = new Map(await Promise.all(locations.map(async (location) =>
+      [location, await getStoredLocationCity(this.prisma, location)] as const
+    )));
+    const routeDays = routes.map((route, index) => ({
+      source: cities.get(route.source) ?? '',
+      destination: cities.get(route.destination) ?? '',
+      via: route.via ?? [],
+      day: dates[index].getUTCDate(),
+      month: dates[index].toLocaleString('en-US', { month: 'long', timeZone: 'UTC' }),
+      year: String(dates[index].getUTCFullYear()),
+    }));
+    const startCity = normalizeCityToken(routeDays[0].source);
+    const forceLocal = startCity !== '' &&
+      startCity === normalizeCityToken(routeDays[routeDays.length - 1].destination);
+    const pricedTypes = new Map<number, VehicleTypeCandidate>();
+    const originCities = new Map<string, string>();
+
+    for (const candidate of candidates) {
+      if (pricedTypes.has(candidate.vehicle_type_id)) continue;
+      const { vendor_id, vendor_branch_id, vehicle_type_id } = candidate;
+      const vendorVehicleTypeId = Number(candidate.vendor_vehicle_type_id);
+      const originKey = `${vendor_branch_id}:${candidate.vehicle_location_id}`;
+      let originCity = originCities.get(originKey);
+      if (originCity === undefined) {
+        const fallback = candidate.branch_city || candidate.branch_location || '';
+        originCity = (await getVehicleLocationDetails(
+          this.prisma, candidate.vehicle_location_id, fallback, fallback,
+        )).city;
+        originCities.set(originKey, originCity);
+      }
+
+      let kmsLimitId: number | undefined;
+      let hasCompleteRates = true;
+      const checkedDays = new Set<string>();
+      for (const [index, route] of routeDays.entries()) {
+        const travelType = determineTravelType(
+          index + 1, routeDays.length, route.source, route.destination, originCity,
+          routeDays[index - 1]?.destination ?? '',
+          sameCityViaRoutesRemainLocal(route.source, route.destination, route.via),
+          forceLocal,
+        );
+        const { day, month, year } = route;
+        const rateKey = `${travelType}:${year}-${month}-${day}`;
+        if (checkedDays.has(rateKey)) continue;
+
+        let rate: number;
+        if (travelType === 1) {
+          const slab = await getPricedLocalTimeLimitId(
+            this.prisma, vendor_id, vendor_branch_id, vendorVehicleTypeId, day, year, month, 0, 0,
+          );
+          rate = slab.price;
+          if (rate <= 0) {
+            const timeLimitId = await getTimeLimitId(this.prisma, vendor_id, vendorVehicleTypeId, 0, 0);
+            if (timeLimitId > 0) {
+              rate = await getLocalVehiclePricingByDate(
+                this.prisma, day, year, month, vendor_id, vendor_branch_id,
+                vendorVehicleTypeId, timeLimitId, vehicle_type_id,
+              );
+            }
+          }
+        } else {
+          kmsLimitId ??= await getKmsLimitId(this.prisma, vendor_id, vendorVehicleTypeId, itineraryPlanId);
+          rate = await getOutstationVehiclePricingByDate(
+            this.prisma, day, year, month, vendor_id, vendor_branch_id, vendorVehicleTypeId, kmsLimitId,
+          );
+        }
+        if (rate <= 0) {
+          hasCompleteRates = false;
+          break;
+        }
+        checkedDays.add(rateKey);
+      }
+      if (hasCompleteRates) pricedTypes.set(vehicle_type_id, candidate);
+    }
+    return [...pricedTypes.values()];
+  }
 
  /**
    * Extract seating capacity from vehicle type title
@@ -512,12 +629,19 @@ export class ItineraryDropdownsService {
         }),
       );
 
-      const distinctVehicleTypes = await (this.prisma as any).$queryRawUnsafe(
+      const candidates = await this.prisma.$queryRawUnsafe<VehicleTypeCandidate[]>(
         `
         SELECT DISTINCT
           VEHICLE_TYPES.vehicle_type_id,
           VEHICLE_TYPES.vehicle_type_title,
-          VEHICLE_TYPES.occupancy
+          VEHICLE_TYPES.occupancy,
+          VEHICLE.vendor_id,
+          VEHICLE.vendor_branch_id,
+          VEHICLE.vehicle_location_id,
+          COALESCE(MODERN_VENDOR_VEHICLE_TYPES.vendor_vehicle_type_ID,
+                   LEGACY_VENDOR_VEHICLE_TYPES.vendor_vehicle_type_ID) AS vendor_vehicle_type_id,
+          BRANCH_CITY.name AS branch_city,
+          VENDOR_BRANCH_DETAILS.vendor_branch_location AS branch_location
         FROM dvi_vehicle VEHICLE
         LEFT JOIN dvi_vendor_vehicle_types LEGACY_VENDOR_VEHICLE_TYPES
           ON LEGACY_VENDOR_VEHICLE_TYPES.vendor_id = VEHICLE.vendor_id
@@ -533,6 +657,9 @@ export class ItineraryDropdownsService {
           ON VENDOR_DETAILS.vendor_id = VEHICLE.vendor_id
         LEFT JOIN dvi_vendor_branches VENDOR_BRANCH_DETAILS
           ON VENDOR_BRANCH_DETAILS.vendor_branch_id = VEHICLE.vendor_branch_id
+        LEFT JOIN dvi_cities BRANCH_CITY
+          ON BRANCH_CITY.id = VENDOR_BRANCH_DETAILS.vendor_branch_city
+          AND BRANCH_CITY.deleted = 0
         LEFT JOIN dvi_vehicle_type VEHICLE_TYPES
           ON VEHICLE_TYPES.vehicle_type_id = COALESCE(
             MODERN_VENDOR_VEHICLE_TYPES.vehicle_type_id,
@@ -547,15 +674,15 @@ export class ItineraryDropdownsService {
           AND VENDOR_BRANCH_DETAILS.status = 1
           AND VENDOR_BRANCH_DETAILS.deleted = 0
           AND (${cityNameClause} OR ${cityIdClause} OR ${branchCityClause})
-          AND COALESCE(
-            MODERN_VENDOR_VEHICLE_TYPES.vehicle_type_id,
-            LEGACY_VENDOR_VEHICLE_TYPES.vehicle_type_id
-          ) IS NOT NULL
+          AND VEHICLE_TYPES.vehicle_type_id IS NOT NULL
         ORDER BY VEHICLE_TYPES.occupancy ASC, VEHICLE_TYPES.vehicle_type_title ASC
         `,
         ...queryParams,
       );
 
+      const distinctVehicleTypes = dto.routes
+        ? await this.filterPricedVehicleTypes(candidates, dto.routes, Number(dto.itineraryPlanId) || null)
+        : [...new Map(candidates.map(candidate => [candidate.vehicle_type_id, candidate])).values()];
  console.log('[getEligibleVehicleTypes] Query returned:', distinctVehicleTypes.length, 'vehicle types');
 
  // 4. Map to response format
@@ -660,7 +787,7 @@ console.log(
   'items',
 );
 
-      if (vehicleTypes.length === 0) {
+      if (candidates.length === 0) {
         const vehicleCounts = await this.getVehicleCountsByCity(eligibleCities);
         const debugCounts = await this.getEligibleVehicleTypeDebugCounts({
           cityNames: eligibleCities,

@@ -466,7 +466,11 @@ export class ItineraryClipboardService {
                             const hotelName = isDayZero
                 ? `${String(hotel.hotelName || '--')} (Early check-in room block)`
                 : String(hotel.hotelName || '--');
-              const displayPrice = `${this.formatCurrency(baseDayAmount + addMargin)}${isDayZero ? ' (included in Day 1total)' : ''}`;
+              const displayPrice = isDayZero && hotel.earlyCheckInPaymentStatus === 'RATE_PENDING'
+                ? 'Availability pending'
+                : isDayZero && hotel.earlyCheckInPaymentStatus === 'RATE_VERIFIED'
+                  ? 'Included in stay total'
+                  : `${this.formatCurrency(baseDayAmount + addMargin)}${isDayZero ? ' (included in Day 1 total)' : ''}`;
 
               const rawHotelCategory = String(hotel.category ?? '').trim();
               const hotelCategorySuffix =
@@ -695,8 +699,25 @@ export class ItineraryClipboardService {
           this.formatDate(day.date),
       )}`;
 
-    const routeTitle =
-      `${this.escapeHtml(day.departure || '')} to ` +
+   const viaRouteNames = Array.isArray(day.viaRoutes)
+  ? day.viaRoutes
+      .map((via: any) =>
+        String(via?.name ?? '').trim(),
+      )
+      .filter(Boolean)
+  : [];
+
+const routeTitle =
+  viaRouteNames.length > 0
+    ? [
+        this.escapeHtml(day.departure || ''),
+        ...viaRouteNames.map(
+          (name: string) =>
+            `Via ${this.escapeHtml(name)}`,
+        ),
+        this.escapeHtml(day.arrival || ''),
+      ].join(' → ')
+    : `${this.escapeHtml(day.departure || '')} to ` +
       `${this.escapeHtml(day.arrival || '')}`;
 
     const dayTimeRange =

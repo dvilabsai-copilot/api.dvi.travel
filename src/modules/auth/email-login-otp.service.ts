@@ -314,6 +314,28 @@ private tableName(
       .replace(/'/g, '&#039;');
   }
 
+  private getAuthSmtpConnection(host: string, port: number) {
+    const relayPort = process.env.AUTH_SMTP_RELAY_PORT?.trim();
+    if (!relayPort) {
+      return { host, port };
+    }
+
+    const deliveryPort = Number(relayPort);
+    if (!Number.isInteger(deliveryPort) || deliveryPort < 1 || deliveryPort > 65535) {
+      this.logger.error('Auth SMTP relay configuration has an invalid port.');
+      throw new ServiceUnavailableException(
+        'Email service is not configured correctly. Please contact support.',
+      );
+    }
+
+    return {
+      host: '127.0.0.1',
+      port: deliveryPort,
+      requireTLS: true,
+      tls: { servername: host },
+    };
+  }
+
   async sendPartnerActivationMail(
     email: string,
     activationUrl: string,
@@ -380,8 +402,7 @@ private tableName(
 
     const transporter =
       nodemailer.createTransport({
-        host,
-        port,
+        ...this.getAuthSmtpConnection(host, port),
         secure,
         auth:
           user && pass
@@ -955,8 +976,7 @@ const intro =
     }
 
     const transporter = nodemailer.createTransport({
-      host,
-      port,
+      ...this.getAuthSmtpConnection(host, port),
       secure,
       auth: user && pass ? { user, pass } : undefined,
     });

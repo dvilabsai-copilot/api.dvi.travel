@@ -59,6 +59,7 @@ export class HotelHoldCutoffReminderScheduler implements OnModuleInit, OnModuleD
   ) {}
 
   onModuleInit() {
+    if (process.env.DVI_BACKGROUND_JOBS_ENABLED === 'false') return;
     void this.runOnce();
     this.timer = setInterval(() => void this.runOnce(), POLL_INTERVAL_MS);
   }

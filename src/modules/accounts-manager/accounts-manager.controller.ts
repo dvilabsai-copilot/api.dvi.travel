@@ -2,6 +2,7 @@
 
 import {
   BadRequestException,
+  ForbiddenException,
   Body,
   Controller,
   Get,
@@ -79,6 +80,20 @@ constructor(
   private readonly bulkPaymentService:
     AccountsBulkPaymentService,
 ) {}
+
+  // DVI_HOTEL_RECONCILE_V1
+  @UseGuards(JwtAuthGuard)
+  @Post("hotel-reconcile")
+  async reconcileHotel(@Req() req: any, @Body() body: Record<string, unknown>) {
+    const role = Number(req.user?.roleID ?? req.user?.roleId ?? req.user?.role ?? 0);
+    if (role !== 6) throw new ForbiddenException("Only Accounts users may reconcile hotel finance records.");
+    if (body?.historyVerified !== true) throw new BadRequestException("Confirm legacy payment history has been checked before creating missing hotel finance records.");
+    const confirmedId = Number(body?.confirmedId);
+    const planId = Number(body?.planId);
+    const hotelId = Number(body?.hotelId);
+    if (![confirmedId, planId, hotelId].every(v => Number.isSafeInteger(v) && v > 0)) throw new BadRequestException("Valid confirmed itinerary, plan and hotel IDs are required.");
+    return this.service.reconcileHotel(confirmedId, planId, hotelId);
+  }
 
  /**
    * Main list endpoint.
@@ -330,6 +345,7 @@ if (
  * Pay Now – updates total_paid and total_balance for a component row.
  * POST /accounts-manager/pay
  */
+@UseGuards(JwtAuthGuard)
 @Post("pay")
   @ApiOperation({
     summary: "Record a payment against a component row",
@@ -568,4 +584,39 @@ async payBulk(
     );
 }
 
+
+
+  // DVI_HOTEL_PR_REPAIR_20261126: preserve all staging methods; append Hotel Payments only.
+
+private requireHotelFinanceRole(req:any):number {
+    const u=req.user;
+    if(!u||![1,6].includes(Number(u.role))) throw new ForbiddenException('Accounts or Admin access required.');
+    return Number(u.userId||u.user_id||u.id||u.sub||0);
+  }
+
+@UseGuards(JwtAuthGuard)
+  @Post('hotel-finance-auto-sync')
+  async hotelFinanceAutoSync(@Req() req:any){return this.service.automaticHotelFinance(this.requireHotelFinanceRole(req));}
+
+@UseGuards(JwtAuthGuard)
+  @Post('hotel-finance-identities')
+  async hotelFinanceIdentities(@Req() req:any,@Body() body:any){this.requireHotelFinanceRole(req);return this.service.hotelFinanceIdentities(body);}
+
+@UseGuards(JwtAuthGuard)
+  @Post('hotel-finance-review')
+  async hotelFinanceReview(@Req() req:any,@Body() body:any){return this.service.postReviewedHotelFinance(body,this.requireHotelFinanceRole(req));}
+
+@UseGuards(JwtAuthGuard)
+  @Post('hotel-finance-pay')
+  @UseInterceptors(FileInterceptor('paymentScreenshot',{storage:paymentScreenshotStorage,limits:{fileSize:5*1024*1024},fileFilter:(_req,file,cb)=>{if(/^image\/(png|jpeg|webp|gif)$/.test(file.mimetype)&&/\.(png|jpe?g|webp|gif)$/i.test(file.originalname))cb(null,true);else cb(new BadRequestException('Unsupported receipt image.'),false);}}))
+  async hotelFinancePay(@Req() req:any,@Body() body:any,@UploadedFile() file?:Express.Multer.File){return this.service.recordHotelFinanceBatch(body,this.requireHotelFinanceRole(req),file?'/uploads/accounts_payment_screenshots/'+file.filename:'');}
+
+
+
+  @UseGuards(JwtAuthGuard)
+  @Post('hotel-confirmed-manual-pay')
+  @UseInterceptors(FileInterceptor('paymentScreenshot',{storage:paymentScreenshotStorage,limits:{fileSize:5*1024*1024},fileFilter:(_req,file,cb)=>{if(/^image\/(png|jpeg|webp|gif)$/.test(file.mimetype)&&/\.(png|jpe?g|webp|gif)$/i.test(file.originalname))cb(null,true);else cb(new BadRequestException('Unsupported receipt image.'),false);}}))
+  async confirmedHotelManualPay(@Req() req:any,@Body() body:any,@UploadedFile() file?:Express.Multer.File){
+    return this.service.recordConfirmedHotelPayment(body,this.requireHotelFinanceRole(req),file?'/uploads/accounts_payment_screenshots/'+file.filename:'');
+  }
 }

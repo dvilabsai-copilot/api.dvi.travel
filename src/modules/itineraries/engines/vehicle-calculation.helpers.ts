@@ -275,7 +275,7 @@ async function findVisibleLocalPricebookPrice(
   return toNum(sorted[0]?.[dayColumn]);
 }
 
-function normalizeCityToken(value: string): string {
+export function normalizeCityToken(value: string): string {
   const base = String(value || '').trim();
   if (!base) return '';
   const firstPart = base.split(',')[0] || base;
@@ -292,6 +292,7 @@ export interface VehicleCalculationContext {
   vehicle_location_id: number;
   vehicle_origin: string;
   vehicle_origin_city: string;
+  vehicle_origin_has_custom_coordinates?: boolean;
   vehicle_origin_latitude: number;
   vehicle_origin_longitude: number;
   extra_km_charge: number;
@@ -630,7 +631,13 @@ export async function getLegDistanceAndDuration(
   localSpeed = 40,
   outstationSpeed = 60,
   debugContext?: { planId?: number; routeId?: number },
+  preferCoordinates = false,
 ): Promise<{ distance: string; duration: string }> {
+  if (preferCoordinates && hasUsableCoordinates(fromLat, fromLng) && hasUsableCoordinates(toLat, toLng)) {
+    const direct = calculateDistanceAndDuration(fromLat, fromLng, toLat, toLng,
+      travelLocationType === 1 ? localSpeed : outstationSpeed, 1.5);
+    return { distance: direct.distance, duration: parsePhpDurationToHms(direct.duration) };
+  }
   try {
     const fromCandidates = locationCandidates(fromName);
     const toCandidates = locationCandidates(toName);
@@ -1552,7 +1559,7 @@ export function determineTravelType(
   }
 
 
-  function sameCityViaRoutesRemainLocal(
+  export function sameCityViaRoutesRemainLocal(
     sourceCity: string,
     destinationCity: string,
     viaRouteNames: string[],
@@ -1617,7 +1624,7 @@ export async function getKmsLimitId(
   prisma: any,
   vendor_id: number,
   vendor_vehicle_type_ID: number,
-  itinerary_plan_ID?: number,
+  itinerary_plan_ID?: number | null,
 ): Promise<number> {
   try {
  // Reuse a saved detail only from this itinerary, and only while its KMS
@@ -1633,7 +1640,7 @@ export async function getKmsLimitId(
       existingDetailsWhere.itinerary_plan_id = Number(itinerary_plan_ID);
     }
 
-    const existingVehicleDetails = await prisma.dvi_itinerary_plan_vendor_vehicle_details.findFirst({
+    const existingVehicleDetails = itinerary_plan_ID === null ? null : await prisma.dvi_itinerary_plan_vendor_vehicle_details.findFirst({
       where: existingDetailsWhere,
       select: {
         kms_limit_id: true,
@@ -1910,7 +1917,15 @@ function calculateHaversineKm(fromLat: number, fromLng: number, toLat: number, t
 function hasUsableCoordinates(lat: number | null | undefined, lng: number | null | undefined): boolean {
   const latNum = Number(lat ?? 0);
   const lngNum = Number(lng ?? 0);
-  return Number.isFinite(latNum) && Number.isFinite(lngNum) && Math.abs(latNum) > 0.000001 && Math.abs(lngNum) > 0.000001;
+  return (
+    Number.isFinite(latNum) &&
+    Number.isFinite(lngNum) &&
+    latNum >= -90 &&
+    latNum <= 90 &&
+    lngNum >= -180 &&
+    lngNum <= 180 &&
+    (Math.abs(latNum) > 0.000001 || Math.abs(lngNum) > 0.000001)
+  );
 }
 
 function formatMinutesToDbDuration(minutes: number): string {
@@ -2344,8 +2359,10 @@ export function calculatePickupDistance(
   route_source_latitude: number,
   route_source_longitude: number
 ): number {
-  if (!vehicle_origin_latitude || !vehicle_origin_longitude ||
-      !route_source_latitude || !route_source_longitude) {
+  if (
+    !hasUsableCoordinates(vehicle_origin_latitude, vehicle_origin_longitude) ||
+    !hasUsableCoordinates(route_source_latitude, route_source_longitude)
+  ) {
     return 0;
   }
 
@@ -2367,8 +2384,10 @@ export function calculateDropDistance(
   vehicle_origin_latitude: number,
   vehicle_origin_longitude: number
 ): number {
-  if (!route_destination_latitude || !route_destination_longitude ||
-      !vehicle_origin_latitude || !vehicle_origin_longitude) {
+  if (
+    !hasUsableCoordinates(route_destination_latitude, route_destination_longitude) ||
+    !hasUsableCoordinates(vehicle_origin_latitude, vehicle_origin_longitude)
+  ) {
     return 0;
   }
 
@@ -2647,10 +2666,8 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
 });
 
     if (
-        localPoint.lat !== null &&
-        localPoint.lng !== null &&
-        Number(ctx.vehicle_origin_latitude || 0) &&
-        Number(ctx.vehicle_origin_longitude || 0)
+        hasUsableCoordinates(localPoint.lat, localPoint.lng) &&
+        hasUsableCoordinates(ctx.vehicle_origin_latitude, ctx.vehicle_origin_longitude)
       ) {
         const haversineKm = calculateHaversineKm(
           Number(ctx.vehicle_origin_latitude),
@@ -2790,6 +2807,7 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
           localSpeed,
           outstationSpeed,
           { planId: itinerary_plan_ID, routeId: route.itinerary_route_ID },
+          Boolean(ctx.vehicle_origin_has_custom_coordinates && route_count === 1),
         );
         let pickupKm = toNum(pickupDistance.distance);
         if (travel_type === 1 && route_count > 1 && pickupKm <= 0) {
@@ -2835,10 +2853,8 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
     if (toNum(TOTAL_DROP_KM) <= 0 && travel_type === 1 && isFinalItineraryRoute) {
       const localPoint = await resolveLocalHotelOrCityPoint(prisma, itinerary_plan_ID, route, cache);
       if (
-        localPoint.lat !== null &&
-        localPoint.lng !== null &&
-        Number(ctx.vehicle_origin_latitude || 0) &&
-        Number(ctx.vehicle_origin_longitude || 0)
+        hasUsableCoordinates(localPoint.lat, localPoint.lng) &&
+        hasUsableCoordinates(ctx.vehicle_origin_latitude, ctx.vehicle_origin_longitude)
       ) {
         const haversineKm = calculateHaversineKm(
           localPoint.lat,
@@ -2922,6 +2938,7 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
         localSpeed,
         outstationSpeed,
         { planId: itinerary_plan_ID, routeId: route.itinerary_route_ID },
+        Boolean(ctx.vehicle_origin_has_custom_coordinates),
       );
       let dropKm = toNum(dropDistance.distance);
       if (travel_type === 1 && isFinalItineraryRoute && dropKm <= 0) {
@@ -3553,7 +3570,8 @@ if (debugInsert) {
     const pickupDurationSec = parseDurationSeconds(TOTAL_PICKUP_DURATION);
     const dropDurationSec = parseDurationSeconds(TOTAL_DROP_DURATION);
     const effectiveStartSec = normalizeSecondsOfDay(startSec - pickupDurationSec);
-    const effectiveEndSec = normalizeSecondsOfDay(endSec + dropDurationSec);
+    // Keep the garage return relative to the service day when it crosses midnight.
+    const effectiveEndSec = endSec + dropDurationSec;
 
     if (effectiveStartSec < SIX_AM_SEC) {
       morning_extra_time_hours = (SIX_AM_SEC - effectiveStartSec) / 3600;

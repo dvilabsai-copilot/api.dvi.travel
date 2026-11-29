@@ -640,7 +640,7 @@ test('a failed supplier hold does not prevent an independent offline stay from b
   assert.equal(sent.length, 1);
 });
 
-test('VSR hold is exposed as HOLD, refreshes supplier status, and reuses the same active rate', async () => {
+async function verifyVsrHold({ changePrice = false } = {}) {
   const selectedRow = {
     itinerary_plan_hotel_details_ID: 601,
     itinerary_route_date: '2026-12-15',
@@ -711,7 +711,8 @@ test('VSR hold is exposed as HOLD, refreshes supplier status, and reuses the sam
       ]);
       return {
         Status: { Code: 300, Description: 'Insufficient Balance' },
-        NetAmount: 3255.35,
+        NetAmount: changePrice ? (prebookCalls === 1 ? 3500.35 : 3600.35) : 3255.35,
+        IsPriceChanged: changePrice,
         HotelResult: [{ Rooms: [{ IsRefundable: true, LastCancellationDeadline: '31-12-2099 23:59:59' }] }],
       };
     },
@@ -753,13 +754,43 @@ test('VSR hold is exposed as HOLD, refreshes supplier status, and reuses the sam
     }],
   };
 
-  const first = await service.holdGroup(input);
+  let first;
+  if (changePrice) {
+    const review = await service.holdGroup(input);
+    const outcome = review.outcomes[0];
+    assert.equal(outcome.status, 'PRICE_APPROVAL_REQUIRED');
+    assert.equal(outcome.priceApproval.previousAmount, 3255.35);
+    assert.equal(outcome.priceApproval.newAmount, 3500.35);
+    assert.equal(outcome.priceApproval.currency, 'INR');
+    assert.equal(holdCalls, 0);
+    assert.equal(persisted, null);
+
+    const requestWithApproval = (priceApprovalToken: string) => ({
+      ...input,
+      tboHoldBookings: [{ ...input.tboHoldBookings[0], priceApprovalToken }],
+    });
+    const changedAgain = await service.holdGroup(requestWithApproval(outcome.priceApproval.token));
+    assert.equal(changedAgain.outcomes[0].status, 'PRICE_APPROVAL_REQUIRED');
+    assert.equal(changedAgain.outcomes[0].priceApproval.newAmount, 3600.35);
+    assert.equal(holdCalls, 0);
+    const currentToken = changedAgain.outcomes[0].priceApproval.token;
+    const wrongUser = await service.holdGroup({ ...requestWithApproval(currentToken), actor: { id: 91 } });
+    assert.equal(wrongUser.outcomes[0].status, 'PRICE_APPROVAL_REQUIRED');
+    assert.equal(holdCalls, 0);
+    assert.equal(persisted, null);
+
+    first = await service.holdGroup(requestWithApproval(currentToken));
+    assert.equal(holdSelection?.netAmount, 3600.35);
+  } else {
+    first = await service.holdGroup(input);
+    assert.equal(holdSelection?.netAmount, 3255.35);
+  }
   const second = await service.holdGroup(input);
   const refreshed = await service.listForItinerary(12042, 1);
 
   assert.equal(first.requests[0].status, 'HOLD');
   assert.equal(second.requests[0].status, 'HOLD');
-  assert.equal(prebookCalls, 1);
+  assert.equal(prebookCalls, changePrice ? 4 : 1);
   assert.equal(holdCalls, 1);
   assert.equal(holdSelection?.isVoucherBooking, false);
   assert.deepEqual(holdSelection?.occupancies, [
@@ -772,12 +803,15 @@ test('VSR hold is exposed as HOLD, refreshes supplier status, and reuses the sam
   assert.equal(statusCalls, 1);
   assert.equal(statusReference, 'TBO-HOLD-700');
   assert.equal(statusBookingId, 700);
-});
+}
+
+test('VSR hold refreshes supplier status and reuses the same active rate', () => verifyVsrHold());
+test('VSR holds changed prices only after the same user approves the latest price', () => verifyVsrHold({ changePrice: true }));
 
 test('an expired supplier status is exposed as HOLD expired', async () => {
   const service = new (HotelBlockingService as any)({}, {}, {
     getHoldStatus: async () => ({
-      status: 'Cancelled',
+      status: 'Expired',
       bookingDeadline: '2026-12-15T18:00:00.000Z',
     }),
   });
@@ -789,6 +823,34 @@ test('an expired supplier status is exposed as HOLD expired', async () => {
   });
 
   assert.equal(refreshed.statusOverride, 'HOLD_EXPIRED');
+});
+
+test('supplier-confirmed VSR cancellation appears in the list and detail without a hold cutoff', async () => {
+  const row = {
+    id: 57,
+    itinerary_plan_id: 12202,
+    status: 'BLOCKED',
+    provider: 'VSR',
+    confirmation_channel: 'TBO_BOOK_HOLD',
+    confirmation_reference: 'TBO-CANCELLED',
+    check_in: new Date('2027-01-18T00:00:00.000Z'),
+    check_out: new Date('2027-01-19T00:00:00.000Z'),
+    requested_at: new Date('2026-11-19T17:00:00.000Z'),
+    cutoff_at: new Date('2026-12-15T18:00:00.000Z'),
+  };
+  const service = new (HotelBlockingService as any)({
+    dvi_hotel_block_request: { findMany: async () => [row], findUnique: async () => row },
+  }, {}, {
+    getHoldStatus: async () => ({ status: 'Cancelled', bookingDeadline: row.cutoff_at.toISOString() }),
+  });
+
+  const [listed] = await service.listForItinerary(row.itinerary_plan_id);
+  const detail = await service.getById(row.id);
+  for (const view of [listed, detail]) {
+    assert.equal(view.status, 'CANCELLED');
+    assert.equal(view.cutoffAt, null);
+  }
+  assert.equal(row.status, 'BLOCKED');
 });
 
 test('cancelled and superseded VSR holds are not refreshed back to HOLD', async () => {

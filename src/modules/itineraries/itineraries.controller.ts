@@ -50,6 +50,7 @@ import {
   HotelRoomCategoriesListResponseDto,
 } from './dto/hotel-room-selection.dto';
 import { ItinerariesService } from './itineraries.service';
+import { isTboBatchBooking } from '../hotels/utils/tbo-complete-batch-validation.util';
 import { ItineraryDetailsService } from './itinerary-details.service';
 import {
   ItineraryHotelDetailsResponseDto,
@@ -81,6 +82,7 @@ import { ItineraryPdfService } from './itinerary-pdf.service';
 import { ItineraryBookingConfirmationEmailNotifierService } from './services/itinerary-booking-confirmation-email-notifier.service';
 import { HotelStayBlockValidationService } from './services/hotel-stay-block-validation.service';
 import { SameCityCrossDayOptimizerService } from './services/same-city-cross-day-optimizer.service';
+import { SupplierVoucherService } from './services/supplier-voucher.service';
 import { ItineraryAccessService } from './services/itinerary-access.service';
 import { isAgentRole } from './utils/itinerary-cost-visibility.util';
 import { HotelBlockingService } from './services/hotel-blocking.service';
@@ -130,6 +132,7 @@ private readonly bookingConfirmationEmailNotifier: ItineraryBookingConfirmationE
 private readonly hotelStayBlockValidationService: HotelStayBlockValidationService,
 private readonly sameCityCrossDayOptimizerService: SameCityCrossDayOptimizerService,
 private readonly itineraryAccessService: ItineraryAccessService,
+    private readonly supplierVoucherService: SupplierVoucherService,
 private readonly hotelBlockingService: HotelBlockingService,
   ) {}
 
@@ -575,11 +578,35 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
 if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.redirectTo || '/latest-itinerary');
 
     const groupTypeNum = groupType !== undefined ? Number(groupType) : undefined;
-    return this.detailsService.getItineraryDetails(
+    const details = await this.detailsService.getItineraryDetails(
       quoteId,
       groupTypeNum,
       (req as any)?.user?.role,
     );
+    if (details.quoteRevision) {
+      const entries = await Promise.all(details.quoteRevision.entries.map(async (entry) => {
+        const visible = entry.quoteId === quoteId || (await this.itineraryAccessService.getQuoteAccessDecision(
+          entry.quoteId, (req as any)?.user, true,
+        )).allowed;
+        return visible ? entry : null;
+      }));
+      details.quoteRevision.entries = entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    }
+    return details;
+  }
+
+  @Patch(':id/hotel-recommendation')
+  @ApiOperation({ summary: 'Save the active hotel recommendation on a draft quote' })
+  async saveHotelRecommendation(
+    @Param('id', ParseIntPipe) planId: number,
+    @Body() body: { groupType: number },
+    @Req() req: Request,
+  ) {
+    const user = (req as any).user;
+    this.itineraryAccessService.assertVehicleAgentHotelMutation(user);
+    await this.itineraryAccessService.assertCanEditPlan(planId, user);
+    const quoteId = await this.svc.saveHotelRecommendation(planId, body?.groupType);
+    return this.getItineraryDetails(quoteId, req);
   }
 
    @Get(':id/guides/availability')
@@ -765,6 +792,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     @Body() body: { reconciliation?: boolean; reset?: boolean },
     @Req() req: any,
   ) {
+    await this.itineraryAccessService.assertQuoteRevisionEditable(quoteId);
     const startedAt = Date.now();
     const reconciliationEnabled = ['1', 'true', 'yes'].includes(
       String(process.env.HOTEL_RECONCILE || '').trim().toLowerCase(),
@@ -807,7 +835,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     const response = {
       ...compactResponse,
       previewId: result.previewId,
-      reconciliationEnabled,
+      reconciliationEnabled: reconciliationEnabled || Boolean(result.previewId),
     };
     this.logger.log(`[HOTEL_CHECK_TIMING] response-ready ${JSON.stringify({
       quoteId,
@@ -824,6 +852,11 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     @Body() body: { selectionIds?: number[]; previewId?: string },
     @Req() req: any,
   ) {
+    await this.itineraryAccessService.assertQuoteRevisionEditable(quoteId);
+    this.itineraryAccessService.assertVehicleAgentHotelMutation(req.user);
+    const access = await this.itineraryAccessService.getQuoteAccessDecision(quoteId, req.user);
+    if (!access.exists) throw new NotFoundException('Itinerary not found');
+    if (!access.allowed) throw new ForbiddenException('You are not allowed to update this itinerary');
     const applied = await this.hotelAvailabilitySnapshotService.applyAcceptedSelectionChanges(
       quoteId,
       Array.isArray(body?.selectionIds) ? body.selectionIds : [],
@@ -859,6 +892,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     @Param('quoteId') quoteId: string,
     @Body() body: { routeId?: number; provider?: string; hotelCode?: string; groupType?: number },
   ) {
+    await this.itineraryAccessService.assertQuoteRevisionEditable(quoteId);
     const result = await this.hotelDetailsTboService.getSelectedHotelRates(
       quoteId,
       Number(body?.routeId || 0),
@@ -884,6 +918,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
   async resetItineraryHotelAvailability(
     @Param('quoteId') quoteId: string,
   ) {
+    await this.itineraryAccessService.assertQuoteRevisionEditable(quoteId);
     await this.hotelAvailabilitySnapshotService.resetSelectionsOnly(quoteId);
     // Reset only mutates the persisted selections. The separate
     // check-availability endpoint owns the fresh hotel data and financial
@@ -903,6 +938,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     @Body() body: { hotelDetailsId?: number },
     @Req() req: any,
   ) {
+    await this.itineraryAccessService.assertQuoteRevisionEditable(quoteId);
     return this.hotelAvailabilitySnapshotService.removeHotelSelection(
       quoteId,
       Number(body?.hotelDetailsId || 0),
@@ -920,6 +956,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     @Body() body: { routeId?: number },
     @Req() req: any,
   ) {
+    await this.itineraryAccessService.assertQuoteRevisionEditable(quoteId);
     const result = await this.hotelAvailabilitySnapshotService.fetchOfflineForStay(
       quoteId,
       body?.routeId ? Number(body.routeId) : undefined,
@@ -931,6 +968,20 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
       req.user?.role,
     );
     return this.buildCompactHotelAvailabilityResponse(result, itinerary);
+  }
+
+  @Get('hotel_details/:quoteId/offline-catalogue/:routeId')
+  @ApiOperation({ summary: 'Read current offline catalogue offers for an itinerary stay' })
+  async readOfflineItineraryHotelCatalogue(
+    @Param('quoteId') quoteId: string,
+    @Param('routeId', ParseIntPipe) routeId: number,
+    @Req() req: any,
+  ) {
+    const access = await this.itineraryAccessService.getQuoteAccessDecision(quoteId, req.user);
+    if (!access.exists) throw new NotFoundException('Itinerary not found');
+    if (!access.allowed) throw new ForbiddenException('You are not allowed to access this itinerary');
+    if (routeId <= 0) throw new BadRequestException('Hotel stay route was not found');
+    return this.hotelAvailabilitySnapshotService.readOfflineCatalogue(quoteId, routeId);
   }
 
   private buildCompactHotelAvailabilityResponse(
@@ -1018,7 +1069,10 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
               'hotelMarginTotalAmount', 'amountIncludesHotelMargin',
               'pricingIncludesHotelMargin',
               'hotelMealPlanCost', 'totalHotelMealPlanCost',
+              'tboRoomNightBreakdown',
               'tboMapFallbackApplied', 'tboMapFallbackSourceMealPlan',
+              'tboMapFallbackBreakfastRate', 'tboMapFallbackBreakfastPerPerson',
+              'tboMapFallbackBreakfastPerNight', 'tboMapFallbackBreakfastTotal',
               'tboMapFallbackTargetMealPlan', 'tboMapFallbackLunchRate',
               'tboMapFallbackLunchPerPerson', 'tboMapFallbackLunchPerNight',
               'tboMapFallbackLunchTotal', 'tboMapFallbackMealPlanTotal',
@@ -1042,6 +1096,9 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
               'inclusions', 'facilities', 'amenities', 'mandatorySupplements',
             ];
             return fields.reduce((compact: Record<string, unknown>, field: string) => {
+              if (field === 'tboRoomNightBreakdown' && String(source.provider || row?.provider || '').trim().toLowerCase() !== 'tbo') {
+                return compact;
+              }
               if (source[field] !== undefined) compact[field] = source[field];
               return compact;
             }, {});
@@ -1053,7 +1110,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
       };
     };
 
-    const inventoryRows = includeInventory && Array.isArray(sharedHotelInventory)
+    const inventoryRows = (includeInventory || compactAvailability.inventorySearchRunId) && Array.isArray(sharedHotelInventory)
       ? sharedHotelInventory
       : [];
     const normalizedHotelIdentity = (row: any): string => {
@@ -1258,6 +1315,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     @Query('pageSize') pageSize?: string,
     @Query('groupType') groupType?: string,
   ): Promise<ItineraryHotelDetailsResponseDto> {
+    await this.itineraryAccessService.assertQuoteRevisionEditable(quoteId);
     const pageNum = page ? Math.max(1, parseInt(page, 10) || 1) : 1;
     const pageSizeNum = pageSize ? Math.min(100, Math.max(1, parseInt(pageSize, 10) || 20)) : 20;
     const groupTypeNum = groupType ? parseInt(groupType, 10) : undefined;
@@ -1863,6 +1921,34 @@ async getAvailableActivities(
       (req as any)?.user?.role,
     );
   }
+
+  @Post('vehicles/confirm-upgrade')
+  @ApiOperation({
+    summary: 'Confirm a vehicle upgrade and recalculate itinerary pricing',
+  })
+  async confirmVehicleUpgrade(
+    @Body() body: {
+      planId: number;
+      currentVehicleTypeId: number;
+      newVehicleTypeId: number;
+      expectedCurrentPrice: number;
+      expectedNewPrice: number;
+      selectedVendorEligibleId?: number;
+    },
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanEditPlan(
+      Number(body.planId),
+      (req as any).user,
+    );
+
+    return this.svc.confirmVehicleUpgrade(
+      body,
+      Number((req as any).user?.userId || 0),
+      (req as any).user?.role,
+    );
+  }
+
   @Post('vehicles/select-slab')
   @ApiOperation({ summary: 'Select slab for a vendor vehicle and recalculate vehicle pricing' })
   @ApiBody({
@@ -1947,6 +2033,7 @@ async getAvailableActivities(
 @ApiParam({ name: 'id', example: 14, description: 'Itinerary Plan ID' })
 async exportToExcel(
   @Param('id', ParseIntPipe) id: number,
+  @Query('layout') layout: string,
   @Req() req: any,
   @Res() res: Response,
 ) {
@@ -1984,7 +2071,7 @@ async exportToExcel(
   }
 
   const { workbook, fileName } =
-    await this.exportService.exportItineraryToExcel(id);
+    await this.exportService.exportItineraryToExcel(id, layout === 'option2' ? 'option2' : 'legacy');
 
   res.setHeader(
     'Content-Type',
@@ -2087,6 +2174,13 @@ async confirmQuotation(
 ) {
   this.itineraryAccessService.assertVehicleAgentHotelMutation((req as any).user);
   await this.itineraryAccessService.assertCanEditPlan(Number(dto.itinerary_plan_ID), (req as any).user);
+  const confirm = () => this.confirmQuotationForRequest(dto, req);
+  return dto.hotel_bookings?.some(isTboBatchBooking)
+    ? this.svc.withSplitVsrConfirmationLock(dto, confirm)
+    : confirm();
+}
+
+private async confirmQuotationForRequest(dto: ConfirmQuotationDto, req: Request) {
   const authenticatedUser = (req as any).user || {};
   const actor = {
     id: Number(authenticatedUser.userId || 0),
@@ -2103,7 +2197,7 @@ async confirmQuotation(
     actor,
   );
   const baseResult =
-    await this.svc.confirmQuotation(dto);
+    await this.svc.confirmQuotation(dto, actor.id);
 
   let finalResult: any;
 
@@ -2197,6 +2291,12 @@ const clientIp = String(
   async manualConfirmQuotation(@Body() dto: ConfirmQuotationDto, @Req() req: Request) {
     this.itineraryAccessService.assertVehicleAgentHotelMutation((req as any).user);
     await this.itineraryAccessService.assertCanEditPlan(Number(dto.itinerary_plan_ID), (req as any).user);
+    const groupType = Number((dto as any).selectedGroupType || dto.hotel_group_type || 0);
+    return this.hotelBlockingService.withSplitVsrHoldConfirmationLock(Number(dto.itinerary_plan_ID), groupType,
+      () => this.confirmHeldQuotation(dto, req, groupType));
+  }
+
+  private async confirmHeldQuotation(dto: ConfirmQuotationDto, req: Request, groupType: number) {
     const authenticatedUser = (req as any).user || {};
     const actor = {
       id: Number(authenticatedUser.userId || 0),
@@ -2206,13 +2306,10 @@ const clientIp = String(
       permissionRoleId: Number(authenticatedUser.permissionRoleId ?? 0),
       staffId: Number(authenticatedUser.staffId ?? authenticatedUser.staff_id ?? 0),
     };
-    await this.hotelBlockingService.assertPlanReady(
-      Number(dto.itinerary_plan_ID),
-      Number((dto as any).selectedGroupType || 0),
-    );
+    await this.hotelBlockingService.assertPlanReady(Number(dto.itinerary_plan_ID), groupType);
     await this.hotelBlockingService.assertOfflinePaymentAcknowledgements(
       Number(dto.itinerary_plan_ID),
-      Number((dto as any).selectedGroupType || dto.hotel_group_type || 0),
+      groupType,
       dto.offlineHotelPaymentConfirmations || [],
       actor,
     );
@@ -2234,7 +2331,7 @@ const clientIp = String(
     if (itineraryPlanId > 0) {
       const providerFinalization = await this.hotelBlockingService.finalizePaidProviderHolds(
         itineraryPlanId,
-        Number((dto as any).selectedGroupType || dto.hotel_group_type || 0),
+        groupType,
         Number(finalResult?.confirmed_itinerary_plan_ID || 0),
         dto.offlineHotelPaymentConfirmations || [],
         actor,
@@ -2381,7 +2478,8 @@ const clientIp = String(
 
   @Get(':id/voucher-details')
   @ApiOperation({ summary: 'Get voucher details for a confirmed itinerary' })
-  async getVoucherDetails(@Param('id', ParseIntPipe) id: number) {
+  async getVoucherDetails(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
     return this.svc.getVoucherDetails(id);
   }
 
@@ -2390,7 +2488,9 @@ const clientIp = String(
   async downloadVoucherPdf(
     @Param('id', ParseIntPipe) id: number,
     @Res() res: Response,
+    @Req() req: Request,
   ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
     await this.itineraryPdfService.downloadVoucherPdf(id, res);
   }
 
@@ -2399,7 +2499,9 @@ const clientIp = String(
   async downloadHotelVoucherPdf(
     @Param('id', ParseIntPipe) id: number,
     @Res() res: Response,
+    @Req() req: Request,
   ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
     await this.itineraryPdfService.downloadHotelVoucherPdf(id, res);
   }
 
@@ -2408,7 +2510,9 @@ const clientIp = String(
   async downloadVehicleVoucherPdf(
     @Param('id', ParseIntPipe) id: number,
     @Res() res: Response,
+    @Req() req: Request,
   ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
     await this.itineraryPdfService.downloadVehicleVoucherPdf(id, res);
   }
 
@@ -2423,7 +2527,9 @@ const clientIp = String(
     id: number,
     @Res()
     res: Response,
+    @Req() req: Request,
   ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
     await this.itineraryPdfService.downloadDviVehicleVoucherPdf(
       id,
       res,
@@ -2636,6 +2742,16 @@ const clientIp = String(
   ) {
     await this.itineraryAccessService.assertCanViewPlan(itineraryPlanId, (req as any).user);
     return this.vehicleVoucherService.getVehicleVoucher(itineraryPlanId, vendorEligibleId);
+  }
+
+  @Post(':id/vehicle-vouchers/:voucherId/email')
+  async sendSupplierVehicleVoucher(
+    @Param('id', ParseIntPipe) planId: number,
+    @Param('voucherId', ParseIntPipe) voucherId: number,
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanEditPlan(planId, (req as any).user);
+    return this.supplierVoucherService.sendVehicleVoucher(planId, voucherId);
   }
 
   @Patch(':id/vehicle-vouchers/:vendorEligibleId/confirmation')

@@ -1,3 +1,4 @@
+import { hotelDatesBetween, withEarlyArrivalHotelCheckIn } from './utils/early-arrival-hotel-window.util';
 // FILE: src/modules/itineraries/itinerary-hotel-details-tbo.service.ts
 
 import { Injectable, NotFoundException, Logger, BadRequestException } from '@nestjs/common';
@@ -5,7 +6,7 @@ import { PrismaService } from '../../prisma.service';
 import { HotelSearchService } from '../hotels/services/hotel-search.service';
 import { HobseHotelProvider } from '../hotels/providers/hobse-hotel.provider';
 import { HotelSearchResult } from '../hotels/interfaces/hotel-provider.interface';
-import { resolveSavedTboChildAges } from '../hotels/utils/tbo-occupancy.util';
+import { loadSavedTboRooming } from '../hotels/utils/tbo-occupancy.util';
 import { OfflineHotelCatalogService } from './services/offline-hotel-catalog.service';
 import { HotelAvailabilityTimingLogger } from './services/hotel-availability-timing.logger';
 import {
@@ -23,9 +24,11 @@ import {
   ItineraryHotelRoomDto,
 } from './itinerary-hotel-details.service';
 import { haversineKm } from './utils/distance-utils';
-import { isHouseboatCategory, normalizeHotelCategory } from './utils/hotel-category.util';
+import { isHouseboatCategory, normalizeHotelCategory, normalizeHotelStarRating } from './utils/hotel-category.util';
+import { getHouseboatCityRouteIds, loadHouseboatCities, sameHouseboatPreference } from './utils/houseboat-city-policy.util';
 import {
   HOTEL_RATE_PLAN_BY_CODE,
+  getTboMealTypeForCanonicalHotelRatePlan,
   inferCanonicalHotelRatePlanCode,
   inferCanonicalHotelRatePlanCodeFromMealFlags,
   inferCanonicalHotelRatePlanCodeFromMealText,
@@ -55,6 +58,7 @@ import { toDatabaseBusinessDate } from './utils/itinerary.utils';
 import { HotelGalleryService } from '../hotels/services/hotel-gallery.service';
 import {
   applyMapDinnerFallbackToRows,
+  getTboBatchMealPlanQuotes,
   filterEpRows,
   type TboMapFallbackConfig,
 } from './utils/tbo-map-fallback.util';
@@ -277,7 +281,10 @@ export class ItineraryHotelDetailsTboService {
       adultCount: number = 2,
       childCount: number = 0,
       childAges: number[] = [],
+      occupancies?: Array<{ adults: number; children: number; childrenAges: number[] }>,
       searchLogContext?: { quoteId: string; planId: number; attempt?: number },
+      preferredMealPlanCode?: string | null,
+      houseboatRouteIds: ReadonlySet<number> = new Set(),
     ): Promise<Map<number, HotelSearchResult[] | null>> {
       let hotelsByRoute = await this.fetchHotelsForRoutes(
         routes,
@@ -287,7 +294,10 @@ export class ItineraryHotelDetailsTboService {
         adultCount,
         childCount,
         childAges,
+        occupancies,
         searchLogContext,
+        preferredMealPlanCode,
+        houseboatRouteIds,
       );
 
       const hasProviderFailure = Array.from(hotelsByRoute.values()).some(
@@ -310,9 +320,12 @@ export class ItineraryHotelDetailsTboService {
           adultCount,
           childCount,
           childAges,
+          occupancies,
           searchLogContext
             ? { ...searchLogContext, attempt: (searchLogContext.attempt || 1) + 1 }
             : undefined,
+          preferredMealPlanCode,
+          houseboatRouteIds,
         );
 
         const retryStillFailed = Array.from(retryResult.values()).some(
@@ -1249,12 +1262,13 @@ if (hotelMasterId) {
     private readonly hotelPricingService: HotelPricingService = new HotelPricingService(prisma),
   ) {}
 
-  private async getTboMapFallbackConfig(): Promise<TboMapFallbackConfig> {
+  async getTboMapFallbackConfig(): Promise<TboMapFallbackConfig> {
     const row = await (this.prisma as any).dvi_global_settings.findFirst({
       where: { deleted: 0, status: 1 },
       orderBy: { global_settings_ID: 'asc' },
       select: {
         show_ep_hotels: true,
+        tbo_map_breakfast_rate: true,
         tbo_map_fallback_enabled: true,
         tbo_map_dinner_rate_3_star: true,
         tbo_map_dinner_rate_4_star: true,
@@ -1267,6 +1281,7 @@ if (hotelMasterId) {
     return {
       showEpHotels: Number(row?.show_ep_hotels ?? 0) === 1,
       enabled: Number(row?.tbo_map_fallback_enabled ?? 1) === 1,
+      breakfastRate: Math.max(Number(row?.tbo_map_breakfast_rate ?? 400), 0),
       dinnerRate3Star: Math.max(Number(row?.tbo_map_dinner_rate_3_star ?? 900), 0),
       dinnerRate4Star: Math.max(Number(row?.tbo_map_dinner_rate_4_star ?? 1500), 0),
       dinnerRate5Star: Math.max(Number(row?.tbo_map_dinner_rate_5_star ?? 2500), 0),
@@ -1283,11 +1298,12 @@ if (hotelMasterId) {
     childCount: number,
     roomCount: number,
     config: TboMapFallbackConfig,
+    houseboatRouteIds: ReadonlySet<number> = new Set(),
   ): Map<number, HotelSearchResult[] | null> {
     return new Map(
       Array.from(hotelsByRoute.entries()).map(([routeId, hotels]) => [
         routeId,
-        Array.isArray(hotels)
+        Array.isArray(hotels) && !houseboatRouteIds.has(routeId)
           ? filterEpRows(applyMapDinnerFallbackToRows(hotels as any[], {
               preferredMealPlanCode,
               adultCount,
@@ -1301,6 +1317,40 @@ if (hotelMasterId) {
           : hotels,
       ]),
     );
+  }
+
+  private applyHouseboatAvailability(
+    hotelsByRoute: Map<number, HotelSearchResult[] | null>,
+    routeIds: ReadonlySet<number>,
+    adultCount: number,
+    childCount: number,
+    roomCount: number,
+    config: TboMapFallbackConfig,
+    preferredMealPlanCode: string | null = null,
+  ) {
+    for (const routeId of routeIds) {
+      const hotels = hotelsByRoute.get(routeId);
+      if (!Array.isArray(hotels)) continue;
+      const houseboats = hotels.filter(hotel => hotel.isHouseboat === true);
+      const offers = applyMapDinnerFallbackToRows(houseboats, {
+        preferredMealPlanCode: 'AP',
+        adultCount,
+        childCount,
+        roomCount,
+        // Each stay's own dates are the authority for its meal supplement.
+        numberOfNights: 1,
+      }, config);
+      const regularHotels = this.applyTboMapFallback(
+        new Map([[routeId, hotels.filter(hotel => hotel.isHouseboat !== true)]]),
+        preferredMealPlanCode, adultCount, childCount, roomCount, config,
+      ).get(routeId) || [];
+      const houseboatHotels = offers.filter(hotel =>
+        inferCanonicalHotelRatePlanCode(String(hotel.mealPlanCode || hotel.mealPlan || '')) === 'AP' ||
+        (hotel as any).rateOptions?.some((rate: any) => inferCanonicalHotelRatePlanCode(String(rate.mealPlanCode || rate.mealPlan || '')) === 'AP'),
+      ).map(hotel => ({ ...hotel, houseboatOnly: true }));
+      hotelsByRoute.set(routeId, [...regularHotels, ...houseboatHotels]);
+    }
+    return hotelsByRoute;
   }
 
   private async attachDviGalleryImages(hotelsByRoute: Map<number, HotelSearchResult[]>) {
@@ -1378,7 +1428,10 @@ if (hotelMasterId) {
     const tboRows = tboCodes.length > 0
       ? await (this.prisma as any).tbo_hotel_master.findMany({
           where: { tbo_hotel_code: { in: tboCodes } },
-          select: { tbo_hotel_code: true, hotel_category_id: true },
+          select: {
+            tbo_hotel_code: true, hotel_category_id: true, star_rating: true, status: true,
+            is_houseboat: true, city_name: true, hotel_latitude: true, hotel_longitude: true,
+          },
         })
       : [];
     const categoryIds = Array.from(new Set([
@@ -1422,22 +1475,73 @@ if (hotelMasterId) {
             const code = String(row?.hotelCode || row?.providerHotelCode || row?.hotelId || '').trim();
             const dvi = dviByKey.get(code);
             const tbo = provider === 'tbo' ? tboByCode.get(code) : null;
-            const categoryId = Number(tbo?.hotel_category_id || dvi?.hotel_category || 0) || null;
-            const category = categoryId ? categoriesById.get(categoryId) : undefined;
-            const isHouseboat = Boolean(row?.isHouseboat) || Boolean(
-              isHouseboatCategory(category?.name) || isHouseboatCategory(category?.code),
+            const assignedCategoryId = Number(tbo?.hotel_category_id || 0);
+            const legacyCategoryId = Number(dvi?.hotel_category || 0);
+            const legacyCategory = categoriesById.get(legacyCategoryId);
+            const supplierHasRating = tbo?.status === 1 && normalizeHotelStarRating(tbo.star_rating) !== null;
+            // A legacy star category must not hide the supplier rating on a VSR card.
+            const useLegacyCategory = !supplierHasRating ||
+              isHouseboatCategory(legacyCategory?.name) || isHouseboatCategory(legacyCategory?.code);
+            const categoryId = assignedCategoryId || (useLegacyCategory ? legacyCategoryId : 0) || null;
+            const category = categoriesById.get(categoryId ?? 0);
+            const isHouseboat = tbo?.is_houseboat ?? (
+              Boolean(row?.isHouseboat) || isHouseboatCategory(category?.name) || isHouseboatCategory(category?.code)
             );
             return {
               ...row,
               hotelCategoryId: categoryId,
               hotelCategoryName: category?.name || null,
               hotelCategoryCode: category?.code || null,
+              ...(Array.isArray(row.tboRoomBatches) && tbo ? {
+                supplierHotelCity: tbo.city_name,
+                latitude: tbo.hotel_latitude || row.latitude,
+                longitude: tbo.hotel_longitude || row.longitude,
+              } : {}),
               isHouseboat,
               category: isHouseboat ? 'Houseboat' : row.category,
             };
           })
         : routeRows,
     ]));
+  }
+
+  private async withSplitVsrRecommendationDistances(
+    hotelsByRoute: Map<number, HotelSearchResult[] | null>,
+    routes: Array<{ itinerary_route_ID: number; location_id: bigint; next_visiting_location: string | null }>,
+  ): Promise<Map<number, HotelSearchResult[] | null>> {
+    const splitRoutes = routes.filter(route => hotelsByRoute.get(route.itinerary_route_ID)
+      ?.some(row => Array.isArray((row as any).tboRoomBatches)));
+    if (!splitRoutes.length) return hotelsByRoute;
+    const locations = await this.prisma.dvi_stored_locations.findMany({
+      where: { location_ID: { in: [...new Set(splitRoutes.map(route => route.location_id))] }, deleted: 0 },
+      select: { location_ID: true, destination_location_city: true, destination_location_lattitude: true, destination_location_longitude: true },
+    });
+    const locationsById = new Map(locations.map(location => [location.location_ID, location]));
+    const cityToken = (city: string) => this.normalizeCityToken(city).replace(/^mangaluru$/, 'mangalore').replace(/^udipi$/, 'udupi');
+    const validCoordinates = (lat: number, lon: number) =>
+      Number.isFinite(lat) && lat !== 0 && Math.abs(lat) <= 90 &&
+      Number.isFinite(lon) && lon !== 0 && Math.abs(lon) <= 180;
+    const recommendations = new Map(hotelsByRoute);
+    for (const route of splitRoutes) {
+      const location = locationsById.get(route.location_id);
+      const routeLat = Number(location?.destination_location_lattitude);
+      const routeLon = Number(location?.destination_location_longitude);
+      const destination = cityToken(location?.destination_location_city || route.next_visiting_location || '');
+      const offers = hotelsByRoute.get(route.itinerary_route_ID) || [];
+      recommendations.set(route.itinerary_route_ID, offers.map((row: any) => {
+        if (!Array.isArray(row.tboRoomBatches)) return row;
+        const lat = Number(row.latitude);
+        const lon = Number(row.longitude);
+        if (validCoordinates(routeLat, routeLon) && validCoordinates(lat, lon)) {
+          return { ...row, distanceKm: haversineKm(routeLat, routeLon, lat, lon), distanceReference: 'ROUTE_DESTINATION' };
+        }
+        const supplierCity = cityToken(row.supplierHotelCity || '');
+        return destination && supplierCity && supplierCity !== destination
+          ? { ...row, distanceStatus: 'OUTSIDE_RADIUS', distanceReference: 'ROUTE_DESTINATION' }
+          : row;
+      }));
+    }
+    return recommendations;
   }
 
   /** Fetch the latest room/rate/meal options for one selected supplier hotel. */
@@ -1447,6 +1551,7 @@ if (hotelMasterId) {
     provider: string,
     hotelCode: string,
     groupType = 0,
+    requestedMealPlanCode?: string,
   ): Promise<{ quoteId: string; routeId: number; provider: string; hotelCode: string; hotels: HotelSearchResult[] }> {
     const plan = await this.prisma.dvi_itinerary_plan_details.findFirst({
       where: { itinerary_quote_ID: quoteId, deleted: 0 },
@@ -1455,6 +1560,8 @@ if (hotelMasterId) {
       where: { itinerary_route_ID: Number(routeId), itinerary_plan_ID: plan?.itinerary_plan_ID, deleted: 0 },
     });
     if (!plan || !route) throw new NotFoundException('Itinerary route not found');
+    const houseboatRouteIds = await getHouseboatCityRouteIds(this.prisma, [route]);
+    const houseboatOnly = houseboatRouteIds.has(Number(routeId));
 
     const requestedProvider = String(provider || '').trim().toLowerCase();
     // VSR is the UI name for the TBO supplier. Keep one canonical supplier
@@ -1479,8 +1586,9 @@ const itineraryRoutes = await this.prisma.dvi_itinerary_route_details.findMany({
   orderBy: { itinerary_route_date: 'asc' },
 });
 
+const hotelSearchRoutes = await withEarlyArrivalHotelCheckIn(this.prisma, plan.itinerary_plan_ID, itineraryRoutes);
 const stayBlock = this.buildStayBlocks(
-  itineraryRoutes,
+  hotelSearchRoutes,
   Number((plan as any).no_of_nights || 0),
 ).find((block) => block.routeIds.includes(Number(routeId)));
 
@@ -1491,7 +1599,7 @@ if (!stayBlock) {
 const checkInDate = stayBlock.checkInDate;
 const checkOutDate = stayBlock.checkOutDate;
 
-const numberOfNights = stayBlock.routeIds.length;
+const numberOfNights = hotelDatesBetween(checkInDate, checkOutDate);
 
 // Resolve the destination using the existing TBO city-mapping logic.
 const destination = String(
@@ -1505,9 +1613,56 @@ const effectiveCityCode = cityCodeMap[destination] || destination;
 const roomCount = Math.max(Number((plan as any).preferred_room_count || 1), 1);
 const adultCount = Math.max(Number((plan as any).total_adult || 1), 1);
 const childCount = Math.max(Number((plan as any).total_children || 0), 0);
+const selectedHotelRooming = normalizedProvider === 'tbo'
+  ? await loadSavedTboRooming(this.prisma, Number(plan.itinerary_plan_ID), roomCount, adultCount, childCount)
+  : undefined;
 
     const childWithBedCount = Math.max(Number((plan as any).total_child_with_bed || 0), 0);
     const extraBedCount = Math.max(Number((plan as any).total_extra_bed || 0), 0);
+    const explicitMealPlanCode = inferCanonicalHotelRatePlanCode(String((plan as any).meal_plan_code || ''));
+    const mealPlanBreakfast = Number((plan as any).meal_plan_breakfast || 0) ? 1 : 0;
+    const mealPlanLunch = Number((plan as any).meal_plan_lunch || 0) ? 1 : 0;
+    const mealPlanDinner = Number((plan as any).meal_plan_dinner || 0) ? 1 : 0;
+    const preferredMealPlanCode = explicitMealPlanCode || (
+      mealPlanBreakfast || mealPlanLunch || mealPlanDinner
+        ? inferCanonicalHotelRatePlanCodeFromMealFlags(mealPlanBreakfast, mealPlanLunch, mealPlanDinner)
+        : null
+    );
+    const searchMealPlan = requestedMealPlanCode || preferredMealPlanCode;
+    const tboMealType = getTboMealTypeForCanonicalHotelRatePlan(searchMealPlan);
+
+    // The standard TBO search is limited to six rooms. An 8-room selected
+    // property must be refreshed as two genuine supplier searches (6 + 2),
+    // never as one rate whose BookingCode covers only the first batch.
+    let multiBatchSelectedHotelRows: HotelSearchResult[] = [];
+    if (normalizedProvider === 'tbo' && roomCount > 6) {
+      if (roomCount > 25) {
+        throw new BadRequestException('TBO multi-batch hotel search supports at most 25 rooms.');
+      }
+      if (!Array.isArray(selectedHotelRooming?.occupancies) ||
+        selectedHotelRooming.occupancies.length !== roomCount) {
+        throw new BadRequestException(
+          'TBO multi-batch search requires complete room-wise travellers and actual child ages.',
+        );
+      }
+      const batchMatches = await this.hotelSearchService.searchBookableTboRoomBatches({
+        cityCode: effectiveCityCode,
+        checkInDate,
+        checkOutDate,
+        roomCount,
+        guestCount: adultCount + childCount,
+        adultCount,
+        childCount,
+        childAges: selectedHotelRooming.childAges,
+        occupancies: selectedHotelRooming.occupancies,
+        guestNationality: await this.resolveGuestNationality(plan),
+        hotelCodes: normalizedHotelCode,
+        ...(tboMealType === 'WithMeal' ? { preferences: { mealPlanCode: searchMealPlan || undefined } } : {}),
+      });
+      multiBatchSelectedHotelRows = this.toTboMultiBatchPreviewRows(batchMatches, roomCount)
+        .filter((hotel) => String(hotel.hotelCode || '').trim() === normalizedHotelCode);
+    }
+
     const hotels = normalizedProvider === 'staah'
       ? (await this.fetchStaahHotelsForRoutes(
           [route], 1, undefined, null, false,
@@ -1522,47 +1677,35 @@ const childCount = Math.max(Number((plan as any).total_children || 0), 0);
               extraBedCount,
              }, axisRoomsPropertyId,
            )).get(Number(routeId)) || []
+        : normalizedProvider === 'tbo' && roomCount > 6
+          ? multiBatchSelectedHotelRows
         : normalizedProvider === 'offline'
-          ? ((await this.offlineHotelCatalogService.fetchOfflineHotelsForRoutes(
-              [route],
-              1,
-              String((plan as any).guest_nationality || 'IN').trim().toUpperCase(),
+          ? await this.offlineHotelCatalogService.fetchSelectedHotelRates({
+              routes: hotelSearchRoutes,
+              routeId: Number(routeId),
+              noOfNights: Number(plan.no_of_nights || 0),
+              hotelCode: normalizedHotelCode,
               roomCount,
               adultCount,
               childCount,
-              [],
-              '',
-              [],
-              {
+              supplementCounts: {
                 extraBedCount,
                 childWithBedCount,
                 childWithoutBedCount: Number((plan as any).total_child_without_bed || 0),
               },
-          )).get(Number(routeId)) || []).filter((hotel: any) => {
-            // AxisRooms search rows expose our internal numeric hotel code in
-            // `hotelCode` and the provider property code in
-            // `providerHotelCode`. The selection request normally sends the
-            // provider code (AX_DVI_HOTEL_234), so checking only hotelCode
-            // incorrectly removed every valid DB-backed room option and left
-            // the stale supplier room as the apparent selection.
-            const targetPropertyId = normalizedHotelCode.match(/(?:^|[^0-9])(\d+)$/)?.[1] || '';
-            return [
-              hotel?.hotelCode,
-              hotel?.providerHotelCode,
-              hotel?.canonicalHotelId,
-              hotel?.hotelId,
-            ].some((value) => {
-              const candidate = String(value ?? '').trim();
-              return candidate === normalizedHotelCode ||
-                (targetPropertyId !== '' && candidate === targetPropertyId);
-            });
-          })
+            })
         : await this.hotelSearchService.searchHotels({
            cityCode: effectiveCityCode,
             checkInDate, checkOutDate, roomCount,
             guestCount: adultCount + childCount, adultCount, childCount,
+            ...(normalizedProvider === 'tbo' ? {
+              childAges: selectedHotelRooming?.childAges,
+              occupancies: selectedHotelRooming?.occupancies,
+            } : {}),
             guestNationality: String((plan as any).guest_nationality || 'IN').trim().toUpperCase(),
             providers: [normalizedProvider], hotelCodes: normalizedHotelCode,
+            ...(normalizedProvider === 'tbo' && tboMealType === 'WithMeal'
+              ? { preferences: { tboMealType, preserveMealPlanFallbackSourceRates: true } } : {}),
           });
 
     // Scope the TBO selected-hotel refresh to the requested property.
@@ -1621,43 +1764,56 @@ matchedHotels: selectedHotelRows.map((hotel: any) => ({
   })}`,
 );
 
-    const explicitMealPlanCode = inferCanonicalHotelRatePlanCode(String((plan as any).meal_plan_code || ''));
-
-    const mealPlanBreakfast = Number((plan as any).meal_plan_breakfast || 0) ? 1 : 0;
-    const mealPlanLunch = Number((plan as any).meal_plan_lunch || 0) ? 1 : 0;
-    const mealPlanDinner = Number((plan as any).meal_plan_dinner || 0) ? 1 : 0;
-    const preferredMealPlanCode = explicitMealPlanCode || (
-      mealPlanBreakfast || mealPlanLunch || mealPlanDinner
-        ? inferCanonicalHotelRatePlanCodeFromMealFlags(mealPlanBreakfast, mealPlanLunch, mealPlanDinner)
-        : null
-    );
     const selectedHotelMapConfig = await this.getTboMapFallbackConfig();
 
- const currentHotels = filterEpRows(
-  applyMapDinnerFallbackToRows(
+ const fallbackContext = {
+   preferredMealPlanCode: requestedMealPlanCode || preferredMealPlanCode,
+   adultCount, childCount, roomCount, numberOfNights,
+ };
+ const currentRates = applyMapDinnerFallbackToRows(
     selectedHotelRows as any[],
-    {
-      preferredMealPlanCode,
-      adultCount,
-      childCount,
-      roomCount,
-      numberOfNights,
-    },
+    fallbackContext,
     selectedHotelMapConfig,
     true, // Preserve supplier rates for the hotel editor only.
-  ),
-  Boolean(selectedHotelMapConfig.showEpHotels),
-);
+ );
+ // The editor offers each supported conversion even when it differs from the
+ // itinerary default. Each pass uses the original supplier meal identities.
+ const alternateRates = normalizedProvider === 'tbo' && roomCount <= 6 && !requestedMealPlanCode
+   ? ['CP', 'MAP'].filter(code => code !== preferredMealPlanCode).flatMap(code =>
+     applyMapDinnerFallbackToRows(
+       selectedHotelRows as any[], { ...fallbackContext, preferredMealPlanCode: code }, selectedHotelMapConfig, true,
+     ).flatMap(row => {
+       if (row.tboMapFallbackTargetMealPlan === code) return [row];
+       const options = (row.rateOptions || []).filter(option => option.tboMapFallbackTargetMealPlan === code);
+       return options.length ? [{ ...row, rateOptions: options }] : [];
+     }))
+   : [];
+ const editorRates = [...currentRates, ...alternateRates];
+ const categoryRows = houseboatOnly
+   ? (await this.enrichHotelCategoryMetadata(new Map([[Number(routeId), selectedHotelRows]]))).get(Number(routeId)) || []
+   : [];
+ const currentHotels = categoryRows.some(hotel => hotel.isHouseboat === true)
+   ? this.applyHouseboatAvailability(
+       new Map([[Number(routeId), categoryRows]]),
+       houseboatRouteIds, adultCount, childCount, roomCount, selectedHotelMapConfig,
+     ).get(Number(routeId)) || []
+   : filterEpRows(editorRates, Boolean(selectedHotelMapConfig.showEpHotels));
     const effectiveMarginPercentage = await this.hotelPricingService.resolveEffectiveHotelMarginPercentage({});
     return {
       quoteId, routeId: Number(routeId), provider: normalizedProvider, hotelCode: normalizedHotelCode,
       hotels: (currentHotels || []).map((rawHotel: any) => {
         const hotel = projectHotelPayablePricing(rawHotel, effectiveMarginPercentage);
+        const batchMealPlanQuotes = normalizedProvider === 'tbo' && roomCount > 6
+          ? getTboBatchMealPlanQuotes({
+            ...rawHotel, checkInDate, checkOutDate, itineraryRouteId: Number(routeId),
+          }, numberOfNights, effectiveMarginPercentage, selectedHotelMapConfig)
+          : undefined;
         const totalAmount = Number(
           hotel.totalHotelCost ?? hotel.totalAmountAfterTax ?? hotel.totalPrice ?? hotel.price ?? 0,
         );
         return {
           ...hotel,
+          ...(batchMealPlanQuotes ? { batchMealPlanQuotes } : {}),
           itineraryPlanId: plan.itinerary_plan_ID,
           itineraryRouteId: Number(routeId),
           routeId: Number(routeId),
@@ -1979,12 +2135,14 @@ matchedHotels: selectedHotelRows.map((hotel: any) => ({
       throw new NotFoundException('Itinerary not found');
     }
 
+    const houseboatCities = await loadHouseboatCities(this.prisma);
+    const houseboatPolicyKey = houseboatCities.map(city => city.id).sort((a, b) => a - b).join(',');
  // The unfiltered response is the authoritative rate snapshot used by the
  // temporary pricing preview. Keep it stable for the short supplier-rate
  // window so the card and preview cannot price different live searches.
     if (!hasCompatibilityFilters) {
       const cached = this.getCachedHotelDetails(quoteId);
-      if (cached) {
+      if (cached && ((cached as any).__houseboatPolicyKey ?? '') === houseboatPolicyKey) {
         this.logger.log(`[HOTEL_AVAILABILITY_CACHE_HIT] ${JSON.stringify({ quoteId, planId: cached.planId })}`);
         return cached;
       }
@@ -2112,18 +2270,31 @@ this.logger.log(
     );
 
  // Fetch child ages from saved travellers so the TBO search uses actual ages, not defaults.
-    let planChildAges: number[] = [];
-    if (planChildCount > 0) {
-      const childTravellers = await this.prisma.dvi_itinerary_traveller_details.findMany({
-        where: { itinerary_plan_ID: planId, traveller_type: 2, deleted: 0 },
-        orderBy: { traveller_details_ID: 'asc' },
-        select: { traveller_age: true },
-      });
-      planChildAges = resolveSavedTboChildAges(childTravellers, planChildCount);
+    const planRooming = await loadSavedTboRooming(
+      this.prisma,
+      planId,
+      planRoomCount,
+      planAdultCount,
+      planChildCount,
+    );
+    const planChildAges = planRooming.childAges;
+    const planOccupancies = planRooming.occupancies;
  this.logger.log(` Child ages from travellers: [${planChildAges.join(', ')}]`);
-    }
+ this.logger.log(`[HOTEL_SEARCH_ROOM_OCCUPANCIES] ${JSON.stringify({
+      planId,
+      source: planOccupancies ? 'saved-room-assignments' : 'legacy-even-distribution',
+      occupancies: planOccupancies || null,
+    })}`);
 
+    const hotelSearchRoutes = await withEarlyArrivalHotelCheckIn(this.prisma, planId, routes);
+    const earlyArrivalBlock = hotelSearchRoutes[0]?.hotelCheckInDate ? this.buildStayBlocks(hotelSearchRoutes, noOfNights).find(
+      block => hotelDatesBetween(block.checkInDate, block.checkOutDate) > block.routeIds.length,
+    ) : undefined;
     const restrictedHotelsByRoute = new Map<number, HotelSearchResult[]>();
+    const houseboatRouteIds = await getHouseboatCityRouteIds(this.prisma, routes, houseboatCities);
+    const houseboatPreferenceByRoute = new Map(routes
+      .filter(route => houseboatRouteIds.has(route.itinerary_route_ID))
+      .map(route => [route.itinerary_route_ID, route.prefer_houseboats === true]));
     // Internal request hand-off to the snapshot coordinator. This is
     // deliberately non-serializable so the public response contract does not
     // grow with a second copy of the offline catalog.
@@ -2145,7 +2316,7 @@ this.logger.log(
 
       if (includeOffline) {
         const offlineHotelsByRoute = await this.offlineHotelCatalogService.fetchOfflineHotelsForRoutes(
-          routes,
+          hotelSearchRoutes,
           noOfNights,
           guestNationality,
           planRoomCount,
@@ -2196,14 +2367,17 @@ this.logger.log(
     } else {
  // Step 3: Fetch hotels from TBO for each route (except last route if it's departure day)
       hotelsByRoute = await measureStage('tbo-search', () => this.fetchHotelsForRoutesWithRetry(
-        routes,
+        hotelSearchRoutes,
         noOfNights,
         guestNationality,
         planRoomCount,
         planAdultCount,
         planChildCount,
         planChildAges,
+        planOccupancies,
         this.hotelSearchLogContext(quoteId, planId),
+        preferredMealPlanCode,
+        houseboatRouteIds,
       ));
 
       const tboMapFallbackConfig = await this.getTboMapFallbackConfig();
@@ -2214,6 +2388,7 @@ this.logger.log(
         planChildCount,
         planRoomCount,
         tboMapFallbackConfig,
+        houseboatRouteIds,
       );
 
       // A failed supplier stay block is deliberately represented as null by
@@ -2235,7 +2410,7 @@ this.logger.log(
       } else {
         if (includeOffline) {
           const offlineHotelsByRoute = await measureStage('offline-fetch-in-supplier-service', () => this.offlineHotelCatalogService.fetchOfflineHotelsForRoutes(
-            routes,
+            hotelSearchRoutes,
             noOfNights,
             guestNationality,
             planRoomCount,
@@ -2434,6 +2609,7 @@ this.logger.log(
         planChildCount,
         planRoomCount,
         mergedMapRulesConfig,
+        houseboatRouteIds,
       );
 
  this.logger.log(`[STAAH DEBUG] Counts before preference filters:`);
@@ -2461,6 +2637,15 @@ this.logger.log(
     ]),
   );
   completeHotelsByRoute = await this.enrichHotelCategoryMetadata(completeHotelsByRoute);
+  this.applyHouseboatAvailability(
+    completeHotelsByRoute,
+    houseboatRouteIds,
+    planAdultCount,
+    planChildCount,
+    planRoomCount,
+    mergedMapRulesConfig,
+    preferredMealPlanCode,
+  );
   const filteredHotelsByRoute =
   await this.applyPlanPreferenceFilters(
     completeHotelsByRoute,
@@ -2514,9 +2699,21 @@ this.logger.log(
     // preference-filtered projection is only a UI compatibility artifact;
     // using it for selection can hide a valid lower-category live hotel when
     // an offline/category-matching row survives the projection.
-    const recommendationHotelsByRoute = completeHotelsByRoute;
+    if (earlyArrivalBlock) {
+      for (const routeId of earlyArrivalBlock.routeIds) {
+        const rows = completeHotelsByRoute.get(routeId);
+        if (!rows) continue;
+        completeHotelsByRoute.set(routeId, rows.filter(row =>
+          hotelDateOnly((row as any).checkInDate) === earlyArrivalBlock.checkInDate &&
+          hotelDateOnly((row as any).checkOutDate) === earlyArrivalBlock.checkOutDate,
+        ));
+      }
+    }
+    const recommendationHotelsByRoute = planRoomCount > 6
+      ? await this.withSplitVsrRecommendationDistances(completeHotelsByRoute, routes)
+      : completeHotelsByRoute;
     const packages = this.hotelRecommendationPackageService.generate({
-      routes: routes as any,
+      routes: hotelSearchRoutes as any,
       // Recommendation eligibility must use the same current, complete,
       // route-keyed inventory that is exposed to the shared picker.  The
       // preference-filtered map is a presentation/recommendation projection;
@@ -2526,6 +2723,14 @@ this.logger.log(
       noOfNights,
       preferredMealPlanCode,
       preferredCategories,
+      houseboatPreferenceByRoute,
+      ...(planRoomCount > 6 && planRoomCount <= 25 && {
+        splitVsr: {
+          roomCount: planRoomCount,
+          margin: await this.hotelPricingService.resolveEffectiveHotelMarginPercentage({}),
+          config: mergedMapRulesConfig,
+        },
+      }),
       occupancy: {
         extraBedCount: Number((plan as any).total_extra_bed || 0),
         childWithBedCount: Number((plan as any).total_child_with_bed || 0),
@@ -2567,6 +2772,7 @@ this.logger.log(
       noOfNights,
       allAvailabilityPackages,
       ignorePersistedSelections,
+      earlyArrivalBlock,
     );
 
     const duration = Date.now() - startTime;
@@ -2583,6 +2789,7 @@ this.logger.log(
       });
     }
 
+    Object.defineProperty(response, '__houseboatPolicyKey', { value: houseboatPolicyKey });
     this.setCachedHotelDetails(quoteId, response);
 
     return hasCompatibilityFilters
@@ -2661,7 +2868,10 @@ this.logger.log(
     adultCount: number = 2,
     childCount: number = 0,
     childAges: number[] = [],
+    occupancies?: Array<{ adults: number; children: number; childrenAges: number[] }>,
     searchLogContext?: { quoteId: string; planId: number; attempt?: number },
+      preferredMealPlanCode?: string | null,
+      houseboatRouteIds: ReadonlySet<number> = new Set(),
   ): Promise<Map<number, HotelSearchResult[] | null>> {
     const hotelsByRoute = new Map<number, HotelSearchResult[] | null>();
 
@@ -2678,7 +2888,7 @@ this.logger.log(
     const searchTasks: Promise<void>[] = [];
 
     for (const block of stayBlocks) {
-      searchTasks.push(
+      const searchBlock = (houseboatOnly: boolean) =>
         this.searchHotelsForStayBlock(
           block,
           cityCodeMap,
@@ -2687,23 +2897,36 @@ this.logger.log(
           adultCount,
           childCount,
           childAges,
+          occupancies,
           searchLogContext,
-        )
+          preferredMealPlanCode,
+          houseboatOnly,
+        );
+      const houseboatCity = block.routeIds.some(routeId => houseboatRouteIds.has(routeId));
+      searchTasks.push(
+        (houseboatCity
+          ? Promise.allSettled([searchBlock(false), searchBlock(true)]).then(results => {
+              if (results[0].status === 'rejected' && results[1].status === 'rejected') throw results[0].reason;
+              return results.flatMap(result => result.status === 'fulfilled' ? result.value : []);
+            })
+          : searchBlock(false))
           .then((hotels) => {
             // One provider search covers the complete logical stay block, but
             // the recommendation pipeline consumes inventory per physical
             // route-night. Preserve the block boundary while copying the
             // result into each route bucket so a supplier TotalFare is not
             // mistaken for a one-night amount during aggregation.
-            const blockHotels = (hotels || []).map((hotel) => block.routeIds.length > 1
+            const nights = hotelDatesBetween(block.checkInDate, block.checkOutDate);
+            const blockHotels = (hotels || []).map((hotel) => nights > 1
               ? {
                   ...hotel,
                   routeIds: [...block.routeIds],
                   completeStayRouteIds: [...block.routeIds],
                   checkInDate: block.checkInDate,
                   checkOutDate: block.checkOutDate,
-                  numberOfNights: block.routeIds.length,
-                  nights: block.routeIds.length,
+                  numberOfNights: nights,
+                  nights,
+                  ...(nights > block.routeIds.length ? { earlyArrivalCheckInDate: block.checkInDate } : {}),
                 }
               : hotel);
             block.routeIds.forEach((routeId) => hotelsByRoute.set(routeId, blockHotels));
@@ -2769,7 +2992,7 @@ this.logger.log(
       if (!currentBlock) {
         currentBlock = {
           destination,
-          checkInDate,
+          checkInDate: hotelDateOnly(route.hotelCheckInDate) || checkInDate,
           checkOutDate,
           routeIds: [routeId],
           lastDate: routeDate,
@@ -2781,7 +3004,7 @@ this.logger.log(
       const isConsecutiveDay =
         routeDate.getTime() - currentBlock.lastDate.getTime() === ItineraryHotelDetailsTboService.ONE_DAY_MS;
 
-      if (isSameDestination && isConsecutiveDay) {
+      if (isSameDestination && isConsecutiveDay && sameHouseboatPreference(route, routes[routeIndex - 1])) {
         currentBlock.checkOutDate = checkOutDate;
         currentBlock.routeIds.push(routeId);
         currentBlock.lastDate = routeDate;
@@ -3054,6 +3277,136 @@ this.logger.log(
  /**
    * Search hotels for a single route (used in parallel execution)
  */
+  /**
+   * Expose complete multi-batch search matches for itinerary discovery only.
+   * A TBO BookingCode belongs to ONE supplier batch, not to the whole stay.
+   * Until batch-aware selection, persistence and booking are connected,
+   * these rows must remain non-selectable and non-bookable.
+   */
+  private toTboMultiBatchPreviewRows(
+    matchingHotels: Awaited<ReturnType<HotelSearchService['searchBookableTboRoomBatches']>>,
+    requestedRoomCount: number,
+  ): HotelSearchResult[] {
+    const expectedBatches = Math.ceil(requestedRoomCount / 6);
+    const previews: HotelSearchResult[] = [];
+
+    for (const match of matchingHotels) {
+      if (!Array.isArray(match.batches) || match.batches.length !== expectedBatches) continue;
+
+      const selectedBatches: Array<{
+        batchIndex: number;
+        startRoomIndex: number;
+        roomCount: number;
+        bookingCode: string;
+        supplierNetAmount: number;
+        supplierTotalFare: number;
+        occupancies: unknown;
+        hotelCode: string;
+        roomType: string;
+        mealPlan: string;
+        currency: string;
+        isRefundable: boolean;
+      }> = [];
+      const bookingCodes = new Set<string>();
+      const searchedAt: number[] = [];
+      let representative: HotelSearchResult | null = null;
+      let valid = true;
+
+      for (let index = 0; index < expectedBatches; index += 1) {
+        const entry = match.batches[index];
+        const expectedRoomCount = Math.min(6, requestedRoomCount - index * 6);
+        if (
+          !entry ||
+          entry.batch.batchIndex !== index ||
+          entry.batch.roomCount !== expectedRoomCount ||
+          !Array.isArray(entry.rates)
+        ) {
+          valid = false;
+          break;
+        }
+
+        const candidate = entry.rates
+          .filter((rate) =>
+            String(rate.hotelCode || '').trim() === match.hotelCode &&
+            rate.isLiveBookable === true &&
+            String(rate.searchReference || '').includes('!TB!') &&
+            !bookingCodes.has(String(rate.searchReference || '').trim()) &&
+            Number.isFinite(Number(rate.netAmount ?? rate.price)) &&
+            Number(rate.netAmount ?? rate.price) > 0 &&
+            Number.isFinite(Number(rate.totalFare ?? rate.price)) &&
+            Number(rate.totalFare ?? rate.price) > 0,
+          )
+          .sort((a, b) => Number(a.totalFare ?? a.price) - Number(b.totalFare ?? b.price))[0];
+
+        const bookingCode = String(candidate?.searchReference || '').trim();
+        if (!candidate || !bookingCode || bookingCodes.has(bookingCode)) {
+          valid = false;
+          break;
+        }
+
+        bookingCodes.add(bookingCode);
+        searchedAt.push(Date.parse(String(candidate.supplierSearchCompletedAt || '')));
+        representative ??= candidate;
+        selectedBatches.push({
+          batchIndex: index,
+          startRoomIndex: index * 6,
+          roomCount: entry.batch.roomCount,
+          bookingCode,
+          supplierNetAmount: Number(candidate.netAmount ?? candidate.price),
+          supplierTotalFare: Number(candidate.totalFare ?? candidate.price),
+          occupancies: entry.batch.occupancies,
+          hotelCode: match.hotelCode,
+          roomType: String(candidate.roomType || '').trim(),
+          mealPlan: String(candidate.mealPlan || '').trim(),
+          currency: match.currency,
+          isRefundable: candidate.isRefundable === true,
+        });
+      }
+
+      if (!valid || !representative || selectedBatches.length !== expectedBatches) continue;
+
+      const supplierNetAmount = selectedBatches.reduce((sum, batch) => sum + batch.supplierNetAmount, 0);
+      const supplierTotalFare = selectedBatches.reduce((sum, batch) => sum + batch.supplierTotalFare, 0);
+      if (!Number.isFinite(supplierNetAmount) || !Number.isFinite(supplierTotalFare)) continue;
+
+      previews.push({
+        ...representative,
+        roomCount: requestedRoomCount,
+        roomType: match.roomType,
+        mealPlan: match.mealPlan,
+        mealPlanCode: match.mealPlan,
+        currency: match.currency,
+        price: supplierNetAmount,
+        netAmount: supplierNetAmount,
+        totalFare: supplierTotalFare,
+        totalStayPrice: supplierTotalFare,
+        amountIncludesRoomCount: true,
+        // Single-batch sub-rates cannot be selected for the full room group.
+        rateOptions: [],
+        roomTypes: [],
+        rateOptionId: undefined,
+        selectionKey: undefined,
+        // Preserve every real supplier rate separately. Never substitute
+        // one batch's BookingCode for the whole itinerary.
+        searchReference: undefined,
+        bookingCode: undefined,
+        tboRoomBatches: selectedBatches,
+        supplierSearchCompletedAt: searchedAt.every(Number.isFinite)
+          ? new Date(Math.min(...searchedAt)).toISOString() : undefined,
+        // A supplier sub-batch covers at most six rooms; do not leak its
+        // nightly breakdown into a complete 7–25-room itinerary quote.
+        tboRoomNightBreakdown: undefined,
+        isLiveBookable: false,
+        isBookable: false,
+        isSelectable: false,
+        availabilityStatus: 'BATCH_SEARCH_MATCH',
+        availabilityMessage: 'Rates found for all supplier batches. Verify the complete stay before choosing.',
+      } as HotelSearchResult);
+    }
+
+    return previews;
+  }
+
   private async searchHotelsForStayBlock(
     block: {
       destination: string;
@@ -3067,7 +3420,10 @@ this.logger.log(
     adultCount: number = 2,
     childCount: number = 0,
     childAges: number[] = [],
+    occupancies?: Array<{ adults: number; children: number; childrenAges: number[] }>,
     searchLogContext?: { quoteId: string; planId: number; attempt?: number },
+    preferredMealPlanCode?: string | null,
+    houseboatOnly = false,
   ): Promise<HotelSearchResult[]> {
     const destination = block.destination;
 
@@ -3108,7 +3464,7 @@ this.logger.log(
     const safeRoomCount = Math.max(Number(roomCount || 1), 1);
 
     const tboOnlyFetch = this.isTboOnlyFetchEnabled();
-    const searchProviders = tboOnlyFetch ? ['tbo'] : ['tbo', 'resavenue'];
+    const searchProviders = tboOnlyFetch || houseboatOnly ? ['tbo'] : ['tbo', 'resavenue'];
 
     const searchCriteria = {
       cityCode: effectiveCityCode,
@@ -3119,17 +3475,74 @@ this.logger.log(
       adultCount: safeAdultCount,
       childCount: safeChildCount,
       childAges: childAges.length > 0 ? childAges : undefined,
+      occupancies,
       guestNationality,
       providers: searchProviders,
       // TBO returns an aggregate fare when NoOfRooms is supplied. Keep the
       // normal itinerary search aligned with the VSR master quote flow.
-      preferences: { tboNoOfRooms: safeRoomCount },
+      preferences: {
+        tboNoOfRooms: safeRoomCount,
+        ...(houseboatOnly ? { houseboatOnly: true } : { mealPlanCode: preferredMealPlanCode || undefined }),
+      },
     };
 
  this.logger.log(
       `   ðŸ¨ Searching hotels with cityCode: ${effectiveCityCode}, checkIn: ${block.checkInDate}, checkOut: ${block.checkOutDate}`,
     );
-    const hotels = await this.hotelSearchService.searchHotels(searchCriteria);
+    let batchPreviewHotels: HotelSearchResult[] = [];
+    if (safeRoomCount > 6 && safeRoomCount <= 25) {
+      if (!Array.isArray(occupancies) || occupancies.length !== safeRoomCount) {
+        this.logger.warn(
+          `[TBO_MULTI_BATCH] ${safeRoomCount} rooms require exact saved room-wise occupancies; ` +
+          'not synthesizing guest assignments.',
+        );
+      } else {
+        try {
+          const matches = await this.hotelSearchService.searchBookableTboRoomBatches({
+            cityCode: effectiveCityCode,
+            checkInDate: block.checkInDate,
+            checkOutDate: block.checkOutDate,
+            roomCount: safeRoomCount,
+            guestCount,
+            adultCount: safeAdultCount,
+            childCount: safeChildCount,
+            childAges,
+            occupancies,
+            guestNationality,
+            ...(houseboatOnly || getTboMealTypeForCanonicalHotelRatePlan(preferredMealPlanCode) === 'WithMeal'
+              ? { preferences: searchCriteria.preferences } : {}),
+          });
+          batchPreviewHotels = this.toTboMultiBatchPreviewRows(matches, safeRoomCount).map(hotel => ({
+            ...hotel, checkInDate: block.checkInDate, checkOutDate: block.checkOutDate,
+          }));
+          this.logger.log(`[TBO_MULTI_BATCH] ${JSON.stringify({
+            ...logContext,
+            requestedRooms: safeRoomCount,
+            expectedSupplierBatches: Math.ceil(safeRoomCount / 6),
+            matchingHotelGroups: matches.length,
+            previewHotelCount: batchPreviewHotels.length,
+            selectable: false,
+          })}`);
+        } catch (error) {
+          this.logger.warn(
+            `[TBO_MULTI_BATCH] Search failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    }
+
+    let standardHotels: HotelSearchResult[] = [];
+    try {
+      standardHotels = await this.hotelSearchService.searchHotels(searchCriteria);
+    } catch (error) {
+      if (batchPreviewHotels.length === 0) throw error;
+      // Do not discard a genuine completed TBO batch match just because an
+      // independent non-TBO provider failed to return inventory.
+      this.logger.warn(
+        `[HOTEL_STAY_BLOCK] Other-provider search failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const hotels = [...batchPreviewHotels, ...standardHotels];
     const byProvider = (hotels || []).reduce<Record<string, number>>((counts, hotel: any) => {
       const provider = String(hotel?.provider || 'unknown').trim().toLowerCase() || 'unknown';
       counts[provider] = (counts[provider] || 0) + 1;
@@ -4970,6 +5383,12 @@ this.logger.log(
     hotelCode: string;
     checkInDate: string;
     checkOutDate: string;
+    vsrConfirmationRefresh?: {
+      guestNationality: string;
+      supplierMealPlanCode?: string;
+      batches?: Array<{ roomType: string; mealPlan: string }>;
+    };
+    requestedMealPlanCode?: string;
   }): Promise<HotelSearchResult[]> {
     const plan = await this.prisma.dvi_itinerary_plan_details.findUnique({
       where: { itinerary_plan_ID: Number(params.planId) },
@@ -5003,6 +5422,8 @@ this.logger.log(
           )
         : null
     );
+    const searchMealPlan = params.requestedMealPlanCode || preferredMealPlanCode;
+    const tboMealType = getTboMealTypeForCanonicalHotelRatePlan(searchMealPlan);
 
     this.logger.log(
       `[CONTINUOUS_SELECTION_SEARCH] provider=${provider} hotel=${params.hotelCode} ` +
@@ -5010,6 +5431,48 @@ this.logger.log(
     );
 
     if (provider === 'tbo' || provider === 'resavenue') {
+      const rooming = provider === 'tbo'
+        ? await loadSavedTboRooming(this.prisma, Number(plan.itinerary_plan_ID), roomCount, adultCount, childCount)
+        : undefined;
+      // TBO accepts a maximum of six rooms per supplier search. Do not
+      // silently call the single-rate search for a 7–25 room itinerary.
+      if (provider === 'tbo' && roomCount > 6) {
+        if (roomCount > 25 || !Array.isArray(rooming?.occupancies) ||
+            rooming.occupancies.length !== roomCount) {
+          throw new BadRequestException(
+            'Complete room-wise TBO occupancy is required for a 7–25-room stay.',
+          );
+        }
+        const mappedCities = await this.batchMapDestinationsToCityCodes([firstRoute]);
+        const matchingHotels = await this.hotelSearchService.searchBookableTboRoomBatches({
+          cityCode: mappedCities[city] || city,
+          checkInDate: params.checkInDate,
+          checkOutDate: params.checkOutDate,
+          roomCount,
+          guestCount: adultCount + childCount,
+          adultCount,
+          childCount,
+          childAges: rooming.childAges,
+          occupancies: rooming.occupancies,
+          guestNationality: params.vsrConfirmationRefresh?.guestNationality || await this.resolveGuestNationality(plan),
+          hotelCodes: params.hotelCode,
+          ...(tboMealType === 'WithMeal' ? { preferences: { mealPlanCode: searchMealPlan || undefined } } : {}),
+        }, params.vsrConfirmationRefresh?.batches);
+        return this.toTboMultiBatchPreviewRows(matchingHotels, roomCount)
+          .filter((hotel) => String(hotel.hotelCode || '').trim() === String(params.hotelCode).trim());
+      }
+      if (rooming && params.vsrConfirmationRefresh) {
+        return this.hotelSearchService.searchVsrSupplierRates({
+          cityCode: city,
+          checkInDate: params.checkInDate,
+          checkOutDate: params.checkOutDate,
+          roomCount,
+          guestCount: adultCount + childCount,
+          occupancies: rooming.occupancies,
+          guestNationality: params.vsrConfirmationRefresh.guestNationality,
+          hotelCodes: params.hotelCode,
+        }, { adultCount, childCount, childAges: rooming.childAges }, params.vsrConfirmationRefresh.supplierMealPlanCode);
+      }
       const hotels = await this.hotelSearchService.searchHotels({
         cityCode: city,
         checkInDate: params.checkInDate,
@@ -5018,15 +5481,18 @@ this.logger.log(
         guestCount: adultCount + childCount,
         adultCount,
         childCount,
+        ...(rooming ? { childAges: rooming.childAges, occupancies: rooming.occupancies } : {}),
         guestNationality,
         providers: [provider],
         hotelCodes: params.hotelCode,
+        ...(provider === 'tbo' && tboMealType === 'WithMeal'
+          ? { preferences: { tboMealType, preserveMealPlanFallbackSourceRates: true } } : {}),
       });
     return provider === 'tbo'
   ? applyMapDinnerFallbackToRows(
       hotels as any[],
       {
-        preferredMealPlanCode,
+        preferredMealPlanCode: params.requestedMealPlanCode || preferredMealPlanCode,
         adultCount,
         childCount,
         roomCount,
@@ -5205,6 +5671,7 @@ this.logger.log(
         const candidateMatchesInventory = (candidateStay: any): boolean => {
           const candidateHotel = candidateStay?.hotel;
           if (!candidateHotel || inventory.length === 0) return inventory.length === 0;
+          if (candidateHotel.tboMultiBatchStay) return true;
           const candidateIdentity = buildAutoSelectionIdentity(candidateHotel);
           const candidateProvider = String(candidateIdentity.provider || '').trim().toLowerCase();
           const candidateCode = String(candidateIdentity.providerHotelCode || '').trim().toLowerCase();
@@ -5490,12 +5957,14 @@ this.logger.log(
     noOfNights: number,
     allAvailabilityPackages: Array<{ groupType: number; hotels: any[] }> = packages,
     ignorePersistedSelections = false,
+    earlyArrivalBlock?: { routeIds: number[]; checkInDate: string; checkOutDate: string },
   ): Promise<ItineraryHotelDetailsResponseDto> {
     const plan = await this.prisma.dvi_itinerary_plan_details.findFirst({
       where: { itinerary_plan_ID: planId, deleted: 0 },
       select: {
         hotel_rates_visibility: true,
         trip_start_date_and_time: true,
+        preferred_room_count: true,
       },
     });
 
@@ -5633,6 +6102,7 @@ this.logger.log(
     };
 
     const priceHotelStay = (hotel: any, fallbackNights: number): any => {
+      if (hotel?.tboMultiBatchStay) return hotel;
       // A persisted row can be a parent hotel row whose nested rateOptions
       // contain the actual selected room/meal option. Once a rate option ID
       // exists, replace the parent identity and price fields with that one
@@ -5768,6 +6238,10 @@ this.logger.log(
     const getRouteNightHotel = (hotel: any, projectedRouteId?: number): { hotel: any; nights: number } => {
       const routeId = Number(projectedRouteId || hotel?.routeId || hotel?.itineraryRouteId || 0);
       const route = routes.find((candidate: any) => Number(candidate?.itinerary_route_ID || 0) === routeId);
+      const earlyBlock = earlyArrivalBlock?.routeIds.includes(routeId) ? earlyArrivalBlock : undefined;
+      if (earlyBlock && hotelDateOnly(hotel?.checkInDate) === earlyBlock.checkInDate) {
+        return { hotel, nights: hotelDatesBetween(earlyBlock.checkInDate, earlyBlock.checkOutDate) };
+      }
       const routeNight = Array.isArray(hotel?.nightlyRates)
         ? hotel.nightlyRates.find((night: any) => {
             const date = hotelDateOnly(
@@ -6449,6 +6923,10 @@ this.logger.log(
       if (source?.tboMapFallbackApplied !== true) return {};
       return {
         tboMapFallbackApplied: true,
+        tboMapFallbackBreakfastRate: Number(source.tboMapFallbackBreakfastRate || 0),
+        tboMapFallbackBreakfastPerPerson: Number(source.tboMapFallbackBreakfastPerPerson || source.tboMapFallbackBreakfastRate || 0),
+        tboMapFallbackBreakfastPerNight: Number(source.tboMapFallbackBreakfastPerNight || 0),
+        tboMapFallbackBreakfastTotal: Number(source.tboMapFallbackBreakfastTotal || 0),
         tboMapFallbackSourceMealPlan: source.tboMapFallbackSourceMealPlan || 'CP',
         tboMapFallbackTargetMealPlan: source.tboMapFallbackTargetMealPlan || source.mealPlanCode || source.mealPlan || 'MAP',
         tboMapFallbackLunchRate: Number(source.tboMapFallbackLunchRate || 0),
@@ -6770,12 +7248,10 @@ this.logger.log(
         const checkOutDate = earlyCheckIn
           ? toDateOnly(earlyArrival?.hotel_check_out_date) || addUtcDays(dateLabel, 1)
           : null;
-        const earlyCheckInExtraPaymentApplicable = earlyCheckIn && (
-          Number(earlyArrival?.early_checkin_extra_payment_applicable || 0) === 1 ||
-          Number(earlyArrival?.hotel_required || 0) === 2
-        );
+        const earlyCheckInExtraPaymentApplicable = earlyCheckIn &&
+          hotelDateOnly(hotel.checkInDate) === previousDayDate;
         const earlyCheckInPaymentStatus = earlyCheckIn
-          ? String(earlyArrival?.early_checkin_payment_status || 'EXTRA_PAYMENT_APPLICABLE')
+          ? earlyCheckInExtraPaymentApplicable ? 'RATE_VERIFIED' : 'RATE_PENDING'
           : null;
         const hotelierEarlyCheckInNote = earlyCheckIn
           ? String(earlyArrival?.early_checkin_note || '').trim() ||
@@ -6813,7 +7289,10 @@ this.logger.log(
           hotel?.amountIncludesHotelMargin === true;
         // This row is one route-night. The complete itinerary night count
         // must never leak into the row or its nested rate options.
-        const numberOfNights = 1;
+        const numberOfNights = earlyArrivalBlock?.routeIds.includes(routeId) &&
+          hotelDateOnly(hotel.checkInDate) === earlyArrivalBlock.checkInDate
+          ? hotelDatesBetween(earlyArrivalBlock.checkInDate, earlyArrivalBlock.checkOutDate)
+          : 1;
         const baseHotelCost = Number(
           hotel?.basePricePerNight ?? pricedHotel?.basePricePerNight ?? hotel?.price ?? 0,
         );
@@ -6831,8 +7310,8 @@ this.logger.log(
           : amountAlreadyIncludesMargin
             ? this.money(baseHotelCost)
             : this.applyInvisibleHotelMargin(baseHotelCost, pricedHotel, globalHotelMargin);
-        const billableHotelCost = earlyCheckInExtraPaymentApplicable
-          ? this.money(totalHotelCost * 2)
+        const billableHotelCost = numberOfNights > 1
+          ? Number(hotel.totalStayPrice ?? hotel.totalPrice ?? totalHotelCost)
           : totalHotelCost;
         const rawSearchReference = String(hotel.searchReference || '').trim();
         const parsedStaahReference = this.parseStaahSearchReference(
@@ -6895,6 +7374,8 @@ this.logger.log(
           canonicalHotelId: hotelId || null,
           hotelCode: rawHotelCode,
           hotelName: displayHotelName,
+          isHouseboat: hotel.isHouseboat,
+          houseboatOnly: hotel.houseboatOnly,
           category: Number((hotel as any).normalizedCategory || '').toString().startsWith('STAR_')
             ? Number(String((hotel as any).normalizedCategory).slice(5))
             : (hotel.rating ? parseInt(String(hotel.rating), 10) : 0),
@@ -6902,14 +7383,14 @@ this.logger.log(
           mealPlan: hotel.mealPlan || '',
           baseHotelCost,
           hotelMarginPercentage: marginPercentage,
-          hotelMarginAmount: this.money(hotelMarginAmount * (earlyCheckInExtraPaymentApplicable ? 2 : 1)),
+          hotelMarginAmount: hotelMarginAmount,
           baseStayPrice: Number(hotel?.baseStayPrice ?? baseHotelCost * numberOfNights),
           hotelMarginStayAmount: this.money(
             Math.max(
               Number(hotel?.totalStayPrice ?? hotel?.totalPrice ?? payableHotelCost * numberOfNights) -
                 Number(hotel?.baseStayPrice ?? baseHotelCost * numberOfNights),
               0,
-            ) * (earlyCheckInExtraPaymentApplicable ? 2 : 1),
+            ),
           ),
           hotelMarginGstAmount: 0,
           hotelRoomGstAmount: 0,
@@ -6922,6 +7403,10 @@ this.logger.log(
           tboMapFallbackApplied: (hotel as any).tboMapFallbackApplied === true,
           tboMapFallbackSourceMealPlan: (hotel as any).tboMapFallbackSourceMealPlan || null,
           tboMapFallbackTargetMealPlan: (hotel as any).tboMapFallbackTargetMealPlan || null,
+          tboMapFallbackBreakfastRate: Number((hotel as any).tboMapFallbackBreakfastRate || 0),
+          tboMapFallbackBreakfastPerPerson: Number((hotel as any).tboMapFallbackBreakfastPerPerson || (hotel as any).tboMapFallbackBreakfastRate || 0),
+          tboMapFallbackBreakfastPerNight: Number((hotel as any).tboMapFallbackBreakfastPerNight || 0),
+          tboMapFallbackBreakfastTotal: Number((hotel as any).tboMapFallbackBreakfastTotal || 0),
           tboMapFallbackLunchRate: Number((hotel as any).tboMapFallbackLunchRate || 0),
           tboMapFallbackLunchPerPerson: Number((hotel as any).tboMapFallbackLunchPerPerson || 0),
           tboMapFallbackLunchPerNight: Number((hotel as any).tboMapFallbackLunchPerNight || 0),
@@ -6971,7 +7456,8 @@ this.logger.log(
                 : undefined,
           providerHotelCode: (hotel as any).providerHotelCode || rawHotelCode,
           rateOptionId: (hotel as any).rateOptionId || rawSearchReference || rawBookingCode || undefined,
-          rateOptions: Array.isArray((hotel as any).rateOptions) && (hotel as any).rateOptions.length > 0
+          rateOptions: (hotel as any).isSelectable === false ? [] :
+            Array.isArray((hotel as any).rateOptions) && (hotel as any).rateOptions.length > 0
             ? (hotel as any).rateOptions
             : [{
                 rateOptionId: (hotel as any).rateOptionId || rawSearchReference || rawBookingCode || undefined,
@@ -6990,13 +7476,17 @@ this.logger.log(
                 bookingMode: (hotel as any).bookingMode || (normalizedProvider === 'offline' ? 'MANUAL_APPROVAL' : 'LIVE_API'),
                 priceSource: (hotel as any).priceSource || (normalizedProvider === 'offline' || normalizedProvider === 'axisrooms' ? 'DATABASE' : 'LIVE_API'),
                 ...getTboMapFallbackMetadata(hotel),
+                tboRoomNightBreakdown: (hotel as any).tboRoomNightBreakdown,
+                tboChildWithBedRooming: hotel.tboChildWithBedRooming,
+                supplierSearchCompletedAt: hotel.supplierSearchCompletedAt,
+                supplierSessionExpiresAt: hotel.supplierSessionExpiresAt,
                 pricePerNight: Number((hotel as any).pricePerNight ?? totalHotelCost),
                 totalStayPrice: Number((hotel as any).totalStayPrice ?? billableHotelCost * numberOfNights),
                 totalPrice: Number((hotel as any).totalPrice ?? (hotel as any).totalStayPrice ?? billableHotelCost * numberOfNights),
                 currency: hotel.currency || 'INR',
                 isLiveRate: (hotel as any).isLiveRate ?? (normalizedProvider !== 'offline' && normalizedProvider !== 'axisrooms'),
-                isLiveBookable: normalizedProvider !== 'offline' && hasSupplierHotel,
-                isSelectable: true,
+                isLiveBookable: (hotel as any).isLiveBookable !== false && normalizedProvider !== 'offline' && hasSupplierHotel,
+                isSelectable: (hotel as any).isSelectable !== false,
                 requiresHotelApproval: normalizedProvider === 'offline',
                 approvalStatus: normalizedProvider === 'offline' ? 'NOT_REQUESTED' : 'NOT_REQUIRED',
               }],
@@ -7007,10 +7497,21 @@ this.logger.log(
           totalStayPrice: Number((hotel as any).totalStayPrice ?? (hotel as any).totalPrice ?? (hotel as any).exactFullStayTotal ?? billableHotelCost * numberOfNights),
           numberOfNights,
           nightlyRates: (hotel as any).nightlyRates,
+          // Preserve the real 6+remaining-room supplier search identities,
+          // without turning them into a single hotel booking.
+          tboRoomBatches: Array.isArray((hotel as any).tboRoomBatches)
+            ? (hotel as any).tboRoomBatches
+            : undefined,
+          tboChildWithBedRooming: hotel.tboChildWithBedRooming,
+          tboRoomNightBreakdown: normalizedProvider === 'tbo' && Number(plan?.preferred_room_count ?? 0) > 6
+            ? undefined
+            : Array.isArray((hotel as any).tboRoomNightBreakdown)
+              ? (hotel as any).tboRoomNightBreakdown
+              : undefined,
           requiresHotelApproval: normalizedProvider === 'offline',
           isLiveRate: (hotel as any).isLiveRate ?? (normalizedProvider !== 'offline' && normalizedProvider !== 'axisrooms'),
-          isLiveBookable: normalizedProvider !== 'offline' && hasSupplierHotel,
-          isSelectable: true,
+          isLiveBookable: (hotel as any).isLiveBookable !== false && normalizedProvider !== 'offline' && hasSupplierHotel,
+          isSelectable: (hotel as any).isSelectable !== false,
           approvalStatus: normalizedProvider === 'offline' ? 'NOT_REQUESTED' : 'NOT_REQUIRED',
           manualConfirmationStatus: normalizedProvider === 'offline' ? 'NOT_STARTED' : 'NOT_STARTED',
           isBookable: (hotel as any).isLiveBookable === false ? false : hasSupplierHotel,
@@ -7021,15 +7522,16 @@ this.logger.log(
           distanceStatus: (hotel as any).distanceStatus || 'UNKNOWN',
           distanceReference: (hotel as any).distanceReference || 'UNKNOWN',
           selectionReason: (hotel as any).availabilityReason || null,
-          availabilityMessage: hasSupplierHotel
+          availabilityMessage: (hotel as any).availabilityMessage || (hasSupplierHotel
             ? null
-            : 'No supplier hotel rooms are available for this city/date. Customer must arrange stay manually.',
+            : 'No supplier hotel rooms are available for this city/date. Customer must arrange stay manually.'),
           voucherCancelled: voucherCancelled,
           itineraryPlanHotelDetailsId: hotelDetailsId || 0,
           date: dateLabel,
           hotelCheckInDate,
           actualGuestArrivalAt,
-          checkOutDate,
+          checkInDate: hotelDateOnly(hotel.checkInDate) || undefined,
+          checkOutDate: hotelDateOnly(hotel.checkOutDate) || checkOutDate,
           earlyCheckIn,
           earlyCheckInExtraPaymentApplicable,
           earlyCheckInPaymentStatus,
@@ -7662,18 +8164,18 @@ this.logger.log(
       : null;
     const preferredMealPlanCode2 = explicitMealPlanCode2 || fallbackMealPlanCode2;
 
-    let planChildAges2: number[] = [];
-    if (planChildCount2 > 0) {
-      const childTravellers2 = await this.prisma.dvi_itinerary_traveller_details.findMany({
-        where: { itinerary_plan_ID: planId, traveller_type: 2, deleted: 0 },
-        orderBy: { traveller_details_ID: 'asc' },
-        select: { traveller_age: true },
-      });
-      planChildAges2 = resolveSavedTboChildAges(childTravellers2, planChildCount2);
-    }
+    const planRooming2 = await loadSavedTboRooming(
+      this.prisma,
+      planId,
+      planRoomCount2,
+      planAdultCount2,
+      planChildCount2,
+    );
+    const planChildAges2 = planRooming2.childAges;
 
  // Step 3: Fetch FRESH hotels from TBO
  // OPTIMIZATION: If filterRouteId provided, only fetch hotels for that specific route
+    const houseboatRouteIds = await getHouseboatCityRouteIds(this.prisma, routes);
     let routesToProcess = routes;
     if (filterRouteId) {
       routesToProcess = routes.filter(r => (r as any).itinerary_route_ID === filterRouteId);
@@ -7750,6 +8252,10 @@ this.logger.log(
         planAdultCount2,
         planChildCount2,
         planChildAges2,
+        planRooming2.occupancies,
+        undefined,
+        preferredMealPlanCode2,
+        houseboatRouteIds,
       );
 
  // Merge non-TBO providers (HOBSE, ResAvenue, AxisRooms) same logic as getHotelDetails
@@ -7873,7 +8379,15 @@ this.logger.log(
         planChildCount2,
         planRoomCount2,
         refreshedMapRulesConfig,
+        houseboatRouteIds,
       );
+
+    if (houseboatRouteIds.size > 0) {
+      hotelsByRoute = this.applyHouseboatAvailability(
+        await this.enrichHotelCategoryMetadata(hotelsByRoute),
+        houseboatRouteIds, planAdultCount2, planChildCount2, planRoomCount2, refreshedMapRulesConfig, preferredMealPlanCode2,
+      );
+    }
 
  // Step 4: Transform fresh data into room details format
     const roomDetailsList: ItineraryHotelRoomDto[] = [];

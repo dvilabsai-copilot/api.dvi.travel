@@ -17,6 +17,13 @@ import {
 
 
 export class UpdateGlobalSettingsDto {
+  @IsOptional()
+  @IsArray()
+  @ArrayUnique()
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  houseboat_only_city_ids?: number[];
+
   // The application uses a global whitelist ValidationPipe. Keep every
   // legacy PHP setting explicitly allowed so the update payload is not
   // silently reduced to an empty object.
@@ -33,6 +40,11 @@ export class UpdateGlobalSettingsDto {
   @IsInt()
   @IsIn([0, 1])
   tbo_map_fallback_enabled?: number;
+
+  @Type(() => Number)
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(0)
+  tbo_map_breakfast_rate?: number;
 
   @Type(() => Number)
   @IsInt()
@@ -151,6 +163,12 @@ export class UpdateGlobalSettingsDto {
   @IsInt()
   @Min(0)
   tbo_hold_lcd_buffer_days?: number;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(1440)
+  hotel_choose_rate_reuse_minutes?: number;
 
   @Type(() => Number)
   @IsInt()

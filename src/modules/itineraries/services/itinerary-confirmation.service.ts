@@ -2,12 +2,14 @@
 
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { isTboBatchBooking } from '../../hotels/utils/tbo-complete-batch-validation.util';
 import { PrismaService } from '../../../prisma.service';
 import { ConfirmQuotationDto } from '../dto/confirm-quotation.dto';
 import { ItineraryDetailsService } from '../itinerary-details.service';
 import { HotelStayBlockValidationService } from './hotel-stay-block-validation.service';
 import { normalizePassengerTitle } from '../../../common/utils/passenger-title.util';
 import { ItineraryHotelApprovalService } from './itinerary-hotel-approval.service';
+import { getHotelHoldSelectionCoverage } from '../utils/hotel-hold-selection-coverage.util';
 
 type ConfirmQuotationCallbacks = Partial<Record<
   'syncSelectedHotelDraftRowsForConfirmation'
@@ -16,15 +18,6 @@ type ConfirmQuotationCallbacks = Partial<Record<
   | 'copyDraftToConfirmed',
   (...args: any[]) => any
 >>;
-
-const parseSelectionIds = (value: unknown): number[] => {
-  try {
-    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-    return Array.isArray(parsed) ? parsed.map(Number).filter((id) => Number.isInteger(id) && id > 0) : [];
-  } catch {
-    return [];
-  }
-};
 
 export async function claimManualHotelHoldsForPayment(tx: any, planId: number, groupType: number, now: Date) {
   const groupFilter = groupType > 0 ? { group_type: groupType } : {};
@@ -37,26 +30,25 @@ export async function claimManualHotelHoldsForPayment(tx: any, planId: number, g
       hotel_required: { not: 2 },
       NOT: { selection_origin: 'USER_REMOVED' },
     },
-    select: { itinerary_plan_hotel_details_ID: true },
+    select: { itinerary_plan_hotel_details_ID: true, selected_price_snapshot: true },
   });
-  const expectedIds = selectedRows.map((row: any) => Number(row.itinerary_plan_hotel_details_ID)).filter((id: number) => id > 0).sort((a: number, b: number) => a - b);
   const holds = await tx.dvi_hotel_block_request.findMany({
     where: {
       itinerary_plan_id: Number(planId),
       ...groupFilter,
       status: { notIn: ['CANCELLED', 'SUPERSEDED', 'EXPIRED'] },
     },
-    select: { id: true, status: true, cutoff_at: true, paid_confirmed_at: true, selection_ids: true },
+    select: { id: true, status: true, cutoff_at: true, paid_confirmed_at: true, selection_ids: true,
+      hotel_code: true, room_count: true, room_type: true, meal_plan: true, request_payload: true },
   });
-  const heldIds = holds.flatMap((hold: any) => parseSelectionIds(hold.selection_ids)).sort((a: number, b: number) => a - b);
-  const sameSelection = expectedIds.length === heldIds.length && expectedIds.every((id: number, index: number) => id === heldIds[index]);
+  const coverage = getHotelHoldSelectionCoverage(selectedRows, holds);
   const activeHolds = holds.filter((hold: any) => !hold.paid_confirmed_at);
   const holdsAreCurrent = activeHolds.length > 0 && activeHolds.every((hold: any) =>
     ['BLOCKED', 'CONFIRMED'].includes(String(hold.status))
     && hold.cutoff_at instanceof Date
     && hold.cutoff_at.getTime() > now.getTime(),
   );
-  if (!sameSelection || !holdsAreCurrent) {
+  if (!coverage.matches || coverage.invalidRequests.length || !holdsAreCurrent) {
     throw new BadRequestException({
       code: 'HOTEL_HOLD_EXPIRED_OR_CHANGED',
       message: 'A hotel hold expired or the selected hotels changed. Refresh availability and create a current hold before payment.',
@@ -137,28 +129,37 @@ export class ItineraryConfirmationService {
       throw new BadRequestException('Quotation is already confirmed');
     }
 
-    const existingConfirmedPlan = await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
-      where: {
-        itinerary_plan_ID: dto.itinerary_plan_ID,
-        deleted: 0,
-      },
-      orderBy: {
-        confirmed_itinerary_plan_ID: 'desc',
-      },
-      select: {
-        confirmed_itinerary_plan_ID: true,
-      },
+    const confirmationLookup = {
+      where: { itinerary_plan_ID: dto.itinerary_plan_ID, deleted: 0 },
+      orderBy: { confirmed_itinerary_plan_ID: 'desc' as const },
+      select: { confirmed_itinerary_plan_ID: true },
+    };
+    const existingConfirmationResult = (confirmedPlanId: number) => ({
+      success: true,
+      message: 'Reusing existing confirmation context for pending hotel retries',
+      itinerary_plan_ID: dto.itinerary_plan_ID,
+      confirmed_itinerary_plan_ID: confirmedPlanId,
+      bookingResults: null,
+      reusedConfirmedPlan: true,
     });
-
+    const splitVsrBooking = dto.hotel_bookings?.some(isTboBatchBooking);
+    const checkWallet = async (required: number) => {
+      const walletInfo = await this.getAgentWalletBalance(dto.agent);
+      if (walletInfo.balance < required) {
+        const message = 'Insufficient wallet balance. Required: ' + required + ', Available: ' + walletInfo.balance;
+        throw new BadRequestException(splitVsrBooking ? {
+          code: 'VSR_WALLET_INSUFFICIENT', message, required, available: walletInfo.balance,
+        } : message);
+      }
+      return walletInfo;
+    };
+    const existingConfirmedPlan = await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst(confirmationLookup);
     if (existingConfirmedPlan) {
-      return {
-        success: true,
-        message: 'Reusing existing confirmation context for pending hotel retries',
-        itinerary_plan_ID: dto.itinerary_plan_ID,
-        confirmed_itinerary_plan_ID: existingConfirmedPlan.confirmed_itinerary_plan_ID,
-        bookingResults: null,
-        reusedConfirmedPlan: true,
-      };
+      if (splitVsrBooking && plan.itinerary_quote_ID) {
+        const details = await this.itineraryDetails.getItineraryDetails(plan.itinerary_quote_ID);
+        await checkWallet(details.costBreakdown.netPayable);
+      }
+      return existingConfirmationResult(existingConfirmedPlan.confirmed_itinerary_plan_ID);
     }
 
     const quoteId = plan.itinerary_quote_ID;
@@ -290,10 +291,7 @@ export class ItineraryConfirmationService {
     const cost = details.costBreakdown;
 
  // 2. Check wallet balance
-    const walletInfo = await this.getAgentWalletBalance(dto.agent);
-    if (walletInfo.balance < cost.netPayable) {
-      throw new BadRequestException(`Insufficient wallet balance. Required: ${cost.netPayable}, Available: ${walletInfo.balance}`);
-    }
+    const walletInfo = await checkWallet(cost.netPayable);
 
  // Parse arrival and departure dates
     const parseDateTime = (dateTimeStr: string) => {
@@ -337,10 +335,17 @@ export class ItineraryConfirmationService {
 
  // 3. Start Transaction
     return await this.prisma.$transaction(async (tx) => {
+      if (effectiveProviderHotelBookings.some(isTboBatchBooking)) {
+        // Concurrent confirmations must share the same provisional plan and supplier attempts.
+        await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details
+          WHERE itinerary_plan_ID = ${dto.itinerary_plan_ID} FOR UPDATE`;
+        const concurrentPlan = await tx.dvi_confirmed_itinerary_plan_details.findFirst(confirmationLookup);
+        if (concurrentPlan) return existingConfirmationResult(concurrentPlan.confirmed_itinerary_plan_ID);
+      }
  // In the manual-hold workflow, reserve the payment against the exact active
  // holds inside the same transaction that debits the wallet. The expiry
  // worker uses the inverse conditional update, so only one side can win.
-      if (manualHotelHoldWorkflow) {
+      if (manualHotelHoldWorkflow && Number(plan.itinerary_preference) !== 2) {
         const selectedGroupType = Number((dto as any).selectedGroupType || (dto as any).hotel_group_type || 0);
         await claimManualHotelHoldsForPayment(tx, Number(dto.itinerary_plan_ID), selectedGroupType, new Date());
       }
@@ -708,6 +713,7 @@ transport_early_arrival_rest_minutes: (plan as any).transport_early_arrival_rest
   }
 
   private canMergeSupplierStayBooking(booking: any): boolean {
+    if (isTboBatchBooking(booking)) return false;
     const provider = String(booking?.provider || booking?.__provider || '').trim().toLowerCase();
 
     if (provider !== 'staah' && provider !== 'axisrooms' && provider !== 'tbo') {

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import mysql from 'mysql2/promise';
 import { HotelAvailabilitySnapshotService } from '../src/modules/itineraries/services/hotel-availability-snapshot.service';
-import { autoSelectionIdentityMatches, hotelOptionKey, hotelSelectionKeyFromRow, selectionOriginFromRow } from '../src/modules/itineraries/utils/hotel-selection-identity.util';
+import { autoSelectionIdentityMatches, buildAutoSelectionIdentity, hotelOptionKey, hotelSelectionKeyFromRow, selectionOriginFromRow } from '../src/modules/itineraries/utils/hotel-selection-identity.util';
 import { projectHotelPayablePricing } from '../src/modules/itineraries/utils/hotel-payable-pricing.util';
+import { prepareTboBatchRecommendation, projectTboBatchRecommendationNight } from '../src/modules/itineraries/utils/tbo-map-fallback.util';
 
 function makePrisma() {
   const persistedRow = {
@@ -30,11 +32,15 @@ function makePrisma() {
     findMany: async () => [persistedRow],
   };
   return {
+    dvi_global_settings: {
+      findFirst: async () => ({ show_ep_hotels: 0, tbo_map_fallback_enabled: 1 }),
+    },
     dvi_itinerary_plan_details: {
       findFirst: async () => ({ itinerary_plan_ID: 44, itinerary_quote_ID: 'DVI2026072701', hotel_rates_visibility: 1 }),
     },
     dvi_itinerary_hotel_search_cache: cache,
     dvi_itinerary_plan_hotel_details: {
+      findFirst: async () => null,
       findMany: async () => [],
     },
   } as any;
@@ -216,6 +222,146 @@ test('persisted TBO cache stores a numeric category when the supplier sends a st
   assert.equal(JSON.parse(createdRows[0].full_payload).searchRunId, 'test-search-run');
 });
 
+test('complete split reconciliation publishes the hotel card page without applying selection changes', async (t) => {
+  const quoteId = 'DVI20261156';
+  const date = '2026-11-26';
+  const roomType = 'Superior King + Deluxe Twin';
+  const hotelCode = '6437125';
+  const roomBatches = [6, 2].map((roomCount, index) => ({
+    batchIndex: index, startRoomIndex: index * 6, roomCount,
+    hotelCode, roomType: index === 0 ? 'Superior King' : 'Deluxe Twin',
+    bookingCode: hotelCode + '!TB!fixture' + index, mealPlan: index === 0 ? 'CP' : 'EP',
+    currency: 'INR', isRefundable: true, supplierTotalFare: roomCount * 1000,
+    occupancies: Array.from({ length: roomCount }, () => ({ adults: 2, children: 0, childrenAges: [] })),
+  }));
+  const candidate = {
+    itineraryRouteId: 10, groupType: 0, date, checkInDate: date, checkOutDate: '2026-11-28',
+    completeStayRouteIds: [10, 11],
+    provider: 'tbo', hotelCode, hotelName: 'Fortune Plaza Hotel', roomType, mealPlan: 'EP',
+    roomCount: 8, totalPrice: 8000, isSelectable: false, tboRoomBatches: roomBatches,
+  };
+  const previousUrl = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = 'mysql://fixture@localhost/fixture';
+  t.after(() => {
+    if (previousUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previousUrl;
+  });
+  const lockCommands: string[] = [];
+  const connect = t.mock.method(mysql, 'createConnection', async () => ({
+    query: async (sql: string) => {
+      lockCommands.push(sql);
+      return [[{ acquired: 1 }]];
+    },
+    end: async () => undefined,
+  }));
+  const prisma = makePrisma();
+  const plan = {
+    itinerary_plan_ID: 44, preferred_room_count: 8, no_of_nights: 2,
+    meal_plan_code: 'CP', total_adult: 16,
+  };
+  prisma.dvi_itinerary_plan_details.findFirst = async () => plan;
+  prisma.dvi_itinerary_route_details = { findMany: async () => [
+    { itinerary_route_ID: 10, itinerary_route_date: date },
+    { itinerary_route_ID: 11, itinerary_route_date: '2026-11-27' },
+  ] };
+  let cache = await prisma.dvi_itinerary_hotel_search_cache.findMany();
+  prisma.dvi_itinerary_hotel_search_cache = {
+    findMany: async ({ where }: any = {}) => cache.filter((row: any) => !where?.route_id || row.route_id === where.route_id),
+    deleteMany: async () => { cache = []; },
+    createMany: async ({ data }: any) => { cache = data; },
+  };
+  let writeCount = 0;
+  prisma.$transaction = async (callback: (tx: unknown) => Promise<void>) => {
+    writeCount++;
+    await callback({ dvi_itinerary_hotel_search_cache: prisma.dvi_itinerary_hotel_search_cache });
+  };
+  let providerErrors: Array<{ provider: string }> = [];
+  const nextNight = { ...candidate, itineraryRouteId: 11, date: '2026-11-27' };
+  let inventory = [candidate, nextNight];
+  const service = new HotelAvailabilitySnapshotService(prisma, {
+    getHotelDetailsByQuoteIdFromTbo: async () => ({
+      __offlineHotelsByRoute: new Map(),
+      hotelAvailability: { sharedHotelInventory: inventory, providerErrors },
+    }),
+  } as any, {} as any);
+  const snapshot = service as any;
+  snapshot.applyCompleteStayAvailability = async (rows: any[]) => rows;
+  snapshot.reconcileSelections = async (...args: unknown[]) => {
+    assert.equal(args[11], true);
+    return { hasChanges: true, changes: [] };
+  };
+  snapshot.storeAvailabilityPreview = async () => 'saved-preview';
+  snapshot.buildFreshResponse = async () => ({
+    hotelAvailability: { emptySearchRoutes: inventory.length ? 0 : 1 },
+  });
+  const search = () => service.searchAndPersist(quoteId, 'CHECK_AVAILABILITY', 1, false, true);
+  const result = await search();
+  assert.equal(result.previewId, 'saved-preview');
+  assert.equal(result.response.hotelAvailability?.inventorySearchRunId, result.searchRunId);
+  assert.deepEqual(lockCommands, [
+    'SELECT GET_LOCK(?, 0) AS acquired', 'SELECT RELEASE_LOCK(?) AS released',
+  ]);
+  const page = await service.readPersisted(quoteId, { page: 1, pageSize: 20, groupType: 2, itineraryRouteId: 10 },
+    async () => ({ hotels: [], hotelTabs: [] } as any));
+  assert.deepEqual(page.hotels.map(row => row.hotelName), ['Fortune Plaza Hotel']);
+  assert.deepEqual((page.hotels[0] as any).tboRoomBatches, roomBatches);
+  assert.equal(page.hotels[0].checkOutDate, '2026-11-28');
+  const breakfast = (page.hotels[0] as any).batchMealPlanQuotes.find((quote: any) => quote.mealPlan === 'CP');
+  assert.equal(breakfast.dviMealSupplement, 3200);
+  const secondPage = await service.readPersisted(quoteId, { page: 1, pageSize: 20, groupType: 2, itineraryRouteId: 11 },
+    async () => ({ hotels: [], hotelTabs: [] } as any));
+  assert.equal(secondPage.hotels[0].date, '2026-11-27');
+  assert.equal(secondPage.hotels[0].checkInDate, date);
+  assert.deepEqual(snapshot.normalizeRowsToCurrentRouteDates(
+    [{ ...candidate, checkOutDate: '2026-11-29' }],
+    await prisma.dvi_itinerary_route_details.findMany(),
+  ), []);
+
+  await search();
+  assert.equal(cache.length, 2, 'repeated checks replace the inventory');
+  providerErrors = [{ provider: 'tbo' }];
+  assert.equal((await search()).response.hotelAvailability?.inventorySearchRunId, undefined);
+  providerErrors = [];
+  inventory = [];
+  assert.equal((await search()).response.hotelAvailability?.inventorySearchRunId, undefined);
+  plan.preferred_room_count = 6;
+  inventory = [candidate];
+  assert.equal((await search()).response.hotelAvailability?.inventorySearchRunId, undefined);
+  assert.equal(writeCount, 2, 'partial, empty, and ordinary previews leave the cache intact');
+  assert.equal(connect.mock.callCount(), 4, 'ordinary previews keep their existing lock-free path');
+});
+
+test('a proposed split stay leaves the saved offline room categories on both route rows', async () => {
+  const prisma = makePrisma();
+  const service = new HotelAvailabilitySnapshotService(prisma, {} as any, {} as any);
+  const snapshot = service as any;
+  const date = '2026-11-26';
+  const routes = [
+    { itinerary_route_ID: 10, itinerary_route_date: date },
+    { itinerary_route_ID: 11, itinerary_route_date: '2026-11-27' },
+  ];
+  const saved = {
+    itineraryRouteId: 10, groupType: 2, date, authoritativeRouteIds: [10, 11],
+    provider: 'offline', hotelCode: 'DVIHTL751423', hotelName: 'The Ocean Pearl Times Square',
+    roomType: 'Premium Deluxe Room', mealPlan: 'CP', isSelected: true, totalPrice: 45360,
+  };
+  const proposed = {
+    ...saved, provider: 'tbo', hotelCode: '6437125', hotelName: 'Fortune Plaza Hotel',
+    routeIds: [10, 11], roomType: 'Superior King + Deluxe Twin',
+    tboMultiBatchStay: { schemaVersion: 1, provider: 'tbo', hotelCode: '6437125', batches: [] },
+  };
+  snapshot.readPersisted = async () => ({ hotels: [saved] });
+  snapshot.applyCompleteStayAvailability = async (rows: any[]) => rows;
+  const response = await snapshot.buildFreshResponse(
+    'DVI20261156', { itinerary_plan_ID: 44, preferred_room_count: 8, no_of_nights: 2 },
+    [], 'preview-search', new Date(), routes, 'FRESH', { authoritativeRecommendationRows: [proposed] },
+  );
+  assert.deepEqual(response.hotels.map((row: any) => [row.itineraryRouteId, row.hotelName, row.roomType]), [
+    [10, saved.hotelName, saved.roomType], [11, saved.hotelName, saved.roomType],
+  ]);
+  assert.ok(response.hotels.every((row: any) => row.tboMultiBatchStay === undefined));
+});
+
 test('client hotel payload strips recommendation internals and shared inventory deduplicates groups', () => {
   const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
   const rows = [1, 2, 3, 4].map((groupType) => ({
@@ -300,6 +446,8 @@ test('client hotel payload keeps every rate option but removes unused supplier f
       mealPlan: 'CP',
       totalPrice: 100,
       bookingCode: 'BOOK-1',
+      provider: 'tbo',
+      tboRoomNightBreakdown: [{ date: '2026-11-20', roomNumber: 1, adults: 2, children: 0, allInAmount: 100 }],
       supplierRawResponse: { thousands: 'of unused fields' },
       roomAvailabilityBreakdown: Array.from({ length: 20 }, () => ({ rooms: 2 })),
     }],
@@ -311,8 +459,25 @@ test('client hotel payload keeps every rate option but removes unused supplier f
   assert.equal(clientRow.rateOptions[0].mealPlan, 'CP');
   assert.equal(clientRow.rateOptions[0].totalPrice, 100);
   assert.equal(clientRow.rateOptions[0].bookingCode, 'BOOK-1');
+  assert.deepEqual(clientRow.rateOptions[0].tboRoomNightBreakdown, [
+    { date: '2026-11-20', roomNumber: 1, adults: 2, children: 0, allInAmount: 100 },
+  ]);
   assert.equal(Object.prototype.hasOwnProperty.call(clientRow.rateOptions[0], 'supplierRawResponse'), false);
   assert.equal(Object.prototype.hasOwnProperty.call(clientRow.rateOptions[0], 'roomAvailabilityBreakdown'), false);
+});
+
+test('client hotel payload does not expose TBO room-night breakdown on other providers', () => {
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const clientRow = (service as any).toClientHotelRow({
+    provider: 'axisrooms',
+    rateOptions: [{
+      provider: 'axisrooms',
+      rateOptionId: 'axis-rate-1',
+      tboRoomNightBreakdown: [{ date: '2026-11-20', roomNumber: 1, allInAmount: 100 }],
+    }],
+  });
+
+  assert.equal(Object.prototype.hasOwnProperty.call(clientRow.rateOptions[0], 'tboRoomNightBreakdown'), false);
 });
 
 test('canonicalizes raw and normalized HOBSE copies into one rate and one room identity', () => {
@@ -922,7 +1087,8 @@ test('fresh reset response keeps the Day 0 billing marker on the selected arriva
   assert.equal(rows.length, 2);
   assert.equal(rows[0].previousDayBilling.date, '2026-11-21');
   assert.equal(rows[0].earlyCheckIn, true);
-  assert.equal(rows[0].earlyCheckInExtraPaymentApplicable, true);
+  assert.equal(rows[0].earlyCheckInExtraPaymentApplicable, false);
+  assert.equal(rows[0].earlyCheckInPaymentStatus, 'RATE_PENDING');
   assert.equal(rows[0].totalHotelCost, 6366.8);
   assert.equal(rows[1].previousDayBilling, undefined);
   assert.equal(rows[1].totalHotelCost, 6366.8);
@@ -1417,7 +1583,8 @@ test('explicit persisted fallback is authoritative and is not merged with old in
   const service = new HotelAvailabilitySnapshotService(prisma, {} as any);
   const response = await service.readPersisted(
     'DVI2026072701',
-    { page: 1, pageSize: 20 },
+    // A complete read returns saved selections; paged reads request inventory.
+    { page: 1, pageSize: 0 },
     async () => ({
       quoteId: 'DVI2026072701',
       planId: 44,
@@ -1704,6 +1871,52 @@ test('same hotel with unchanged rate does not rewrite the durable selection', as
   assert.equal(JSON.parse(selections[0].selected_price_snapshot).searchReference, undefined);
 });
 
+test('Check Availability ignores equivalent refreshed references and reviews material offer changes', async () => {
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any) as any;
+  const baseOption = {
+    groupType: 1, itineraryRouteId: 10, date: '2026-07-28',
+    provider: 'tbo', hotelCode: 'H-1', hotelId: 101, hotelName: 'Stable Hotel',
+    roomType: 'Deluxe', mealPlan: 'Continental Plan',
+    roomId: 'new-room-reference', rateId: 'new-rate-reference', rateOptionId: 'new-search-reference',
+    pricePerNight: 100.72, totalPrice: 100.72,
+    isRefundable: true, cancellationPolicy: 'Free cancellation until July 25',
+    rateConditions: ['Pay at hotel', 'ID required'],
+  };
+  const cases = [
+    { option: {}, type: null },
+    { option: { isRefundable: undefined, cancellationPolicy: undefined }, type: null },
+    { option: { hotelId: 102, hotelCode: 'H-2', hotelName: 'Other Hotel' }, type: 'AUTO_SELECTION_CHANGED' },
+    { option: { roomType: 'Suite' }, type: 'ROOM_TYPE_CHANGED' },
+    { option: { mealPlan: 'MAP' }, type: 'MEAL_PLAN_CHANGED' },
+    { option: { pricePerNight: 100.73, totalPrice: 100.73 }, type: 'PRICE_CHANGED' },
+    { option: { isRefundable: false, rateOptionId: 'rate-1' }, type: 'BOOKING_TERMS_CHANGED', term: 'Refundability' },
+    { option: { cancellationPolicy: 'Free cancellation until July 24' }, type: 'BOOKING_TERMS_CHANGED', term: 'Cancellation policy' },
+  ];
+  for (const { option, type, term } of cases) {
+    const { tx, selections } = makeReconciliationTx();
+    const selection = selections[0];
+    const saved = {
+      ...JSON.parse(selection.selected_price_snapshot),
+      selectionOrigin: 'AUTO_SELECTED', roomId: 'saved-room', rateId: 'saved-rate', totalPrice: 100.72,
+      isRefundable: true, cancellationPolicy: ['Free cancellation until July 25'],
+      rateConditions: ['ID required', 'Pay at hotel'],
+    };
+    selection.selected_price_snapshot = JSON.stringify(saved);
+    selection.selected_total_price = 100.72;
+    const proposals = new Map();
+    const summary = await service.reconcileSelections(
+      tx, 44, [{ ...baseOption, ...option }], 'fresh-run', 1,
+      false, undefined, undefined, undefined, new Set(), [], true, proposals,
+    );
+    assert.equal(summary.changes[0]?.changeType ?? null, type);
+    assert.equal(proposals.size, type ? 1 : 0);
+    if (type) assert.equal(summary.changes[0].requiresAcceptance, true);
+    if (term) assert.deepEqual(summary.changes[0].bookingTermChanges.map((change: any) => change.label), [term]);
+    assert.equal(selection.selected_total_price, 100.72);
+    assert.equal(selection.selected_price_snapshot, JSON.stringify(saved));
+  }
+});
+
 test('persisted selection matches a nested supplier rate without marking the hotel unavailable', async () => {
   const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
   const selection = {
@@ -1855,6 +2068,199 @@ test('reconciliation preview checks USER_SELECTED price changes without mutating
   ), true);
   assert.equal(selections[0].selected_total_price, 100);
   assert.equal(JSON.parse(selections[0].selected_price_snapshot).pendingAvailabilityChange, undefined);
+});
+
+test('ordinary availability checks keep the saved payable until the exact proposal is accepted', async () => {
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any) as any;
+  const { tx, selections } = makeReconciliationTx();
+  selections[0].selected_total_price = 100.72;
+  const refreshed = {
+    groupType: 0, itineraryRouteId: 10, date: '2026-07-28', provider: 'tbo', hotelCode: 'H-1', hotelId: 101,
+    hotelName: 'Stable Hotel', roomType: 'Deluxe', mealPlan: 'CP', rateOptionId: 'rate-1', pricePerNight: 125.34, totalPrice: 125.34,
+  };
+  const proposals = new Map();
+  const summary = await service.reconcileSelections(
+    tx, 44, [refreshed], 'run-plain-review', 1, false, undefined, undefined, undefined, new Set(), [], false, proposals,
+  );
+  assert.equal(summary.changes[0].requiresAcceptance, true);
+  assert.equal(selections[0].selected_total_price, 100.72);
+  assert.equal(JSON.parse(selections[0].selected_price_snapshot).pendingAvailabilityChange, undefined);
+  assert.deepEqual(await service.applyPendingSelectionChanges(tx, 44, [1], 1), []);
+  await assert.rejects(() => service.applyPendingSelectionChanges(tx, 44, [1, 2], 1, proposals), /preview has changed/);
+  selections[0].selected_total_price = 101.72;
+  await assert.rejects(() => service.applyPendingSelectionChanges(tx, 44, [1], 1, proposals), /preview has changed/);
+  assert.equal(selections[0].selected_total_price, 101.72);
+  selections[0].selected_total_price = 100.72;
+  assert.deepEqual(await service.applyPendingSelectionChanges(tx, 44, [1], 1, proposals), [1]);
+  assert.equal(selections[0].selected_total_price, 125.34);
+  await assert.rejects(() => service.applyPendingSelectionChanges(tx, 44, [1], 1, proposals), /preview has changed/);
+});
+
+test('VSR availability proposes the configured margin once across the exact supplier nights', async () => {
+  const { tx, selections, getLastUpdateData } = makeReconciliationTx();
+  tx.dvi_global_settings = { findFirst: async () => ({ hotel_margin: 5 }) };
+  const service = new HotelAvailabilitySnapshotService(tx, {} as any, {} as any, {} as any) as any;
+  const dates = ['2027-01-10', '2027-01-11'];
+  const savedSnapshot = {
+    provider: 'tbo', hotelName: 'Tea Castle Munnar', roomType: 'Executive Room', mealPlan: 'MAP',
+    selectionOrigin: 'AUTO_SELECTED', hotelMarginPercentage: 0, hotelMarginAmount: 0,
+    pricePerNight: 8543.11, totalPrice: 8543.11, baseTotalPrice: 8543.11,
+    authoritativeStayKey: 'tea-castle-stay', authoritativeParentRouteId: 10,
+    authoritativeRouteIds: [10, 11], authoritativeCheckInDate: dates[0], authoritativeCheckOutDate: '2027-01-12',
+    nightlyRates: dates.map((date) => ({ date, baseAmount: 8543.11, sellAmount: 8543.11 })),
+  };
+  Object.assign(selections[0], {
+    itinerary_route_date: new Date(dates[0]), selection_origin: 'AUTO_SELECTED', total_no_of_rooms: 2,
+    hotel_margin_percentage: 0, selected_price_per_night: 8543.11, selected_total_price: 17086.22,
+    total_hotel_cost: 17086.22, selected_price_snapshot: JSON.stringify(savedSnapshot),
+  });
+  const savedSelection = { ...selections[0] };
+  const freshOption = {
+    ...savedSnapshot, groupType: 1, itineraryRouteId: 10, date: dates[0],
+    checkInDate: dates[0], checkOutDate: '2027-01-12', hotelCode: 'H-1', hotelId: 101,
+    rateOptionId: 'rate-1', roomCount: 2, amountIncludesHotelMargin: true,
+    tboRoomNightBreakdown: dates.flatMap((date) => [4271.56, 4271.55].map((allInAmount, index) => ({
+      date, roomNumber: index + 1, allInAmount, nightTotal: 8543.11,
+    }))),
+  };
+  const proposals = new Map();
+  const summary = await service.reconcileSelections(
+    tx, 44, [freshOption], 'run-vsr-margin', 1, false, undefined, undefined, undefined, new Set(), [], true, proposals,
+  );
+
+  assert.equal(summary.totalChanges, 1);
+  assert.equal(summary.changes[0].changeType, 'PRICE_CHANGED');
+  assert.equal(summary.changes[0].requiresAcceptance, true);
+  assert.equal(summary.changes[0].previous.totalPrice, 17086.22);
+  assert.equal(summary.changes[0].current.totalPrice, 17940.53);
+  assert.equal(summary.changes[0].priceDelta, 854.31);
+  const proposed = proposals.get(1).option;
+  assert.equal(proposed.hotelMarginPercentage, 5);
+  assert.equal(proposed.hotelMarginAmount, 854.31);
+  assert.deepEqual(proposed.nightlyRates.map((night: any) => night.sellAmount), [8970.27, 8970.26]);
+  assert.deepEqual(selections[0], savedSelection);
+  assert.equal(getLastUpdateData(), null);
+
+  const repriced = await service.pricePendingSelectionOption(tx, savedSelection, proposed);
+  assert.equal(repriced.totalPrice, proposed.totalPrice);
+  assert.equal(repriced.hotelMarginAmount, proposed.hotelMarginAmount);
+
+  const singleNightSelection = { ...savedSelection, itinerary_route_date: new Date(dates[1]), selected_price_snapshot: '{}' };
+  const singleNight = await service.pricePendingSelectionOption(tx, singleNightSelection, freshOption);
+  assert.equal(singleNight.totalPrice, 8970.26);
+  assert.equal(singleNight.checkInDate, dates[1]);
+
+  // Exercise approval only with the in-memory transaction, then check that the
+  // persisted fields use the exact amount already shown in the proposal.
+  assert.deepEqual(await service.applyPendingSelectionChanges(tx, 44, [1], 1, proposals), [1]);
+  assert.equal(selections[0].selected_total_price, 17940.53);
+  assert.equal(selections[0].hotel_margin_rate, 854.31);
+  assert.deepEqual(JSON.parse(selections[0].selected_price_snapshot).nightlyRates.map((night: any) => night.marginAmount), [427.16, 427.15]);
+});
+
+test('VSR meal fallback previews margin on the exact supplier fare plus meals without changing saved pricing', async () => {
+  const { tx, selections, getLastUpdateData } = makeReconciliationTx();
+  tx.dvi_global_settings = { findFirst: async () => ({ hotel_margin: 5 }) };
+  const service = new HotelAvailabilitySnapshotService(tx, {} as any, {} as any, {} as any) as any;
+  const dates = ['2026-12-06', '2026-12-07'];
+  const checkOutDate = '2026-12-08';
+  const roomFares = [18620.88, 18620.87];
+  const savedNights = [21220.88, 21220.87];
+  const mealAmount = 2600;
+  const savedSnapshot = {
+    provider: 'tbo', hotelName: 'Ayur County', roomType: 'Valley Room', mealPlan: 'MAP',
+    selectionOrigin: 'AUTO_SELECTED', hotelMarginPercentage: 0, hotelMarginAmount: 0,
+    pricePerNight: savedNights[0], totalPrice: savedNights[0], baseTotalPrice: roomFares[0],
+    tboMapFallbackApplied: true, tboMapFallbackSourceMealPlan: 'EP', tboMapFallbackTargetMealPlan: 'MAP',
+    tboMapFallbackDinnerPerNight: mealAmount, tboMapFallbackDinnerTotal: mealAmount * dates.length,
+    authoritativeStayKey: 'ayur-county-stay', authoritativeParentRouteId: 10,
+    authoritativeRouteIds: [10, 11], authoritativeCheckInDate: dates[0], authoritativeCheckOutDate: checkOutDate,
+    nightlyRates: dates.map((date, index) => ({ date, baseAmount: roomFares[index], sellAmount: savedNights[index] })),
+  };
+  Object.assign(selections[0], {
+    itinerary_route_date: new Date(dates[0]), selection_origin: 'AUTO_SELECTED', total_no_of_rooms: 1,
+    hotel_margin_percentage: 0, selected_price_per_night: savedNights[0], selected_total_price: 42441.75,
+    total_hotel_cost: 42441.75, selected_price_snapshot: JSON.stringify(savedSnapshot),
+  });
+  const savedSelection = { ...selections[0] };
+  const freshOption = {
+    ...savedSnapshot, groupType: 1, itineraryRouteId: 10, date: dates[0],
+    checkInDate: dates[0], checkOutDate, hotelCode: 'H-1', hotelId: 101,
+    rateOptionId: 'rate-1', roomCount: 1,
+    tboRoomNightBreakdown: dates.map((date, index) => ({
+      date, roomNumber: 1, allInAmount: roomFares[index], nightTotal: roomFares[index],
+      fallbackMealPlanAmount: mealAmount, payableAmount: savedNights[index],
+    })),
+  };
+  const proposals = new Map();
+  const summary = await service.reconcileSelections(
+    tx, 44, [freshOption], 'run-vsr-meal-margin', 1, false, undefined, undefined, undefined, new Set(), [], true, proposals,
+  );
+
+  assert.equal(summary.totalChanges, 1);
+  assert.equal(summary.changes[0].changeType, 'PRICE_CHANGED');
+  assert.equal(summary.changes[0].requiresAcceptance, true);
+  assert.equal(summary.changes[0].previous.totalPrice, 42441.75);
+  assert.equal(summary.changes[0].current.totalPrice, 44563.84);
+  assert.equal(summary.changes[0].priceDelta, 2122.09);
+  const proposed = proposals.get(1).option;
+  assert.equal(proposed.baseTotalPrice, 37241.75);
+  assert.equal(proposed.totalHotelMealPlanCost, 5200);
+  assert.equal(proposed.hotelMarginBaseAmount, 42441.75);
+  assert.equal(proposed.hotelMarginPercentage, 5);
+  assert.equal(proposed.hotelMarginAmount, 2122.09);
+  assert.deepEqual(proposed.nightlyRates.map((night: any) => night.sellAmount), [22281.93, 22281.91]);
+  assert.deepEqual(selections[0], savedSelection);
+  assert.equal(getLastUpdateData(), null);
+
+  const repriced = await service.pricePendingSelectionOption(tx, savedSelection, proposed);
+  assert.deepEqual(repriced.nightlyRates, proposed.nightlyRates);
+  assert.equal(repriced.totalPrice, proposed.totalPrice);
+
+  const singleNightSelection = { ...savedSelection, itinerary_route_date: new Date(dates[1]), selected_price_snapshot: '{}' };
+  const singleNight = await service.pricePendingSelectionOption(tx, singleNightSelection, freshOption);
+  assert.equal(singleNight.totalPrice, 22281.91);
+  assert.equal(singleNight.tboMapFallbackDinnerTotal, mealAmount);
+
+  assert.deepEqual(await service.applyPendingSelectionChanges(tx, 44, [1], 1, proposals), [1]);
+  assert.equal(selections[0].selected_total_price, 44563.84);
+  assert.equal(selections[0].hotel_margin_rate, 2122.09);
+  assert.equal(selections[0].total_hotel_meal_plan_cost, 5200);
+  const repeat = await service.reconcileSelections(
+    tx, 44, [freshOption], 'run-vsr-meal-margin-repeat', 1, false, undefined, undefined, undefined, new Set(), [], true, new Map(),
+  );
+  assert.equal(repeat.totalChanges, 0);
+});
+
+test('VSR meal fallback compares a legacy single night with its saved meals already included', async () => {
+  const { tx, selections, getLastUpdateData } = makeReconciliationTx();
+  tx.dvi_global_settings = { findFirst: async () => ({ hotel_margin: 5 }) };
+  const service = new HotelAvailabilitySnapshotService(tx, {} as any, {} as any, {} as any) as any;
+  const date = '2026-12-09';
+  const savedSnapshot = {
+    provider: 'tbo', hotelName: 'The Lake Resort by Maat Hotels', roomType: 'Deluxe Room', mealPlan: 'MAP',
+    selectionOrigin: 'AUTO_SELECTED', hotelMarginPercentage: 0, baseTotalPrice: 3091.17,
+    pricePerNight: 3091.17, totalPrice: 3091.17,
+    tboMapFallbackApplied: true, tboMapFallbackDinnerPerNight: 2600, tboMapFallbackDinnerTotal: 2600,
+  };
+  Object.assign(selections[0], {
+    itinerary_route_date: new Date(date), selection_origin: 'AUTO_SELECTED', total_no_of_rooms: 1,
+    hotel_margin_percentage: 0, selected_price_per_night: 3091.17, selected_total_price: 3091.17,
+    total_hotel_cost: 3091.17, selected_price_snapshot: JSON.stringify(savedSnapshot),
+  });
+  const freshOption = {
+    ...savedSnapshot, groupType: 1, itineraryRouteId: 10, date, hotelCode: 'H-1', hotelId: 101,
+    rateOptionId: 'rate-1', roomCount: 1,
+    tboRoomNightBreakdown: [{ date, roomNumber: 1, allInAmount: 3091.17, nightTotal: 3091.17 }],
+  };
+  const summary = await service.reconcileSelections(
+    tx, 44, [freshOption], 'run-vsr-single-meal-margin', 1, false, undefined, undefined, undefined, new Set(), [], true, new Map(),
+  );
+  assert.equal(summary.totalChanges, 1);
+  assert.equal(summary.changes[0].previous.totalPrice, 5691.17);
+  assert.equal(summary.changes[0].current.totalPrice, 5975.73);
+  assert.equal(summary.changes[0].priceDelta, 284.56);
+  assert.equal(getLastUpdateData(), null);
 });
 
 test('unavailable exact USER_SELECTED rate is preserved and reports the fresh same-hotel proposal', async () => {
@@ -2622,6 +3028,53 @@ test('MAP fallback auto-selects live CP without relabelling it as MAP', async ()
   assert.equal(snapshot.selectionOrigin, 'AUTO_SELECTED');
 });
 
+test('Reset saves each VSR MAP night with one dinner supplement and one margin', async () => {
+  const created: any[] = [];
+  const tx: any = {
+    dvi_itinerary_plan_details: { findUnique: async () => ({ preferred_room_count: 2, total_adult: 5 }) },
+    dvi_global_settings: { findFirst: async () => ({ hotel_margin: 5 }) },
+    dvi_itinerary_plan_hotel_details: {
+      findMany: async () => [],
+      create: async ({ data }: any) => {
+        created.push(data);
+        return { ...data, itinerary_plan_hotel_details_ID: 502 };
+      },
+    },
+    dvi_itinerary_plan_hotel_room_details: {
+      findMany: async () => [],
+      create: async ({ data }: any) => data,
+    },
+  };
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const dates = ['2027-01-10', '2027-01-11'];
+  await (service as any).ensureAutoSelections(tx, 12235, [{
+    itineraryRouteId: 26685, groupType: 4, date: dates[0],
+    provider: 'tbo', hotelCode: '1089764', hotelName: 'Tea Castle Munnar',
+    roomType: 'Executive Room', rateOptionId: 'test-map', mealPlan: 'MAP',
+    isBookable: true, isSelectable: true,
+    authoritativeStayKey: 'test-stay', authoritativeParentRouteId: 26685,
+    authoritativeRouteIds: [26685, 26686],
+    authoritativeCheckInDate: dates[0], authoritativeCheckOutDate: '2027-01-12',
+    baseTotalPrice: 7448.42, pricePerNight: 11948.42,
+    tboMapFallbackApplied: true, tboMapFallbackSourceMealPlan: 'CP',
+    tboMapFallbackDinnerPerNight: 4500, tboMapFallbackDinnerTotal: 9000,
+    nightlyRates: dates.map(date => ({ date, baseAmount: 7448.42, sellAmount: 11948.42 })),
+    tboRoomNightBreakdown: dates.flatMap(date => [1, 2].map(roomNumber => ({
+      date, roomNumber, allInAmount: 3724.21, nightTotal: 7448.42,
+    }))),
+  }], 'reset-run', 7, false, undefined, 'MAP');
+
+  assert.equal(created.length, 1);
+  assert.equal(created[0].selected_price_per_night, 12545.84);
+  assert.equal(created[0].selected_total_price, 25091.68);
+  assert.equal(created[0].hotel_dinner_cost, 9000);
+  assert.equal(created[0].hotel_margin_rate, 1194.84);
+  const snapshot = JSON.parse(created[0].selected_price_snapshot);
+  assert.deepEqual(snapshot.nightlyRates.map((night: any) => [
+    night.sellAmount, night.tboMapFallbackDinnerPerNight, night.marginAmount,
+  ]), [[12545.84, 4500, 597.42], [12545.84, 4500, 597.42]]);
+});
+
 test('MAP fallback auto-selects EP when CP is unavailable without relabelling it as MAP', async () => {
   const createdSelections: any[] = [];
   const tx: any = {
@@ -3291,6 +3744,106 @@ test('refresh replaces a persisted AUTO_SELECTED offline row when live exists fo
   await (service as any).applyPendingSelectionChanges(tx, 44, [1], 7);
   assert.equal(selections[0].hotel_provider, 'staah');
   assert.equal(selections[0].hotel_id, 988);
+});
+
+function splitRecommendations(mixed = false) {
+  const hotelCode = '1141249';
+  const roomType = 'Executive Room';
+  const stay = { parentRouteId: 10, routeIds: [10, 11], checkInDate: '2026-07-28', checkOutDate: '2026-07-30' };
+  const option = prepareTboBatchRecommendation({
+    provider: 'tbo', hotelCode, hotelId: 988, hotelName: 'Metro Plaza',
+    roomType: mixed ? roomType + ' + Deluxe Twin' : roomType,
+    mealPlan: 'CP', currency: 'INR', roomCount: 8,
+    checkInDate: stay.checkInDate, checkOutDate: stay.checkOutDate,
+    supplierSearchCompletedAt: new Date().toISOString(), isSelectable: false,
+    tboRoomBatches: [6, 2].map((roomCount, batchIndex) => ({
+      hotelCode, roomType: mixed && batchIndex === 1 ? 'Deluxe Twin' : roomType, mealPlan: 'EP', currency: 'INR', isRefundable: false,
+      batchIndex, startRoomIndex: batchIndex * 6, roomCount, bookingCode: hotelCode + '!TB!test' + batchIndex,
+      supplierNetAmount: roomCount * 900, supplierTotalFare: roomCount * 1000,
+      occupancies: Array.from({ length: roomCount }, () => ({ adults: 2, children: 0, childrenAges: [] })),
+    })),
+  }, stay, { roomCount: 8, margin: 5, config: { enabled: true, breakfastRate: 400 } });
+  assert.ok(option);
+  const recommendation = {
+    ...option, groupType: 1, authoritativeRecommendation: true, autoSelectionCandidate: true,
+    authoritativeParentRouteId: stay.parentRouteId, authoritativeRouteIds: stay.routeIds,
+    authoritativeStayKey: '10|2026-07-28|2026-07-30',
+    autoSelectionIdentity: buildAutoSelectionIdentity(option),
+  };
+  return stay.routeIds.map(id => projectTboBatchRecommendationNight(recommendation, id));
+}
+
+test('auto-selection saves all split nights with the original batch codes and breakfast', async () => {
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const { tx, selections, rooms } = makeReconciliationTx();
+  selections.length = 0;
+  rooms.length = 0;
+  tx.dvi_itinerary_plan_hotel_details.create = async ({ data }: any) => {
+    const row = { ...data, itinerary_plan_hotel_details_ID: selections.length + 1 };
+    selections.push(row);
+    return row;
+  };
+  const rows = splitRecommendations(true);
+  await (service as any).ensureAutoSelections(tx, 44, rows.slice(0, 1), 'partial', 7);
+  assert.equal(selections.length, 0);
+  await (service as any).ensureAutoSelections(tx, 44, rows, 'complete', 7);
+  assert.deepEqual(selections.map(row => row.itinerary_route_id), [10, 11]);
+  for (const row of selections) {
+    const snapshot = JSON.parse(row.selected_price_snapshot);
+    assert.equal(row.selected_total_price, 10600);
+    assert.equal(row.hotel_breakfast_cost, 6400);
+    assert.equal(row.hotel_dinner_cost, 0);
+    assert.equal(snapshot.mealPlan, 'CP');
+    assert.equal(snapshot.supplierMealPlan, 'EP');
+    assert.equal(snapshot.roomType, 'Executive Room + Deluxe Twin');
+    assert.deepEqual(snapshot.tboMultiBatchStay.batches.map((batch: any) => batch.bookingCode),
+      ['1141249!TB!test0', '1141249!TB!test1']);
+  }
+  assert.deepEqual(rooms.map(row => [row.room_qty, row.breakfast_required, row.lunch_required]), [[8, 1, 0], [8, 1, 0]]);
+  await (service as any).ensureAutoSelections(tx, 44, rows, 'repeat', 7);
+  assert.equal(selections.length, 2);
+});
+
+test('availability review proposes an online upgrade and saves both nights only after approval', async () => {
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const { tx, selections } = makeReconciliationTx();
+  const offline = { ...selections[0], hotel_provider: 'offline', hotel_approval_status: 'PENDING',
+    selected_price_snapshot: JSON.stringify({ selectionOrigin: 'AUTO_SELECTED', hotelName: 'Offline hotel',
+      mealPlan: 'CP', totalPrice: 30000, authoritativeRouteIds: [10, 11] }) };
+  selections[0] = offline;
+  tx.dvi_itinerary_plan_hotel_details.create = async ({ data }: any) => {
+    const row = { ...data, itinerary_plan_hotel_details_ID: 2 };
+    selections.push(row);
+    return row;
+  };
+  const rows = splitRecommendations(true);
+  const proposals = new Map();
+  const reconcile = () => (service as any).reconcileSelections(tx, 44, rows, 'preview-6-plus-2', 7,
+    false, undefined, 'CP', undefined, new Set(), [], true, proposals);
+  const acknowledge = () => (service as any).applyPendingSelectionChanges(tx, 44, [1], 7, proposals);
+  const originalSnapshot = offline.selected_price_snapshot;
+  const review = await reconcile();
+  assert.equal(review.changes[0].current.totalPrice, 21200);
+  assert.equal(review.changes[0].current.roomBatchPriceNights, 2);
+  assert.deepEqual(review.changes[0].current.roomBatchPrices, [
+    { batchIndex: 0, roomCount: 6, roomType: 'Executive Room', amount: 15900, currency: 'INR' },
+    { batchIndex: 1, roomCount: 2, roomType: 'Deluxe Twin', amount: 5300, currency: 'INR' },
+  ]);
+  assert.equal(selections[0].selected_price_snapshot, originalSnapshot);
+  assert.equal(selections[0].hotel_provider, 'offline');
+
+  tx.dvi_hotel_block_request = { findMany: async () => [{ selection_ids: '[1]' }] };
+  await assert.rejects(acknowledge);
+  proposals.clear();
+  assert.equal((await reconcile()).hasChanges, false);
+  assert.equal(selections.length, 1);
+  tx.dvi_hotel_block_request = { findMany: async () => [] };
+
+  await reconcile();
+  assert.deepEqual(await acknowledge(), [1]);
+  assert.deepEqual(selections.map(row => row.hotel_provider), ['tbo', 'tbo']);
+  assert.deepEqual(selections.map(row => row.selected_total_price), [10600, 10600]);
+  assert.deepEqual(selections.map(row => row.hotel_breakfast_cost), [6400, 6400]);
 });
 
 test('live reconciliation falls back to offline inventory only when live is absent', async () => {
@@ -4049,4 +4602,112 @@ test('supplier rows are normalized to the current route date before persistence'
   assert.equal(normalized.checkOutDate, '2026-08-09');
   assert.equal(normalized.itinerary_route_date, '2026-08-08');
   assert.equal(normalized.totalPrice, 4531.68);
+});
+
+test('offline catalogue exposes both nights without reconciling hotel selections', async () => {
+  const routes = [
+    { itinerary_route_ID: 10, itinerary_route_date: '2026-12-06', next_visiting_location: 'Munnar' },
+    { itinerary_route_ID: 11, itinerary_route_date: '2026-12-07', next_visiting_location: 'Munnar' },
+    { itinerary_route_ID: 12, itinerary_route_date: '2026-12-08', next_visiting_location: 'Alleppey' },
+    { itinerary_route_ID: 13, itinerary_route_date: '2026-12-09', next_visiting_location: 'Cochin' },
+  ];
+  const prisma = makePrisma();
+  prisma.dvi_itinerary_plan_details.findFirst = async () => ({
+    itinerary_plan_ID: 44, no_of_nights: 3, preferred_room_count: 1, total_adult: 2, meal_plan_code: 'CP',
+  });
+  prisma.dvi_itinerary_route_details = { findMany: async () => routes };
+  prisma.$transaction = async () => assert.fail('A catalogue read must not reconcile selections');
+  const service = new HotelAvailabilitySnapshotService(
+    prisma,
+    {} as any,
+    {
+      fetchOfflineHotelsForRoutes: async (scope: typeof routes, nights: number) => {
+        assert.deepEqual(scope.map((route) => route.itinerary_route_ID), [10, 11]);
+        assert.equal(nights, 2);
+        return new Map(scope.map((route) => [route.itinerary_route_ID, [{
+          provider: 'offline',
+          hotelCode: '207',
+          hotelId: 207,
+          hotelName: 'Bellmount Resorts',
+          roomType: 'Deluxe',
+          mealPlan: 'CP',
+          pricePerNight: 2675,
+          totalPrice: 5350,
+          totalHotelCost: 2675,
+          isBookable: true,
+          availableDates: ['2026-12-06', '2026-12-07'],
+        }]]));
+      },
+    } as any,
+    {} as any,
+    undefined,
+    { resolveEffectiveHotelMarginPercentage: async () => 0 } as any,
+  );
+
+  const { hotels } = await service.readOfflineCatalogue('DVI20261117', 11);
+  assert.ok(hotels.length > 0);
+  assert.deepEqual([...new Set(hotels.map((row) => row.itineraryRouteId))].sort(), [10, 11]);
+  for (const row of hotels) {
+    assert.equal(row.hotelName, 'Bellmount Resorts');
+    assert.equal(row.provider, 'offline');
+    assert.equal(row.groupType, 0);
+    assert.equal(row.isSelected, false);
+  }
+
+  await assert.rejects(service.readOfflineCatalogue('DVI20261117', 13), /Hotel stay route was not found/);
+});
+test('prices both supplier nights and both meal supplements for early arrival', async () => {
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, {} as any) as any;
+  const arrival = '2027-01-01';
+  const option = {
+    provider: 'tbo',
+    authoritativeRouteIds: [27252],
+    authoritativeCheckInDate: '2026-12-31',
+    authoritativeCheckOutDate: '2027-01-02',
+    tboMapFallbackApplied: true,
+    tboMapFallbackDinnerPerNight: 800,
+    tboRoomNightBreakdown: [
+      { date: '2026-12-31', roomNumber: 1, allInAmount: 3237.76, nightTotal: 3237.76 },
+      { date: arrival, roomNumber: 1, allInAmount: 3237.75, nightTotal: 3237.75 },
+    ],
+  };
+  const selection = { itinerary_route_date: arrival, selected_price_snapshot: JSON.stringify(option) };
+  const pricing = await service.priceVsrAvailabilityOption(selection, option, 1, 5);
+  assert.equal(pricing.baseTotalPrice, 6475.51);
+  assert.equal(pricing.tboMapFallbackDinnerTotal, 1600);
+  assert.equal(pricing.hotelMarginAmount, 403.78);
+  assert.equal(pricing.totalPrice, 8479.29);
+  assert.equal(pricing.nightlyRates.length, 2);
+  assert.equal(await service.priceVsrAvailabilityOption(selection, {
+    ...option, tboRoomNightBreakdown: option.tboRoomNightBreakdown.slice(1),
+  }, 1, 5), undefined);
+});
+test('offline catalogue requires the extra night for the property and each room rate', async () => {
+  const prisma = makePrisma();
+  prisma.dvi_itinerary_plan_details.findFirst = async () => ({
+    itinerary_plan_ID: 44, no_of_nights: 1, preferred_room_count: 1, total_adult: 2, meal_plan_code: 'CP',
+  });
+  prisma.dvi_itinerary_route_details = { findMany: async () => [
+    { itinerary_route_ID: 10, itinerary_route_date: '2027-01-01', next_visiting_location: 'Chennai' },
+    { itinerary_route_ID: 11, itinerary_route_date: '2027-01-02', next_visiting_location: 'Chennai' },
+  ] };
+  (prisma.dvi_itinerary_plan_hotel_details as any).findFirst = async () => ({ itinerary_plan_hotel_details_ID: 99 });
+  const service = new HotelAvailabilitySnapshotService(prisma, {} as any, {
+    fetchOfflineHotelsForRoutes: async (scope: any[]) => {
+      assert.equal(scope[0].hotelCheckInDate, '2026-12-31');
+      return new Map([[10, [false, true].map((complete, index) => ({
+        provider: 'offline', roomType: 'Deluxe', mealPlan: 'CP', hotelId: index + 1,
+        hotelName: complete ? 'Both nights' : 'One night',
+        rateOptionId: 'offline-rate-' + index, pricePerNight: 1000,
+        isSelectable: complete, completeStayBookable: complete,
+        availableDates: complete ? ['2026-12-31', '2027-01-01'] : ['2027-01-01'],
+      }))]]);
+    },
+  } as any, {} as any, undefined, { resolveEffectiveHotelMarginPercentage: async () => 0 } as any);
+  const { hotels } = await service.readOfflineCatalogue('DVI202611104', 10);
+  const unavailable = hotels.find(row => row.hotelName === 'One night');
+  assert.equal(unavailable.hotelStayIsSelectable, false);
+  assert.deepEqual(unavailable.hotelStayUnavailableDates, ['2026-12-31']);
+  assert.equal(unavailable.rateOptions[0].completeStayBookable, false);
+  assert.equal(hotels.find(row => row.hotelName === 'Both nights').hotelStayIsSelectable, true);
 });

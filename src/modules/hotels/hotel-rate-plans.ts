@@ -6,7 +6,7 @@ export type HotelMealComposition =
   | 'BREAKFAST_PLUS_ONE_MAJOR'
   | 'ALL_MEALS';
 
-export type TboMealType = 'Breakfast' | 'RoomOnly' | 'HalfBoard' | 'FullBoard';
+export type TboMealType = 'WithMeal' | 'RoomOnly' | 'FullBoard';
 
 export type HotelRatePlanDefinition = {
   code: CanonicalHotelRatePlanCode;
@@ -30,7 +30,7 @@ export const CANONICAL_HOTEL_RATE_PLANS: HotelRatePlanDefinition[] = [
     name: 'Continental Plan',
     description: 'Breakfast only',
     mealComposition: 'BREAKFAST_ONLY',
-    tboMealType: 'Breakfast',
+    tboMealType: 'WithMeal',
     includesBreakfast: 1,
     includesLunch: 0,
     includesDinner: 0,
@@ -56,7 +56,7 @@ export const CANONICAL_HOTEL_RATE_PLANS: HotelRatePlanDefinition[] = [
     name: 'Modified American Plan',
     description: 'Breakfast + one major meal (Lunch or Dinner)',
     mealComposition: 'BREAKFAST_PLUS_ONE_MAJOR',
-    tboMealType: 'HalfBoard',
+    tboMealType: 'WithMeal',
     includesBreakfast: 1,
     includesLunch: 0,
     includesDinner: 1,
@@ -239,7 +239,14 @@ export function getNormalizedMealPlanLabelFromMealSources(
   inclusion?: string | null,
   mealType?: string | null,
 ): string {
-  const inclusionLabel = getNormalizedMealPlanLabelFromMealText(inclusion);
+  // A compulsory gala dinner paid at the hotel is a charge notice, not an
+  // included meal. Keep other inclusion clauses (and genuinely included
+  // dinners) authoritative over inconsistent supplier MealType values.
+  const includedMeals = String(inclusion || '').split(/[,;\r\n]+/).filter((clause) => !(
+    /\bgala\s+dinner\b/i.test(clause) &&
+    (/\b(?:charges?|paid|payable)\b/i.test(clause) || /\bwill apply\b.*(?:@|\bper person\b)/i.test(clause))
+  )).join(',');
+  const inclusionLabel = getNormalizedMealPlanLabelFromMealText(includedMeals);
   if (inclusionLabel !== 'UNKNOWN') return inclusionLabel;
   return getNormalizedMealPlanLabelFromMealText(mealType);
 }

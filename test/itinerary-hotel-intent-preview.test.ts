@@ -3,6 +3,7 @@ import test from 'node:test';
 import { BadRequestException } from '@nestjs/common';
 import { ItinerariesService } from '../src/modules/itineraries/itineraries.service';
 import { resolvePersistedHotelIdentity } from '../src/modules/itineraries/utils/hotel-selection-identity.util';
+import { applyMapDinnerFallbackToRows } from '../src/modules/itineraries/utils/tbo-map-fallback.util';
 
 const stay = {
   routeIds: [10145, 10146],
@@ -40,6 +41,7 @@ function createService(resolveOfflineIntentCandidates: () => Promise<any[]>) {
   const service = Object.create(ItinerariesService.prototype) as any;
   let persisted = false;
   let persistedPayloads: any[] = [];
+  const cancelledHolds: any[] = [];
   service.prisma = {
     dvi_itinerary_plan_details: {
       findUnique: async () => ({ itinerary_quote_ID: 'DVI2026082', preferred_room_count: 1 }),
@@ -93,7 +95,13 @@ function createService(resolveOfflineIntentCandidates: () => Promise<any[]>) {
       persisted = true;
     },
   };
-  return { service, wasPersisted: () => persisted, persistedPayloads: () => persistedPayloads };
+  service.hotelBlockingService = {
+    cancelHoldsAfterHotelChange: async (request: any) => {
+      assert.equal(persisted, true, 'holds must only be cancelled after a successful save');
+      cancelledHolds.push(request);
+    },
+  };
+  return { service, wasPersisted: () => persisted, persistedPayloads: () => persistedPayloads, cancelledHolds };
 }
 
 const payload = (overrides: Record<string, unknown> = {}) => ({
@@ -119,6 +127,47 @@ test('offline HOTEL preview returns current authoritative selections without per
   assert.deepEqual(result.selections.map((selection: any) => selection.routeDate), ['2026-08-12', '2026-08-13']);
   assert.equal(result.selections[0].selectedRateOptionId, 'offline:211:540:3:2026-08-12:2026-08-14');
   assert.equal(wasPersisted(), false);
+});
+
+test('offline preview prices each night with one extra bed and only the selected meals', async () => {
+  for (const mealPlan of ['CP', 'MAP']) {
+    const mealCosts = mealPlan === 'CP' ? [0, 0] : [3250, 3000];
+    const nightlyRates = stay.stayDates.map((date, index) => ({
+      date,
+      baseAmount: [5950, 7125][index],
+      roomCost: [5200, 6200][index],
+      extraBedAmount: [750, 925][index],
+      marginPercentage: 5,
+      mealPlanBreakdown: { mealPlanCode: mealPlan, totalMealPlanCost: mealCosts[index] },
+    }));
+    const { service, wasPersisted } = createService(async () => candidates.map(candidate => ({
+      ...candidate, mealPlan, roomCount: 2, extraBedAmount: 1675, nightlyRates,
+    })));
+
+    const result = await service.previewHotelIntent(payload({ selectionIntent: 'MEAL_PLAN', mealPlanCode: mealPlan }));
+
+    assert.equal(result.status, 'AVAILABLE');
+    assert.deepEqual(result.selections.map(selection => selection.pricePerNight),
+      mealPlan === 'CP' ? [6247.5, 7481.25] : [9497.5, 10481.25]);
+    assert.deepEqual(result.selections.map(selection => selection.totalExtraBedCost), [750, 925]);
+    assert.deepEqual(result.selections.map(selection => selection.hotelMealPlanCost), mealCosts);
+    assert.deepEqual(result.selections.map(selection => selection.totalRoomCost), [5200, 6200]);
+    assert.equal(wasPersisted(), false);
+  }
+});
+
+test('offline card preview resolves a saved master ID using the master catalogue code', async () => {
+  const { service } = createService(async () => []);
+  service.prisma.dvi_hotel.findUnique = async () => ({ hotel_id: 211, hotel_code: '173' });
+  service.resolveOfflineIntentCandidates = async (_plan, _stay, request) => {
+    assert.equal(request.canonicalHotelId, 211);
+    assert.equal(request.hotelCode, '173');
+    return candidates.map(candidate => ({ ...candidate, hotelCode: '173', providerHotelCode: '173' }));
+  };
+
+  const result = await service.previewHotelIntent(payload({ hotelCode: '211', providerHotelCode: '211' }));
+  assert.equal(result.status, 'AVAILABLE');
+  assert.deepEqual(result.selections.map(selection => selection.hotelCode), ['173', '173']);
 });
 
 test('offline preview returns NO_AVAILABILITY and does not open a persistence path', async () => {
@@ -272,13 +321,26 @@ test('HOTEL intent does not pin a one-night card rate across a multi-night stay'
   const service = Object.create(ItinerariesService.prototype) as any;
   service.prisma = {
     dvi_itinerary_plan_details: {
-      findUnique: async () => ({ itinerary_quote_ID: 'DVI20260847', preferred_room_count: 1 }),
+      findUnique: async () => ({ itinerary_quote_ID: 'DVI20260847', preferred_room_count: 1, total_adult: 2 }),
     },
     dvi_itinerary_route_details: {
       findFirst: async () => ({ itinerary_route_date: new Date('2026-08-23T00:00:00.000Z') }),
     },
     dvi_global_settings: {
-      findFirst: async () => ({ hotel_margin: 20 }),
+      findFirst: async () => ({ hotel_margin: 20, hotel_choose_rate_reuse_minutes: 7 }),
+    },
+    dvi_hotel: { findUnique: async () => ({
+      hotel_id: 232, hotel_margin: 20, axisrooms_enabled: 1, axisrooms_property_id: 'AX_DVI_HOTEL_232',
+    }) },
+    dvi_hotel_occupancy_rate: {
+      findMany: async ({ where }: any) => {
+        assert.equal(where.hotel_id, 232);
+        const date = where.start_date.lte.toISOString().slice(0, 10);
+        const nightly = axisCandidates.find(candidate => candidate.date === date);
+        assert.ok(nightly);
+        assert.ok(nightly.rateOptionId.includes(`:${where.room_id}:`));
+        return [{ rateplan_id: 'CP_PLAN', occupancy_rates: { DOUBLE: nightly.pricePerNight } }];
+      },
     },
   };
   service.hotelStayBlockValidationService = {
@@ -315,6 +377,8 @@ test('HOTEL intent does not pin a one-night card rate across a multi-night stay'
 
   assert.equal(result.status, 'AVAILABLE');
   assert.deepEqual(result.selections.map((selection: any) => selection.routeDate), ['2026-08-22', '2026-08-23']);
+  const remaining = Date.parse(result.checkedRateExpiresAt) - Date.now();
+  assert.ok(remaining > 6.9 * 60_000 && remaining <= 7 * 60_000);
   assert.deepEqual(result.selections.map((selection: any) => selection.roomType), ['Room 607', 'Room 606']);
   assert.deepEqual(result.selections.map((selection: any) => selection.pricePerNight), [6000, 5400]);
   assert.deepEqual(result.selections.map((selection: any) => selection.hotelMarginPercentage), [20, 20]);
@@ -353,6 +417,7 @@ test('STAAH HOTEL preview resolves the canonical hotel id to the supplier proper
     dvi_hotel: {
       findUnique: async () => ({
         hotel_id: 44596,
+        staah_enabled: 1,
         staah_property_id: 'STAAHTESTHOTELPROD',
         axisrooms_property_id: null,
       }),
@@ -369,14 +434,15 @@ test('STAAH HOTEL preview resolves the canonical hotel id to the supplier proper
     previewStayExtension: async () => ({ canBookMultiNight: true, blocked: false }),
   };
   service.hotelDetailsTboService = {
-    getSelectedHotelRates: async (_quoteId: string, _routeId: number, _provider: string, hotelCode: string) => {
+    getSelectedHotelRates: async (_quoteId: string, routeId: number, provider: string, hotelCode: string) => {
+      assert.equal(provider, 'staah');
       refreshedCodes.push(hotelCode);
-      return { hotels: [{}] };
+      return { hotels: staahCandidates.filter(candidate => candidate.routeId === routeId) };
     },
   };
   service.hotelAvailabilitySnapshotService = {
     mergeSelectedHotelRates: async () => undefined,
-    getActiveRows: async () => staahCandidates,
+    getActiveRows: async () => { throw new Error('STAAH preview must use the fresh provider result'); },
   };
 
   const result = await service.previewHotelIntent({
@@ -445,6 +511,7 @@ test('STAAH ROOM_TYPE preview keeps nested Suite identity instead of inheriting 
     dvi_hotel: {
       findUnique: async () => ({
         hotel_id: 44596,
+        staah_enabled: 1,
         staah_property_id: 'STAAHTESTHOTELPROD',
         axisrooms_property_id: null,
       }),
@@ -461,11 +528,15 @@ test('STAAH ROOM_TYPE preview keeps nested Suite identity instead of inheriting 
     previewStayExtension: async () => ({ canBookMultiNight: true, blocked: false }),
   };
   service.hotelDetailsTboService = {
-    getSelectedHotelRates: async () => ({ hotels: [{}] }),
+    getSelectedHotelRates: async (_quoteId: string, routeId: number, provider: string, hotelCode: string) => {
+      assert.equal(provider, 'staah');
+      assert.equal(hotelCode, 'STAAHTESTHOTELPROD');
+      return { hotels: staahRows.filter(candidate => candidate.routeId === routeId) };
+    },
   };
   service.hotelAvailabilitySnapshotService = {
     mergeSelectedHotelRates: async () => undefined,
-    getActiveRows: async () => staahRows,
+    getActiveRows: async () => { throw new Error('STAAH preview must use the fresh provider result'); },
   };
 
   const result = await service.previewHotelIntent({
@@ -583,6 +654,7 @@ test('TBO RATE_OPTION preview keeps the commercial room when its session token a
 
 test('TBO preview does not multiply an occupancy fare by room count twice', async () => {
   const service = Object.create(ItinerariesService.prototype) as any;
+  const checkedAt = Date.now();
   const tboStay = {
     routeIds: [10145],
     stayDates: ['2026-08-12'],
@@ -603,6 +675,9 @@ test('TBO preview does not multiply an occupancy fare by room count twice', asyn
     mealPlan: 'MAP',
     rateOptionId: 'sagara-map',
     optionKey: 'sagara-map',
+    expiresAt: new Date(checkedAt + 15 * 60_000),
+    supplierSessionExpiresAt: new Date(checkedAt + 35 * 60_000).toISOString(),
+    supplierSearchCompletedAt: new Date(checkedAt).toISOString(),
     roomCount: 4,
     pricePerNight: 26129,
     totalPrice: 26129,
@@ -619,7 +694,7 @@ test('TBO preview does not multiply an occupancy fare by room count twice', asyn
       findFirst: async () => ({ itinerary_route_date: new Date('2026-08-12T00:00:00.000Z') }),
     },
     dvi_global_settings: {
-      findFirst: async () => ({ hotel_margin: 5 }),
+      findFirst: async () => ({ hotel_margin: 5, hotel_choose_rate_reuse_minutes: 30 }),
     },
   };
   service.selectionWorkflowService = {
@@ -638,7 +713,7 @@ test('TBO preview does not multiply an occupancy fare by room count twice', asyn
     getActiveRows: async () => [occupancyFare],
   };
 
-  const result = await service.previewHotelIntent({
+  const request = {
     planId: 10040,
     routeId: 10145,
     groupType: 1,
@@ -649,15 +724,118 @@ test('TBO preview does not multiply an occupancy fare by room count twice', asyn
     hotelName: 'SAGARA BEACH RESORT',
     routeDate: '2026-08-12',
     previewOnly: true,
-  });
+  };
+  const result = await service.previewHotelIntent(request);
 
   assert.equal(result.status, 'AVAILABLE');
   assert.equal(result.selections[0].pricePerNight, 27435.45);
   assert.equal(result.selections[0].totalPrice, 27435.45);
+  assert.equal(result.checkedRateSearchedAt, occupancyFare.supplierSearchCompletedAt);
+  assert.equal(Date.parse(result.checkedRateExpiresAt), checkedAt + 30 * 60_000);
+
+  occupancyFare.supplierSessionExpiresAt = new Date(checkedAt + 8 * 60_000).toISOString();
+  const shorter = await service.previewHotelIntent(request);
+  assert.equal(shorter.checkedRateExpiresAt, occupancyFare.supplierSessionExpiresAt);
+});
+
+test('VSR Choose reuses the complete Reset MAP offer until the supplier search window expires', async () => {
+  const service = Object.create(ItinerariesService.prototype) as any;
+  const searchedAt = Date.now() - 5 * 60_000;
+  const stayDates = ['2027-01-10', '2027-01-11'];
+  const routeIds = [26685, 26686];
+  const option = {
+    supplierSearchCompletedAt: new Date(searchedAt).toISOString(),
+    supplierSessionExpiresAt: new Date(searchedAt + 35 * 60_000).toISOString(),
+    provider: 'tbo', providerHotelCode: '1089764', roomType: 'Executive Room',
+    bookingCode: 'test-booking-reference', rateOptionId: 'test-map', mealPlan: 'MAP',
+    tboMapFallbackApplied: true, tboMapFallbackSourceMealPlan: 'CP',
+    tboMapFallbackDinnerPerNight: 4500,
+    tboRoomNightBreakdown: stayDates.flatMap((date) => [
+      { date, roomNumber: 1, adults: 3, children: 0, allInAmount: 4500, nightTotal: 7448.56 },
+      { date, roomNumber: 2, adults: 2, children: 0, allInAmount: 2948.56, nightTotal: 7448.56 },
+    ]),
+  };
+  let searches = 0;
+  let continuitySearches = 0;
+  let reuseMinutes = 30;
+  const cacheWhere: any[] = [];
+  service.prisma = {
+    dvi_itinerary_plan_details: {
+      findUnique: async () => ({
+        itinerary_plan_ID: 12235, itinerary_quote_ID: 'DVI20261132-V4',
+        preferred_room_count: 2, total_adult: 5, total_children: 0,
+      }),
+    },
+    dvi_itinerary_route_details: {
+      findFirst: async () => ({ itinerary_route_date: new Date(stayDates[0]) }),
+    },
+    dvi_global_settings: {
+      findFirst: async () => ({ hotel_margin: 5, hotel_choose_rate_reuse_minutes: reuseMinutes }),
+    },
+    dvi_itinerary_hotel_search_cache: {
+      findMany: async ({ where }: any) => {
+        cacheWhere.push(where);
+        return [{
+          recommendation_search_run_id: 'reset-run',
+          full_payload: JSON.stringify({ hotelCode: '1089764', provider: 'tbo', rateOptions: [option] }),
+        }];
+      },
+    },
+  };
+  service.selectionWorkflowService = {
+    withHotelSelectionLock: async (_planId: number, _groupType: number, callback: () => Promise<any>) => callback(),
+  };
+  service.hotelStayBlockValidationService = {
+    buildContinuousStayCandidate: async () => ({
+      routeIds, stayDates, nights: 2, checkInDate: stayDates[0], checkOutDate: '2027-01-12',
+    }),
+    previewStayExtension: async () => {
+      continuitySearches++;
+      return { canBookMultiNight: true, blocked: false };
+    },
+  };
+  service.hotelDetailsTboService = {
+    searchSelectedHotelForContinuousStay: async () => { searches++; return []; },
+  };
+  const request = {
+    planId: 12235, routeId: routeIds[0], groupType: 3, selectionIntent: 'HOTEL', provider: 'tbo',
+    hotelCode: '1089764', roomType: 'Executive Room', mealPlanCode: 'MAP', searchRunId: 'reset-run',
+    reuseCheckedRateOnly: true,
+  };
+
+  const reused = await service.previewHotelIntent(request);
+  assert.equal(reused.status, 'AVAILABLE');
+  assert.equal(reused.checkedRateSearchedAt, option.supplierSearchCompletedAt);
+  assert.equal(Date.parse(reused.checkedRateExpiresAt), searchedAt + 30 * 60_000);
+  assert.deepEqual(reused.selections.map((night: any) => night.totalPrice), [12545.99, 12545.99]);
+  assert.equal(cacheWhere[0].quote_id, 'DVI20261132-V4');
+  assert.equal(cacheWhere[0].recommendation_search_run_id, 'reset-run');
+  assert.equal(searches, 0);
+  assert.equal(continuitySearches, 0);
+
+  const reopened = await service.previewHotelIntent({ ...request, searchRunId: undefined });
+  assert.equal(reopened.status, 'AVAILABLE');
+  assert.equal(reopened.checkedRateSearchedAt, reused.checkedRateSearchedAt);
+  assert.equal(reopened.checkedRateExpiresAt, reused.checkedRateExpiresAt);
+  assert.equal(searches, 0);
+  assert.equal(continuitySearches, 0);
+
+  reuseMinutes = 4;
+  assert.deepEqual(await service.previewHotelIntent(request), { status: 'SEARCH_REQUIRED' });
+  assert.equal(searches, 0);
+  await service.previewHotelIntent({ ...request, reuseCheckedRateOnly: false });
+  assert.equal(searches, 1);
+
+  reuseMinutes = 30;
+  option.tboRoomNightBreakdown.pop();
+  assert.deepEqual(await service.previewHotelIntent(request), { status: 'SEARCH_REQUIRED' });
+  assert.equal(searches, 1);
+  await service.previewHotelIntent({ ...request, reuseCheckedRateOnly: false });
+  assert.equal(searches, 2);
 });
 
 test('offline confirm returns DB-verified identity even when request name is contradictory', async () => {
-  const { service } = createService(async () => candidates);
+  const { service, cancelledHolds } = createService(async () => candidates);
 
   const result = await service.selectHotelIntent(payload({ hotelName: 'STAAH TEST HOTEL PROD' }));
 
@@ -673,6 +851,20 @@ test('offline confirm returns DB-verified identity even when request name is con
     { routeId: 10145, provider: 'offline', hotelId: 211, canonicalHotelId: 211, hotelCode: '211', hotelName: 'GREENRIDGE', category: 2 },
     { routeId: 10146, provider: 'offline', hotelId: 211, canonicalHotelId: 211, hotelCode: '211', hotelName: 'GREENRIDGE', category: 2 },
   ]);
+  assert.deepEqual(cancelledHolds, [{
+    itineraryPlanId: 10040, groupType: 1, routeIds: stay.routeIds,
+    actor: { id: undefined, type: 'STAFF' },
+  }]);
+});
+
+test('offline failed persistence never cancels existing holds', async () => {
+  const { service, cancelledHolds } = createService(async () => candidates);
+  service.selectionWorkflowService.bulkSaveHotels = async () => { throw new Error('transaction rolled back'); };
+  await assert.rejects(
+    () => service.selectHotelIntent(payload()),
+    (error: any) => error.response?.code === 'HOTEL_INTENT_PERSIST_FAILED',
+  );
+  assert.deepEqual(cancelledHolds, []);
 });
 
 test('offline confirm preserves route-night pricing in persistence payload and saved response', async () => {
@@ -706,13 +898,14 @@ test('offline confirm preserves route-night pricing in persistence payload and s
     numberOfNights: 2,
     nightlyRates,
   }));
-  const { service, persistedPayloads } = createService(async () => spriseCandidates);
+  const { service, persistedPayloads, cancelledHolds } = createService(async () => spriseCandidates);
   service.prisma.dvi_itinerary_plan_hotel_details.findMany = async () => stay.routeIds.map((routeId, index) => ({
     itinerary_route_id: routeId,
     itinerary_route_date: new Date(`${stay.stayDates[index]}T00:00:00.000Z`),
     hotel_id: 435,
     hotel_code: '435',
     hotel_provider: 'offline',
+    total_no_of_rooms: 5,
     selected_rate_option_id: rateOptionId,
     selected_price_per_night: 5700,
     selected_total_price: 5700,
@@ -738,6 +931,7 @@ test('offline confirm preserves route-night pricing in persistence payload and s
   }));
 
   assert.equal(persistedPayloads().length, 2);
+  assert.equal(cancelledHolds.length, 1);
   persistedPayloads().forEach((saved, index) => {
     assert.equal(saved.basePricePerNight, 4750);
     assert.equal(saved.baseTotalPrice, 4750);
@@ -750,7 +944,9 @@ test('offline confirm preserves route-night pricing in persistence payload and s
     assert.deepEqual(saved.nightlyRates, [nightlyRates[index]]);
   });
   result.selections.forEach((selection: any, index: number) => {
-    assert.equal(selection.basePricePerNight, 4750);
+    assert.equal(selection.noOfRooms, 5);
+    assert.equal(selection.roomRate, 950);
+    assert.equal(selection.basePricePerNight, 950);
     assert.equal(selection.baseTotalPrice, 4750);
     assert.equal(selection.hotelMarginPercentage, 20);
     assert.equal(selection.hotelMarginAmount, 950);
@@ -758,12 +954,13 @@ test('offline confirm preserves route-night pricing in persistence payload and s
     assert.equal(selection.pricePerNight, 5700);
     assert.equal(selection.totalPrice, 5700);
     assert.deepEqual(selection.nightlyRates, [nightlyRates[index]]);
+    assert.equal(selection.selectedPriceSnapshot.roomRate, 950);
     assert.equal(selection.selectedPriceSnapshot.rateOptionId, rateOptionId);
   });
   assert.equal(result.totals.totalPrice, 11400);
 });
 
-test('TBO HOTEL intent keeps one room type across a continuous stay', async () => {
+test('TBO HOTEL intent prices each continuous-stay route from its room-night breakdown', async () => {
   const tboStay = {
     routeIds: [20101, 20102],
     stayDates: ['2026-09-03', '2026-09-04'],
@@ -772,9 +969,15 @@ test('TBO HOTEL intent keeps one room type across a continuous stay', async () =
     checkOutDate: '2026-09-05',
     stayKey: 'tbo:1130403:2026-09-03_to_2026-09-05',
   };
+  const roomNightBreakdown = [
+    { roomNumber: 1, date: '2026-09-03', adults: 3, children: 0, childrenAges: [], allInAmount: 15379.64, nightTotal: 28895.73 },
+    { roomNumber: 2, date: '2026-09-03', adults: 2, children: 0, childrenAges: [], allInAmount: 13516.09, nightTotal: 28895.73 },
+    { roomNumber: 1, date: '2026-09-04', adults: 3, children: 0, childrenAges: [], allInAmount: 15824.94, nightTotal: 29774.38 },
+    { roomNumber: 2, date: '2026-09-04', adults: 2, children: 0, childrenAges: [], allInAmount: 13949.44, nightTotal: 29774.38 },
+  ];
   const tboCandidates = [
-    { routeId: 20101, itineraryRouteId: 20101, date: '2026-09-03', provider: 'tbo', hotelCode: '1130403', providerHotelCode: '1130403', hotelName: 'ELA', roomType: 'Deluxe Room', mealPlan: 'CP', pricePerNight: 100, totalPrice: 100, isSelectable: true, isBookable: true },
-    { routeId: 20102, itineraryRouteId: 20102, date: '2026-09-04', provider: 'tbo', hotelCode: '1130403', providerHotelCode: '1130403', hotelName: 'ELA', roomType: 'Deluxe Room', mealPlan: 'CP', pricePerNight: 120, totalPrice: 120, isSelectable: true, isBookable: true },
+    { routeId: 20101, itineraryRouteId: 20101, date: '2026-09-03', provider: 'tbo', hotelCode: '1130403', providerHotelCode: '1130403', hotelName: 'ELA', roomType: 'Deluxe Room', mealPlan: 'CP', pricePerNight: 30801.81, totalPrice: 30801.81, roomCount: 2, hotelMarginPercentage: 5, tboRoomNightBreakdown: roomNightBreakdown, isSelectable: true, isBookable: true },
+    { routeId: 20102, itineraryRouteId: 20102, date: '2026-09-04', provider: 'tbo', hotelCode: '1130403', providerHotelCode: '1130403', hotelName: 'ELA', roomType: 'Deluxe Room', mealPlan: 'CP', pricePerNight: 30801.81, totalPrice: 30801.81, roomCount: 2, hotelMarginPercentage: 5, tboRoomNightBreakdown: roomNightBreakdown, isSelectable: true, isBookable: true },
     { routeId: 20102, itineraryRouteId: 20102, date: '2026-09-04', provider: 'tbo', hotelCode: '1130403', providerHotelCode: '1130403', hotelName: 'ELA', roomType: 'Suite Room', mealPlan: 'CP', pricePerNight: 90, totalPrice: 90, isSelectable: true, isBookable: true },
   ];
   const service = Object.create(ItinerariesService.prototype) as any;
@@ -787,8 +990,13 @@ test('TBO HOTEL intent keeps one room type across a continuous stay', async () =
     buildContinuousStayCandidate: async () => tboStay,
     previewStayExtension: async () => ({ canBookMultiNight: true, blocked: false }),
   };
+  let fullStayRates = [tboCandidates[0]];
+  const requestedPlans: string[] = [];
   service.hotelDetailsTboService = {
-    searchSelectedHotelForContinuousStay: async () => [tboCandidates[0]],
+    searchSelectedHotelForContinuousStay: async (payload: { requestedMealPlanCode: string }) => {
+      requestedPlans.push(payload.requestedMealPlanCode);
+      return fullStayRates;
+    },
     getSelectedHotelRates: async (_quoteId: string, routeId: number) => ({
       hotels: tboCandidates.filter((candidate) => candidate.routeId === routeId),
     }),
@@ -798,7 +1006,7 @@ test('TBO HOTEL intent keeps one room type across a continuous stay', async () =
   };
   service.hotelAvailabilitySnapshotService = { getActiveRows: async () => tboCandidates };
 
-  const result = await service.previewHotelIntent({
+  const request = {
     planId: 10321,
     routeId: 20101,
     groupType: 1,
@@ -811,11 +1019,50 @@ test('TBO HOTEL intent keeps one room type across a continuous stay', async () =
     mealPlanCode: 'CP',
     routeDate: '2026-09-03',
     hotelMarginPercentage: 10,
-  });
+  };
+  const result = await service.previewHotelIntent(request);
 
   assert.equal(result.status, 'AVAILABLE');
   assert.deepEqual(result.selections.map((selection: any) => selection.roomType), ['Deluxe Room', 'Deluxe Room']);
-  assert.deepEqual(result.selections.map((selection: any) => selection.pricePerNight), [110, 132]);
+  assert.deepEqual(result.selections.map((selection: any) => selection.baseTotalPrice), [28895.73, 29774.38]);
+  assert.deepEqual(result.selections.map((selection: any) => selection.hotelMarginAmount), [1444.79, 1488.72]);
+  assert.deepEqual(result.selections.map((selection: any) => selection.pricePerNight), [30340.52, 31263.10]);
+  assert.equal(Math.round(result.selections.reduce((sum: number, selection: any) => sum + selection.totalPrice, 0) * 100) / 100, 61603.62);
+
+  const breakfastRate = {
+    ...tboCandidates[0], hotelName: 'ELA Resort', rating: 3, numberOfNights: 2,
+    bookingCode: '1130403!TB!test', pricePerNight: 29335.055, totalPrice: 58670.11,
+  };
+  fullStayRates = applyMapDinnerFallbackToRows(
+    [breakfastRate],
+    { preferredMealPlanCode: 'MAP', adultCount: 5, childCount: 0, roomCount: 2, numberOfNights: 2 },
+    { enabled: true, breakfastRate: 400, dinnerRate3Star: 900, dinnerRate4Star: 0, dinnerRate5Star: 0, lunchRate3Star: 900, lunchRate4Star: 0, lunchRate5Star: 0 },
+    true,
+  );
+  assert.deepEqual(fullStayRates.map((row) => row.mealPlan), ['CP', 'MAP']);
+
+  const upgraded = await service.previewHotelIntent({ ...request, mealPlanCode: 'MAP' });
+  assert.equal(upgraded.status, 'AVAILABLE');
+  assert.deepEqual(upgraded.selections.map((selection: any) => selection.mealPlan), ['MAP', 'MAP']);
+  assert.deepEqual(upgraded.selections.map((selection: any) => selection.supplierMealPlan), ['CP', 'CP']);
+  assert.deepEqual(upgraded.selections.map((selection: any) => selection.tboMapFallbackDinnerPerNight), [4500, 4500]);
+  assert.deepEqual(upgraded.selections.map((selection: any) => selection.tboMapFallbackBreakfastRate), [0, 0]);
+  assert.deepEqual(upgraded.selections.map((selection: any) => selection.tboMapFallbackLunchRate), [0, 0]);
+  assert.deepEqual(upgraded.selections.map((selection: any) => selection.totalPrice), [35065.52, 35988.10]);
+
+  const supplierEp = { ...breakfastRate, mealPlan: 'EP', mealPlanCode: 'EP' };
+  fullStayRates = applyMapDinnerFallbackToRows(
+    [supplierEp],
+    { preferredMealPlanCode: 'CP', adultCount: 5, childCount: 0, roomCount: 2, numberOfNights: 2 },
+    { enabled: true, breakfastRate: 400, dinnerRate3Star: 900, dinnerRate4Star: 0, dinnerRate5Star: 0, lunchRate3Star: 900, lunchRate4Star: 0, lunchRate5Star: 0 },
+    true,
+  );
+  const explicitBreakfast = await service.previewHotelIntent({ ...request, selectionIntent: 'MEAL_PLAN', mealPlanCode: 'CP' });
+  assert.equal(explicitBreakfast.status, 'AVAILABLE');
+  assert.deepEqual(explicitBreakfast.selections.map(selection => selection.mealPlan), ['CP', 'CP']);
+  assert.deepEqual(explicitBreakfast.selections.map(selection => selection.supplierMealPlan), ['EP', 'EP']);
+  assert.deepEqual(explicitBreakfast.selections.map(selection => selection.totalPrice), [32440.52, 33363.10]);
+  assert.deepEqual(requestedPlans, ['CP', 'MAP', 'CP']);
 });
 
 test('wrong snapshot name cannot override the persisted offline master identity', () => {

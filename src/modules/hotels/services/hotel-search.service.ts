@@ -6,6 +6,14 @@ import {
   Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
+
+import {
+  DEFAULT_TBO_CHILD_AGE,
+  distributeTboSearchOccupancies,
+} from '../utils/tbo-occupancy.util';
+import { matchTboBatchHotels } from '../utils/tbo-batch-hotel-matching.util';
+import { getTboMealTypeForCanonicalHotelRatePlan } from '../hotel-rate-plans';
+
 import {
   IHotelProvider,
   HotelSearchResult,
@@ -13,8 +21,11 @@ import {
   HotelPreferences,
 } from '../interfaces/hotel-provider.interface';
 import { HotelSearchDTO } from '../dto/hotel.dto';
+
+type InternalHotelSearch = Omit<HotelSearchDTO, 'preferences'> & {
+  preferences?: HotelSearchDTO['preferences'] & Pick<HotelPreferences, 'houseboatOnly' | 'preserveMealPlanFallbackSourceRates'>;
+};
 import { TBOHotelProvider } from '../providers/tbo-hotel.provider';
-import { DEFAULT_TBO_CHILD_AGE, distributeTboSearchOccupancies } from '../utils/tbo-occupancy.util';
 import { ResAvenueHotelProvider } from '../providers/resavenue-hotel.provider';
 import { HobseHotelProvider } from '../providers/hobse-hotel.provider';
 import { OfflineHotelCatalogService } from '../../itineraries/services/offline-hotel-catalog.service';
@@ -55,6 +66,80 @@ export class HotelSearchService {
     ]);
   }
 
+  async searchBookableTboRoomBatches(criteria: InternalHotelSearch, savedBatches?: readonly { roomType: string; mealPlan: string }[]) {
+    const roomCount = Number(criteria.roomCount);
+    const occupancies = criteria.occupancies;
+
+    if (
+      !Number.isSafeInteger(roomCount) ||
+      roomCount <= HotelSearchService.TBO_MAX_ROOMS ||
+      roomCount > HotelSearchService.MAX_ROOMS ||
+      !Array.isArray(occupancies) ||
+      occupancies.length !== roomCount
+    ) {
+      throw new BadRequestException(
+        'TBO multi-batch search requires 7–25 rooms ' +
+        'and one occupancy record per room.',
+      );
+    }
+
+    const guestCount = occupancies.reduce(
+      (total, room) =>
+        total + Number(room.adults) + Number(room.children),
+      0,
+    );
+
+    this.validateOccupancies(
+      roomCount,
+      guestCount,
+      occupancies,
+    );
+
+    if (
+      !/^[A-Z]{2}$/i.test(
+        String(criteria.guestNationality || '').trim(),
+      )
+    ) {
+      throw new BadRequestException(
+        'Valid ISO-2 guestNationality is required.',
+      );
+    }
+
+    const mealPlans = savedBatches?.map(batch => batch.mealPlan) ?? [criteria.preferences?.mealPlanCode];
+    const needsMealRates = mealPlans.some(plan => getTboMealTypeForCanonicalHotelRatePlan(plan) === 'WithMeal');
+    const supplierBatches = await this.tboProvider.searchRoomBatches(
+      {
+        cityCode: criteria.cityCode,
+        checkInDate: criteria.checkInDate,
+        checkOutDate: criteria.checkOutDate,
+        hotelName: criteria.hotelName,
+        roomCount,
+        guestCount,
+        guestNationality: criteria.guestNationality,
+        occupancies,
+        hotelCodes: criteria.hotelCodes,
+      },
+      needsMealRates || savedBatches ? {
+        ...criteria.preferences,
+        // The matcher needs the original supplier plans for the quote and fallback.
+        mealPlanCode: undefined,
+        tboMealType: needsMealRates ? 'WithMeal' : undefined,
+        preserveMealPlanFallbackSourceRates: needsMealRates && (!savedBatches || mealPlans.includes('EP')),
+      } : criteria.preferences,
+    );
+
+    return matchTboBatchHotels(savedBatches
+      ? supplierBatches.map(entry => {
+          const saved = savedBatches[entry.batch.batchIndex];
+          return {
+            ...entry,
+            hotels: entry.hotels.filter(hotel => String(hotel.roomType || '').trim() === saved?.roomType &&
+              String(hotel.mealPlan || '').trim() === saved?.mealPlan),
+          };
+        })
+      : supplierBatches);
+  }
+
   private isAxisOnlyFetchEnabled(): boolean {
     const raw = String(process.env.HOTEL_FETCH_AXIS_ONLY || '').trim().toLowerCase();
     return raw === 'true' || raw === '1' || raw === 'yes';
@@ -87,6 +172,7 @@ export class HotelSearchService {
         show_ep_hotels: true,
         show_hobse_ep_hotels: true,
         tbo_map_fallback_enabled: true,
+        tbo_map_breakfast_rate: true,
         tbo_map_dinner_rate_3_star: true,
         tbo_map_dinner_rate_4_star: true,
         tbo_map_dinner_rate_5_star: true,
@@ -99,6 +185,7 @@ export class HotelSearchService {
       showEpHotels: Number(row?.show_ep_hotels ?? 0) === 1,
       showHobseEpHotels: Number(row?.show_hobse_ep_hotels ?? 1) === 1,
       enabled: Number(row?.tbo_map_fallback_enabled ?? 1) === 1,
+      breakfastRate: Math.max(Number(row?.tbo_map_breakfast_rate ?? 400), 0),
       dinnerRate3Star: Math.max(Number(row?.tbo_map_dinner_rate_3_star ?? 900), 0),
       dinnerRate4Star: Math.max(Number(row?.tbo_map_dinner_rate_4_star ?? 1500), 0),
       dinnerRate5Star: Math.max(Number(row?.tbo_map_dinner_rate_5_star ?? 2500), 0),
@@ -112,8 +199,9 @@ export class HotelSearchService {
     rows: HotelSearchResult[],
     criteria: Pick<HotelSearchDTO, 'adultCount' | 'childCount' | 'roomCount' | 'checkInDate' | 'checkOutDate'>,
     preferredMealPlanCode?: string | null,
+    fallbackConfig?: TboMapFallbackConfig,
   ): Promise<HotelSearchResult[]> {
-    const config = await this.getMapDinnerConfig();
+    const config = fallbackConfig ?? await this.getMapDinnerConfig();
     const nights = Math.max(
       Math.round((this.parseDateOnly(criteria.checkOutDate).getTime() - this.parseDateOnly(criteria.checkInDate).getTime()) / 86_400_000),
       1,
@@ -147,7 +235,29 @@ export class HotelSearchService {
       : filterEpRows(normalizedRows, Boolean(config.showEpHotels));
   }
 
-  async searchHotels(searchCriteria: HotelSearchDTO): Promise<HotelSearchResult[]> {
+  /** Verification needs the original supplier meal plans, including EP/CP. */
+  async searchVsrSupplierRates(
+    criteria: HotelSearchCriteria,
+    rooming: { adultCount: number; childCount: number; childAges: number[] },
+    supplierMealPlanCode?: string,
+  ): Promise<HotelSearchResult[]> {
+    const occupancies = criteria.occupancies ?? this.deriveOccupancies(
+      criteria.roomCount,
+      rooming.adultCount,
+      rooming.childCount,
+      this.normalizeChildAges(rooming.childCount, rooming.childAges),
+    );
+    this.validateOccupancies(criteria.roomCount, criteria.guestCount, occupancies);
+    const tboMealType = getTboMealTypeForCanonicalHotelRatePlan(supplierMealPlanCode);
+    return this.tboProvider.search({ ...criteria, occupancies }, {
+      tboNoOfRooms: criteria.roomCount,
+      ...(tboMealType === 'WithMeal' ? { tboMealType } : {}),
+    }, {
+      refreshSelectedRate: true,
+    });
+  }
+
+  async searchHotels(searchCriteria: InternalHotelSearch): Promise<HotelSearchResult[]> {
     const startTime = Date.now();
     try {
       if (this.isAxisOnlyFetchEnabled() && this.isTboOnlyFetchEnabled()) {
@@ -332,6 +442,48 @@ if (normalizedRoomCount > HotelSearchService.MAX_ROOMS) {
       }
 
       this.validateOccupancies(roomCount, guestCount, normalizedOccupancies);
+
+      // Preview TBO multi-batch search without exposing unbookable results.
+      // Disabled by default; existing provider search behavior is unchanged.
+      if (
+        normalizedRoomCount > HotelSearchService.TBO_MAX_ROOMS &&
+        requestedProviderKeys.includes('tbo') &&
+        process.env.TBO_BATCH_SEARCH_PREVIEW === 'true'
+      ) {
+        try {
+          const batchResults = await this.tboProvider.searchRoomBatches(
+            {
+              cityCode,
+              checkInDate,
+              checkOutDate,
+              hotelName: searchCriteria.hotelName,
+              roomCount: normalizedRoomCount,
+              guestCount,
+              guestNationality,
+              occupancies: normalizedOccupancies,
+              hotelCodes: searchCriteria.hotelCodes,
+            },
+            searchCriteria.preferences,
+          );
+
+          const matchingHotels = matchTboBatchHotels(batchResults);
+
+          this.logger.log(
+            `[TBO BATCH PREVIEW] ${normalizedRoomCount} rooms; ` +
+            `${batchResults.length} supplier batches; ` +
+            `${matchingHotels.length} matching hotel/rate groups. ` +
+            `Results are not exposed for booking.`,
+                   );
+
+        } catch (error) {
+          this.logger.warn(
+            `[TBO BATCH PREVIEW] Search failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
+
 // Get only providers eligible for the requested room count.
 const activeProviders = providerKeysToSearch
   .map((providerKey) => this.providers.get(providerKey))
@@ -359,6 +511,14 @@ if (activeProviders.length === 0 && !offlineOnlyRequested) {
 
  this.logger.log(` Searching across ${activeProviders.length} provider(s): ${activeProviders.map(p => p.getName()).join(', ')}`);
 
+      const requestedMealPlanCode = String(searchCriteria.preferences?.mealPlanCode || '').trim().toUpperCase();
+      const needsTboFallbackSourceRates = providerKeysToSearch.includes('tbo') &&
+        ['CP', 'MAP'].includes(requestedMealPlanCode);
+      const mealPlanFallbackConfig = needsTboFallbackSourceRates
+        ? await this.getMapDinnerConfig()
+        : undefined;
+      const preserveMealPlanFallbackSourceRates = mealPlanFallbackConfig?.enabled === true;
+
  // Search in parallel across all providers
       const searchPromises = activeProviders.map((provider) =>
         this.executeProviderSearch(
@@ -374,7 +534,9 @@ if (activeProviders.length === 0 && !offlineOnlyRequested) {
             occupancies: normalizedOccupancies,
             hotelCodes: searchCriteria.hotelCodes,
           },
-          searchCriteria.preferences,
+          provider === this.tboProvider && preserveMealPlanFallbackSourceRates
+            ? { ...searchCriteria.preferences, preserveMealPlanFallbackSourceRates: true }
+            : searchCriteria.preferences,
         ),
       );
 
@@ -403,6 +565,7 @@ if (activeProviders.length === 0 && !offlineOnlyRequested) {
         [...providerResults.flat(), ...offlineHotels],
         searchCriteria,
         searchCriteria.preferences?.mealPlanCode,
+        mealPlanFallbackConfig,
       );
 
       const hotelNameQuery = String(searchCriteria.hotelName || '').trim().toLowerCase();
@@ -566,7 +729,7 @@ if (activeProviders.length === 0 && !offlineOnlyRequested) {
       const errorMsg = error instanceof Error ? error.message : String(error);
       const errorStack = error instanceof Error ? error.stack : 'No stack';
  this.logger.error(
-        `   ❌ [${provider.getName()}] Search failed: ${errorMsg}`,
+        `   âŒ [${provider.getName()}] Search failed: ${errorMsg}`,
       );
  this.logger.error(` Stack: ${errorStack}`);
  // Return empty array instead of failing entire search

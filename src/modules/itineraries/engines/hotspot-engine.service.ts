@@ -16,7 +16,11 @@ import {
 } from "./helpers/types";
 import { buildRebuildReport } from "./helpers/rebuild-report.helper";
 import { findTerminalTravelAndOvernightRows } from "./helpers/terminal-route-pair.helper";
+import { repairStaleManualTerminalTravel } from './helpers/manual-terminal-travel-repair.helper';
+import { HotelTravelBuilder } from './helpers/hotel-travel.builder';
+import { TimelineTravelDataService } from './helpers/timeline-travel-data.service';
 import type { SameCityAllocationPlan } from "../services/same-city-cross-day-optimizer.service";
+import { deleteExistingRebuildRows, lockItineraryForRebuild, withRebuildTransactionRetry } from '../utils/rebuild-transaction.util';
 
 type Tx = Prisma.TransactionClient;
 
@@ -63,6 +67,7 @@ export class HotspotEngineService {
     warnings: RebuildWarning[];
     routeRejectionSummaryByRoute: Record<number, RouteRejectionSummary>;
   }> {
+    await lockItineraryForRebuild(tx, planId);
  // 1) Fetch current hotspots for the rebuild context. Full route reset callers
  // may intentionally provide active-only rows so cleared user exclusions can
  // be reconsidered by the automatic candidate selector.
@@ -170,7 +175,9 @@ const manualHotspots = existingHotspots.filter((h: any) => {
     if (options?.scopeToRouteId) {
       deleteWhere.itinerary_route_ID = options.scopeToRouteId;
     }
-    const deleteResult = await (tx as any).dvi_itinerary_route_hotspot_details.deleteMany({ where: deleteWhere });
+    const deleteResult = await deleteExistingRebuildRows(
+      tx.dvi_itinerary_route_hotspot_details, deleteWhere, 'route_hotspot_ID',
+    );
     logPersistence("delete_many_result", {
       deletedCount: Number(deleteResult?.count || 0),
       deleteWhere,
@@ -194,7 +201,9 @@ const manualHotspots = existingHotspots.filter((h: any) => {
       if (options?.scopeToRouteId) {
         parkingWhere.itinerary_route_ID = options.scopeToRouteId;
       }
-      await (tx as any).dvi_itinerary_route_hotspot_parking_charge.deleteMany({ where: parkingWhere });
+      await deleteExistingRebuildRows(
+        tx.dvi_itinerary_route_hotspot_parking_charge, parkingWhere, 'itinerary_hotspot_parking_charge_ID',
+      );
     }
 
  // 3) Build new timeline rows in memory (WITHOUT manual hotspots)
@@ -210,15 +219,18 @@ const manualHotspots = existingHotspots.filter((h: any) => {
       const anchorOrder = Number((options?.anchorOrderByRoute as any)?.[routeId] || 0);
       const manualOrder = preferredOrder > 0
         ? preferredOrder
-        : (anchorOrder > 0 ? anchorOrder : Number((manualHotspot as any)?.hotspot_order || 0));
+        : anchorOrder;
 
+      // A route override is explicit. Otherwise each saved manual keeps its own
+      // order in TimelineManualPlacementOrderingService, rather than the last
+      // manual row overwriting every other manual's position on this route.
       if (manualOrder > 0) {
         manualPlacementByRoute[routeId] = { hotspotOrder: manualOrder };
       }
     }
 
    const { hotspotRows, parkingRows, routeRejectionSummaryByRoute } =
-  await this.timelineBuilder.buildTimelineForPlan(tx, planId, existingHotspots, {
+  await new TimelineBuilder().buildTimelineForPlan(tx, planId, existingHotspots, {
     manualPlacementByRoute,
     sameCityAllocationPlan: options?.sameCityAllocationPlan || null,
     scopeToRouteId: options?.scopeToRouteId,
@@ -907,9 +919,9 @@ if (manualHotspotIds.size > 0) {
     manualDeleteWhere.deleted = 0;
   }
 
-  await (tx as any).dvi_itinerary_route_hotspot_details.deleteMany({
-    where: manualDeleteWhere,
-  });
+  await deleteExistingRebuildRows(
+    tx.dvi_itinerary_route_hotspot_details, manualDeleteWhere, 'route_hotspot_ID',
+  );
 
   console.log(
     '[ManualHotspot][rebuildRouteHotspots] deleted old manual placeholder rows',
@@ -1809,6 +1821,26 @@ for (const routeId of terminalRepairRouteIds) {
   const when = (value: any): number =>
     value ? new Date(value).getTime() : NaN;
 
+  if (manualRouteIds.has(routeId)) {
+    await repairStaleManualTerminalTravel(rows, async (lastVisit, previousTravel) => {
+      const hotspot = await tx.dvi_hotspot_place.findUnique({ where: { hotspot_ID: Number(lastVisit.hotspot_ID) } });
+      const route = await tx.dvi_itinerary_route_details.findUnique({ where: { itinerary_route_ID: routeId } });
+      const hotel = await new TimelineTravelDataService().getHotelDetailsForRoute(tx, planId, routeId);
+      const sourceCoords = { lat: Number(hotspot?.hotspot_latitude), lon: Number(hotspot?.hotspot_longitude) };
+      const { row } = await new HotelTravelBuilder().buildToHotel(tx, {
+        planId, routeId, order: Number(lastVisit.hotspot_order || 0) + 1,
+        startTime: TimeConverter.toTimeString(lastVisit.hotspot_end_time),
+        travelLocationType: 2, userId: Number(previousTravel.createdby || 1),
+        sourceLocationName: hotspot?.hotspot_name,
+        destinationLocationName: hotel?.hotelName || route?.next_visiting_location,
+        fromHotspotId: Number(lastVisit.hotspot_ID),
+        sourceCoords: sourceCoords.lat && sourceCoords.lon ? sourceCoords : undefined,
+        destCoords: hotel?.coords,
+      });
+      return row;
+    });
+  }
+
   const visits = rows.filter(
     (row: any) => Number(row?.item_type) === 4,
   );
@@ -2452,11 +2484,12 @@ if (missingTravelLegRows.length > 0) {
    * This is needed because parking charge builder requires vendor vehicle details.
  */
   async rebuildParkingCharges(planId: number, userId: number): Promise<void> {
-    await this.prisma.$transaction(async (tx: Tx) => {
+    await withRebuildTransactionRetry(() => this.prisma.$transaction(async (tx: Tx) => {
+      await lockItineraryForRebuild(tx, planId);
  // Delete existing parking charges
-      await (tx as any).dvi_itinerary_route_hotspot_parking_charge.deleteMany({
-        where: { itinerary_plan_ID: planId },
-      });
+      await deleteExistingRebuildRows(
+        tx.dvi_itinerary_route_hotspot_parking_charge, { itinerary_plan_ID: planId }, 'itinerary_hotspot_parking_charge_ID',
+      );
 
  // Get all route hotspot details for this plan
       const hotspotDetails = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
@@ -2488,7 +2521,7 @@ if (missingTravelLegRows.length > 0) {
           data: parkingRows,
         });
       }
-    }, { timeout: 60000 });
+    }, { timeout: 60000 }));
   }
 
  /**

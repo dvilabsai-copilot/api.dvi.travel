@@ -55,6 +55,7 @@ export class ItineraryHotelPrebookService {
       checkInDate: string;
       checkOutDate: string;
       numberOfRooms: number;
+      batchIndex?: number;
       guestNationality: string;
       netAmount: number;
       searchInitiatedAt?: string;
@@ -163,6 +164,7 @@ export class ItineraryHotelPrebookService {
 
       const selection = {
         hotelCode: hotel.hotelCode,
+        hotelName: hotel.hotelName,
         bookingCode: resolvedBookingCode,
         roomType: hotel.roomType,
         checkInDate: hotel.checkInDate,
@@ -214,10 +216,11 @@ export class ItineraryHotelPrebookService {
           sampleCancelPolicy: prebookCancelPoliciesDebug[0] || null,
         }),
       );
- console.log(
-        '[ItinerariesService] 📥 Full PreBook API response:',
-        JSON.stringify(prebookResponse),
-      );
+ console.log('[ItinerariesService] Supplier PreBook completed', {
+        routeId: hotel.routeId,
+        hotelCode: hotel.hotelCode,
+        status: prebookResponse?.Status,
+      });
 
  // Extract raw mandatory supplements
       const mandatorySupplements = rawRoomDetails
@@ -340,6 +343,9 @@ export class ItineraryHotelPrebookService {
       );
       const prebookNetAmount =
         prebookNetAmountCandidate !== undefined ? Number(prebookNetAmountCandidate) : null;
+      const prebookTotalFare = [prebookResponse?.TotalFare, ...rawRoomDetails.map((room: any) => room?.TotalFare)]
+        .map(Number)
+        .find((fare) => Number.isFinite(fare) && fare > 0);
 
       prebookResults.push({
         routeId: hotel.routeId,
@@ -368,10 +374,11 @@ export class ItineraryHotelPrebookService {
         rawStatus: prebookResponse?.Status,
         prebookContext: {
           hotelName: hotel.hotelName || null,
-          bookingCode: prebookResponse?.BookingCode || hotel.bookingCode,
+          bookingCode: prebookResponse?.BookingCode || resolvedBookingCode,
           traceId: prebookResponse?.TraceId || '',
           finalPrice,
           prebookNetAmount,
+          ...(hotel.batchIndex != null && prebookTotalFare != null ? { prebookTotalFare } : {}),
           isPriceChanged: Boolean(prebookResponse?.IsPriceChanged),
           isCancellationPolicyChanged: Boolean(prebookResponse?.IsCancellationPolicyChanged),
           cancellationPolicy: cancellationPolicies,
@@ -473,6 +480,7 @@ export class ItineraryHotelPrebookService {
         });
         const response = await this.tboHotelBooking.preBookHotelForHold({
           hotelCode: String(hotel.hotelCode || ''),
+          hotelName: base.hotelName,
           bookingCode,
           roomType: String(hotel.roomType || 'Room'),
           checkInDate: String(hotel.checkInDate || ''),
@@ -495,10 +503,13 @@ export class ItineraryHotelPrebookService {
           supplierStatus: response?.Status ?? null,
         });
       } catch (error) {
+        const response = error instanceof BadRequestException ? error.getResponse() : null;
+        const unavailable = response && typeof response === 'object' &&
+          'code' in response && response.code === 'VSR_HOTEL_UNAVAILABLE';
         hotels.push({
           ...base,
           holdable: false,
-          reason: 'CHECK_FAILED',
+          reason: unavailable ? 'HOTEL_UNAVAILABLE' : 'CHECK_FAILED',
           isRefundable: null,
           lastCancellationDeadline: null,
           error: error instanceof Error ? error.message : 'Unable to verify the current VSR rate.',

@@ -5,12 +5,13 @@ import { PrismaService } from '../../../prisma.service';
 import { HotspotEngineService } from '../engines/hotspot-engine.service';
 import { TimeConverter } from '../engines/helpers/time-converter';
 import {
-  DEFAULT_TRANSPORT_EARLY_ARRIVAL_CUTOFF,
   TransportEarlyArrivalOption,
-  getTransportEarlyArrivalSetting,
-  wallClockMinutes,
+  isTransportIntercityTransfer,
+  transportEarlyArrivalCutoffMinutes,
 } from '../transport-early-arrival';
 import { RouteVehicleRestrictionService } from '../../route-vehicle-restrictions/route-vehicle-restriction.service';
+import { isIntercityHotelArrival } from './arrival-hotel-policy.service';
+import { lockItineraryForRebuild, withRebuildTransactionRetry } from '../utils/rebuild-transaction.util';
 
 type RouteTimingCallbacks = Record<string, (...args: any[]) => any>;
 
@@ -97,12 +98,10 @@ transportEarlyArrivalLocationName?: string | null,
     })();
  const isEarlyArrivalWindow = startTimeSeconds >= 3600 && startTimeSeconds < 28800; // 01:00:0007:59:59
 
- const transportCutoffMinutes = wallClockMinutes(
-  getTransportEarlyArrivalSetting('TRANSPORT_EARLY_ARRIVAL_CUTOFF', DEFAULT_TRANSPORT_EARLY_ARRIVAL_CUTOFF),
-) ?? 7 * 60;
-    const isTransportEarlyArrival = startTimeSeconds < transportCutoffMinutes * 60;
+    const isTransportEarlyArrival = startTimeSeconds < transportEarlyArrivalCutoffMinutes() * 60;
 
-    const transactionResult = await this.prisma.$transaction(async (tx) => {
+    const transactionResult = await withRebuildTransactionRetry(() => this.prisma.$transaction(async (tx) => {
+      await lockItineraryForRebuild(tx, normalizedPlanId);
  // 1) Verify target route belongs to this plan
       const targetRoute = await (tx as any).dvi_itinerary_route_details.findFirst({
         where: {
@@ -136,6 +135,7 @@ transportEarlyArrivalLocationName?: string | null,
         where: { itinerary_plan_ID: normalizedPlanId, deleted: 0 },
         select: {
           itinerary_preference: true,
+          arrival_location: true,
           trip_end_date_and_time: true,
           departure_type: true,
           transport_early_arrival_option: true,
@@ -168,6 +168,10 @@ transportEarlyArrivalLocationName?: string | null,
 
       const isLastRouteUpdated =
         Number(lastActiveRoute?.itinerary_route_ID || 0) === normalizedRouteId;
+
+      if (changeType === 'FINAL_DAY_DEPARTURE' && !isLastRouteUpdated) {
+        throw new BadRequestException('Final departure can only be updated on the last route');
+      }
 
       const currentPlanDepartureTime = plan.trip_end_date_and_time
         ? toTimeString(plan.trip_end_date_and_time)
@@ -307,7 +311,14 @@ transportEarlyArrivalLocationName?: string | null,
         itineraryEndDateTime.setUTCDate(itineraryEndDateTime.getUTCDate() + 1);
       }
 
-      const isDay1RouteUpdated = Number(firstRoute.itinerary_route_ID) === normalizedRouteId;
+      const isDay1RouteUpdated = Number(firstRoute.itinerary_route_ID) === normalizedRouteId &&
+        changeType !== 'FINAL_DAY_DEPARTURE';
+      const shouldApplyPreviousDayBilling = isDay1RouteUpdated &&
+        normalizedDecisionProvided && normalizedDecisionConfirmed && isEarlyArrivalWindow &&
+        !isIntercityHotelArrival({
+          cityNameA: plan.arrival_location || firstRoute.location_name,
+          cityNameB: firstRoute.next_visiting_location,
+        });
 
  // Persist previous-day billing decision as marker rows for hotel-details rendering.
       if (isDay1RouteUpdated) {
@@ -326,11 +337,7 @@ transportEarlyArrivalLocationName?: string | null,
           },
         });
 
-        if (
-          normalizedDecisionProvided &&
-          normalizedDecisionConfirmed &&
-          isEarlyArrivalWindow
-        ) {
+        if (shouldApplyPreviousDayBilling) {
           const firstRouteDate = new Date(firstRoute.itinerary_route_date as any);
           if (!Number.isNaN(firstRouteDate.getTime())) {
             const previousDayDate = subtractOneUtcDay(
@@ -486,7 +493,11 @@ transportEarlyArrivalLocationName?: string | null,
         planUpdateData.pick_up_date_and_time = itineraryStartDateTime;
 
         const isTransportOnly = Number(plan.itinerary_preference) === 2;
-        if (isTransportOnly && isTransportEarlyArrival) {
+        const requiresTransportPreference = isTransportEarlyArrival && !isTransportIntercityTransfer(
+          firstRoute.location_name,
+          firstRoute.next_visiting_location,
+        );
+        if (isTransportOnly && requiresTransportPreference) {
           const nextOption = transportEarlyArrivalOption ?? plan.transport_early_arrival_option;
           if (!Object.values(TransportEarlyArrivalOption).includes(nextOption)) {
             throw new BadRequestException({
@@ -539,7 +550,7 @@ planUpdateData.transport_early_arrival_location_name =
                       : null) ??
                     60,
                   );
-      } else if (isTransportOnly && !isTransportEarlyArrival) {
+      } else if (isTransportOnly) {
   planUpdateData.transport_early_arrival_option = null;
   planUpdateData.transport_early_arrival_hotel_name = null;
   planUpdateData.transport_early_arrival_location_name = null;
@@ -591,14 +602,10 @@ planUpdateData.transport_early_arrival_location_name =
         previousDayBillingDecision: {
           decisionProvided: normalizedDecisionProvided,
           confirmed: normalizedDecisionConfirmed,
-          markerCreated:
-            isDay1RouteUpdated &&
-            normalizedDecisionProvided &&
-            normalizedDecisionConfirmed &&
-            isEarlyArrivalWindow,
+          markerCreated: shouldApplyPreviousDayBilling,
         },
       };
-    }, { timeout: 180000, maxWait: 20000 });
+    }, { timeout: 180000, maxWait: 20000 }));
 
  // Route time changes can change active hotspot segments, sightseeing KM,
  // travel KM, running time, extra KM, and vehicle pricing.
