@@ -20,8 +20,8 @@ export function renderOfflineHotelVoucher(
   const status = offlineHotelBookingStatusLabels[details.status];
   const title = `Hotel Voucher - ${status}`;
   const linkLabel = details.status === 'pending' ? 'Confirm Book' : 'View Voucher';
-  const hotelContact = details.hotelResponse?.verifiedBy?.trim();
-  const greeting = `Dear ${hotelContact || 'Reservations Team'},`;
+  const confirmedBy = details.confirmedBy?.trim();
+  const greeting = confirmedBy ? `Dear Mr/Ms ${confirmedBy}` : 'Dear Reservations Team,';
   const introduction = details.status === 'pending'
     ? 'Thank you for your support. Please review the stay details below and confirm the reservation.'
     : 'Thank you for your support. Please review the stay details below.';

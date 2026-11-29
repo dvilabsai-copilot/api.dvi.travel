@@ -61,7 +61,7 @@ test('voucher preview preserves exact dated room rates and rejects dates outside
 
 function setup({
   status = 'pending', delivery = 'sent', withSecondStay = false, expertEmail, savedGuest, noConfirmedGuest = false,
-  logo, hotelResponse,
+  logo, confirmedBy = '', hotelResponse,
 }: {
   status?: keyof typeof statusLabels;
   delivery?: 'sent' | 'demo' | 'partial' | 'failed';
@@ -70,11 +70,12 @@ function setup({
   savedGuest?: { name: string; salutation: string };
   noConfirmedGuest?: boolean;
   logo?: string;
+  confirmedBy?: string;
   hotelResponse?: OfflineHotelBookingDetailsDto['hotelResponse'];
 } = {}) {
   const row = {
     route_id: stay.routeId, hotel_key: stay.hotelKey, check_in: new Date(stay.checkIn), check_out: new Date(stay.checkOut),
-    details: { ...bookingDetails, status, ...(hotelResponse ? { hotelResponse } : {}) }, version: stay.version,
+    details: { ...bookingDetails, status, confirmedBy, ...(hotelResponse ? { hotelResponse } : {}) }, version: stay.version,
   };
   const secondRow = {
     ...row,
@@ -219,42 +220,44 @@ test('voucher delivery uses the saved status, while Save Booking changes it and 
   assert.equal(row.version, 4);
 });
 
-test('preview and delivered vouchers share the configured logo, verified greeting and expert contacts', async () => {
+test('preview and delivered vouchers share the configured logo, Confirmed by greeting and expert contacts', async () => {
   const details = {
     ...bookingDetails,
     status: 'confirmed' as const,
+    confirmedBy: ' Nandini & Team ',
     hotelResponse: {
       status: 'confirmed' as const, reservationNumber: 'TEST-1', verifiedBy: 'Reservations & Sales',
       email: 'hotel@example.com', phone: '9876543210', remarks: '', submittedAt: '2026-11-28T12:00:00.000Z',
     },
   };
   const { controller, messages, messageTexts, copies } = setup({
-    status: 'confirmed', expertEmail: ' expert@example.com ', logo: 'DVi Hotel Logo.png', hotelResponse: details.hotelResponse,
+    status: 'confirmed', expertEmail: ' expert@example.com ', logo: 'DVi Hotel Logo.png',
+    confirmedBy: details.confirmedBy, hotelResponse: details.hotelResponse,
   });
   const preview = await controller.previewVoucher(42, 1, { template: body.template, stay, details }, request);
   const { results } = await controller.sendVouchers(42, 1, body, request);
   assert.equal(results[0].status, 'sent');
   for (const html of [preview.html, messages[0]]) {
     assert.match(html, /<img src="https:\/\/staging\.example\.test\/uploads\/logo\/DVi%20Hotel%20Logo\.png"/);
-    assert.match(html, /Dear Reservations &amp; Sales,/);
+    assert.match(html, /Dear Mr\/Ms Nandini &amp; Team<\/p>/);
+    assert.doesNotMatch(html, /Dear (?:Mr\/Ms )?Reservations &amp; Sales/);
     assert.match(html, /Hotel Address<\/td><td[^>]*>12 Tea Hill Road, Munnar, Kerala 685612/);
     assert.match(html, /Assigned Expert - 9000000000/);
     assert.match(html, /Travel Expert Email<\/td><td[^>]*>expert@example\.com/);
   }
-  assert.match(messageTexts[0], /Dear Reservations & Sales,/);
+  assert.match(messageTexts[0], /^Dear Mr\/Ms Nandini & Team$/m);
   assert.match(messageTexts[0], /Travel Expert Email: expert@example\.com/);
   assert.deepEqual(copies, ['expert@example.com']);
 });
 
-test('VSR vouchers resolve the supplier address and use a neutral greeting for unverified contacts', async () => {
+test('VSR vouchers resolve the supplier address and greet the saved Confirmed by name without a hotel response', async () => {
   const { controller } = setup({ expertEmail: 'invalid-address' });
   const response = await controller.previewVoucher(42, 1, {
     template: body.template,
     stay: { ...stay, hotelKey: 'tbo:100999' },
     details: { ...bookingDetails, confirmedBy: 'Assigned Expert' },
   }, request);
-  assert.match(response.html, /Dear Reservations Team,/);
-  assert.doesNotMatch(response.html, /Dear Assigned Expert,/);
+  assert.match(response.html, /Dear Mr\/Ms Assigned Expert<\/p>/);
   assert.match(response.html, /Supplier Hotel Road, Munnar, Kerala 685612/);
   assert.match(response.html, /assets\/img\/DVi-Logo1-2048x1860\.png/);
   assert.doesNotMatch(response.html, /invalid-address|12 Tea Hill Road/);
@@ -277,14 +280,17 @@ test('one saved lead guest is used in the preview and in every voucher before co
   assert.doesNotMatch(messages[1], /12 Tea Hill Road/);
 });
 
-test('a voucher can still be previewed and sent for a plan without a lead guest', async () => {
-  const { controller, messages } = setup({ noConfirmedGuest: true });
+test('a voucher can still be previewed and sent without a lead guest or confirmation name', async () => {
+  const { controller, messages, messageTexts } = setup({ noConfirmedGuest: true });
   const preview = await controller.previewVoucher(42, 1, { template: body.template, stay, details: bookingDetails }, request);
   assert.equal(preview.subject, 'DVi Holidays - Hotel Voucher of Itinerary #QUOTE-001');
   assert.doesNotMatch(preview.html, /Guest Name/);
+  assert.match(preview.html, /Dear Reservations Team,<\/p>/);
   const { results } = await controller.sendVouchers(42, 1, body, request);
   assert.equal(results[0].status, 'sent');
   assert.doesNotMatch(messages[0], /Guest Name/);
+  assert.match(messages[0], /Dear Reservations Team,<\/p>/);
+  assert.match(messageTexts[0], /^Dear Reservations Team,$/m);
 });
 
 test('the six legacy statuses are valid for booking edits and hotel responses', () => {
