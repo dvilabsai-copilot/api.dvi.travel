@@ -5306,6 +5306,11 @@ return {
   private async forceRebuildVehiclePricingAfterHotspotChange(planId: number, routeId?: number) {
     return this.selectionWorkflowService.forceRebuildVehiclePricingAfterHotspotChange(planId, routeId);
   }
+  // DVI_LOCAL_SAVED_TAIL_REMOVAL_V1
+  async removeLocalContinuationTail(planId: number, parentId: number) {
+    return this.quoteContextService.removeLocalContinuationTail(planId, parentId);
+  }
+
   async getPlanForEdit(planId: number) {
     return this.quoteContextService.getPlanForEdit(planId);
   }
