@@ -66,6 +66,7 @@ import {
   shouldAdvanceToPostSourceCandidate,
 } from './timeline-intercity-phase.service';
 import { TimelineRouteDirectionService, orderPriorityApproach, orderAdmittedCorridorStops } from './timeline-route-direction.service';
+import type { TimelineOsrmRouteCache } from './timeline-osrm-route-cache';
 import {
   buildSameCityRoutePolicyContexts,
   calculateSameCityPriorityLimit,
@@ -378,6 +379,7 @@ export class TimelineBuilder {
     hotspotOrder?: number;
   }>;
   sameCityAllocationPlan?: SameCityAllocationPlan | null;
+  osrmRouteCache?: TimelineOsrmRouteCache;
 
   /** When set, only process/rebuild this route instead of the entire plan. */
   scopeToRouteId?: number;
@@ -1841,7 +1843,7 @@ selectedHotspots = applySameCityPriorityPolicy(
 ) as SelectedHotspot[];
 
 // Both the Day-1 priority walk and the multi-pass scheduler use these policies.
-const directionRoads = new TimelineRouteDirectionService();
+const directionRoads = new TimelineRouteDirectionService(undefined, options?.osrmRouteCache);
 const directionRejectedIds = new Set<number>();
 const priorityApproachIds = new Set<number>();
 let priorityApproachPrepared = false;
