@@ -84,6 +84,7 @@ import { HotelStayBlockValidationService } from './services/hotel-stay-block-val
 import { SameCityCrossDayOptimizerService } from './services/same-city-cross-day-optimizer.service';
 import { SupplierVoucherService } from './services/supplier-voucher.service';
 import { ItineraryAccessService } from './services/itinerary-access.service';
+import { SystemRole as SavedLegRole, getRoleId as getSavedLegRole, isLegacyTravelExpertUser as isSavedLegLegacyTE } from '../auth/constants/system-role.constants';
 import { isAgentRole } from './utils/itinerary-cost-visibility.util';
 import { HotelBlockingService } from './services/hotel-blocking.service';
 
@@ -2014,6 +2015,21 @@ async getAvailableActivities(
     @Req() req?: Request,
   ) {
     return this.svc.buildVehiclesSync(planId, req);
+  }
+
+  // DVI_LOCAL_SAVED_TAIL_REMOVAL_V1
+  @Delete(':id/continuation-tail/:parentId')
+  async removeLocalContinuationTail(
+    @Param('id', ParseIntPipe) id: number,
+    @Param('parentId', ParseIntPipe) parentId: number,
+    @Req() req: Request,
+  ) {
+    const user = (req as any).user;
+    const allowed: number[] = [SavedLegRole.ADMIN, SavedLegRole.ACCOUNTS, SavedLegRole.AGENT, SavedLegRole.TRAVEL_EXPERT];
+    if (!allowed.includes(getSavedLegRole(user)) && !isSavedLegLegacyTE(user)) throw new ForbiddenException('You are not allowed to remove this route.');
+    await this.itineraryAccessService.assertCanEditPlan(id, user);
+    await this.itineraryAccessService.assertCanEditPlan(parentId, user);
+    return this.svc.removeLocalContinuationTail(id, parentId);
   }
 
   @Get('edit/:id')
