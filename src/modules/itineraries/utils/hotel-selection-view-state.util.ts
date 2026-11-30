@@ -18,6 +18,7 @@ import {
 export type HotelSelectionViewStatus = 'SELECTED' | 'UNRESOLVED' | 'UNAVAILABLE';
 
 export type HotelSelectionSelectedView = {
+  itineraryPlanHotelDetailsId?: number;
   provider: string | null;
   canonicalHotelId: number | null;
   providerHotelCode: string | null;
@@ -646,8 +647,14 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
   const supplierBookingCode = provider === 'tbo'
     ? (isTboSupplierBookingCode(explicitSupplierBookingCode) ? explicitSupplierBookingCode : null)
     : explicitSupplierBookingCode;
+  const persistedSelectionId = Number(
+    row?.itinerary_plan_hotel_details_ID ?? row?.selectionId ?? row?.selection_id ?? 0,
+  );
 
   return {
+    ...(Number.isSafeInteger(persistedSelectionId) && persistedSelectionId > 0
+      ? { itineraryPlanHotelDetailsId: persistedSelectionId }
+      : {}),
     provider,
     canonicalHotelId: Number.isFinite(canonicalHotelId) && canonicalHotelId > 0 ? canonicalHotelId : null,
     providerHotelCode,

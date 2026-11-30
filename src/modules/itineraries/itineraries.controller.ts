@@ -1282,7 +1282,14 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
             // the hotel availability rebuild. Legacy scalar columns can be
             // stale (for example room count and supplement totals after a
             // reset), so they must not overwrite the snapshot values.
-            return { ...route, selected: { ...selected, ...snapshot } };
+            return {
+              ...route,
+              selected: {
+                ...selected,
+                ...snapshot,
+                itineraryPlanHotelDetailsId: selected.itineraryPlanHotelDetailsId,
+              },
+            };
           }),
         })),
       },

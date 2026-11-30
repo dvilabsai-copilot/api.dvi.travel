@@ -79,6 +79,7 @@ test('reads each saved split VSR night at its exact price even when the two lega
   assert.equal(group.totalAmount, 211602.25);
   assert.equal(synchronizeHotelTabTotals(tabs, [group])[0].totalAmount, 211602.25);
   assert.deepEqual(selected.map(hotel => hotel.totalPrice), [105801.13, 105801.12]);
+  assert.deepEqual(selected.map(hotel => hotel.itineraryPlanHotelDetailsId), routeIds);
   assert.deepEqual(selected.map(hotel => hotel.pricePerNight), [105801.13, 105801.12]);
   assert.deepEqual(selected.map(hotel => hotel.selectedPriceSnapshot?.tboMapFallbackBreakfastPerNight), [800, 800]);
   for (const hotel of selected) {
@@ -106,6 +107,49 @@ test('builds a complete two-night authoritative group without recalculating its 
   assert.deepEqual(state[0].routes.map((route) => route.selected?.providerHotelCode), ['435', '435']);
   assert.equal(state[0].routes[0].selected?.canonicalHotelId, 232);
   assert.equal(state[0].routes[0].selected?.selectedPriceSnapshot?.hotelMarginAmount, 840);
+});
+
+test('passes the saved hotel detail ID for a selection outside the availability page', () => {
+  const [group] = buildHotelSelectionState({
+    tabs: [{ groupType: 1, totalAmount: 2907.61 }],
+    rows: [{
+      itinerary_plan_hotel_details_ID: 65910,
+      group_type: 1,
+      itinerary_route_id: routes[0].routeId,
+      hotel_provider: 'tbo',
+      hotel_code: '1061632',
+      selection_origin: 'AUTO_SELECTED',
+      hotelName: 'Goldmine Hotels',
+      selected_price_snapshot: JSON.stringify({
+        provider: 'tbo',
+        hotelCode: '1061632',
+        pricePerNight: 2907.61,
+        totalPrice: 2907.61,
+      }),
+    }],
+    requiredRoutes: [routes[0]],
+  });
+
+  assert.equal(group.routes[0].selectionStatus, 'SELECTED');
+  assert.equal(group.routes[0].selected?.itineraryPlanHotelDetailsId, 65910);
+  assert.equal(group.routes[0].selected?.totalPrice, 2907.61);
+});
+
+test('does not expose an availability row ID as a saved selection ID', () => {
+  for (const selectionId of [undefined, 0, -1, 'invalid']) {
+    const [group] = buildHotelSelectionState({
+      tabs: [{ groupType: 1, totalAmount: 5040 }],
+      rows: [selectedRow(routes[0].routeId, {
+        selectionId,
+        itineraryPlanHotelDetailsId: 56789,
+        selectionOrigin: 'AUTO_SELECTED',
+      })],
+      requiredRoutes: [routes[0]],
+    });
+
+    assert.equal(group.routes[0].selectionStatus, 'SELECTED');
+    assert.equal(group.routes[0].selected?.itineraryPlanHotelDetailsId, undefined);
+  }
 });
 
 test('adds a previous-day billing marker once beside a selected two-night TBO stay', () => {
@@ -956,10 +1000,12 @@ test('serializes the complete hard-reload selected-row contract', () => {
   const restored = JSON.parse(JSON.stringify({ hotelSelectionState: state }));
 
   assert.equal(restored.hotelSelectionState[0].routes.length, 2);
+  assert.equal(restored.hotelSelectionState[0].routes[0].selected.itineraryPlanHotelDetailsId, 10145);
   assert.deepEqual(
     Object.keys(restored.hotelSelectionState[0].routes[0].selected).sort(),
     [
-      'canonicalHotelId', 'hotelCode', 'hotelMarginAmount', 'hotelMarginBaseAmount', 'hotelMarginPercentage', 'hotelName', 'mealPlan', 'pricePerNight',
+      'canonicalHotelId', 'hotelCode', 'hotelMarginAmount', 'hotelMarginBaseAmount', 'hotelMarginPercentage',
+      'hotelName', 'itineraryPlanHotelDetailsId', 'mealPlan', 'pricePerNight',
       'provider', 'providerHotelCode', 'rateOptionId', 'selectedPriceSnapshot',
       'selectionKey', 'supplierBookingCode', 'totalPrice', 'roomType',
       'roomRate', 'totalRoomCost', 'selectedPricePerNight', 'selectedTotalPrice',
