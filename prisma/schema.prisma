@@ -5232,6 +5232,12 @@ model dvi_stored_location_via_routes {
 }
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model dvi_osrm_route_cache {
+  route_key  String   @id @db.Char(64)
+  journey    Json
+  created_at DateTime @default(now()) @db.DateTime(3)
+}
+
 model dvi_stored_locations {
   location_ID                    BigInt    @id @default(autoincrement())
   source_location                String    @db.LongText

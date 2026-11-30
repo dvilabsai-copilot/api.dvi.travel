@@ -1,4 +1,5 @@
 import axios from 'axios';
+import type { TimelineOsrmRouteCache } from './timeline-osrm-route-cache';
 
 export interface RoadPoint { lat: number; lon: number }
 export interface RoadJourney {
@@ -15,7 +16,10 @@ export class TimelineRouteDirectionService {
   private unavailable = false;
   private readonly deadline = Date.now() + 8000;
 
-  constructor(private readonly router?: RoadRouter) {}
+  constructor(
+    private readonly router?: RoadRouter,
+    private readonly persistentCache?: TimelineOsrmRouteCache,
+  ) {}
 
   static usable(point?: RoadPoint | null): point is RoadPoint {
     return !!point && Number.isFinite(point.lat) && Number.isFinite(point.lon) &&
@@ -24,24 +28,33 @@ export class TimelineRouteDirectionService {
   }
 
   async journey(points: RoadPoint[]): Promise<RoadJourney | null> {
-    if (!points.every(TimelineRouteDirectionService.usable)) return null;
+    if (points.length < 2 || !points.every(TimelineRouteDirectionService.usable)) return null;
     if (this.router) return this.router(points);
     const base = String(process.env.OSRM_BASE_URL || 'https://router.project-osrm.org/route/v1/driving').replace(/\/$/, '');
     const coordinates = points.map(p => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
     const key = `${base}/${coordinates}`;
-    const cached = TimelineRouteDirectionService.cache.get(key);
-    if (cached && cached.expires > Date.now()) return cached.value;
+    const persistentKey = this.persistentCache?.key(key);
+    if (this.persistentCache && persistentKey) {
+      const cached = await this.persistentCache.find(persistentKey, points.length - 1);
+      if (cached) return cached;
+    } else {
+      const cached = TimelineRouteDirectionService.cache.get(key);
+      if (cached && cached.expires > Date.now()) return cached.value;
+    }
     // Bound provider work per route. A failed provider is not retried for every candidate.
     if (this.unavailable || this.requests >= 24 || Date.now() >= this.deadline) return null;
     this.requests++;
+    if (this.persistentCache) this.persistentCache.metrics.providerRequests++;
     try {
       const { data } = await axios.get(key, {
         params: { overview: 'false', steps: 'false' }, timeout: Math.min(2500, Math.max(1, this.deadline - Date.now())),
       });
       const route = data?.code === 'Ok' ? data.routes?.[0] : null;
-      if (!route || !Number.isFinite(route.distance) || !Number.isFinite(route.duration) ||
-          route.legs?.length !== points.length - 1 ||
-          route.legs.some((leg: any) => !Number.isFinite(leg.distance) || !Number.isFinite(leg.duration))) {
+      if (!route || !Number.isFinite(route.distance) || route.distance < 0 ||
+          !Number.isFinite(route.duration) || route.duration < 0 ||
+          !Array.isArray(route.legs) || route.legs.length !== points.length - 1 ||
+          route.legs.some((leg: any) => !Number.isFinite(leg.distance) || leg.distance < 0 ||
+            !Number.isFinite(leg.duration) || leg.duration < 0)) {
         this.unavailable = true;
         return null;
       }
@@ -49,8 +62,12 @@ export class TimelineRouteDirectionService {
         distanceKm: route.distance / 1000, durationSeconds: route.duration,
         legs: route.legs.map((leg: any) => ({ distanceKm: leg.distance / 1000, durationSeconds: leg.duration })),
       };
-      if (TimelineRouteDirectionService.cache.size >= 512) TimelineRouteDirectionService.cache.clear();
-      TimelineRouteDirectionService.cache.set(key, { expires: Date.now() + 600000, value });
+      if (this.persistentCache && persistentKey) {
+        this.persistentCache.remember(persistentKey, value);
+      } else {
+        if (TimelineRouteDirectionService.cache.size >= 512) TimelineRouteDirectionService.cache.clear();
+        TimelineRouteDirectionService.cache.set(key, { expires: Date.now() + 600000, value });
+      }
       return value;
     } catch {
       this.unavailable = true;

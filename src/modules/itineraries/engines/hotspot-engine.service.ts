@@ -5,6 +5,7 @@ import { Injectable, Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../../../prisma.service";
 import { TimelineBuilder } from "./helpers/timeline.builder";
+import type { TimelineOsrmRouteCache } from "./helpers/timeline-osrm-route-cache";
 import { TimelineEnricher } from "./helpers/timeline.enricher";
 import { OperatingHoursChecker } from "./helpers/timeline.operating-hours";
 import { TimeConverter } from "./helpers/time-converter";
@@ -55,6 +56,7 @@ export class HotspotEngineService {
         replacedHotspotId?: number;
       }>;
       sameCityAllocationPlan?: SameCityAllocationPlan | null;
+      osrmRouteCache?: TimelineOsrmRouteCache;
  /** Scope delete + rebuild to a single route. Used by preview simulations to avoid rebuilding every day. */
       scopeToRouteId?: number;
  /** Skip parking charge rebuild (safe for preview since it rolls back). */
@@ -233,6 +235,7 @@ const manualHotspots = existingHotspots.filter((h: any) => {
   await new TimelineBuilder().buildTimelineForPlan(tx, planId, existingHotspots, {
     manualPlacementByRoute,
     sameCityAllocationPlan: options?.sameCityAllocationPlan || null,
+    osrmRouteCache: options?.osrmRouteCache,
     scopeToRouteId: options?.scopeToRouteId,
     preserveExistingHotspots: options?.preserveExistingHotspots !== false,
 

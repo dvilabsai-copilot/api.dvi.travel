@@ -22,6 +22,7 @@ import {
   inferCanonicalHotelRatePlanCodeFromMealFlags,
 } from '../../hotels/hotel-rate-plans';
 import { TimeConverter } from '../engines/helpers/time-converter';
+import { TimelineOsrmRouteCache } from '../engines/helpers/timeline-osrm-route-cache';
 import { createHash } from 'node:crypto';
 import { createPendingItineraryRevision, getRevisionSaveState, type RevisionPriceSnapshot } from './itinerary-revision.service';
 import { isHouseboatOnlyCity, loadHouseboatCities } from '../utils/houseboat-city-policy.util';
@@ -793,6 +794,7 @@ let previousRoutePlan: any = null;
 let previousTravellers: any[] = [];
 let previousVehicleSelections: any[] = [];
 
+    const hotspotBuild: { osrmRouteCache?: TimelineOsrmRouteCache } = {};
  // Increase interactive transaction timeout; hotspot rebuild + hotel lookups can exceed default 5s
     const result = await this.prisma.$transaction(async (tx) => {
       const opStart = Date.now();
@@ -1742,10 +1744,12 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       opStart2 = Date.now();
 
       if (shouldRebuildTimeline) {
+        hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
         await this.hotspotEngine.rebuildRouteHotspots(
           tx,
           planId,
           existingHotspotsWithDates,
+          { osrmRouteCache: hotspotBuild.osrmRouteCache },
         );
       }
       await this.routeVehicleRestrictions.assertPersistedPlan(planId, 'create-itinerary-timeline', tx);
@@ -1815,6 +1819,15 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
  }, { timeout: 120000, maxWait: 20000 }); // Increased to 120s while we optimize further
 
     if (result.revisionCreated) pendingRevisionPlanId = result.planId;
+
+    if (hotspotBuild.osrmRouteCache) {
+      // Write reusable routes after the itinerary transaction releases its locks.
+      await hotspotBuild.osrmRouteCache.persist(this.prisma.dvi_osrm_route_cache);
+      console.log(`[OSRM_ROUTE_CACHE] ${JSON.stringify({
+        planId: result.planId,
+        ...hotspotBuild.osrmRouteCache.metrics,
+      })}`);
+    }
 
  // Rebuild parking charges AFTER routes and hotspots
     createPlanStage = 'post_transaction_parking_rebuild';
