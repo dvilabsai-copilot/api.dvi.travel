@@ -308,6 +308,7 @@ export interface VehicleCalculationContext {
   early_morning_charges: number;
   evening_charges: number;
   force_local_trip?: boolean;
+  draftQuote?: boolean;
   buildCache?: VehicleCalcRunCache;
 }
 
@@ -744,6 +745,33 @@ function secondsToHms(seconds: number): string {
   const m = Math.floor((safe % 3600) / 60);
   const s = safe % 60;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/** Exact stored route-leg metrics for a route-only preview. Missing data stays unknown. */
+export async function getDraftRouteMetrics(
+  prisma: PrismaClient,
+  locations: string[],
+): Promise<{ runningKm: number; runningSeconds: number; sightseeingKm: number; sightseeingSeconds: number } | null> {
+  let runningKm = 0;
+  let runningSeconds = 0;
+  for (let i = 1; i < locations.length; i++) {
+    const from = locations[i - 1];
+    const to = locations[i];
+    if (from === to) continue; // no transfer between identical locations
+    const row = await prisma.dvi_stored_locations.findFirst({
+      where: { source_location: from, destination_location: to, status: 1, deleted: 0 },
+      orderBy: { location_ID: 'desc' },
+      select: { distance: true, duration: true },
+    });
+    const km = Number(row?.distance);
+    const seconds = parseHmsToSeconds(parseStoredDurationToHms(row?.duration));
+    if (!row || row.distance == null || String(row.distance).trim() === '' || !Number.isFinite(km) || km < 0 ||
+        (from !== to && (km <= 0 || seconds <= 0)) || (km > 0 && seconds <= 0)) return null;
+    runningKm += km;
+    runningSeconds += seconds;
+  }
+  // No generated sightseeing/hotel timeline exists for an unsaved form.
+  return { runningKm, runningSeconds, sightseeingKm: 0, sightseeingSeconds: 0 };
 }
 
 async function getRouteHotspotMetrics(
@@ -1625,7 +1653,17 @@ export async function getKmsLimitId(
   vendor_id: number,
   vendor_vehicle_type_ID: number,
   itinerary_plan_ID?: number | null,
+  draftQuote = false,
 ): Promise<number> {
+  if (draftQuote) {
+    // Explicit unsaved-preview context: never query another itinerary's KMS limit.
+    const limit = await prisma.dvi_kms_limit.findFirst({
+      where: { vendor_id, vendor_vehicle_type_id: vendor_vehicle_type_ID, status: 1, deleted: 0 },
+      select: { kms_limit_id: true },
+      orderBy: { kms_limit_id: 'desc' },
+    });
+    return Number(limit?.kms_limit_id || 0);
+  }
   try {
  // Reuse a saved detail only from this itinerary, and only while its KMS
  // limit is still active. Older itineraries can retain IDs whose KMS limit
@@ -1950,7 +1988,7 @@ async function resolveLocalHotelOrCityPoint(
   if (cached) {
     return cached;
   }
-  const planHotel = await prisma.dvi_itinerary_plan_hotel_details.findFirst({
+  const planHotel = itinerary_plan_ID === 0 ? null : await prisma.dvi_itinerary_plan_hotel_details.findFirst({
     where: {
       itinerary_plan_id: itinerary_plan_ID,
       itinerary_route_id: route.itinerary_route_ID,
@@ -3043,7 +3081,7 @@ if (debugInsert) {
   });
 }
 
-  if (travel_type === 1 && isItineraryEdgeTransferRoute) {
+  if (!ctx.draftQuote && travel_type === 1 && isItineraryEdgeTransferRoute) {
     const hotspotRows = await prisma.dvi_itinerary_route_hotspot_details.findMany({
       where: {
         itinerary_plan_ID,
@@ -3184,7 +3222,7 @@ if (debugInsert) {
   const VEHICLE_TOLL_CHARGE = tollCharges;
 
  // Calculate parking charges
-  const parkingCharges = await calculateHotspotParkingCharges(
+  const parkingCharges = ctx.draftQuote ? 0 : await calculateHotspotParkingCharges(
     prisma,
     vehicle_type_id,
     itinerary_plan_ID,
@@ -3193,7 +3231,7 @@ if (debugInsert) {
   const VEHICLE_PARKING_CHARGE = parkingCharges;
 
  // Calculate permit charges
-  const permitCharges = await calculatePermitCharges(
+  const permitCharges = ctx.draftQuote ? 0 : await calculatePermitCharges(
     prisma,
     itinerary_plan_ID,
     route.itinerary_route_ID,
@@ -3206,11 +3244,11 @@ if (debugInsert) {
 
  // Extract day, month, year from route date
   const routeDate = new Date(route.itinerary_route_date);
- const day = routeDate.getDate(); // 1-31
+ const day = ctx.draftQuote ? routeDate.getUTCDate() : routeDate.getDate(); // 1-31
   const monthNames = ['January', 'February', 'March', 'April', 'May', 'June',
                      'July', 'August', 'September', 'October', 'November', 'December'];
-  const month = monthNames[routeDate.getMonth()];
-  const year = routeDate.getFullYear().toString();
+  const month = monthNames[ctx.draftQuote ? routeDate.getUTCMonth() : routeDate.getMonth()];
+  const year = (ctx.draftQuote ? routeDate.getUTCFullYear() : routeDate.getFullYear()).toString();
 
  // Get kms_limit_id for outstation pricing
   kms_limit_id = await getKmsLimitId(
@@ -3218,6 +3256,7 @@ if (debugInsert) {
     vendor_id,
     vendor_vehicle_type_ID,
     itinerary_plan_ID,
+    ctx.draftQuote === true,
   );
 
  // Calculate vehicle rental based on travel type
@@ -3503,7 +3542,7 @@ if (debugInsert) {
     TOTAL_ALLOWED_OUTSTATION_KM = Number(kmsLimitRow?.kms_limit ?? ctx.get_kms_limit ?? 0);
 
  // Get OUTSTATION pricing from day-based pricebook
-    vehicle_cost_for_the_day = await getOutstationVehiclePricingByDate(
+    vehicle_cost_for_the_day = ctx.draftQuote && kms_limit_id <= 0 ? 0 : await getOutstationVehiclePricingByDate(
       prisma,
       day,
       year,

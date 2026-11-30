@@ -1,4 +1,4 @@
-import { IsArray, IsOptional, IsString, IsNumber, Matches, ValidateNested } from 'class-validator';
+import { IsArray, IsOptional, IsString, IsNumber, Matches, ValidateNested, IsInt, IsIn, IsNotEmpty } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class VehicleEligibilityRouteDto {
@@ -21,7 +21,34 @@ export class VehicleEligibilityRouteDto {
  * DTO for requesting eligible vehicle types
  * Mirrors PHP parameters: itinerary_plan_ID, source_location[], next_visiting_location[]
  */
+export class DraftVehicleRouteDto {
+  @IsString() @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  date: string;
+  @IsString() @IsNotEmpty()
+  source: string;
+  @IsString() @IsNotEmpty()
+  destination: string;
+  @IsArray() @IsString({ each: true })
+  via: string[];
+}
+
+export class DraftVehicleQuoteDto {
+  @IsOptional() @IsIn(['reference-transfer', 'route-only'])
+  scope?: 'reference-transfer' | 'route-only';
+  @IsArray() @ValidateNested({ each: true }) @Type(() => DraftVehicleRouteDto)
+  routes: DraftVehicleRouteDto[];
+  @IsString() @Matches(/^([01]\d|2[0-3]):[0-5]\d$/)
+  startTime: string;
+  @IsString() @Matches(/^([01]\d|2[0-3]):[0-5]\d$/)
+  endTime: string;
+  @IsInt() @IsIn([1, 2, 3])
+  departureType: number;
+}
+
 export class EligibleVehicleTypesDto {
+  @IsOptional() @ValidateNested() @Type(() => DraftVehicleQuoteDto)
+  draftQuote?: DraftVehicleQuoteDto;
+
  /**
    * Itinerary Plan ID (optional)
    * If provided, also return selectedVehicleIds from dvi_itinerary_plan_vehicle_details
@@ -66,6 +93,9 @@ export class EligibleVehicleTypesResponseDto {
   label: string;
   capacity?: number;
   calculatedCost?: number | null;
+  draftQuoteCost?: number | null;
+  draftQuoteStatus?: 'quoted' | 'incomplete';
+  draftQuoteScope?: 'reference-transfer' | 'route-only';
 }>;
 
  /**
