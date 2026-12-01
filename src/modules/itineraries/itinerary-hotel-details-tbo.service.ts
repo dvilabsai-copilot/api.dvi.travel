@@ -1546,12 +1546,12 @@ if (hotelMasterId) {
     return recommendations;
   }
 
-  /** Fetch the latest room/rate/meal options for one selected supplier hotel. */
+  /** Fetch the latest supplier options for one hotel or a batch of VSR cards. */
   async getSelectedHotelRates(
     quoteId: string,
     routeId: number,
     provider: string,
-    hotelCode: string,
+    hotelCode: string | string[],
     groupType = 0,
     requestedMealPlanCode?: string,
   ): Promise<{ quoteId: string; routeId: number; provider: string; hotelCode: string; hotels: HotelSearchResult[] }> {
@@ -1573,7 +1573,12 @@ if (hotelMasterId) {
       : requestedProvider === 'vsr'
         ? 'tbo'
         : requestedProvider;
-    const normalizedHotelCode = String(hotelCode || '').trim();
+    const isVsrCardBatch = Array.isArray(hotelCode);
+    const requestedHotelCodes = new Set(
+      (Array.isArray(hotelCode) ? hotelCode : [hotelCode])
+        .map(code => String(code || '').trim()).filter(Boolean),
+    );
+    const normalizedHotelCode = Array.from(requestedHotelCodes).join(',');
     const axisRoomsPropertyId = normalizedHotelCode.match(/(?:^|[^0-9])(\d+)$/)?.[1] || normalizedHotelCode;
     if (!normalizedProvider || !normalizedHotelCode) {
       throw new BadRequestException('provider and hotelCode are required');
@@ -1613,6 +1618,9 @@ const cityCodeMap = await this.batchMapDestinationsToCityCodes([route]);
 const effectiveCityCode = cityCodeMap[destination] || destination;
 
 const roomCount = Math.max(Number((plan as any).preferred_room_count || 1), 1);
+if (isVsrCardBatch && (normalizedProvider !== 'tbo' || roomCount !== 1)) {
+  return { quoteId, routeId: Number(routeId), provider: normalizedProvider, hotelCode: normalizedHotelCode, hotels: [] };
+}
 const adultCount = Math.max(Number((plan as any).total_adult || 1), 1);
 const childCount = Math.max(Number((plan as any).total_children || 0), 0);
 const selectedHotelRooming = normalizedProvider === 'tbo'
@@ -1716,12 +1724,11 @@ const selectedHotelRooming = normalizedProvider === 'tbo'
             } : {}),
           });
 
-    // Scope the TBO selected-hotel refresh to the requested property.
-    // Keep all genuine room/rate variants belonging to that property.
+    // Scope the refresh to the requested properties and retain each genuine rate.
    const selectedHotelRows = normalizedProvider === 'tbo'
   ? (hotels || []).filter((hotel: any) =>
       String(hotel?.provider || '').trim().toLowerCase() === 'tbo' &&
-      String(hotel?.providerHotelCode || hotel?.hotelCode || '').trim() === normalizedHotelCode
+      requestedHotelCodes.has(String(hotel?.providerHotelCode || hotel?.hotelCode || '').trim())
     )
   : hotels;
 
