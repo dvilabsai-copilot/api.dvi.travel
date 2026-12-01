@@ -7,6 +7,59 @@ import { PrismaService } from '../../../prisma.service';
 export class ItineraryQuoteContextService {
   constructor(private readonly prisma: PrismaService) {}
 
+  // DVI_LOCAL_SAVED_TAIL_REMOVAL_V1: retain history, never physically delete booking or pricing records.
+  async removeLocalContinuationTail(planId: number, parentId: number) {
+    if (process.env.NODE_ENV === 'production' || process.env.DVI_LOCAL_SAVED_LEG_REMOVAL !== 'yes') {
+      throw new BadRequestException('Saved-leg removal is not enabled for this local test.');
+    }
+    let localDatabase = false;
+    try { localDatabase = ['localhost', '127.0.0.1', '[::1]'].includes(new URL(process.env.DATABASE_URL || '').hostname); } catch { /* fail closed */ }
+    if (!localDatabase) throw new BadRequestException('Saved-leg removal requires a local test database.');
+    if (!Number.isSafeInteger(planId) || !Number.isSafeInteger(parentId) || planId <= 0 || parentId <= 0 || planId === parentId) throw new BadRequestException('Invalid saved-leg identity.');
+    return this.prisma.$transaction(async (tx) => {
+      const [plan, parent] = await Promise.all([planId, parentId].map(id => tx.dvi_itinerary_plan_details.findUnique({ where: { itinerary_plan_ID: id } })));
+      if (!plan || !parent || plan.deleted !== 0 || parent.deleted !== 0 || plan.quotation_status !== 0 || parent.quotation_status !== 0 || plan.continued_from_plan_ID !== parentId || Number(plan.agent_id) !== Number(parent.agent_id)) throw new BadRequestException('Only an active unconfirmed continuation leg can be removed.');
+      const rootQuote = String(parent.continuation_root_quote_ID || parent.itinerary_quote_ID || '').trim();
+      if (!rootQuote || String(plan.continuation_root_quote_ID || '').trim() !== rootQuote) throw new BadRequestException('Itinerary chain has changed. Reopen the itinerary.');
+      const [children, siblings] = await Promise.all([
+        tx.dvi_itinerary_plan_details.count({ where: { continued_from_plan_ID: planId, deleted: 0 } }),
+        tx.dvi_itinerary_plan_details.count({ where: { continued_from_plan_ID: parentId, deleted: 0 } }),
+      ]);
+      if (children !== 0 || siblings !== 1) throw new BadRequestException('Only the final leg of a non-branching journey can be removed.');
+      const revision = await tx.dvi_itinerary_quote_revision.count({ where: { OR: [{ plan_id: { in: [planId, parentId] } }, { original_plan_id: { in: [planId, parentId] } }, { parent_plan_id: { in: [planId, parentId] } }] } });
+      if (revision) throw new BadRequestException('A quotation revision exists. Removal is not permitted.');
+      // Conservative: any dependent record in these booking/finance tables blocks removal.
+      const protectedRecords = await Promise.all([
+        tx.dvi_confirmed_itinerary_plan_details.count({ where: { itinerary_plan_ID: planId } }),
+        tx.dvi_confirmed_itinerary_plan_hotel_voucher_details.count({ where: { itinerary_plan_id: planId } }),
+        tx.dvi_confirmed_itinerary_plan_vehicle_voucher_details.count({ where: { itinerary_plan_id: planId } }),
+        tx.dvi_confirmed_itinerary_plan_hotel_details.count({ where: { itinerary_plan_id: planId } }),
+        tx.dvi_confirmed_itinerary_plan_vendor_eligible_list.count({ where: { itinerary_plan_id: planId } }),
+        tx.dvi_confirmed_itinerary_vendor_driver_assigned.count({ where: { itinerary_plan_id: planId } }),
+        tx.dvi_confirmed_itinerary_vendor_vehicle_assigned.count({ where: { itinerary_plan_id: planId } }),
+        tx.dvi_accounts_itinerary_details.count({ where: { itinerary_plan_ID: planId } }),
+        tx.dvi_accounts_itinerary_hotel_details.count({ where: { itinerary_plan_ID: planId } }),
+        tx.dvi_accounts_itinerary_vehicle_details.count({ where: { itinerary_plan_ID: planId } }),
+        tx.dvi_accounts_itinerary_activity_details.count({ where: { itinerary_plan_ID: planId } }),
+        tx.dvi_accounts_itinerary_guide_details.count({ where: { itinerary_plan_ID: planId } }),
+        tx.dvi_accounts_itinerary_hotspot_details.count({ where: { itinerary_plan_ID: planId } }),
+        tx.dvi_itinerary_offline_hotel_booking.count({ where: { itinerary_plan_id: planId } }),
+        tx.dvi_hotel_block_request.count({ where: { itinerary_plan_id: planId } }),
+        tx.tbo_hotel_booking_confirmation.count({ where: { itinerary_plan_ID: planId } }),
+        tx.tbo_hotel_booking_attempt.count({ where: { itinerary_plan_ID: planId } }),
+        tx.resavenue_hotel_booking_confirmation.count({ where: { itinerary_plan_ID: planId } }),
+        tx.axisrooms_hotel_booking_confirmation.count({ where: { itinerary_plan_ID: planId } }),
+        tx.staah_hotel_booking_confirmation.count({ where: { itinerary_plan_ID: planId } }),
+        tx.hobse_hotel_booking_confirmation.count({ where: { plan_id: planId } }),
+        tx.public_itinerary_links.count({ where: { itineraryPlanId: planId } }),
+      ]);
+      if (protectedRecords.some(count => count > 0)) throw new BadRequestException('This leg has booking, hold, voucher, finance, or published-link records. Remove it using the appropriate cancellation workflow.');
+      const result = await tx.dvi_itinerary_plan_details.updateMany({ where: { itinerary_plan_ID: planId, continued_from_plan_ID: parentId, quotation_status: 0, deleted: 0 }, data: { deleted: 1, status: 0, updatedon: new Date() } });
+      if (result.count !== 1) throw new BadRequestException('The saved route changed. Reopen the itinerary.');
+      return { removedPlanId: planId, remainingPlanId: parentId };
+    }, { isolationLevel: 'Serializable' });
+  }
+
   async getPlanForEdit(planId: number) {
  // Fetch the plan
     const plan = await this.prisma.dvi_itinerary_plan_details.findUnique({
