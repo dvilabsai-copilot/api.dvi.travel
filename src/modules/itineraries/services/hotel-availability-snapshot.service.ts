@@ -46,6 +46,7 @@ import { getFrozenRevisionHotels } from './itinerary-revision.service';
 import { normalizeHotelStarRating } from '../utils/hotel-category.util';
 import { normalizeCityName } from '../utils/city-normalization.util';
 import { toDatabaseBusinessDate } from '../utils/itinerary.utils';
+import { verifyTboAvailabilityFallbackCode } from '../../hotels/utils/tbo-availability-fallback-codes.util';
 import {
   buildHotelSelectionState,
   resolveHotelRequiredRoutes,
@@ -3059,11 +3060,19 @@ export class HotelAvailabilitySnapshotService {
       authoritativeCheckInDate: _authoritativeCheckInDate,
       authoritativeCheckOutDate: _authoritativeCheckOutDate,
       stayCoverageAvailable: _stayCoverageAvailable,
+      tboAvailabilityHotelCode: _tboAvailabilityHotelCode,
       ...clientRow
     } = row || {};
+    const canonical = clientRow.providerHotelCode || clientRow.hotelCode;
+    if (String(clientRow.provider || '').toLowerCase() === 'tbo') {
+      const source = verifyTboAvailabilityFallbackCode(
+        canonical, clientRow.searchReference, clientRow.bookingCode, clientRow.rateOptionId,
+      );
+      if (source) clientRow.tboAvailabilityHotelCode = source;
+    }
     if (Array.isArray(clientRow.rateOptions)) {
       clientRow.rateOptions = this.canonicalizeRateOptions(clientRow, clientRow.rateOptions)
-        .map((option: any) => this.toClientRateOption(option, clientRow.provider));
+        .map((option: any) => this.toClientRateOption(option, clientRow.provider, canonical));
     }
     if (getTboBatchSearchTotal(clientRow) !== null) {
       // Older cached previews have already gone through single-rate stay
@@ -3084,7 +3093,7 @@ export class HotelAvailabilitySnapshotService {
     return { ...clientRow, ...tboMapFallbackMetadata };
   }
 
-  private toClientRateOption(option: any, parentProvider?: unknown): any {
+  private toClientRateOption(option: any, parentProvider?: unknown, parentHotelCode?: unknown): any {
     const source = option && typeof option === 'object' ? option : {};
     const fields = [
       'rateOptionId', 'rate_option_id', 'optionKey', 'option_key', 'bookingCode', 'booking_code', 'isPriority',
@@ -3112,7 +3121,7 @@ export class HotelAvailabilitySnapshotService {
       'tboMapFallbackDinnerPerNight', 'tboMapFallbackDinnerTotal',
       'tboRoomNightBreakdown', 'tboChildWithBedRooming', 'supplierSearchCompletedAt', 'supplierSessionExpiresAt',
     ];
-    return fields.reduce((result: any, field: string) => {
+    const result = fields.reduce((result: any, field: string) => {
       if (source[field] === undefined) return result;
       if (field === 'tboRoomNightBreakdown' && String(source.provider || parentProvider || '').trim().toLowerCase() !== 'tbo') {
         return result;
@@ -3120,6 +3129,18 @@ export class HotelAvailabilitySnapshotService {
       result[field] = source[field];
       return result;
     }, {});
+    const optionHotelCode = source.providerHotelCode || source.hotelCode || parentHotelCode;
+    if (String(source.provider || parentProvider || '').toLowerCase() === 'tbo' &&
+        String(optionHotelCode || '') === String(parentHotelCode || '')) {
+      const supplierCode = verifyTboAvailabilityFallbackCode(
+        optionHotelCode,
+        source.searchReference || source.search_reference,
+        source.bookingCode || source.booking_code,
+        source.rateOptionId || source.rate_option_id,
+      );
+      if (supplierCode) result.tboAvailabilityHotelCode = supplierCode;
+    }
+    return result;
   }
 
   /**

@@ -33,6 +33,7 @@ import { ReferenceDataCacheService } from '../../../common/cache/reference-data-
 import { TboMasterGalleryService } from '../services/tbo-master-gallery.service';
 import { buildTboRoomNightBreakdown } from '../utils/tbo-room-night-pricing';
 import { isTboBookingCancelled } from '../utils/tbo-booking-status.util';
+import { readTboAvailabilityFallbackCodes, verifyTboAvailabilityFallbackCode } from '../utils/tbo-availability-fallback-codes.util';
 import { TBO_SEARCH_SESSION_VALIDITY_MS } from '../utils/tbo-search-session';
 import { shouldKeepSupplierRateForMealPlan } from '../../itineraries/utils/tbo-map-fallback.util';
 import { normalizeHotelStarRating } from '../../itineraries/utils/hotel-category.util';
@@ -643,6 +644,9 @@ if (!realBookingCode) {
             isPriority: priorityHotelCodes.has(hotelCode),
             hotelCode,
             providerHotelCode: hotelCode,
+            ...(hotelCode !== String(hotel.HotelCode || '').trim()
+              ? { tboAvailabilityHotelCode: verifyTboAvailabilityFallbackCode(hotelCode, realBookingCode) }
+              : {}),
             selectionKey,
  hotelName: hotelDisplayName, // Real hotel name from database
             cityCode: criteria.cityCode,
@@ -1983,25 +1987,12 @@ if (!realBookingCode) {
   }
 
   private getConfiguredAvailabilityFallbacks(): Map<string, string> {
-    const rawMapping = process.env.TBO_AVAILABILITY_FALLBACK_HOTEL_CODES;
-    if (!rawMapping) return new Map();
-
     try {
-      const parsed: unknown = JSON.parse(rawMapping);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return new Map();
-      const entries = Object.entries(parsed).filter(([current, fallback]) =>
-        /^\d+$/.test(current) && typeof fallback === 'string' && /^\d+$/.test(fallback) && current !== fallback,
-      ) as Array<[string, string]>;
-      const currentCodes = new Set(entries.map(([current]) => current));
-      const fallbackCodes = new Set(entries.map(([, fallback]) => fallback));
-      if (fallbackCodes.size === entries.length && entries.every(([, fallback]) => !currentCodes.has(fallback))) {
-        return new Map(entries);
-      }
+      return readTboAvailabilityFallbackCodes();
     } catch {
-      // Invalid configuration must never interrupt an ordinary search.
+      this.logger.warn('Invalid TBO availability fallback configuration');
+      return new Map();
     }
-    this.logger.warn('Invalid TBO availability fallback configuration');
-    return new Map();
   }
 
   private async getActiveAvailabilityFallbacks(hotelCodes: string): Promise<Map<string, string>> {

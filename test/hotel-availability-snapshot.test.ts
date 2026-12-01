@@ -6,6 +6,34 @@ import { autoSelectionIdentityMatches, buildAutoSelectionIdentity, hotelOptionKe
 import { projectHotelPayablePricing } from '../src/modules/itineraries/utils/hotel-payable-pricing.util';
 import { prepareTboBatchRecommendation, projectTboBatchRecommendationNight } from '../src/modules/itineraries/utils/tbo-map-fallback.util';
 
+test('persisted hotel cards mark only configured TBO fallback rates for their own property', (t) => {
+  const key = 'TBO_AVAILABILITY_FALLBACK_HOTEL_CODES';
+  const previous = process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  process.env[key] = '{"1000001":"2000001","1000002":"2000002"}';
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, {} as any);
+  const row = {
+    hotelCode: '1000001', providerHotelCode: '1000001', provider: 'tbo',
+    searchReference: '2000001!TB!room!TB!session', tboAvailabilityHotelCode: '9999999',
+    rateOptions: [
+      { searchReference: '2000001!TB!room!TB!session' },
+      { searchReference: '9999999!TB!room!TB!session', tboAvailabilityHotelCode: '9999999' },
+      { hotelCode: '1000002', searchReference: '2000002!TB!room!TB!session' },
+      { searchReference: '1000001!TB!room!TB!session' },
+    ],
+  };
+  const client = (service as any).toClientHotelRow(row);
+  assert.equal(client.hotelCode, '1000001');
+  assert.equal(client.tboAvailabilityHotelCode, '2000001');
+  assert.deepEqual(client.rateOptions.map((rate: any) => rate.tboAvailabilityHotelCode),
+    ['2000001', undefined, undefined, undefined]);
+  process.env[key] = '{';
+  assert.equal((service as any).toClientHotelRow(row).tboAvailabilityHotelCode, undefined);
+});
+
 function makePrisma() {
   const persistedRow = {
     id: 1,

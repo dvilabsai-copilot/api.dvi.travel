@@ -32,6 +32,8 @@ export interface HotelSearchResult {
   isPriority?: boolean;
   canonicalHotelId?: number | null;
   providerHotelCode?: string;
+  /** Verified older TBO property code for this rate. Hotel identity stays canonical. */
+  tboAvailabilityHotelCode?: string;
   /** Backend-issued stable commercial identity; never created by the client. */
   selectionKey?: string;
   rateOptionId?: string;
