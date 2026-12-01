@@ -66,6 +66,47 @@ test('mapped city candidates supplement only ordinary TBO city searches', async 
   ]);
 });
 
+test('expanded VSR results quote the same occupancy as the default room search', async () => {
+  const hotelCode = '1234309';
+  const requestedLimits: number[] = [];
+  const provider: TBOHotelProvider = Object.assign(Object.create(TBOHotelProvider.prototype), {
+    logger: { log() {}, warn() {}, debug() {}, error() {} },
+    prisma: { tbo_hotel_master: {
+      findMany: async () => [{ tbo_hotel_code: hotelCode, hotel_name: 'Chariot Beach Resort', star_rating: 4 }],
+    } },
+    resolveTboCityCode: async () => ({ tboCityCode: '126117' }),
+    ensureCityAndHotelsInDb: async () => {},
+    getPriorityHotelCodesForCity: async () => new Set(),
+    getLegacyHotelMasterData: async () => null,
+    tboMasterGallery: { getHotelImagesForCodes: async () => new Map(), enqueueMissingFromSearchResults() {} },
+    supplementNormalizer: new SupplementNormalizerService(),
+    executeTBOSearch: async ({ Filters, PaxRooms }: any) => {
+      requestedLimits.push(Filters.NoOfRooms);
+      assert.deepEqual(PaxRooms, [{ Adults: 2, Children: 0, ChildrenAges: [] }]);
+      const rates = [
+        { Name: ['Executive Deluxe Room'], TotalFare: 18933.4 },
+        { Name: ['Poolside Cottage'], TotalFare: 24351.99 },
+      ].slice(0, Filters.NoOfRooms);
+      return [{ HotelCode: hotelCode, Currency: 'INR', Rooms: rates.map((rate, index) => ({
+        ...rate, MealType: 'BreakFast', BookingCode: `${hotelCode}!TB!${index}!TB!session`,
+      })) }];
+    },
+  });
+  const criteria = {
+    hotelCodes: hotelCode, cityCode: '126117', checkInDate: '2026-12-08', checkOutDate: '2026-12-10',
+    roomCount: 1, guestCount: 2, guestNationality: 'IN',
+    occupancies: [{ adults: 2, children: 0, childAges: [] }],
+  };
+  const standard = await provider.search(criteria, { tboNoOfRooms: 1 });
+  const expanded = await provider.search(criteria, { tboRoomOptionLimit: 6 });
+  assert.deepEqual(requestedLimits, [1, 6]);
+  assert.equal(standard.length, 1);
+  assert.deepEqual(expanded.map(rate => [rate.roomType, rate.totalFare, rate.totalNoOfRooms, rate.amountIncludesRoomCount]), [
+    ['Executive Deluxe Room', 18933.4, 1, true],
+    ['Poolside Cottage', 24351.99, 1, true],
+  ]);
+});
+
 test('VSR hotel fallback preserves the active five-star hotel and the original supplier rate', async (t) => {
   const key = 'TBO_AVAILABILITY_FALLBACK_HOTEL_CODES';
   const previous = process.env[key];

@@ -63,6 +63,8 @@ import {
   type TboMapFallbackConfig,
 } from './utils/tbo-map-fallback.util';
 
+const TBO_SINGLE_ROOM_OPTION_LIMIT = 6;
+
 /**
  * This service generates dynamic hotel packages from TBO API
  * instead of retrieving them from the database
@@ -1702,10 +1704,16 @@ const selectedHotelRooming = normalizedProvider === 'tbo'
               childAges: selectedHotelRooming?.childAges,
               occupancies: selectedHotelRooming?.occupancies,
             } : {}),
-            guestNationality: String((plan as any).guest_nationality || 'IN').trim().toUpperCase(),
+            guestNationality: normalizedProvider === 'tbo' && roomCount === 1
+              ? await this.resolveGuestNationality(plan)
+              : String((plan as any).guest_nationality || 'IN').trim().toUpperCase(),
             providers: [normalizedProvider], hotelCodes: normalizedHotelCode,
-            ...(normalizedProvider === 'tbo' && tboMealType === 'WithMeal'
-              ? { preferences: { tboMealType, preserveMealPlanFallbackSourceRates: true } } : {}),
+            ...(normalizedProvider === 'tbo' ? {
+              preferences: {
+                ...(roomCount === 1 ? { tboRoomOptionLimit: TBO_SINGLE_ROOM_OPTION_LIMIT } : {}),
+                ...(tboMealType === 'WithMeal' ? { tboMealType, preserveMealPlanFallbackSourceRates: true } : {}),
+              },
+            } : {}),
           });
 
     // Scope the TBO selected-hotel refresh to the requested property.
@@ -5486,11 +5494,17 @@ this.logger.log(
         adultCount,
         childCount,
         ...(rooming ? { childAges: rooming.childAges, occupancies: rooming.occupancies } : {}),
-        guestNationality,
+        guestNationality: provider === 'tbo' && roomCount === 1
+          ? await this.resolveGuestNationality(plan)
+          : guestNationality,
         providers: [provider],
         hotelCodes: params.hotelCode,
-        ...(provider === 'tbo' && tboMealType === 'WithMeal'
-          ? { preferences: { tboMealType, preserveMealPlanFallbackSourceRates: true } } : {}),
+        ...(provider === 'tbo' ? {
+          preferences: {
+            ...(roomCount === 1 ? { tboRoomOptionLimit: TBO_SINGLE_ROOM_OPTION_LIMIT } : {}),
+            ...(tboMealType === 'WithMeal' ? { tboMealType, preserveMealPlanFallbackSourceRates: true } : {}),
+          },
+        } : {}),
       });
       if (provider !== 'tbo') return hotels;
 
