@@ -8,6 +8,8 @@ import { HotelVoucherConfirmationController, OfflineHotelBookingController } fro
 import { offlineHotelVoucherConfirmationUrl } from '../src/modules/itineraries/utils/offline-hotel-voucher-link';
 import { readSupplierVoucherScope } from '../src/modules/itineraries/services/supplier-voucher-links';
 import { HotelBlockingService } from '../src/modules/itineraries/services/hotel-blocking.service';
+import { formatOfflineVoucherOccupancy } from '../src/modules/itineraries/services/offline-hotel-voucher-context';
+import { dailyVoucherRows, loadOfflineVoucherMealPlans } from '../src/modules/itineraries/utils/offline-hotel-voucher-daily.util';
 
 const previousOrigin = process.env.PUBLIC_ITINERARY_BASE_URL;
 const previousSupplierSecret = process.env.SUPPLIER_VOUCHER_SIGNING_SECRET;
@@ -51,9 +53,9 @@ test('voucher preview preserves exact dated room rates and rejects dates outside
   const { html } = await controller.previewVoucher(42, 1, { ...body, stay: fullStay, details }, request);
   assert.match(html, /Check-in<\/td><td[^>]*>14 Dec 2026/);
   assert.match(html, /Check-out<\/td><td[^>]*>18 Dec 2026/);
-  assert.match(html, /14 Dec 2026<\/td>.*?2,063\.11/);
+  assert.match(html, /14 Dec 26<\/td>.*?2,063\.11/);
   for (const day of [15, 16, 17]) {
-    assert.match(html, new RegExp(day + ' Dec 2026</td>.*?2,063\\.10'));
+    assert.match(html, new RegExp(day + ' Dec 26</td>.*?2,063\\.10'));
   }
   details.rooms[0].nightDate = fullStay.checkOut;
   await assert.rejects(controller.previewVoucher(42, 1, { ...body, stay: fullStay, details }, request), /within the hotel stay dates/);
@@ -61,7 +63,7 @@ test('voucher preview preserves exact dated room rates and rejects dates outside
 
 function setup({
   status = 'pending', delivery = 'sent', withSecondStay = false, expertEmail, savedGuest, noConfirmedGuest = false,
-  logo, confirmedBy = '', hotelResponse,
+  logo, confirmedBy = '', hotelResponse, cancellationPolicies = [],
 }: {
   status?: keyof typeof statusLabels;
   delivery?: 'sent' | 'demo' | 'partial' | 'failed';
@@ -72,10 +74,11 @@ function setup({
   logo?: string;
   confirmedBy?: string;
   hotelResponse?: OfflineHotelBookingDetailsDto['hotelResponse'];
+  cancellationPolicies?: OfflineHotelBookingDetailsDto['cancellationPolicies'];
 } = {}) {
   const row = {
     route_id: stay.routeId, hotel_key: stay.hotelKey, check_in: new Date(stay.checkIn), check_out: new Date(stay.checkOut),
-    details: { ...bookingDetails, status, confirmedBy, ...(hotelResponse ? { hotelResponse } : {}) }, version: stay.version,
+    details: { ...bookingDetails, status, confirmedBy, cancellationPolicies, ...(hotelResponse ? { hotelResponse } : {}) }, version: stay.version,
   };
   const secondRow = {
     ...row,
@@ -107,7 +110,8 @@ function setup({
         { tbo_hotel_code: '100999', hotel_address: 'Supplier Hotel Road, Munnar, Kerala 685612' },
       ],
     },
-    dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_quote_ID: 'QUOTE-001', agent_id: expertEmail ? 27 : 0 }) },
+    dvi_itinerary_plan_hotel_details: { findMany: async () => [] },
+    dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_quote_ID: 'QUOTE-001', agent_id: expertEmail ? 27 : 0, total_adult: 2, total_children: 1, total_infants: 0, total_child_with_bed: 1, total_child_without_bed: 0 }) },
     dvi_agent: { findUnique: async ({ where }: { where: object }) => {
       assert.deepEqual(where, { agent_ID: 27, deleted: 0 });
       return { travel_expert_id: 63 };
@@ -117,7 +121,7 @@ function setup({
       return { staff_name: 'Assigned Expert', staff_email: expertEmail, staff_mobile: '9000000000' };
     } },
     dvi_global_settings: { findFirst: async () => ({ site_title: 'DVi Holidays', company_logo: logo }) },
-    dvi_confirmed_itinerary_plan_details: { findFirst: async () => ({ confirmed_itinerary_plan_ID: 5 }) },
+    dvi_confirmed_itinerary_plan_details: { findFirst: async () => ({ confirmed_itinerary_plan_ID: 5, total_adult: 3, total_children: 2, total_infants: 1, total_child_with_bed: 1, total_child_without_bed: 1 }) },
     dvi_confirmed_itinerary_customer_details: {
       findFirst: async () => noConfirmedGuest ? null : { customer_name: 'Sample Customer', customer_salutation: 'Ms.' },
     },
@@ -340,7 +344,7 @@ test('demo, partial and failed delivery preserve pending status, and cancelled s
     assert.deepEqual(pending.calls, ['send']);
     assert.equal(pending.row.details.status, 'pending');
   }
-  const cancelled = setup({ status: 'cancelled' });
+  const cancelled = setup({ status: 'cancelled', cancellationPolicies: [{ beforeDate: '2027-01-09', percentage: 0 }] });
   const { results: [result] } = await cancelled.controller.sendVouchers(42, 1, body, request);
   assert.equal(result.status, 'sent');
   assert.deepEqual(cancelled.calls, ['send']);
@@ -404,4 +408,99 @@ test('a new email uses the scoped supplier link and earlier confirmation links s
   assert.equal(row.version, 4);
   await assert.rejects(confirmation.get(token), /unavailable/);
   assert.deepEqual(calls, ['send', 'public response']);
+});
+
+// DVI SCRUM-466 daily offline hotel voucher
+test('daily voucher expands undated rooms once per night and preserves dated prices and supplements', () => {
+  const room = { category: 'Deluxe', quantity: 2, rate: 1978.26, extraBeds: 1, extraBedRate: 500, childrenWithoutBed: 1, childWithoutBedRate: 300 };
+  const full = dailyVoucherRows(stay, [room]);
+  assert.deepEqual(full.rows.map(row => row.night), ['2027-01-10', '2027-01-11']);
+  assert.equal(full.rows[0].paise, 475652);
+  assert.equal(full.totalPaise, 951304);
+  assert.equal(full.complete, true);
+  const dated = dailyVoucherRows(stay, [{ ...room, nightDate: stay.checkIn }, { ...room, nightDate: '2027-01-11', rate: 2000 }]);
+  assert.equal(dated.rows.length, 2);
+  assert.equal(dated.totalPaise, 955652);
+  assert.equal(dailyVoucherRows(stay, [{ ...room, nightDate: stay.checkIn }]).complete, false);
+  assert.throws(() => dailyVoucherRows(stay, [{ ...room, nightDate: stay.checkOut }]), /within the hotel stay/);
+});
+
+test('voucher meal plans are scoped to selected hotel, itinerary group, and night', async () => {
+  const base = { itinerary_route_id: 10, hotel_provider: 'offline', hotel_id: 123, hotel_code: null,
+    hotel_check_in_date: new Date(stay.checkIn), hotel_check_out_date: new Date(stay.checkOut) };
+  const prisma = { dvi_itinerary_plan_hotel_details: { findMany: async (args: any) => {
+    assert.equal(args.where.itinerary_plan_id, 42); assert.equal(args.where.group_type, 1);
+    return [
+      { ...base, itinerary_route_date: new Date(stay.checkIn), selected_price_snapshot: JSON.stringify({ mealPlan: 'CP' }) },
+      { ...base, itinerary_route_id: 11, itinerary_route_date: new Date('2027-01-11'), selected_price_snapshot: JSON.stringify({ mealPlan: 'MAP' }) },
+      { ...base, hotel_id: 456, itinerary_route_date: new Date(stay.checkIn), selected_price_snapshot: JSON.stringify({ mealPlan: 'AP' }) },
+    ];
+  } } };
+  const plans = await loadOfflineVoucherMealPlans(prisma as never, 42, 1, stay);
+  assert.deepEqual([...plans], [['2027-01-10','CP'], ['2027-01-11','MAP']]);
+});
+
+test('daily pricing and unverified GST disclosure are included in voucher preview', async () => {
+  const { controller, messages, messageTexts } = setup();
+  const details = { ...bookingDetails, rooms: [{ category: 'Deluxe', quantity: 2, rate: 1978.26, extraBeds: 0, extraBedRate: 0, childrenWithoutBed: 0, childWithoutBedRate: 0 }] };
+  const { html } = await controller.previewVoucher(42, 1, { ...body, stay, details }, request);
+  assert.match(html, /10 Jan 27<\/td>.*?3,956\.52/);
+  assert.match(html, /11 Jan 27<\/td>.*?3,956\.52/);
+  assert.match(html, /Total payable to hotel \(Tea Castle\)/);
+  assert.match(html, /7,913\.04/);
+  assert.match(html, /GST Details/);
+  // DVI SCRUM-466 compact room table and GST billing details
+  assert.match(html, /Bill to be raised as per below details/);
+  assert.match(html, /DOVIEW HOLIDAYS INDIA PRIVATE LIMITED/);
+  assert.match(html, /DHEERAN NAGAR EXTENSION, Trichy-620009/);
+  assert.match(html, /AAECD6965A/);
+  assert.match(html, /33AAECD6965A1ZW/);
+  assert.match(html, /<td style="[^"]*white-space:nowrap;[^"]*">10 Jan 27<\/td>/);
+  assert.match(html, /<table aria-label="Daily room category details"/);
+  assert.doesNotMatch(html, /GST rate|GST amount|Tax inclusion/);
+  assert.match(html, /colspan="2" style="text-align:center;[^"]*">Booking details<\/th>/);
+  assert.match(html, /Booking ID<\/td><td[^>]*>QUOTE-001/);
+  assert.doesNotMatch(html, />Quotation<\/td>|>Location<\/td>/);
+  assert.match(html, /Occupancy<\/td><td[^>]*>3 Adults · 2 Children · 1 Infant · 1 Child with bed · 1 Child without bed/);
+  const saved = await controller.save(42, 1, { ...stay, details }, request);
+  const delivery = await controller.sendVouchers(42, 1, { ...body, stays: [{ ...stay, version: saved.version }] }, request);
+  assert.equal(delivery.results[0].status, 'sent');
+  assert.match(messages[0], /7,913\.04/);
+  assert.doesNotMatch(messages[0], /GST rate|GST amount|Tax inclusion/);
+  assert.doesNotMatch(messageTexts[0], /GST rate|GST amount|Tax inclusion|^Location:|^Quotation:/m);
+  assert.match(messageTexts[0], /^Booking ID: QUOTE-001$/m);
+  assert.match(messageTexts[0], /^Occupancy: 3 Adults · 2 Children · 1 Infant · 1 Child with bed · 1 Child without bed$/m);
+  assert.match(messages[0], /33AAECD6965A1ZW/);
+  assert.match(messageTexts[0], /Name of the Legal Entity: DOVIEW HOLIDAYS INDIA PRIVATE LIMITED/);
+  assert.match(messageTexts[0], /GSTN No of Bill to Address: 33AAECD6965A1ZW/);
+});
+
+// DVI SCRUM-466 hotel contact and voucher occupancy
+test('voucher occupancy includes positive passenger counts only and does not sum children twice', () => {
+  assert.equal(formatOfflineVoucherOccupancy({ total_adult: 2, total_children: 0, total_infants: 0, total_child_with_bed: 0, total_child_without_bed: 0 }), '2 Adults');
+  assert.equal(formatOfflineVoucherOccupancy({ total_adult: 1, total_children: 2, total_infants: 1, total_child_without_bed: 2 }), '1 Adult · 2 Children · 1 Infant · 2 Children without bed');
+  assert.equal(formatOfflineVoucherOccupancy(undefined), undefined);
+  assert.equal(formatOfflineVoucherOccupancy({ total_adult: -1, total_children: 0 }), undefined);
+});
+
+// DVI SCRUM-466 mandatory cancellation policy
+test('manual cancellation requires a valid policy and accepts 0 percent', async () => {
+  const { controller, calls, row } = setup();
+  for (const cancellationPolicies of [[], [{ beforeDate: '', percentage: 0 }], [{ beforeDate: '2027-02-30', percentage: 20 }], [{ beforeDate: '2027-01-09', percentage: 101 }]]) {
+    await assert.rejects(controller.save(42, 1, { ...stay, details: { ...bookingDetails, status: 'cancelled', cancellationPolicies } }, request), /valid cancellation policy/);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(row.version, 3);
+  const saved = await controller.save(42, 1, { ...stay, details: { ...bookingDetails, status: 'cancelled', cancellationPolicies: [{ beforeDate: '2027-01-09', percentage: 0 }] } }, request);
+  assert.equal(saved.version, 4);
+  assert.equal(row.details.status, 'cancelled');
+  assert.deepEqual(row.details.cancellationPolicies, [{ beforeDate: '2027-01-09', percentage: 0 }]);
+});
+
+test('legacy Cancelled vouchers without a cancellation policy cannot be sent', async () => {
+  const { controller, calls } = setup({ status: 'cancelled' });
+  const { results: [result] } = await controller.sendVouchers(42, 1, body, request);
+  assert.equal(result.status, 'skipped');
+  assert.match(result.message ?? '', /valid cancellation policy/);
+  assert.deepEqual(calls, []);
 });
