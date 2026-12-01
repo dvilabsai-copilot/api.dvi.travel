@@ -66,6 +66,85 @@ test('mapped city candidates supplement only ordinary TBO city searches', async 
   ]);
 });
 
+test('VSR hotel fallback preserves the active five-star hotel and the original supplier rate', async (t) => {
+  const key = 'TBO_AVAILABILITY_FALLBACK_HOTEL_CODES';
+  const previous = process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  const current = '1000001';
+  const older = '2000001';
+  const other = '3000001';
+  process.env[key] = JSON.stringify({ [current]: older, [other]: '4000001' });
+  const requests: Array<[string, string, number]> = [];
+  let primaryAvailable = false;
+  let fallbackFails = false;
+  const rate = (hotelCode: string) => ({
+    HotelCode: hotelCode, Currency: 'INR',
+    Rooms: [{ BookingCode: `${hotelCode}!TB!room!TB!session`, MealType: 'BreakFast', TotalFare: 5000 }],
+  });
+  const provider = Object.assign(Object.create(TBOHotelProvider.prototype), {
+    logger: { log() {}, warn() {}, debug() {}, error() {} },
+    prisma: { tbo_hotel_master: {
+      findUnique: async () => ({ tbo_city_code: '101204' }),
+      findMany: async ({ where }: any) => where.tbo_hotel_code.in.includes(current)
+        ? [{ tbo_hotel_code: current, hotel_name: 'Current hotel', star_rating: 5 }] : [],
+    } },
+    resolveTboCityCode: async (cityCode: string) => ({ tboCityCode: cityCode }),
+    ensureCityAndHotelsInDb: async () => {},
+    getHotelCodesForCityFromDb: async () => `${current},${older},${other}`,
+    getPriorityHotelCodesForCity: async () => new Set([current]),
+    getLegacyHotelMasterData: async () => null,
+    tboMasterGallery: { getHotelImagesForCodes: async () => new Map(), enqueueMissingFromSearchResults() {} },
+    supplementNormalizer: new SupplementNormalizerService(),
+    executeTBOSearch: async ({ HotelCodes, Filters }: any) => {
+      requests.push([HotelCodes, Filters.MealType, Filters.StarRating]);
+      if (HotelCodes === older) {
+        if (fallbackFails) throw new Error('Supplier fallback unavailable');
+        return [rate(older)];
+      }
+      return primaryAvailable ? [rate(current)] : [];
+    },
+  }) as TBOHotelProvider;
+  const criteria = {
+    cityCode: '101204', checkInDate: '2026-12-16', checkOutDate: '2026-12-17',
+    roomCount: 1, guestCount: 2, guestNationality: 'IN',
+    occupancies: [{ adults: 2, children: 0, childAges: [] }],
+  };
+  const preferences = { starRatings: [5], mealPlanCode: 'CP' };
+  const [fallback] = await provider.search(criteria, preferences);
+  assert.deepEqual(requests.splice(0), [[`${current},${other}`, 'WithMeal', 5], [older, 'WithMeal', 0]]);
+  assert.equal(fallback.hotelName, 'Current hotel');
+  assert.equal(fallback.hotelCode, current);
+  assert.equal(fallback.providerHotelCode, current);
+  assert.equal(fallback.rating, 5);
+  assert.equal(fallback.isPriority, true);
+  assert.equal(fallback.isSelectable, true);
+  assert.equal(fallback.mealPlan, 'CP');
+  assert.equal(fallback.searchReference, `${older}!TB!room!TB!session`);
+  assert.equal(fallback.selectionKey, `tbo:${older}:room`);
+
+  const [refreshed] = await provider.search({ ...criteria, hotelCodes: current }, preferences, { refreshSelectedRate: true });
+  assert.equal(refreshed.searchReference, fallback.searchReference);
+  assert.deepEqual(requests.splice(0), [[current, 'WithMeal', 5], [older, 'WithMeal', 0]]);
+
+  primaryAvailable = true;
+  const [primary] = await provider.search({ ...criteria, hotelCodes: current }, preferences);
+  assert.equal(primary.searchReference, `${current}!TB!room!TB!session`);
+  assert.deepEqual(requests.splice(0), [[current, 'WithMeal', 5]]);
+
+  primaryAvailable = false;
+  assert.deepEqual(await provider.search({ ...criteria, hotelCodes: current }, preferences, { splitStaySearch: true }), []);
+  assert.deepEqual(await provider.search({ ...criteria, hotelCodes: current }, { ...preferences, houseboatOnly: true }), []);
+  assert.deepEqual(await provider.search({ ...criteria, hotelCodes: other }, preferences), []);
+  assert.deepEqual(requests.splice(0), [[current, 'WithMeal', 5], [current, 'WithMeal', 5], [other, 'WithMeal', 5]]);
+
+  fallbackFails = true;
+  assert.deepEqual(await provider.search({ ...criteria, hotelCodes: current }, preferences), []);
+  assert.deepEqual(requests, [[current, 'WithMeal', 5], [older, 'WithMeal', 0]]);
+});
+
 test('split CP and MAP searches request WithMeal and retain room-only fallback and saved rates', async () => {
   const requests: Array<[number, string]> = [];
   const hotelCode = '6181508';
