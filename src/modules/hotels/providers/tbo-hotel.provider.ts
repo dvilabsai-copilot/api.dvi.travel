@@ -343,6 +343,14 @@ export class TBOHotelProvider implements IHotelProvider {
         this.logger.log(` Using ${hotelCodes.split(',').length} hotel codes from database`);
       }
 
+      const availabilityFallbacks = !preferences?.houseboatOnly && !options.splitStaySearch
+        ? await this.getActiveAvailabilityFallbacks(hotelCodes)
+        : new Map<string, string>();
+      if (availabilityFallbacks.size) {
+        const fallbackCodes = new Set(availabilityFallbacks.values());
+        hotelCodes = hotelCodes.split(',').filter(code => !fallbackCodes.has(code.trim())).join(',');
+      }
+
       const priorityHotelCodes = await this.getPriorityHotelCodesForCity(
         resolvedTboCityCode,
         hotelCodes,
@@ -391,7 +399,7 @@ export class TBOHotelProvider implements IHotelProvider {
 
  // Step 4: Make parallel searches for each chunk
       const basicAuth = Buffer.from(`${this.SEARCH_USERNAME}:${this.SEARCH_PASSWORD}`).toString('base64');
-      const searchByMealType = (mealType: string) => Promise.all(requestChunks.map((chunk) =>
+      const searchByMealType = (chunks: string[], mealType: string, starRating: number) => Promise.all(chunks.map((chunk) =>
         this.executeTBOSearch(
           {
             CheckIn: this.formatDateToISO(criteria.checkInDate),
@@ -407,7 +415,7 @@ export class TBOHotelProvider implements IHotelProvider {
               NoOfRooms: noOfRooms,
               MealType: mealType,
               OrderBy: 0,
-              StarRating: tboStarRatingFilter,
+              StarRating: starRating,
               HotelName: null,
             },
           },
@@ -417,17 +425,52 @@ export class TBOHotelProvider implements IHotelProvider {
         )
       ));
 
-      const allHotels = (await searchByMealType(selectedTboMealType)).flat();
-      if (includeRoomOnly) {
-        const roomOnlyHotels = (await searchByMealType('RoomOnly')).flat();
-        for (const hotel of roomOnlyHotels) {
-          // Some supplier responses contain other meal plans despite the filter.
-          const rooms = (hotel.Rooms || []).filter((room: any) =>
-            getNormalizedMealPlanLabelFromMealSources(room.Inclusion, room.MealType) === 'EP',
-          );
-          if (rooms.length) allHotels.push({ ...hotel, Rooms: rooms });
+      const searchRates = async (chunks: string[], starRating: number) => {
+        const hotels = (await searchByMealType(chunks, selectedTboMealType, starRating)).flat();
+        if (includeRoomOnly) {
+          const roomOnlyHotels = (await searchByMealType(chunks, 'RoomOnly', starRating)).flat();
+          for (const hotel of roomOnlyHotels) {
+            // Some supplier responses contain other meal plans despite the filter.
+            const rooms = (hotel.Rooms || []).filter((room: any) =>
+              getNormalizedMealPlanLabelFromMealSources(room.Inclusion, room.MealType) === 'EP',
+            );
+            if (rooms.length) hotels.push({ ...hotel, Rooms: rooms });
+          }
+        }
+        return hotels;
+      };
+
+      const allHotels = await searchRates(requestChunks, tboStarRatingFilter);
+      const fallbackToCurrent = new Map<string, string>();
+      if (availabilityFallbacks.size) {
+        const usablePrimaryCodes = new Set(allHotels
+          .filter(hotel => (hotel.Rooms || []).some((room: any) => {
+            const plan = getNormalizedMealPlanLabelFromMealSources(room.Inclusion, room.MealType);
+            const total = parseFloat(String(room.TotalFare || room.NetAmount || room.DayRates?.[0]?.[0]?.BasePrice || 0));
+            return typeof room.BookingCode === 'string' && Boolean(room.BookingCode.trim()) && total > 0 &&
+              shouldKeepSupplierRateForMealPlan(selectedMealPlanCode, plan === 'UNKNOWN' ? null : plan,
+                preferences?.preserveMealPlanFallbackSourceRates === true);
+          }))
+          .map(hotel => String(hotel.HotelCode || '').trim()));
+        for (const [currentCode, fallbackCode] of availabilityFallbacks) {
+          if (!usablePrimaryCodes.has(currentCode)) fallbackToCurrent.set(fallbackCode, currentCode);
         }
       }
+      const fallbackChunks = this.chunkHotelCodes([...fallbackToCurrent.keys()].join(','), 100);
+      if (fallbackChunks.length) {
+        try {
+          // The older supplier record can have a different star rating. Filter
+          // these offers below using the active VSR master's category and rating.
+          const fallbackHotels = await searchRates(fallbackChunks, 0);
+          allHotels.push(...fallbackHotels.filter(hotel => fallbackToCurrent.has(String(hotel.HotelCode || '').trim())));
+        } catch {
+          this.logger.warn(`TBO availability fallback failed for city ${resolvedTboCityCode}`);
+        }
+      }
+      const currentCodeFor = (hotel: any): string => {
+        const supplierCode = String(hotel.HotelCode || '').trim();
+        return fallbackToCurrent.get(supplierCode) ?? supplierCode;
+      };
 
       this.logger.log(`[TBO_SEARCH_RESULT] ${JSON.stringify({
         requestedCityCode: String(criteria.cityCode),
@@ -435,7 +478,7 @@ export class TBOHotelProvider implements IHotelProvider {
         checkInDate: criteria.checkInDate,
         checkOutDate: criteria.checkOutDate,
         hotelCodeCount: hotelCodes ? hotelCodes.split(',').filter((code) => code.trim()).length : 0,
-        requestCount: requestChunks.length * (includeRoomOnly ? 2 : 1),
+        requestCount: (requestChunks.length + fallbackChunks.length) * (includeRoomOnly ? 2 : 1),
         tboHotelResultCount: allHotels.length,
         result: allHotels.length > 0 ? 'AVAILABLE' : 'NO_AVAILABILITY',
       })}`);
@@ -459,7 +502,7 @@ export class TBOHotelProvider implements IHotelProvider {
       const expiresAt = new Date(searchCompletedAt + 15 * 60_000);
       const supplierSessionExpiresAt = new Date(startTime + TBO_SEARCH_SESSION_VALIDITY_MS).toISOString();
       const returnedHotelCodes = [...new Set<string>(
-        hotels.map((hotel: any) => String(hotel?.HotelCode || '').trim()).filter(Boolean),
+        hotels.map(currentCodeFor).filter(Boolean),
       )];
       const [galleryByCode, supplierMasters] = await Promise.all([
         this.tboMasterGallery.getHotelImagesForCodes(returnedHotelCodes),
@@ -480,8 +523,9 @@ export class TBOHotelProvider implements IHotelProvider {
       const seenBookingCodes = new Set<string>();
 
       for (const hotel of hotels) {
-        const supplierMaster = supplierMasterByCode.get(String(hotel.HotelCode || '').trim());
-        const legacyHotel = await this.getLegacyHotelMasterData(hotel.HotelCode, resolvedTboCityCode);
+        const hotelCode = currentCodeFor(hotel);
+        const supplierMaster = supplierMasterByCode.get(hotelCode);
+        const legacyHotel = await this.getLegacyHotelMasterData(hotelCode, resolvedTboCityCode);
         const hotelMasterData = legacyHotel ?? supplierMaster;
         // Use the same supplier star rating that identifies a saved VSR hotel.
         const hotelRating = normalizeHotelStarRating(supplierMaster?.star_rating) ??
@@ -489,14 +533,14 @@ export class TBOHotelProvider implements IHotelProvider {
         if (selectedStarRatings.length > 0 && !selectedStarRatings.includes(hotelRating)) {
           continue;
         }
-        const hotelDisplayName = hotelMasterData?.hotel_name ?? `Hotel ${hotel.HotelCode}`;
+        const hotelDisplayName = hotelMasterData?.hotel_name ?? `Hotel ${hotelCode}`;
         const supplierImages = [
           hotel?.Image,
           ...(Array.isArray(hotel?.Images) ? hotel.Images : []),
         ]
           .map((image: unknown) => String(image || '').trim())
           .filter(Boolean);
-        const masterGallery = galleryByCode.get(String(hotel.HotelCode || '').trim()) || [];
+        const masterGallery = galleryByCode.get(hotelCode) || [];
         const images = Array.from(new Set(supplierImages.length
           ? supplierImages
           : [hotelMasterData?.hotel_image_url, ...masterGallery.map((image) => image.url)].filter(Boolean)));
@@ -596,9 +640,9 @@ if (!realBookingCode) {
           results.push({
             provider: 'tbo',
             providerDisplayName: 'VSR',
-            isPriority: priorityHotelCodes.has(String(hotel.HotelCode || '').trim()),
-            hotelCode: hotel.HotelCode,
-            providerHotelCode: String(hotel.HotelCode || ''),
+            isPriority: priorityHotelCodes.has(hotelCode),
+            hotelCode,
+            providerHotelCode: hotelCode,
             selectionKey,
  hotelName: hotelDisplayName, // Real hotel name from database
             cityCode: criteria.cityCode,
@@ -1254,12 +1298,17 @@ if (!realBookingCode) {
         throw new Error('Search reference is required for confirmation');
       }
 
- // Step 3: Build TBO PreBook request (from Postman collection)
+      const fallbackCode = this.getConfiguredAvailabilityFallbacks().get(bookingDetails.hotelCode);
+      const supplierHotelCode = fallbackCode && searchRef.startsWith(`${fallbackCode}!TB!`)
+        ? fallbackCode
+        : bookingDetails.hotelCode;
+
+      // Step 3: Build TBO PreBook request (from Postman collection)
  // PreBook is required before booking to lock the room
       const prebookRequest = {
         CheckInDate: this.formatDateToISO(bookingDetails.checkInDate),
         CheckOutDate: this.formatDateToISO(bookingDetails.checkOutDate),
-        HotelCode: bookingDetails.hotelCode,
+        HotelCode: supplierHotelCode,
         RoomCode: bookingDetails.rooms[0]?.roomCode || '',
         RoomCount: bookingDetails.roomCount,
         TokenId: tokenId,
@@ -1290,7 +1339,7 @@ if (!realBookingCode) {
  // Step 5: Build TBO Book request (from Postman collection)
       const bookRequest = {
         PreBookRefId: prebookRefId,
-        HotelCode: bookingDetails.hotelCode,
+        HotelCode: supplierHotelCode,
         GuestNationality: this.normalizeNationality(
           bookingDetails.guestNationality || bookingDetails.guests?.[0]?.nationality,
         ),
@@ -1930,6 +1979,48 @@ if (!realBookingCode) {
     } catch {
       this.logger.warn(`Unable to load mapped TBO hotel codes for city ${cityCode}`);
       return [];
+    }
+  }
+
+  private getConfiguredAvailabilityFallbacks(): Map<string, string> {
+    const rawMapping = process.env.TBO_AVAILABILITY_FALLBACK_HOTEL_CODES;
+    if (!rawMapping) return new Map();
+
+    try {
+      const parsed: unknown = JSON.parse(rawMapping);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return new Map();
+      const entries = Object.entries(parsed).filter(([current, fallback]) =>
+        /^\d+$/.test(current) && typeof fallback === 'string' && /^\d+$/.test(fallback) && current !== fallback,
+      ) as Array<[string, string]>;
+      const currentCodes = new Set(entries.map(([current]) => current));
+      const fallbackCodes = new Set(entries.map(([, fallback]) => fallback));
+      if (fallbackCodes.size === entries.length && entries.every(([, fallback]) => !currentCodes.has(fallback))) {
+        return new Map(entries);
+      }
+    } catch {
+      // Invalid configuration must never interrupt an ordinary search.
+    }
+    this.logger.warn('Invalid TBO availability fallback configuration');
+    return new Map();
+  }
+
+  private async getActiveAvailabilityFallbacks(hotelCodes: string): Promise<Map<string, string>> {
+    const configured = this.getConfiguredAvailabilityFallbacks();
+    if (!configured.size) return configured;
+    const requested = new Set(hotelCodes.split(',').map(code => code.trim()));
+    const entries = [...configured].filter(([currentCode]) => requested.has(currentCode));
+    if (!entries.length) return new Map();
+
+    try {
+      const active = await this.prisma.tbo_hotel_master.findMany({
+        where: { tbo_hotel_code: { in: entries.map(([currentCode]) => currentCode) }, status: 1 },
+        select: { tbo_hotel_code: true },
+      });
+      const activeCodes = new Set(active.map(hotel => hotel.tbo_hotel_code));
+      return new Map(entries.filter(([currentCode]) => activeCodes.has(currentCode)));
+    } catch {
+      this.logger.warn('Unable to load active TBO availability fallback hotels');
+      return new Map();
     }
   }
 

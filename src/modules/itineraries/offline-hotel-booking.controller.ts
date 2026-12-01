@@ -20,6 +20,8 @@ import { HotelBlockEmailService } from './services/hotel-block-email.service';
 import { HotelBlockingService } from './services/hotel-blocking.service';
 import { getAssignedTravelExpert, loadOfflineHotelVoucherContext } from './services/offline-hotel-voucher-context';
 import { renderOfflineHotelVoucher } from './templates/offline-hotel-voucher.template';
+// DVI SCRUM-466 daily offline hotel voucher
+import { loadOfflineVoucherMealPlans } from './utils/offline-hotel-voucher-daily.util';
 import { readOfflineHotelVoucherScope } from './utils/offline-hotel-voucher-link';
 import { supplierVoucherLink } from './services/supplier-voucher-links';
 
@@ -45,6 +47,18 @@ function assertRoomNightsWithinStay(
     (room.nightDate < stay.checkIn || room.nightDate >= stay.checkOut))) {
     throw new BadRequestException('Each room night must be within the hotel stay dates.');
   }
+}
+
+// DVI SCRUM-466 mandatory cancellation policy
+function validCancellationPolicy(details: Pick<OfflineHotelBookingDetailsDto, 'status' | 'cancellationPolicies'>): boolean {
+  if (details.status !== 'cancelled') return true;
+  return Array.isArray(details.cancellationPolicies) && details.cancellationPolicies.length > 0 && details.cancellationPolicies.every(policy => {
+    if (!policy || typeof policy.beforeDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(policy.beforeDate)) return false;
+    const day = new Date(policy.beforeDate + 'T00:00:00Z');
+    return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === policy.beforeDate &&
+      Number.isFinite(policy.percentage) && policy.percentage >= 0 && policy.percentage <= 100 &&
+      Math.abs(policy.percentage * 100 - Math.round(policy.percentage * 100)) < 1e-7;
+  });
 }
 
 async function assertManualCancellationAllowed(prisma: PrismaService, scope: ReturnType<typeof bookingScope>) {
@@ -165,12 +179,14 @@ export class OfflineHotelBookingController {
     this.assertScope(request, planId, groupType);
     await this.access.assertCanViewPlan(planId, request.user);
     assertRoomNightsWithinStay(body.stay, body.details);
-    const [voucher, addresses] = await Promise.all([
+    const [voucher, addresses, mealPlans] = await Promise.all([
       loadOfflineHotelVoucherContext(this.prisma, this.hotelBlocking, planId),
       loadOfflineHotelAddresses(this.prisma, [body.stay.hotelKey]),
+      body.details.rooms.length ? loadOfflineVoucherMealPlans(this.prisma, planId, groupType, body.stay) : undefined,
     ]);
     const { subject, html } = renderOfflineHotelVoucher(voucher, body.stay, body.details, {
       hotelAddress: addresses.get(body.stay.hotelKey),
+      mealPlans,
     });
     return { subject, html };
   }
@@ -226,6 +242,10 @@ export class OfflineHotelBookingController {
         results.push({ key, status: 'skipped', message: 'Review and save the booking details before sending.' });
         continue;
       }
+      if (!validCancellationPolicy(details)) {
+        results.push({ key, status: 'skipped', message: 'Add and save a valid cancellation policy before sending this Cancelled hotel voucher.' });
+        continue;
+      }
       const recipients = [...new Map(details.emails.map((email) => [email.toLowerCase(), email])).values()];
       if (!recipients.length) {
         results.push({ key, status: 'skipped', message: 'No hotel email is saved for this stay.' });
@@ -236,9 +256,11 @@ export class OfflineHotelBookingController {
           kind: 'offline-hotel', planId, groupType, routeId: stay.routeId, hotelKey: stay.hotelKey,
           checkIn: stay.checkIn, checkOut: stay.checkOut, version: booking.version, hotelName: stay.hotelName,
         });
+        const mealPlans = details.rooms.length ? await loadOfflineVoucherMealPlans(this.prisma, planId, groupType, stay) : undefined;
         const outcome = await this.email.dispatchOfflineVoucher(
           recipients,
           renderOfflineHotelVoucher(voucher, stay, details, {
+            mealPlans,
             confirmationUrl,
             hotelAddress: addresses.get(stay.hotelKey),
           }),
@@ -284,6 +306,7 @@ export class OfflineHotelBookingController {
     const phone = details.phone.trim();
     const scope = bookingScope(planId, groupType, booking);
     if (details.status === 'cancelled') await assertManualCancellationAllowed(this.prisma, scope);
+    if (!validCancellationPolicy(details)) throw new BadRequestException('Add at least one valid cancellation policy before saving a Cancelled hotel.');
     const bookings = this.prisma.dvi_itinerary_offline_hotel_booking;
     if (details.status === 'confirmed' && (!confirmedBy || !details.emails.length || !phone)) {
       const previous = version > 0 && details.emails.length
