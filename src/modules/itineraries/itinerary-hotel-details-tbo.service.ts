@@ -2366,19 +2366,40 @@ this.logger.log(
       });
     } else {
  // Step 3: Fetch hotels from TBO for each route (except last route if it's departure day)
-      hotelsByRoute = await measureStage('tbo-search', () => this.fetchHotelsForRoutesWithRetry(
-        hotelSearchRoutes,
-        noOfNights,
-        guestNationality,
-        planRoomCount,
-        planAdultCount,
-        planChildCount,
-        planChildAges,
-        planOccupancies,
-        this.hotelSearchLogContext(quoteId, planId),
-        preferredMealPlanCode,
-        houseboatRouteIds,
-      ));
+      const [tboHotelsByRoute, offlineHotelsByRoute] = await Promise.all([
+        measureStage('tbo-search', () => this.fetchHotelsForRoutesWithRetry(
+          hotelSearchRoutes,
+          noOfNights,
+          guestNationality,
+          planRoomCount,
+          planAdultCount,
+          planChildCount,
+          planChildAges,
+          planOccupancies,
+          this.hotelSearchLogContext(quoteId, planId),
+          preferredMealPlanCode,
+          houseboatRouteIds,
+        )),
+        includeOffline && !fetchMode.tboOnly
+          ? measureStage('offline-fetch-in-supplier-service', () => this.offlineHotelCatalogService.fetchOfflineHotelsForRoutes(
+              hotelSearchRoutes,
+              noOfNights,
+              guestNationality,
+              planRoomCount,
+              planAdultCount,
+              planChildCount,
+              planChildAges,
+              preferredMealPlanCode,
+              [],
+              {
+                extraBedCount: Number((plan as any).total_extra_bed || 0),
+                childWithBedCount: Number((plan as any).total_child_with_bed || 0),
+                childWithoutBedCount: Number((plan as any).total_child_without_bed || 0),
+              },
+            ))
+          : undefined,
+      ]);
+      hotelsByRoute = tboHotelsByRoute;
 
       const tboMapFallbackConfig = await this.getTboMapFallbackConfig();
       hotelsByRoute = this.applyTboMapFallback(
@@ -2402,29 +2423,12 @@ this.logger.log(
         }
       });
 
-      const tboOnlyFetch = this.isTboOnlyFetchEnabled();
-      if (tboOnlyFetch) {
+      if (fetchMode.tboOnly) {
       this.logger.warn(
         '[WARN] HOTEL_FETCH_TBO_ONLY enabled: skipping HOBSE/ResAvenue/AxisRooms provider fetch and returning only TBO hotels',
         );
       } else {
-        if (includeOffline) {
-          const offlineHotelsByRoute = await measureStage('offline-fetch-in-supplier-service', () => this.offlineHotelCatalogService.fetchOfflineHotelsForRoutes(
-            hotelSearchRoutes,
-            noOfNights,
-            guestNationality,
-            planRoomCount,
-            planAdultCount,
-            planChildCount,
-            planChildAges,
-            preferredMealPlanCode,
-            [],
-            {
-              extraBedCount: Number((plan as any).total_extra_bed || 0),
-              childWithBedCount: Number((plan as any).total_child_with_bed || 0),
-              childWithoutBedCount: Number((plan as any).total_child_without_bed || 0),
-            },
-          ));
+        if (offlineHotelsByRoute) {
           offlineHotelsByRouteForSnapshot = offlineHotelsByRoute;
           offlineHotelsByRoute.forEach((offlineHotels, routeId) => {
             const existingHotels = hotelsByRoute.get(routeId) || [];
