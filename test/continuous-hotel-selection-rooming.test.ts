@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { HotelSearchService } from '../src/modules/hotels/services/hotel-search.service';
 import { ItineraryHotelDetailsTboService } from '../src/modules/itineraries/itinerary-hotel-details-tbo.service';
 
 const savedTravellers = [
@@ -87,4 +88,66 @@ test('ResAvenue continuous search retains its existing guest criteria', async ()
     roomCount: 4, guestCount: 10, adultCount: 8, childCount: 2, guestNationality: 'IN',
     providers: ['resavenue'], hotelCodes: stay.hotelCode,
   });
+});
+
+test('VSR selection adds breakfast to a room-only offer before applying EP visibility', async () => {
+  const { service } = setup([]);
+  const config = { enabled: true, showEpHotels: false, breakfastRate: 400 };
+  const request = {
+    ...stay,
+    hotelCode: '6795394',
+    routeIds: [20],
+    checkInDate: '2026-12-16',
+    checkOutDate: '2026-12-17',
+    requestedMealPlanCode: 'CP',
+  };
+  const rate = {
+    provider: 'tbo',
+    hotelCode: request.hotelCode,
+    providerHotelCode: request.hotelCode,
+    tboAvailabilityHotelCode: '1704952',
+    roomType: 'Presidential Suite',
+    mealPlan: 'EP',
+    price: 373722.12,
+    rating: 5,
+  };
+  const supplierBreakfast = { ...rate, mealPlan: 'CP', roomType: 'King Room', price: 19000 };
+  let supplierRates = [rate];
+  const provider = { getName: () => 'TBO', search: async () => supplierRates };
+  const searchService = new HotelSearchService(
+    { dvi_global_settings: { findFirst: async () => ({ show_ep_hotels: 0 }) } } as any,
+    provider as any, {} as any, {} as any, {} as any,
+  );
+  Object.assign(service, {
+    prisma: {
+      ...Reflect.get(service, 'prisma'),
+      dvi_itinerary_plan_details: {
+        findUnique: async () => ({ itinerary_plan_ID: 10, preferred_room_count: 1, total_adult: 2, total_children: 0 }),
+      },
+    },
+    getTboMapFallbackConfig: async () => config,
+    hotelSearchService: searchService,
+  });
+
+  const results = await service.searchSelectedHotelForContinuousStay(request);
+  assert.equal(results.length, 1);
+  assert.deepEqual(
+    results.map(({ hotelCode, mealPlan, price, ...details }) => ({
+      hotelCode, mealPlan, price,
+      availabilityCode: details.tboAvailabilityHotelCode,
+      breakfast: Reflect.get(details, 'tboMapFallbackBreakfastTotal'),
+    })),
+    [{ hotelCode: '6795394', availabilityCode: '1704952', mealPlan: 'CP', price: 374522.12, breakfast: 800 }],
+  );
+  assert.deepEqual(await service.searchSelectedHotelForContinuousStay(request), results);
+
+  supplierRates = [rate, supplierBreakfast];
+  assert.deepEqual(await service.searchSelectedHotelForContinuousStay(request), [supplierBreakfast]);
+
+  supplierRates = [rate];
+  config.enabled = false;
+  assert.deepEqual(await service.searchSelectedHotelForContinuousStay(request), []);
+
+  supplierRates = [];
+  assert.deepEqual(await service.searchSelectedHotelForContinuousStay(request), []);
 });

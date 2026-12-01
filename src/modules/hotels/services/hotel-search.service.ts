@@ -197,7 +197,7 @@ export class HotelSearchService {
 
   private async normalizeMealPlanRows(
     rows: HotelSearchResult[],
-    criteria: Pick<HotelSearchDTO, 'adultCount' | 'childCount' | 'roomCount' | 'checkInDate' | 'checkOutDate'>,
+    criteria: Pick<InternalHotelSearch, 'adultCount' | 'childCount' | 'roomCount' | 'checkInDate' | 'checkOutDate' | 'preferences'>,
     preferredMealPlanCode?: string | null,
     fallbackConfig?: TboMapFallbackConfig,
   ): Promise<HotelSearchResult[]> {
@@ -230,9 +230,14 @@ export class HotelSearchService {
       Boolean(String((criteria as any).hotelName || '').trim()) &&
       config.showHobseEpHotels === true;
 
-    return bypassEpFilterForExplicitHobseSearch
-      ? normalizedRows
-      : filterEpRows(normalizedRows, Boolean(config.showEpHotels));
+    if (bypassEpFilterForExplicitHobseSearch || config.showEpHotels) return normalizedRows;
+
+    // Selected-hotel searches add meals to VSR room-only offers before hiding EP.
+    return normalizedRows.flatMap((row) =>
+      criteria.preferences?.preserveMealPlanFallbackSourceRates === true && row.provider === 'tbo'
+        ? [row]
+        : filterEpRows([row], false),
+    );
   }
 
   /** Verification needs the original supplier meal plans, including EP/CP. */

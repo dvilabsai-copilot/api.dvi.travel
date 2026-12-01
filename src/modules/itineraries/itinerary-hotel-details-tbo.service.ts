@@ -5488,20 +5488,22 @@ this.logger.log(
         ...(provider === 'tbo' && tboMealType === 'WithMeal'
           ? { preferences: { tboMealType, preserveMealPlanFallbackSourceRates: true } } : {}),
       });
-    return provider === 'tbo'
-  ? applyMapDinnerFallbackToRows(
-      hotels as any[],
-      {
-        preferredMealPlanCode: params.requestedMealPlanCode || preferredMealPlanCode,
-        adultCount,
-        childCount,
-        roomCount,
-        numberOfNights: Math.max(Number(params.routeIds.length || 1), 1),
-      },
-      await this.getTboMapFallbackConfig(),
-      true, // Preserve CP supplier rates alongside MAP fallback.
-    ) as HotelSearchResult[]
-  : hotels;
+      if (provider !== 'tbo') return hotels;
+
+      const fallbackConfig = await this.getTboMapFallbackConfig();
+      const ratesWithMeals = applyMapDinnerFallbackToRows(
+        hotels,
+        {
+          preferredMealPlanCode: searchMealPlan,
+          adultCount,
+          childCount,
+          roomCount,
+          numberOfNights: Math.max(params.routeIds.length, 1),
+        },
+        fallbackConfig,
+        true, // Preserve CP supplier rates alongside MAP fallback.
+      );
+      return filterEpRows(ratesWithMeals, Boolean(fallbackConfig.showEpHotels));
     }
 
     if (provider === 'hobse') {
