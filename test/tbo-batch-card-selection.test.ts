@@ -12,6 +12,60 @@ import { HotelSearchService } from '../src/modules/hotels/services/hotel-search.
 import { SupplementNormalizerService } from '../src/modules/hotels/services/supplement-normalizer.service';
 import { isHouseboatOnlyCity } from '../src/modules/itineraries/utils/houseboat-city-policy.util';
 
+test('mapped city candidates supplement only ordinary TBO city searches', async (t) => {
+  const envKey = 'TBO_ADDITIONAL_HOTEL_CODES_BY_CITY';
+  const previousMapping = process.env[envKey];
+  t.after(() => {
+    if (previousMapping === undefined) delete process.env[envKey];
+    else process.env[envKey] = previousMapping;
+  });
+  process.env[envKey] = JSON.stringify({
+    '101204': ['2000001', '2000002', '2000002', '2000003'],
+  });
+
+  const requests: Array<[string, string]> = [];
+  let lookups = 0;
+  const provider: TBOHotelProvider = Object.assign(Object.create(TBOHotelProvider.prototype), {
+    logger: { log() {}, warn() {}, debug() {}, error() {} },
+    prisma: {
+      tbo_hotel_master: {
+        findMany: async ({ where }: any) => {
+          lookups++;
+          assert.deepEqual(where, {
+            tbo_hotel_code: { in: ['2000001', '2000002', '2000003'] }, status: 1,
+          });
+          return [{ tbo_hotel_code: '2000002' }, { tbo_hotel_code: '2000001' }];
+        },
+      },
+    },
+    resolveTboCityCode: async (cityCode: string) => ({ tboCityCode: cityCode }),
+    ensureCityAndHotelsInDb: async () => {},
+    getHotelCodesForCityFromDb: async () => '1000001,2000001',
+    getPriorityHotelCodesForCity: async () => new Set(),
+    executeTBOSearch: async ({ CityCode, HotelCodes }: { CityCode: string; HotelCodes: string }) => {
+      requests.push([CityCode, HotelCodes]);
+      return [];
+    },
+  });
+  const criteria = {
+    cityCode: '101204', checkInDate: '2026-12-16', checkOutDate: '2026-12-17',
+    roomCount: 1, guestCount: 2, guestNationality: 'IN',
+    occupancies: [{ adults: 2, children: 0, childAges: [] }],
+  };
+  await provider.search(criteria);
+  await provider.search({ ...criteria, cityCode: '999999' });
+  await provider.search({ ...criteria, hotelCodes: '3000001' });
+  await provider.search(criteria, { houseboatOnly: true });
+
+  assert.equal(lookups, 1);
+  assert.deepEqual(requests, [
+    ['101204', '1000001,2000001,2000002'],
+    ['999999', '1000001,2000001'],
+    ['101204', '3000001'],
+    ['101204', '1000001,2000001'],
+  ]);
+});
+
 test('split CP and MAP searches request WithMeal and retain room-only fallback and saved rates', async () => {
   const requests: Array<[number, string]> = [];
   const hotelCode = '6181508';

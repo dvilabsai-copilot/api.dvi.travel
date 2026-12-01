@@ -43,10 +43,11 @@ jobs:
           npx --no-install prisma generate
           npx --no-install prisma validate
 
-      - name: Build and run payments tests
+      - name: Build and run backend regression tests
         run: |
           npm run build
           npm run test:payments
+          npx --no-install tsx --test test/tbo-batch-card-selection.test.ts
           bash -n scripts/deploy/hostinger-receive.sh
           bash -n scripts/deploy/hostinger-publish-api.sh
 

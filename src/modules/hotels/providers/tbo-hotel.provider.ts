@@ -310,22 +310,29 @@ export class TBOHotelProvider implements IHotelProvider {
         // The itinerary still applies the card cap after matching the batches.
         hotelCodes = await this.getHotelCodesForCityFromDb(resolvedTboCityCode, options.splitStaySearch, preferences?.houseboatOnly);
         if (!hotelCodes && preferences?.houseboatOnly) return [];
-        if (!hotelCodes) {
+        if (hotelCodes) {
+          isUsingDatabaseCodes = true;
+          this.logger.log(` Fetched ${hotelCodes.split(',').length} hotel codes from database`);
+        } else {
  this.logger.warn(` No hotel codes in database for city ${resolvedTboCityCode} - trying static TBOHotelCodeList fallback`);
           hotelCodes = await this.fetchHotelCodesFromStaticApi(resolvedTboCityCode);
-
-          if (!hotelCodes) {
- this.logger.error(
-              `   ❌ No hotel codes available for city ${resolvedTboCityCode} from DB or static API. ` +
-              `Skipping Search call because TBO requires HotelCodes.`
-            );
-            return [];
+          if (hotelCodes) {
+            this.logger.log(` Fallback fetched ${hotelCodes.split(',').length} hotel codes from static API`);
           }
+        }
 
- this.logger.log(` Fallback fetched ${hotelCodes.split(',').length} hotel codes from static API`);
-        } else {
-          isUsingDatabaseCodes = true;
- this.logger.log(` Fetched ${hotelCodes.split(',').length} hotel codes from database`);
+        if (!preferences?.houseboatOnly) {
+          const mappedCodes = await this.getAdditionalHotelCodesForCity(resolvedTboCityCode);
+          if (mappedCodes.length) {
+            const baseCodes = hotelCodes ? hotelCodes.split(',') : [];
+            hotelCodes = [...new Set([...baseCodes, ...mappedCodes])].join(',');
+            this.logger.log(`TBO search city ${resolvedTboCityCode}: included ${mappedCodes.length} mapped hotel codes`);
+          }
+        }
+
+        if (!hotelCodes) {
+          this.logger.error(`No hotel codes available for city ${resolvedTboCityCode}. Skipping TBO Search.`);
+          return [];
         }
       }
 
@@ -1901,6 +1908,28 @@ if (!realBookingCode) {
         `🔴 DATABASE QUERY ERROR: ${errorMsg}`
       );
       return '';
+    }
+  }
+
+  private async getAdditionalHotelCodesForCity(cityCode: string): Promise<string[]> {
+    const rawMapping = process.env.TBO_ADDITIONAL_HOTEL_CODES_BY_CITY;
+    if (!rawMapping) return [];
+
+    try {
+      const configured: unknown = JSON.parse(rawMapping)?.[cityCode];
+      if (!Array.isArray(configured)) return [];
+      const codes = [...new Set(configured.filter((code): code is string => typeof code === 'string' && /^\d+$/.test(code)))];
+      if (!codes.length) return [];
+
+      const rows = await this.prisma.tbo_hotel_master.findMany({
+        where: { tbo_hotel_code: { in: codes }, status: 1 },
+        select: { tbo_hotel_code: true },
+      });
+      const activeCodes = new Set(rows.map(row => row.tbo_hotel_code));
+      return codes.filter(code => activeCodes.has(code));
+    } catch {
+      this.logger.warn(`Unable to load mapped TBO hotel codes for city ${cityCode}`);
+      return [];
     }
   }
 
