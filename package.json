@@ -84,6 +84,7 @@
     "postinstall": "npx playwright install chromium"
   },
   "dependencies": {
+    "playwright": "^1.60.0",
     "@apollo/server": "^4.13.0",
     "@nestjs/apollo": "^12.2.2",
     "@nestjs/axios": "^4.0.1",
@@ -126,7 +127,6 @@
     "@types/multer": "^2.0.0",
     "@types/node": "^20.19.27",
     "@types/passport-jwt": "^4.0.1",
-    "playwright": "^1.60.0",
     "prisma": "^5.20.0",
     "ts-node": "^10.9.2",
     "ts-node-dev": "^2.0.0",
