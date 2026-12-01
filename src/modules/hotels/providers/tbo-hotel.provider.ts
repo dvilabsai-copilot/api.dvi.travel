@@ -394,9 +394,12 @@ export class TBOHotelProvider implements IHotelProvider {
       // and the TBO master price preview. Keep the legacy 0 fallback only for
       // callers that do not provide a room-count preference.
       const requestedNoOfRooms = Number(preferences?.tboNoOfRooms);
-      const noOfRooms = Number.isInteger(requestedNoOfRooms) && requestedNoOfRooms > 0
+      const legacyRoomCount = Number.isInteger(requestedNoOfRooms) && requestedNoOfRooms > 0
         ? Math.min(requestedNoOfRooms, TBOHotelProvider.MAX_ROOMS)
         : 0;
+      const responseRoomLimit = preferences?.tboRoomOptionLimit ?? legacyRoomCount;
+      // Expanded searches still price the occupancies sent in PaxRooms.
+      const quotedRoomCount = preferences?.tboRoomOptionLimit === undefined ? legacyRoomCount : paxRooms.length;
 
  // Step 4: Make parallel searches for each chunk
       const basicAuth = Buffer.from(`${this.SEARCH_USERNAME}:${this.SEARCH_PASSWORD}`).toString('base64');
@@ -413,7 +416,7 @@ export class TBOHotelProvider implements IHotelProvider {
             IsDetailedResponse: true,
             Filters: {
               Refundable: false,
-              NoOfRooms: noOfRooms,
+              NoOfRooms: responseRoomLimit,
               MealType: mealType,
               OrderBy: 0,
               StarRating: starRating,
@@ -669,8 +672,8 @@ if (!realBookingCode) {
             netAmount: formattedNetAmount,
             totalFare: formattedTotalFare,
             roomCount: criteria.roomCount,
-            totalNoOfRooms: noOfRooms > 0 ? noOfRooms : undefined,
-            amountIncludesRoomCount: noOfRooms > 0,
+            totalNoOfRooms: quotedRoomCount || undefined,
+            amountIncludesRoomCount: quotedRoomCount > 0,
             ...(tboRoomNightBreakdown ? { tboRoomNightBreakdown } : {}),
             ...(hasTboChildWithBed(criteria.occupancies)
               ? { tboChildWithBedRooming: criteria.occupancies }
