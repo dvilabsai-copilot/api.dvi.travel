@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { writeFile } from 'node:fs/promises';
 import {
   formatVsrQuoteId,
@@ -7,11 +7,13 @@ import {
 } from '../src/modules/itineraries/utils/vsr-quote-id.util';
 
 async function main() {
-  const [month, mode, backupFile, ...extra] = process.argv.slice(2);
+  const [month, ...options] = process.argv.slice(2);
+  const consolidate = options[0] === '--consolidate';
+  const [mode, backupFile, ...extra] = consolidate ? options.slice(1) : options;
   const apply = mode === '--apply';
   if (!month || !/^\d{4}(0[1-9]|1[0-2])$/.test(month) ||
     extra.length || (mode && (!apply || !backupFile))) {
-    throw new Error('Usage: renumber-dvi-monthly-quotes YYYYMM [--apply /path/to/backup.json]');
+    throw new Error('Usage: renumber-dvi-monthly-quotes YYYYMM [--consolidate] [--apply /path/to/backup.json]');
   }
 
   const prisma = new PrismaClient();
@@ -25,30 +27,70 @@ async function main() {
           ON DUPLICATE KEY UPDATE quote_month = quote_month
         `;
       }
-      const plans = apply
-        ? await tx.$queryRaw<Array<{ itinerary_plan_ID: number; itinerary_quote_ID: string }>>`
-            SELECT itinerary_plan_ID, itinerary_quote_ID FROM dvi_itinerary_plan_details
-            WHERE itinerary_quote_ID LIKE ${`${legacyPrefix}%`} FOR UPDATE
+      const monthPrefix = new RegExp(`^[A-Z]{3,6}${month}`, 'i');
+      const discovered = (await tx.dvi_itinerary_plan_details.findMany({
+        where: { itinerary_quote_ID: consolidate ? { contains: month } : { startsWith: legacyPrefix } },
+        select: { itinerary_plan_ID: true, itinerary_quote_ID: true, createdon: true },
+      })).filter(plan => !consolidate || monthPrefix.test(plan.itinerary_quote_ID ?? ''));
+      const prefixes = [...new Set(discovered.map(plan =>
+        (plan.itinerary_quote_ID ?? '').match(monthPrefix)?.[0]?.toUpperCase() ?? legacyPrefix,
+      ))];
+      const plans = apply && prefixes.length
+        ? await tx.$queryRaw<typeof discovered>`
+            SELECT itinerary_plan_ID, itinerary_quote_ID, createdon FROM dvi_itinerary_plan_details
+            WHERE ${Prisma.join(prefixes.map(prefix =>
+              Prisma.sql`itinerary_quote_ID LIKE ${`${prefix}%`}`,
+            ), ' OR ')}
+            FOR UPDATE
           `
-        : await tx.dvi_itinerary_plan_details.findMany({
-            where: { itinerary_quote_ID: { startsWith: legacyPrefix } },
-            select: { itinerary_plan_ID: true, itinerary_quote_ID: true },
-          });
-      let highestSequence = 0;
-      const renames = plans.map((plan) => {
+        : discovered;
+      const entries = plans.map(plan => {
         const original = plan.itinerary_quote_ID ?? '';
         const parsed = parseMonthlyQuoteId(original);
-        if (parsed?.prefix !== 'DVI' || parsed.month !== month ||
-          parsed.sequence < 1 || parsed.sequence > MAX_VSR_MONTHLY_QUOTE_SEQUENCE) {
-          throw new Error(`Invalid legacy quote ID: ${original}`);
+        if (!parsed || (!consolidate && parsed.prefix !== 'DVI') || parsed.month !== month ||
+          !Number.isSafeInteger(parsed.sequence) || parsed.sequence < 1) {
+          throw new Error(`Invalid monthly quote ID: ${original}`);
         }
-        highestSequence = Math.max(highestSequence, parsed.sequence);
-        return {
-          planId: plan.itinerary_plan_ID,
-          original,
-          replacement: formatVsrQuoteId(month, parsed.sequence, parsed.suffix),
-        };
+        return { plan, original, parsed };
       });
+      const [counter] = consolidate
+        ? await tx.$queryRaw<Array<{ last_sequence: number }>>`
+            SELECT last_sequence FROM dvi_itinerary_vsr_quote_sequence
+            WHERE quote_month = ${month} ${apply ? Prisma.sql`FOR UPDATE` : Prisma.empty}
+          `
+        : [];
+      let highestSequence = counter?.last_sequence ?? 0;
+      for (const { parsed } of entries) {
+        if (parsed.prefix === 'VSR') highestSequence = Math.max(highestSequence, parsed.sequence);
+      }
+      const families = new Map<string, number>();
+      const renames = entries
+        .filter(({ parsed }) => parsed.prefix !== 'VSR')
+        .sort((a, b) => (a.plan.createdon?.getTime() ?? Number.MAX_SAFE_INTEGER) -
+          (b.plan.createdon?.getTime() ?? Number.MAX_SAFE_INTEGER) ||
+          a.plan.itinerary_plan_ID - b.plan.itinerary_plan_ID)
+        .map(({ plan, original, parsed }) => {
+          let sequence = parsed.sequence;
+          if (consolidate) {
+            const family = `${parsed.prefix}${parsed.sequence}`;
+            const existing = families.get(family);
+            if (existing === undefined) {
+              sequence = highestSequence + 1;
+              families.set(family, sequence);
+            } else {
+              sequence = existing;
+            }
+          }
+          if (sequence > MAX_VSR_MONTHLY_QUOTE_SEQUENCE) {
+            throw new Error(`The VSR monthly limit of ${MAX_VSR_MONTHLY_QUOTE_SEQUENCE} would be exceeded for ${month}`);
+          }
+          highestSequence = Math.max(highestSequence, sequence);
+          return {
+            planId: plan.itinerary_plan_ID,
+            original,
+            replacement: formatVsrQuoteId(month, sequence, parsed.suffix),
+          };
+        });
       const replacements = renames.map(({ replacement }) => replacement);
       if (new Set(replacements.map(value => value.toUpperCase())).size !== replacements.length) {
         throw new Error('Multiple legacy quotes would receive the same VSR ID');
@@ -68,7 +110,7 @@ async function main() {
         hotelCache: await tx.dvi_itinerary_hotel_search_cache.count({ where: { quote_id: { in: originals } } }),
         hotelPreviews: await tx.dvi_itinerary_hotel_availability_preview.count({ where: { quote_id: { in: originals } } }),
       };
-      const report = { month, highestSequence, renames, references };
+      const report = { month, highestSequence, renames, references, ...(consolidate ? { families: families.size } : {}) };
       if (!apply || !renames.length) return report;
 
       await writeFile(backupFile, JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
