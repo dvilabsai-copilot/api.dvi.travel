@@ -53,6 +53,91 @@ test('feature flag defaults to v1 and accepts only explicit v2', () => {
   assert.equal(resolveHotelRecommendationAlgorithm('unexpected'), 'v1');
 });
 
+test('auto-selects the lower payable two-night rate when hotel margins reverse supplier prices', async () => {
+  const details = Object.create(ItineraryHotelDetailsTboService.prototype) as any;
+  const fallbackModel = new Proxy({}, { get: () => async () => [] });
+  details.prisma = new Proxy({
+    dvi_itinerary_plan_details: { findFirst: async () => ({ hotel_rates_visibility: 1 }) },
+    dvi_global_settings: { findFirst: async () => ({ hotel_margin: 4 }) },
+    dvi_hotel: {
+      findMany: async ({ where, select }: any) => {
+        if (!select?.hotel_margin) return [];
+        assert.ok(where.OR.some((filter: any) => filter.tbo_hotel_code?.in.includes('SNOW')));
+        assert.ok(where.OR.some((filter: any) => filter.hotel_id?.in.includes(95)));
+        return [
+          { hotel_id: 88, tbo_hotel_code: 'SNOW', hotel_margin: 10 },
+          { hotel_id: 95, hotel_margin: 7 },
+        ];
+      },
+    },
+  }, { get: (target: any, property: string) => target[property] || fallbackModel });
+  details.logger = { log: () => undefined, debug: () => undefined, warn: () => undefined };
+  details.hotelRecommendationPackageService = service();
+
+  const stayRoutes = routes.slice(0, 2);
+  const hotelsByRoute = new Map(stayRoutes.map((route) => [
+    route.itinerary_route_ID,
+    [
+      option('Snow Line Resort', 4196.35, 'CP', {
+        hotelCode: 'SNOW', providerHotelCode: 'SNOW', canonicalHotelId: 88,
+      }),
+      option('Clouds Valley', 4250, 'CP', {
+        provider: 'axisrooms', hotelCode: '95', canonicalHotelId: 95,
+        basePricePerNight: 3500, childWithBedCount: 1, childWithBedRate: 750, childWithBedAmount: 750,
+      }),
+      option('Unavailable', 100, 'CP', { isSelectable: false }),
+    ],
+  ]));
+  const input = {
+    routes: stayRoutes,
+    hotelsByRoute,
+    preferredCategories: [3],
+    preferredMealPlanCode: 'CP',
+    occupancy: { childWithBedCount: 1 },
+  };
+  const margins = await details.loadHotelMarginContext(hotelsByRoute);
+  const packages = details.generateHotelRecommendations(input, margins);
+  const best = packages[0].stayResults[0];
+
+  assert.equal(best.hotel.hotelName, 'Clouds Valley');
+  assert.equal(best.hotel.exactFullStayTotal, 8500);
+  assert.equal(best.totalPrice, 9095);
+  assert.equal(packages[1].hotels[0].hotelName, 'Snow Line Resort');
+  assert.ok(packages[1].totalPrice > best.totalPrice);
+
+  const response = await details.buildHotelDetailsResponse(
+    'margin-quote', 44, packages, hotelsByRoute, new Map(), stayRoutes, 2,
+    details.generateSharedAvailabilityPackages(hotelsByRoute, stayRoutes, packages),
+    true, undefined, margins,
+  );
+  const automatic = response.hotelAvailability.authoritativeRecommendationRows.find((row: any) => row.groupType === 1);
+  assert.equal(automatic.hotelName, 'Clouds Valley');
+  assert.equal(automatic.totalStayPrice, 9095);
+  assert.deepEqual(automatic.authoritativeRouteIds, [101, 102]);
+
+  for (const hotels of hotelsByRoute.values()) hotels.reverse();
+  assert.equal(details.generateHotelRecommendations(input, margins)[0].stayResults[0].totalPrice, 9095);
+  assert.equal(hotelsByRoute.get(101)?.find((hotel) => hotel.provider === 'axisrooms')?.totalStayPrice, 4250);
+});
+
+test('ranks an already priced rate without adding the margin again', () => {
+  const details = Object.create(ItineraryHotelDetailsTboService.prototype) as any;
+  details.hotelRecommendationPackageService = service();
+  const packages = details.generateHotelRecommendations({
+    routes: oneRoute(),
+    preferredCategories: [3],
+    preferredMealPlanCode: 'CP',
+    hotelsByRoute: new Map([[1, [
+      option('Supplier fare', 950),
+      option('Payable fare', 1000, 'CP', { pricingIncludesHotelMargin: true }),
+    ]]]),
+  }, { globalHotelMargin: 10, marginHotelMasterByProviderCode: new Map() });
+
+  assert.equal(packages[0].hotels[0].hotelName, 'Payable fare');
+  assert.equal(packages[0].totalPrice, 1000);
+  assert.equal(packages[1].totalPrice, 1045);
+});
+
 test('selects the exact CP rate option and its CP price, not the hotel-level EP price', () => {
   const hotel = option('Hotel A', 1800, 'EP', {
     rateOptions: [

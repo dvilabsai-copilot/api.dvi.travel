@@ -14,6 +14,7 @@ import {
   mapHotelCategoryLabelToStar,
   resolveHotelRecommendationAlgorithm,
   type RecommendationPackage,
+  type RecommendationPackageInput,
   type RecommendationHotel,
 } from './services/hotel-recommendation-package.service';
 import {
@@ -64,6 +65,11 @@ import {
 } from './utils/tbo-map-fallback.util';
 
 const TBO_SINGLE_ROOM_OPTION_LIMIT = 6;
+
+type HotelMarginContext = {
+  globalHotelMargin: number;
+  marginHotelMasterByProviderCode: Map<string, any>;
+};
 
 /**
  * This service generates dynamic hotel packages from TBO API
@@ -1954,6 +1960,121 @@ matchedHotels: selectedHotelRows.map((hotel: any) => ({
     };
   }
 
+  private async loadHotelMarginContext(
+    hotelsByRoute: Map<number, HotelSearchResult[] | null>,
+  ): Promise<HotelMarginContext> {
+    const globalSettings = await this.prisma.dvi_global_settings.findFirst({
+      where: { deleted: 0, status: 1 },
+      orderBy: { global_settings_ID: 'asc' },
+      select: { hotel_margin: true },
+    });
+    // The database setting may intentionally be zero while local/staging uses
+    // HOTEL_MARGIN as the configured fallback. Resolve it once per recommendation
+    // run so every downstream pricing path receives the same margin.
+    const configuredEnvironmentMargin = Number(process.env.HOTEL_MARGIN || 0);
+    const globalHotelMargin = Number(
+      (globalSettings as any)?.hotel_margin ?? configuredEnvironmentMargin ?? 0,
+    );
+
+    const marginProviderCodeSet = new Set<string>();
+    for (const hotels of hotelsByRoute.values()) {
+      for (const hotel of hotels ?? []) {
+        for (const rate of [hotel, ...(hotel.rateOptions ?? [])]) {
+          const provider = String(rate.provider || hotel.provider || 'tbo').trim().toLowerCase();
+          const hotelCode = String(rate.hotelCode || hotel.hotelCode || '').trim();
+          if (hotelCode) marginProviderCodeSet.add(`${provider}|${hotelCode}`);
+        }
+      }
+    }
+
+    const marginTboCodes = Array.from(marginProviderCodeSet)
+      .filter((k) => k.startsWith('tbo|'))
+      .map((k) => k.slice('tbo|'.length));
+    const marginResavenueCodes = Array.from(marginProviderCodeSet)
+      .filter((k) => k.startsWith('resavenue|'))
+      .map((k) => k.slice('resavenue|'.length));
+    const marginHobseCodes = Array.from(marginProviderCodeSet)
+      .filter((k) => k.startsWith('hobse|'))
+      .map((k) => k.slice('hobse|'.length));
+    const marginAxisroomsHotelIds = Array.from(marginProviderCodeSet)
+      .filter((k) => k.startsWith('axisrooms|'))
+      .map((k) => Number(k.slice('axisrooms|'.length)))
+      .filter((id) => Number.isFinite(id) && id > 0);
+    const marginStaahHotelIds = Array.from(marginProviderCodeSet)
+      .filter((k) => k.startsWith('staah|'))
+      .map((k) => Number(k.slice('staah|'.length)))
+      .filter((id) => Number.isFinite(id) && id > 0);
+
+    const marginHotelMasters = marginTboCodes.length || marginResavenueCodes.length ||
+      marginHobseCodes.length || marginAxisroomsHotelIds.length || marginStaahHotelIds.length
+      ? await this.prisma.dvi_hotel.findMany({
+          where: {
+            OR: [
+              ...(marginTboCodes.length ? [{ tbo_hotel_code: { in: marginTboCodes } }] : []),
+              ...(marginResavenueCodes.length ? [{ resavenue_hotel_code: { in: marginResavenueCodes } }] : []),
+              ...(marginHobseCodes.length ? [{ hotel_code: { in: marginHobseCodes } }] : []),
+              ...(marginAxisroomsHotelIds.length ? [{ hotel_id: { in: marginAxisroomsHotelIds } }] : []),
+              ...(marginStaahHotelIds.length ? [{ hotel_id: { in: marginStaahHotelIds } }] : []),
+            ],
+          },
+          select: {
+            hotel_id: true,
+            tbo_hotel_code: true,
+            resavenue_hotel_code: true,
+            hotel_code: true,
+            hotel_margin: true,
+            hotel_margin_gst_type: true,
+            hotel_margin_gst_percentage: true,
+          },
+        })
+      : [];
+
+    const marginHotelMasterByProviderCode = new Map<string, any>();
+    for (const hm of marginHotelMasters as any[]) {
+      const tboCode = String((hm as any).tbo_hotel_code || '').trim();
+      const resavenueCode = String((hm as any).resavenue_hotel_code || '').trim();
+      const hobseCode = String((hm as any).hotel_code || '').trim();
+      const hotelId = Number((hm as any).hotel_id || 0);
+
+      if (tboCode) marginHotelMasterByProviderCode.set(`tbo|${tboCode}`, hm);
+      if (resavenueCode) marginHotelMasterByProviderCode.set(`resavenue|${resavenueCode}`, hm);
+      if (hobseCode) marginHotelMasterByProviderCode.set(`hobse|${hobseCode}`, hm);
+      if (hotelId > 0) marginHotelMasterByProviderCode.set(`axisrooms|${hotelId}`, hm);
+      if (hotelId > 0) marginHotelMasterByProviderCode.set(`staah|${hotelId}`, hm);
+    }
+
+    return { globalHotelMargin, marginHotelMasterByProviderCode };
+  }
+
+  private hotelAmountIncludesMargin(hotel: HotelSearchResult & {
+    amountIncludesHotelMargin?: boolean;
+    amount_includes_hotel_margin?: boolean;
+    pricingIncludesHotelMargin?: boolean;
+  }): boolean {
+    return String(hotel?.provider || '').trim().toLowerCase() === 'offline' ||
+      hotel?.amountIncludesHotelMargin === true ||
+      hotel?.amount_includes_hotel_margin === true ||
+      hotel?.pricingIncludesHotelMargin === true;
+  }
+
+  private generateHotelRecommendations(
+    input: RecommendationPackageInput,
+    { globalHotelMargin, marginHotelMasterByProviderCode }: HotelMarginContext,
+  ): RecommendationPackage[] {
+    return this.hotelRecommendationPackageService.generate({
+      ...input,
+      getPayableStayTotal: (hotel) => {
+        if (this.hotelAmountIncludesMargin(hotel)) return hotel.exactFullStayTotal;
+        const pricedHotel = this.enrichHotelWithMasterMargin(
+          hotel,
+          marginHotelMasterByProviderCode,
+          globalHotelMargin,
+        );
+        return this.applyInvisibleHotelMargin(hotel.exactFullStayTotal, pricedHotel, globalHotelMargin);
+      },
+    });
+  }
+
   private shouldShowHotelMargins(): boolean {
     const raw = String(process.env.SHOW_HOTEL_MARGINS || '').trim().toLowerCase();
     return raw === 'true' || raw === '1' || raw === 'yes';
@@ -2731,7 +2852,8 @@ this.logger.log(
     const recommendationHotelsByRoute = planRoomCount > 6
       ? await this.withSplitVsrRecommendationDistances(completeHotelsByRoute, routes)
       : completeHotelsByRoute;
-    const packages = this.hotelRecommendationPackageService.generate({
+    const marginContext = await this.loadHotelMarginContext(recommendationHotelsByRoute);
+    const packages = this.generateHotelRecommendations({
       routes: hotelSearchRoutes as any,
       // Recommendation eligibility must use the same current, complete,
       // route-keyed inventory that is exposed to the shared picker.  The
@@ -2746,7 +2868,7 @@ this.logger.log(
       ...(planRoomCount > 6 && planRoomCount <= 25 && {
         splitVsr: {
           roomCount: planRoomCount,
-          margin: await this.hotelPricingService.resolveEffectiveHotelMarginPercentage({}),
+          margin: this.getHotelMarginPercentage(null, marginContext.globalHotelMargin),
           config: mergedMapRulesConfig,
         },
       }),
@@ -2757,7 +2879,7 @@ this.logger.log(
       },
       maxDistanceKm: Number(process.env.MAX_RECOMMENDED_HOTEL_DISTANCE_KM || 15),
       requireKnownDistance: String(process.env.HOTEL_RECOMMENDATION_REQUIRE_DISTANCE || '').trim() === 'true',
-    });
+    }, marginContext);
 
     // This is the inventory shown by every recommendation pane. Keep this
     // count separate from the recommendation-candidate count above: category,
@@ -2792,6 +2914,7 @@ this.logger.log(
       allAvailabilityPackages,
       ignorePersistedSelections,
       earlyArrivalBlock,
+      marginContext,
     );
 
     const duration = Date.now() - startTime;
@@ -5985,6 +6108,7 @@ this.logger.log(
     allAvailabilityPackages: Array<{ groupType: number; hotels: any[] }> = packages,
     ignorePersistedSelections = false,
     earlyArrivalBlock?: { routeIds: number[]; checkInDate: string; checkOutDate: string },
+    marginContext?: HotelMarginContext,
   ): Promise<ItineraryHotelDetailsResponseDto> {
     const plan = await this.prisma.dvi_itinerary_plan_details.findFirst({
       where: { itinerary_plan_ID: planId, deleted: 0 },
@@ -5995,89 +6119,12 @@ this.logger.log(
       },
     });
 
-    const globalSettings = await this.prisma.dvi_global_settings.findFirst({
-      where: { deleted: 0, status: 1 },
-      orderBy: { global_settings_ID: 'asc' },
-      select: { hotel_margin: true },
-    });
-    // The database setting may intentionally be zero while local/staging uses
-    // HOTEL_MARGIN as the configured fallback. Resolve it once at the response
-    // boundary so every downstream pricing path receives the same margin.
-    const configuredEnvironmentMargin = Number(process.env.HOTEL_MARGIN || 0);
-    const globalHotelMargin = Number(
-      (globalSettings as any)?.hotel_margin ?? configuredEnvironmentMargin ?? 0,
-    );
+    const { globalHotelMargin, marginHotelMasterByProviderCode } =
+      marginContext ?? await this.loadHotelMarginContext(hotelsByRoute);
 
     const hotelRatesVisible =
       Number((plan as any)?.hotel_rates_visibility || 0) === 1 ||
       (plan as any)?.hotel_rates_visibility === true;
-
- // Build hotel tabs (one per package with total cost)
-    const marginProviderCodeSet = new Set<string>();
-    for (const pkg of packages) {
-      for (const hotel of pkg.hotels || []) {
-        const provider = String((hotel as any)?.provider || 'tbo').trim().toLowerCase();
-        const hotelCode = String((hotel as any)?.hotelCode || '').trim();
-        if (provider && hotelCode) {
-          marginProviderCodeSet.add(`${provider}|${hotelCode}`);
-        }
-      }
-    }
-
-    const marginTboCodes = Array.from(marginProviderCodeSet)
-      .filter((k) => k.startsWith('tbo|'))
-      .map((k) => k.slice('tbo|'.length));
-    const marginResavenueCodes = Array.from(marginProviderCodeSet)
-      .filter((k) => k.startsWith('resavenue|'))
-      .map((k) => k.slice('resavenue|'.length));
-    const marginHobseCodes = Array.from(marginProviderCodeSet)
-      .filter((k) => k.startsWith('hobse|'))
-      .map((k) => k.slice('hobse|'.length));
-    const marginAxisroomsHotelIds = Array.from(marginProviderCodeSet)
-      .filter((k) => k.startsWith('axisrooms|'))
-      .map((k) => Number(k.slice('axisrooms|'.length)))
-      .filter((id) => Number.isFinite(id) && id > 0);
-    const marginStaahHotelIds = Array.from(marginProviderCodeSet)
-      .filter((k) => k.startsWith('staah|'))
-      .map((k) => Number(k.slice('staah|'.length)))
-      .filter((id) => Number.isFinite(id) && id > 0);
-
-    const marginHotelMasters = marginProviderCodeSet.size
-      ? await this.prisma.dvi_hotel.findMany({
-          where: {
-            OR: [
-              ...(marginTboCodes.length ? [{ tbo_hotel_code: { in: marginTboCodes } }] : []),
-              ...(marginResavenueCodes.length ? [{ resavenue_hotel_code: { in: marginResavenueCodes } }] : []),
-              ...(marginHobseCodes.length ? [{ hotel_code: { in: marginHobseCodes } }] : []),
-              ...(marginAxisroomsHotelIds.length ? [{ hotel_id: { in: marginAxisroomsHotelIds } }] : []),
-              ...(marginStaahHotelIds.length ? [{ hotel_id: { in: marginStaahHotelIds } }] : []),
-            ],
-          },
-          select: {
-            hotel_id: true,
-            tbo_hotel_code: true,
-            resavenue_hotel_code: true,
-            hotel_code: true,
-            hotel_margin: true,
-            hotel_margin_gst_type: true,
-            hotel_margin_gst_percentage: true,
-          },
-        })
-      : [];
-
-    const marginHotelMasterByProviderCode = new Map<string, any>();
-    for (const hm of marginHotelMasters as any[]) {
-      const tboCode = String((hm as any).tbo_hotel_code || '').trim();
-      const resavenueCode = String((hm as any).resavenue_hotel_code || '').trim();
-      const hobseCode = String((hm as any).hotel_code || '').trim();
-      const hotelId = Number((hm as any).hotel_id || 0);
-
-      if (tboCode) marginHotelMasterByProviderCode.set(`tbo|${tboCode}`, hm);
-      if (resavenueCode) marginHotelMasterByProviderCode.set(`resavenue|${resavenueCode}`, hm);
-      if (hobseCode) marginHotelMasterByProviderCode.set(`hobse|${hobseCode}`, hm);
-      if (hotelId > 0) marginHotelMasterByProviderCode.set(`axisrooms|${hotelId}`, hm);
-      if (hotelId > 0) marginHotelMasterByProviderCode.set(`staah|${hotelId}`, hm);
-    }
 
     // Recommendation packages, cards, rows, and selections must expose the
     // same payable amount. Previously only totalStayPrice was changed here;
@@ -6142,13 +6189,7 @@ this.logger.log(
         globalHotelMargin,
       );
       const nights = Math.max(Number(fallbackNights || hotel?.numberOfNights || 1), 1);
-      const provider = String(hotel?.provider || '').trim().toLowerCase();
-      // Offline catalog offers carry an explicit nightlySell/base breakdown
-      // and are already sell prices. Persisted offline selections also carry
-      // the explicit marker below. Live/ARI rows are supplier/base prices.
-      const amountAlreadyIncludesMargin = provider === 'offline' ||
-        hotel?.amountIncludesHotelMargin === true ||
-        hotel?.amount_includes_hotel_margin === true;
+      const amountAlreadyIncludesMargin = this.hotelAmountIncludesMargin(hotel);
       const sourceNightlyAmount = Number(hotel?.pricePerNight ?? hotel?.price ?? 0);
       const rawTotal = nights === 1 && Number.isFinite(sourceNightlyAmount) && sourceNightlyAmount > 0
         ? this.money(sourceNightlyAmount)
