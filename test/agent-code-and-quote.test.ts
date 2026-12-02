@@ -98,97 +98,6 @@ test('agent code generation expands from five to six characters', async () => {
   assert.match(code, /^MMT[A-Z]{3}$/);
 });
 
-test('admin quote prefixes use VSR and non-admin prefixes use the agent code', async () => {
-  const service = new PlanEngineService();
-  const tx = {
-    dvi_agent: {
-      findUnique: async () => ({ agent_ID: 313, agent_name: 'Goibibo', agent_code: 'GOT' }),
-    },
-    dvi_agent_configuration: {
-      findFirst: async () => ({ company_name: 'Goibibo' }),
-    },
-  };
-  const now = new Date(2026, 8, 24);
-
-  const adminPrefix = await (service as any).resolveQuotePrefix(
-    tx,
-    now,
-    { agent_id: 313 },
-    1,
-  );
-  const agentPrefix = await (service as any).resolveQuotePrefix(
-    tx,
-    now,
-    { agent_id: 313 },
-    4,
-  );
-
-  assert.equal(adminPrefix, 'VSR202609');
-  assert.equal(agentPrefix, 'GOT202609');
-});
-
-test('non-admin quotes accept four-letter duplicate-name codes', async () => {
-  const service = new PlanEngineService();
-  const tx = {
-    dvi_agent: {
-      findUnique: async () => ({ agent_ID: 310, agent_name: 'Tripozee', agent_code: 'TRPA' }),
-    },
-    dvi_agent_configuration: {
-      findFirst: async () => ({ company_name: 'Tripozee' }),
-    },
-  };
-
-  const prefix = await (service as any).resolveQuotePrefix(
-    tx,
-    new Date(2026, 8, 24),
-    { agent_id: 310 },
-    4,
-  );
-
-  assert.equal(prefix, 'TRPA202609');
-});
-
-test('non-admin quotes accept five- and six-letter agent codes', async () => {
-  const service = new PlanEngineService();
-  const tx = {
-    dvi_agent: {
-      findUnique: async () => ({ agent_ID: 310, agent_name: 'MMT', agent_code: 'MMTAA' }),
-    },
-    dvi_agent_configuration: {
-      findFirst: async () => ({ company_name: 'MMT' }),
-    },
-  };
-
-  const prefix = await (service as any).resolveQuotePrefix(
-    tx,
-    new Date(2026, 8, 24),
-    { agent_id: 310 },
-    4,
-  );
-
-  assert.equal(prefix, 'MMTAA202609');
-});
-
-test('non-admin quote IDs keep the date/month and continue the sequence', async () => {
-  const service = new PlanEngineService();
-  const tx = {
-    $queryRawUnsafe: async (query: string) =>
-      query.includes('GET_LOCK') ? [{ acquired: 1 }] : [{ released: 1 }],
-    dvi_itinerary_plan_details: {
-      findMany: async () => [{ itinerary_quote_ID: 'DVDT202609175' }],
-      findFirst: async () => null,
-    },
-  };
-
-  const quoteId = await (service as any).buildSafeQuoteId(
-    tx,
-    new Date(2026, 8, 24),
-    'DVDT202609',
-  );
-
-  assert.equal(quoteId, 'DVDT202609176');
-});
-
 function vsrQuoteTransaction(lastSequence: number, quoteIds: string[] = []) {
   const counter = { last_sequence: lastSequence };
   let historyReads = 0;
@@ -219,12 +128,49 @@ function vsrQuoteTransaction(lastSequence: number, quoteIds: string[] = []) {
   return { tx, counter, historyReads: () => historyReads };
 }
 
+test('admin and agent quotes share the padded VSR sequence', async () => {
+  const service = new PlanEngineService();
+  const { tx } = vsrQuoteTransaction(0);
+  const now = new Date(2026, 11, 2);
+  assert.equal(await (service as any).buildSafeQuoteId(tx, now, {}, 1), 'VSR2026120001');
+
+  for (const [index, agent_code] of ['HTX', 'DVDT', 'MMTAA', 'TRPAAA'].entries()) {
+    const agentTx = {
+      ...tx,
+      dvi_agent: {
+        findUnique: async () => ({ agent_ID: 313, agent_name: 'Test Agent', agent_code }),
+      },
+      dvi_agent_configuration: {
+        findFirst: async () => null,
+      },
+    };
+    const id = await (service as any).buildSafeQuoteId(agentTx, now, { agent_id: 313 }, 4);
+    assert.equal(id, 'VSR202612000' + (index + 2));
+  }
+});
+
+test('agent quote allocation still requires a valid agent', async () => {
+  const service = new PlanEngineService();
+  const { tx, counter } = vsrQuoteTransaction(0);
+  const now = new Date(2026, 11, 2);
+  await assert.rejects(
+    () => (service as any).buildSafeQuoteId(tx, now, {}, 4),
+    /An agent must be selected/,
+  );
+  const agentTx = { ...tx, dvi_agent: { findUnique: async () => null } };
+  await assert.rejects(
+    () => (service as any).buildSafeQuoteId(agentTx, now, { agent_id: 313 }, 4),
+    /The selected agent was not found/,
+  );
+  assert.equal(counter.last_sequence, 0);
+});
+
 test('VSR quotes start at 0001 and keep incrementing the saved counter', async () => {
   const service = new PlanEngineService();
   const { tx, historyReads } = vsrQuoteTransaction(0);
   const now = new Date(2026, 11, 2);
-  assert.equal(await (service as any).buildSafeQuoteId(tx, now, 'VSR202612'), 'VSR2026120001');
-  assert.equal(await (service as any).buildSafeQuoteId(tx, now, 'VSR202612'), 'VSR2026120002');
+  assert.equal(await (service as any).buildSafeQuoteId(tx, now, {}, 1), 'VSR2026120001');
+  assert.equal(await (service as any).buildSafeQuoteId(tx, now, {}, 1), 'VSR2026120002');
   assert.equal(historyReads(), 1);
 });
 
@@ -232,7 +178,7 @@ test('VSR quotes continue after legacy quotes and route or revision suffixes', a
   const service = new PlanEngineService();
   const { tx, counter } = vsrQuoteTransaction(0, ['DVI2026126-R2-V1', 'VSR2026120005-V3']);
   const now = new Date(2026, 11, 2);
-  assert.equal(await (service as any).buildSafeQuoteId(tx, now, 'VSR202612'), 'VSR2026120007');
+  assert.equal(await (service as any).buildSafeQuoteId(tx, now, {}, 1), 'VSR2026120007');
   assert.equal(counter.last_sequence, 7);
 });
 
@@ -240,9 +186,9 @@ test('VSR issues 9999 and rejects the next allocation without advancing the coun
   const service = new PlanEngineService();
   const { tx, counter } = vsrQuoteTransaction(9998);
   const now = new Date(2026, 11, 2);
-  assert.equal(await (service as any).buildSafeQuoteId(tx, now, 'VSR202612'), 'VSR2026129999');
+  assert.equal(await (service as any).buildSafeQuoteId(tx, now, {}, 1), 'VSR2026129999');
   await assert.rejects(
-    () => (service as any).buildSafeQuoteId(tx, now, 'VSR202612'),
+    () => (service as any).buildSafeQuoteId(tx, now, {}, 1),
     /VSR quote limit of 9999 has been reached for 2026-12/,
   );
   assert.equal(counter.last_sequence, 9999);

@@ -376,135 +376,17 @@ export class PlanEngineService {
     return 0;
   }
 
- /**
-   * PHP-parity quote ID generator.
- */
-  private async buildQuoteId(
-    tx: Tx,
-    now: Date,
-    excludePlanId?: number,
-  ): Promise<string> {
-    const year = now.getFullYear();
- const monthIndex = now.getMonth(); // 011
- const mm = String(monthIndex + 1).padStart(2, "0"); // PHP date('m')
-
- const prefix = `DVI${year}${mm}`; // "DVIyyyymm"
-
-    const monthStart = new Date(year, monthIndex, 1, 0, 0, 0, 0);
-    const monthEnd = new Date(year, monthIndex + 1, 1, 0, 0, 0, 0);
-
-    const last = await (tx as any).dvi_itinerary_plan_details.findFirst({
-      where: {
-        itinerary_quote_ID: {
-          not: "",
-        },
-        createdon: {
-          gte: monthStart,
-          lt: monthEnd,
-        },
-      },
-      orderBy: {
-        itinerary_plan_ID: "desc",
-      },
-      select: {
-        itinerary_quote_ID: true,
-      },
-    });
-
-    if (!last || !last.itinerary_quote_ID) {
-      return `${prefix}1`;
-    }
-
-    const lastId: string = last.itinerary_quote_ID;
-    let nextSequence = 1;
-
-    if (lastId.startsWith(prefix)) {
-      const numericPart = lastId.slice(prefix.length);
-      const n = parseInt(numericPart, 10);
-      if (!Number.isNaN(n) && n >= 1) {
-        nextSequence = n + 1;
-      }
-    }
-
-    return `${prefix}${nextSequence}`;
-  }
-
   private async buildSafeQuoteId(
     tx: Tx,
     now: Date,
-    prefix: string,
-    excludePlanId?: number,
+    plan: CreatePlanDto,
+    creatorRoleId: number,
   ): Promise<string> {
+    if (creatorRoleId !== SystemRole.ADMIN) {
+      await this.ensureQuoteAgentCode(tx, plan);
+    }
     const month = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-    if (prefix === `VSR${month}`) {
-      return this.allocateVsrQuoteId(tx, month);
-    }
-
-    const lockName = `dvi_itinerary_quote_${prefix}`;
-
-    const lockRows = await (tx as any).$queryRawUnsafe(
-      'SELECT GET_LOCK(?, 10) AS acquired',
-      lockName,
-    );
-    const acquired = Number((lockRows as any)?.[0]?.acquired ?? 0);
-    if (acquired !== 1) {
-      throw new Error(`Unable to acquire itinerary quote lock for prefix ${prefix}`);
-    }
-
-    try {
-      const activeRows = await (tx as any).dvi_itinerary_plan_details.findMany({
-        where: {
-          deleted: 0,
-          itinerary_quote_ID: {
-            startsWith: prefix,
-          },
-        },
-        select: {
-          itinerary_quote_ID: true,
-        },
-      });
-
-      let maxSequence = 0;
-      for (const row of activeRows as any[]) {
-        const quoteId = String(row?.itinerary_quote_ID || '').trim();
-        const numericPart = quoteId.startsWith(prefix)
-          ? quoteId.slice(prefix.length)
-          : '';
-        const sequenceMatch = numericPart.match(/^(\d+)(?:-R\d+)?(?:-V\d+)?$/i);
-        if (!sequenceMatch) continue;
-        const sequence = Number.parseInt(sequenceMatch[1], 10);
-        if (Number.isFinite(sequence) && sequence > maxSequence) {
-          maxSequence = sequence;
-        }
-      }
-
-      let nextSequence = maxSequence + 1;
-      while (true) {
-        const candidate = `${prefix}${nextSequence}`;
-        const existing = await (tx as any).dvi_itinerary_plan_details.findFirst({
-          where: {
-            itinerary_quote_ID: candidate,
-            deleted: 0,
-            ...(excludePlanId && excludePlanId > 0
-              ? { itinerary_plan_ID: { not: excludePlanId } }
-              : {}),
-          },
-          select: {
-            itinerary_plan_ID: true,
-          },
-        });
-
-        if (!existing) {
-          return candidate;
-        }
-        nextSequence += 1;
-      }
-    } finally {
-      await (tx as any).$queryRawUnsafe(
-        'SELECT RELEASE_LOCK(?) AS released',
-        lockName,
-      );
-    }
+    return this.allocateVsrQuoteId(tx, month);
   }
 
   private async allocateVsrQuoteId(tx: Tx, month: string): Promise<string> {
@@ -548,16 +430,7 @@ export class PlanEngineService {
     return formatVsrQuoteId(month, nextSequence);
   }
 
-  private async resolveQuotePrefix(
-    tx: Tx,
-    now: Date,
-    plan: CreatePlanDto,
-    creatorRoleId: number,
-  ): Promise<string> {
-    if (creatorRoleId === SystemRole.ADMIN) {
-      return `VSR${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-    }
-
+  private async ensureQuoteAgentCode(tx: Tx, plan: CreatePlanDto): Promise<void> {
     const agentId = Number(plan.agent_id ?? 0);
     if (agentId <= 0) {
       throw new BadRequestException(
@@ -583,17 +456,17 @@ export class PlanEngineService {
 
     const currentCode = String(agent.agent_code ?? '').trim().toUpperCase();
     if (/^[A-Z]{3,6}$/.test(currentCode)) {
-      return `${currentCode}${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+      return;
     }
 
-    return withAgentCodeGenerationLock(tx as any, async () => {
+    await withAgentCodeGenerationLock(tx as any, async () => {
       const current = await (tx as any).dvi_agent.findUnique({
         where: { agent_ID: agentId },
         select: { agent_name: true, agent_code: true },
       });
       const refreshedCode = String(current?.agent_code ?? '').trim().toUpperCase();
       if (/^[A-Z]{3,6}$/.test(refreshedCode)) {
-        return `${refreshedCode}${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+        return;
       }
 
       const generated = await generateUniqueAgentCode(
@@ -605,7 +478,6 @@ export class PlanEngineService {
         where: { agent_ID: agentId },
         data: { agent_code: generated, updatedon: new Date() },
       });
-      return `${generated}${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
     });
   }
 
@@ -890,16 +762,14 @@ export class PlanEngineService {
       const currentQuoteId = String(existingPlan?.itinerary_quote_ID || '').trim();
       let safeQuoteId = currentQuoteId;
       if (!safeQuoteId) {
-        const quotePrefix = await this.resolveQuotePrefix(tx, now, plan, creatorRoleId);
-        safeQuoteId = await this.buildSafeQuoteId(tx, now, quotePrefix, existingId);
+        safeQuoteId = await this.buildSafeQuoteId(tx, now, plan, creatorRoleId);
       } else {
         const owners = await this.getActiveQuoteOwners(tx, safeQuoteId);
         if (owners.length > 1) {
           const canonicalOwnerId = Number(owners[0]?.itinerary_plan_ID || 0);
           const shouldKeepCurrentQuote = canonicalOwnerId === existingId;
           if (!shouldKeepCurrentQuote) {
-            const quotePrefix = await this.resolveQuotePrefix(tx, now, plan, creatorRoleId);
-            safeQuoteId = await this.buildSafeQuoteId(tx, now, quotePrefix, existingId);
+            safeQuoteId = await this.buildSafeQuoteId(tx, now, plan, creatorRoleId);
           }
  console.warn('[ITINERARY_QUOTE_DUPLICATE_GUARD]', {
             existingId,
@@ -935,11 +805,7 @@ export class PlanEngineService {
     if (normalizedRouteVariantIndex > 0) {
       const baseQuoteId =
         normalizedRouteFamilyBaseQuoteId ||
-        await this.buildSafeQuoteId(
-          tx,
-          now,
-          await this.resolveQuotePrefix(tx, now, plan, creatorRoleId),
-        );
+        await this.buildSafeQuoteId(tx, now, plan, creatorRoleId);
       itinerary_quote_ID = this.buildRouteFamilyVariantQuoteId(
         baseQuoteId,
         normalizedRouteVariantIndex,
@@ -961,11 +827,7 @@ export class PlanEngineService {
         );
       }
     } else {
-      itinerary_quote_ID = await this.buildSafeQuoteId(
-        tx,
-        now,
-        await this.resolveQuotePrefix(tx, now, plan, creatorRoleId),
-      );
+      itinerary_quote_ID = await this.buildSafeQuoteId(tx, now, plan, creatorRoleId);
     }
 
     const createdRow = await (tx as any).dvi_itinerary_plan_details.create({
