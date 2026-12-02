@@ -8,6 +8,13 @@ import {
   parseDurationToMinutes,
 } from '../engines/helpers/distance.helper';
 
+// The road catalogue uses Trichy for the city and separate labels for its terminals.
+const TRICHY_CITY_ALIASES = new Set([
+  'tiruchirappalli',
+  'tiruchirapalli',
+  'thiruchirapalli',
+]);
+
 type RouteSegmentMetric = {
   source: string;
   destination: string;
@@ -183,10 +190,23 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       }
     };
 
+    const optimizerRoutes = safeRoutes.map((route) => {
+      const source = route?.location_name;
+      const destination = route?.next_visiting_location;
+      const resolvedSource = this.resolveRoadCityAlias(source);
+      const resolvedDestination = this.resolveRoadCityAlias(destination);
+      return source === resolvedSource && destination === resolvedDestination
+        ? route
+        : {
+            ...route,
+            location_name: resolvedSource,
+            next_visiting_location: resolvedDestination,
+          };
+    });
     const context =
       this.routeNormalization
         .extractRouteOptimizationContext(
-          safeRoutes,
+          optimizerRoutes,
         );
 
     this.logOptimizationSummary(
@@ -205,7 +225,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
 
     if (
       this.routeNormalization
-        .hasBrokenChain(safeRoutes)
+        .hasBrokenChain(optimizerRoutes)
     ) {
       return this.buildFallbackPreview(
         safeRoutes,
@@ -320,7 +340,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
 
     const evaluated =
       await this.evaluateMovableOrders(
-        safeRoutes,
+        optimizerRoutes,
         plan,
         context,
         movableOrders,
@@ -351,7 +371,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
         (selection, index) => {
           const optimizedRoutes =
             this.buildOptimizedRouteDtos(
-              safeRoutes,
+              optimizerRoutes,
               selection
                 .candidate
                 .routeLocations,
@@ -2598,6 +2618,12 @@ const metrics =
       .trim()
       .toLowerCase()
       .replace(/\s+/g, ' ');
+  }
+
+  private resolveRoadCityAlias(location: string | null | undefined) {
+    return TRICHY_CITY_ALIASES.has(this.routeLocationIdentity(location))
+      ? 'Trichy'
+      : location;
   }
 
   private sameLiteralLocation(
