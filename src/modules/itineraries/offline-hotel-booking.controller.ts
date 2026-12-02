@@ -51,10 +51,10 @@ function assertRoomNightsWithinStay(
   }
 }
 
-// DVI SCRUM-466 mandatory cancellation policy
+// DVI Hotel Stays policy-free V1 — validate any supplied policy; empty policy is allowed.
 function validCancellationPolicy(details: Pick<OfflineHotelBookingDetailsDto, 'status' | 'cancellationPolicies'>): boolean {
   if (details.status !== 'cancelled') return true;
-  return Array.isArray(details.cancellationPolicies) && details.cancellationPolicies.length > 0 && details.cancellationPolicies.every(policy => {
+  return Array.isArray(details.cancellationPolicies) && details.cancellationPolicies.every(policy => {
     if (!policy || typeof policy.beforeDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(policy.beforeDate)) return false;
     const day = new Date(policy.beforeDate + 'T00:00:00Z');
     return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === policy.beforeDate &&
@@ -247,7 +247,7 @@ export class OfflineHotelBookingController {
         continue;
       }
       if (!validCancellationPolicy(details)) {
-        results.push({ key, status: 'skipped', message: 'Add and save a valid cancellation policy before sending this Cancelled hotel voucher.' });
+        results.push({ key, status: 'skipped', message: 'Stored cancellation policy is invalid. Contact support before sending this hotel voucher.' });
         continue;
       }
       // DVI SCRUM-466 selected primary recipient and preview notes
@@ -321,7 +321,7 @@ export class OfflineHotelBookingController {
     const phone = details.phone.trim();
     const scope = bookingScope(planId, groupType, booking);
     if (details.status === 'cancelled') await assertManualCancellationAllowed(this.prisma, scope);
-    if (!validCancellationPolicy(details)) throw new BadRequestException('Add at least one valid cancellation policy before saving a Cancelled hotel.');
+    if (!validCancellationPolicy(details)) throw new BadRequestException('Invalid cancellation policy data.');
     const bookings = this.prisma.dvi_itinerary_offline_hotel_booking;
     if (details.status === 'confirmed' && (!confirmedBy || !details.emails.length || !phone)) {
       const previous = version > 0 && details.emails.length
