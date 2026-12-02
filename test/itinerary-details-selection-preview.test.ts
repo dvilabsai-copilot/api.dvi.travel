@@ -1,6 +1,56 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { BadRequestException } from '@nestjs/common';
 import { ItineraryDetailsService } from '../src/modules/itineraries/itinerary-details.service';
+
+test('saved hotel pricing uses the persisted recommendation when availability still shows Own Stay', async (t) => {
+  const quoteId = 'DVI202607282';
+  const planId = 10062;
+  const groupType = 2;
+  const selections = [{ routeId: 10208, groupType, provider: 'tbo', hotelCode: '1130400' }];
+  const service = new ItineraryDetailsService(
+    {
+      dvi_itinerary_plan_details: {
+        findFirst: async () => ({ itinerary_quote_ID: quoteId }),
+      },
+    } as any,
+    {} as any,
+    {
+      getActiveRows: async () => [
+        { itineraryRouteId: 10208, groupType, selectionOrigin: 'USER_REMOVED' },
+        { itineraryRouteId: 10209, groupType, provider: 'tbo', hotelCode: '1130400' },
+      ],
+      optionKey: () => '',
+    } as any,
+  );
+  const persistedDetails = { overallCost: 15310, costBreakdown: { totalHotelAmount: 15310.02 } };
+  const readDetails = t.mock.method(service, 'getItineraryDetails', async () => persistedDetails);
+
+  const result = await service.getItineraryDetailsForSelectedHotelRates(planId, quoteId, groupType, selections);
+
+  assert.equal(result, persistedDetails);
+  assert.equal(readDetails.mock.callCount(), 1);
+  assert.deepEqual(readDetails.mock.calls[0].arguments, [quoteId, groupType]);
+
+  await assert.rejects(
+    service.previewHotelSelectionCost({ planId, groupType, selections }),
+    (error) => error instanceof BadRequestException && error.message === 'No current hotel availability for this stay',
+  );
+  assert.equal(readDetails.mock.callCount(), 1);
+});
+
+test('saved hotel pricing propagates unexpected availability errors', async (t) => {
+  const failure = new Error('Availability storage unavailable');
+  const service = new ItineraryDetailsService(
+    {} as any,
+    {} as any,
+    { getActiveRows: async () => { throw failure; } } as any,
+  );
+  const readDetails = t.mock.method(service, 'getItineraryDetails');
+
+  await assert.rejects(service.getItineraryDetailsForSelectedHotelRates(10062, 'DVI202607282', 2, []), failure);
+  assert.equal(readDetails.mock.callCount(), 0);
+});
 
 test('selection preview matches TBO rates when hotelId is zero and provider hotel code is supplied', async () => {
   const service = new ItineraryDetailsService(
