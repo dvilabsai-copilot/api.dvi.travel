@@ -20,6 +20,11 @@ import {
   generateUniqueAgentCode,
   withAgentCodeGenerationLock,
 } from "../../../common/utils/agent-code.util";
+import {
+  formatVsrQuoteId,
+  MAX_VSR_MONTHLY_QUOTE_SEQUENCE,
+  parseMonthlyQuoteId,
+} from "../utils/vsr-quote-id.util";
 
 type Tx = Prisma.TransactionClient;
 
@@ -430,6 +435,11 @@ export class PlanEngineService {
     prefix: string,
     excludePlanId?: number,
   ): Promise<string> {
+    const month = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+    if (prefix === `VSR${month}`) {
+      return this.allocateVsrQuoteId(tx, month);
+    }
+
     const lockName = `dvi_itinerary_quote_${prefix}`;
 
     const lockRows = await (tx as any).$queryRawUnsafe(
@@ -497,16 +507,55 @@ export class PlanEngineService {
     }
   }
 
+  private async allocateVsrQuoteId(tx: Tx, month: string): Promise<string> {
+    await tx.$executeRaw`
+      INSERT INTO dvi_itinerary_vsr_quote_sequence (quote_month, last_sequence)
+      VALUES (${month}, 0)
+      ON DUPLICATE KEY UPDATE quote_month = quote_month
+    `;
+    // The lock lasts until the itinerary transaction commits or rolls back.
+    const [counter] = await tx.$queryRaw<Array<{ last_sequence: number }>>`
+      SELECT last_sequence FROM dvi_itinerary_vsr_quote_sequence
+      WHERE quote_month = ${month}
+      FOR UPDATE
+    `;
+    let lastSequence = counter.last_sequence;
+    if (lastSequence === 0) {
+      const issued = await tx.dvi_itinerary_plan_details.findMany({
+        where: {
+          OR: [
+            { itinerary_quote_ID: { startsWith: `DVI${month}` } },
+            { itinerary_quote_ID: { startsWith: `VSR${month}` } },
+          ],
+        },
+        select: { itinerary_quote_ID: true },
+      });
+      for (const { itinerary_quote_ID } of issued) {
+        const parsed = parseMonthlyQuoteId(itinerary_quote_ID ?? '');
+        if (parsed?.month === month) lastSequence = Math.max(lastSequence, parsed.sequence);
+      }
+    }
+    if (lastSequence >= MAX_VSR_MONTHLY_QUOTE_SEQUENCE) {
+      throw new BadRequestException(
+        `The VSR quote limit of ${MAX_VSR_MONTHLY_QUOTE_SEQUENCE} has been reached for ${month.slice(0, 4)}-${month.slice(4)}.`,
+      );
+    }
+    const nextSequence = lastSequence + 1;
+    await tx.$executeRaw`
+      UPDATE dvi_itinerary_vsr_quote_sequence SET last_sequence = ${nextSequence}
+      WHERE quote_month = ${month}
+    `;
+    return formatVsrQuoteId(month, nextSequence);
+  }
+
   private async resolveQuotePrefix(
     tx: Tx,
     now: Date,
     plan: CreatePlanDto,
     creatorRoleId: number,
   ): Promise<string> {
-    const dviPrefix = `DVI${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-
     if (creatorRoleId === SystemRole.ADMIN) {
-      return dviPrefix;
+      return `VSR${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
     }
 
     const agentId = Number(plan.agent_id ?? 0);
