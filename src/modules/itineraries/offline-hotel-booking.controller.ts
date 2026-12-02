@@ -20,6 +20,8 @@ import { HotelBlockEmailService } from './services/hotel-block-email.service';
 import { HotelBlockingService } from './services/hotel-blocking.service';
 import { getAssignedTravelExpert, loadOfflineHotelVoucherContext } from './services/offline-hotel-voucher-context';
 import { renderOfflineHotelVoucher } from './templates/offline-hotel-voucher.template';
+// DVI SCRUM-466 cancellation notes and voucher PDF
+import { offlineVoucherLocalTestRecipient } from './services/offline-voucher-pdf';
 // DVI SCRUM-466 daily offline hotel voucher
 import { loadOfflineVoucherMealPlans } from './utils/offline-hotel-voucher-daily.util';
 import { readOfflineHotelVoucherScope } from './utils/offline-hotel-voucher-link';
@@ -185,6 +187,7 @@ export class OfflineHotelBookingController {
       body.details.rooms.length ? loadOfflineVoucherMealPlans(this.prisma, planId, groupType, body.stay) : undefined,
     ]);
     const { subject, html } = renderOfflineHotelVoucher(voucher, body.stay, body.details, {
+      brandedPreview: true,
       hotelAddress: addresses.get(body.stay.hotelKey),
       mealPlans,
     });
@@ -200,7 +203,8 @@ export class OfflineHotelBookingController {
   ) {
     this.assertScope(request, planId, groupType);
     await this.access.assertCanEditPlan(planId, request.user);
-    if (!this.email.isDispatchEnabled()) {
+    const localTestRecipient = offlineVoucherLocalTestRecipient();
+    if (!this.email.isDispatchEnabled() && !localTestRecipient) {
       throw new ServiceUnavailableException('Hotel email delivery is disabled.');
     }
 
@@ -246,33 +250,44 @@ export class OfflineHotelBookingController {
         results.push({ key, status: 'skipped', message: 'Add and save a valid cancellation policy before sending this Cancelled hotel voucher.' });
         continue;
       }
-      const recipients = [...new Map(details.emails.map((email) => [email.toLowerCase(), email])).values()];
+      // DVI SCRUM-466 selected primary recipient and preview notes
+      const savedRecipients = [...new Map(details.emails.map((email) => [email.trim().toLowerCase(), email.trim()])).values()].filter(Boolean);
+      const selectedEmail = stay.recipientEmail?.trim();
+      const selectedRecipient = selectedEmail ? savedRecipients.find(email => email.toLowerCase() === selectedEmail.toLowerCase()) : undefined;
+      if (selectedEmail && !selectedRecipient) {
+        results.push({ key, status: 'skipped', message: 'Selected email is not saved for this hotel. Reopen Offline Booking.' });
+        continue;
+      }
+      const recipients = selectedRecipient ? [selectedRecipient] : savedRecipients;
       if (!recipients.length) {
         results.push({ key, status: 'skipped', message: 'No hotel email is saved for this stay.' });
         continue;
       }
       try {
-        const confirmationUrl = details.status === 'cancelled' ? undefined : supplierVoucherLink({
+        const confirmationUrl = details.status === 'cancelled' || localTestRecipient ? undefined : supplierVoucherLink({
           kind: 'offline-hotel', planId, groupType, routeId: stay.routeId, hotelKey: stay.hotelKey,
           checkIn: stay.checkIn, checkOut: stay.checkOut, version: booking.version, hotelName: stay.hotelName,
         });
         const mealPlans = details.rooms.length ? await loadOfflineVoucherMealPlans(this.prisma, planId, groupType, stay) : undefined;
+        const renderOptions = { mealPlans, confirmationUrl, hotelAddress: addresses.get(stay.hotelKey) };
+        const message = renderOfflineHotelVoucher(voucher, stay, details, renderOptions);
+        const branded = renderOfflineHotelVoucher(voucher, stay, details, { ...renderOptions, brandedPreview: true });
         const outcome = await this.email.dispatchOfflineVoucher(
           recipients,
-          renderOfflineHotelVoucher(voucher, stay, details, {
-            mealPlans,
-            confirmationUrl,
-            hotelAddress: addresses.get(stay.hotelKey),
-          }),
+          { ...message, voucherPdf: { html: branded.html, filename: 'Hotel-Voucher-' + voucher.quote.replace(/[^a-zA-Z0-9_-]/g, '_') + '.pdf', logoUrl: voucher.logoUrl } },
           assignedExpertEmail,
-          Boolean(confirmationUrl),
-          assignedExpertEmail,
+          Boolean(selectedRecipient || confirmationUrl),
+          selectedRecipient ? undefined : assignedExpertEmail,
           'intended-recipients',
         );
         results.push({ key, status: outcome.partial ? 'partial' : outcome.demo ? 'demo' : 'sent' });
       } catch (error) {
         this.email.logFailure(error, 'offline voucher for ' + voucher.quote);
-        results.push({ key, status: 'failed', message: 'Email delivery failed.' });
+        // DVI SCRUM-466 bounded voucher delivery: expose only safe, stage-specific errors, not SMTP secrets.
+        const failure = error instanceof Error ? error.message : '';
+        const message = failure.startsWith('Voucher PDF could not be generated.') || failure.startsWith('SMTP delivery failed or timed out.')
+          ? failure : 'Email delivery failed. Check backend logs and the recipient inbox before retrying.';
+        results.push({ key, status: 'failed', message });
       }
     }
     return { results };

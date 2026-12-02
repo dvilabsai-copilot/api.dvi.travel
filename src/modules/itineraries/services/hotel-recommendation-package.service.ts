@@ -120,6 +120,8 @@ export type RecommendationPackageInput = {
   noOfNights?: number;
   preferredMealPlanCode?: string | null;
   preferredCategories?: number[];
+  /** Price the normalized logical stay without changing its supplier amounts. */
+  getPayableStayTotal?: (hotel: RecommendationHotel) => number;
   houseboatPreferenceByRoute?: ReadonlyMap<number, boolean>;
   splitVsr?: { roomCount: number; margin: number; config: TboMapFallbackConfig };
   /** Occupancy counts used to reject rates that cannot price the request. */
@@ -656,7 +658,7 @@ export class HotelRecommendationPackageService {
         ...this.staySummary(evaluation.stay),
         state: option.fallback ? 'OFFLINE_FALLBACK' as const : 'SELECTED' as const,
         hotel: option.hotel,
-        totalPrice: option.hotel.exactFullStayTotal,
+        totalPrice: this.fromCents(option.priceCents),
         rejectedCandidates: evaluation.rejectedCandidates,
       } : {
         ...this.staySummary(evaluation.stay),
@@ -919,7 +921,7 @@ export class HotelRecommendationPackageService {
         const option: StayOption = {
           stay,
           hotel,
-          priceCents: this.toCents(hotel.exactFullStayTotal),
+          priceCents: this.toCents(input.getPayableStayTotal?.(hotel) ?? hotel.exactFullStayTotal),
           optionKey,
           fallback,
           mealPlanRank: 0,

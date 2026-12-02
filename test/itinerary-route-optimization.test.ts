@@ -1,6 +1,59 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ItineraryRouteNormalizationService } from '../src/modules/itineraries/services/itinerary-route-normalization.service';
 import { ItineraryRouteOptimizationService } from '../src/modules/itineraries/services/itinerary-route-optimization.service';
+
+test('ranks Trichy city aliases identically and retains the airport and railway station as distinct stops', async () => {
+  const distances: Record<string, number> = {
+    'Trichy Airport (TRZ)>Trichy': 8,
+    'Trichy Airport (TRZ)>Thanjavur': 61,
+    'Trichy>Thanjavur': 57,
+    'Thanjavur>Trichy': 65,
+    'Trichy>Trichy Junction': 4,
+    'Thanjavur>Trichy Junction': 58,
+  };
+  const service = new ItineraryRouteOptimizationService(
+    {
+      dvi_stored_locations: {
+        findFirst: async ({ where }: any) => {
+          const distance = distances[`${where.source_location}>${where.destination_location}`];
+          return distance ? { distance, duration: `${distance} mins` } : null;
+        },
+      },
+    } as any,
+    new ItineraryRouteNormalizationService(),
+  );
+
+  const routes = [
+    ['Trichy Airport (TRZ)', 'Trichy'],
+    ['Trichy', 'Trichy'],
+    ['Trichy', 'Thanjavur'],
+    ['Thanjavur', 'Trichy Junction'],
+  ].map(([location_name, next_visiting_location], index) => ({
+    location_name,
+    next_visiting_location,
+    itinerary_route_date: `2026-12-${14 + index}`,
+  }));
+
+  const control = await service.previewRouteOptions(routes, { no_of_days: 4 });
+  assert.equal(control.fixedArrival, 'Trichy Airport (TRZ)');
+  assert.equal(control.fixedDeparture, 'Trichy Junction');
+  assert.deepEqual(control.candidates.map(({ metrics }) => metrics.totalDistanceKm), [123, 130]);
+  assert.deepEqual(control.candidates[0].routeLocations, [
+    'Trichy Airport (TRZ)', 'Trichy', 'Trichy', 'Thanjavur', 'Trichy Junction',
+  ]);
+
+  const alternate = routes.map((route) => ({ ...route }));
+  alternate[0].next_visiting_location = 'Tiruchirappalli';
+  alternate[1].location_name = 'Thiruchirapalli';
+  alternate[1].next_visiting_location = 'Tiruchirapalli';
+  const before = alternate.map((route) => ({ ...route }));
+  const preview = await service.previewRouteOptions(alternate, { no_of_days: 4 });
+
+  assert.equal(preview.optimized, true);
+  assert.deepEqual(preview.candidates, control.candidates);
+  assert.deepEqual(alternate, before);
+});
 
 test('preserves PHP-parity exhaustive ordering for a small route set', async () => {
   const distances: Record<string, number> = {

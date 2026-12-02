@@ -120,6 +120,12 @@ export class OfflineHotelBookingDetailsDto {
   @Type(() => OfflineBookingCancellationDto)
   cancellationPolicies!: OfflineBookingCancellationDto[];
 
+  // DVI SCRUM-466 cancellation notes and voucher PDF
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  cancellationNotes?: string;
+
   @IsOptional()
   @IsObject()
   @ValidateNested()
@@ -197,6 +203,12 @@ export class PreviewOfflineVoucherDto {
 }
 
 class OfflineVoucherTargetDto extends OfflineVoucherStayDto {
+  // DVI SCRUM-466 selected primary recipient and preview notes
+  @IsOptional()
+  @IsEmail()
+  @MaxLength(254)
+  recipientEmail?: string;
+
   @IsInt()
   @Min(1)
   @Max(maxInt)

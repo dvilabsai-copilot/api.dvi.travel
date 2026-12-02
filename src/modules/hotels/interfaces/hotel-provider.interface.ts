@@ -198,6 +198,8 @@ export interface HotelPreferences {
   tboMealType?: string;
   /** Optional TBO Search room-count override for flows that require an exact room quote. */
   tboNoOfRooms?: number;
+  /** Separate response limit for an expanded, single-property room search. */
+  tboRoomOptionLimit?: number;
   /** Internal flag: retain VSR EP rates as inputs to the requested CP/MAP fallback. */
   preserveMealPlanFallbackSourceRates?: boolean;
   /** Internal itinerary city policy. Restrict TBO Search to classified houseboats. */

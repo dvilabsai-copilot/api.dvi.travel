@@ -23,7 +23,7 @@ import {
 import { HotelSearchDTO } from '../dto/hotel.dto';
 
 type InternalHotelSearch = Omit<HotelSearchDTO, 'preferences'> & {
-  preferences?: HotelSearchDTO['preferences'] & Pick<HotelPreferences, 'houseboatOnly' | 'preserveMealPlanFallbackSourceRates'>;
+  preferences?: HotelSearchDTO['preferences'] & Pick<HotelPreferences, 'houseboatOnly' | 'preserveMealPlanFallbackSourceRates' | 'tboRoomOptionLimit'>;
 };
 import { TBOHotelProvider } from '../providers/tbo-hotel.provider';
 import { ResAvenueHotelProvider } from '../providers/resavenue-hotel.provider';

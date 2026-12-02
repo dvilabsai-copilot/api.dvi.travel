@@ -911,6 +911,27 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     return result;
   }
 
+  @Get('hotel_details/:quoteId/vsr-room-options/:routeId')
+  @ApiOperation({ summary: 'Load live room options for the VSR hotel cards in one itinerary stay' })
+  async readVsrRoomOptions(
+    @Param('quoteId') quoteId: string,
+    @Param('routeId', ParseIntPipe) routeId: number,
+    @Query('hotelCodes') hotelCodes: string,
+    @Query('groupType') groupType: string,
+    @Req() req: any,
+  ) {
+    const access = await this.itineraryAccessService.getQuoteAccessDecision(quoteId, req.user);
+    if (!access.exists) throw new NotFoundException('Itinerary not found');
+    if (!access.allowed) throw new ForbiddenException('You are not allowed to access this itinerary');
+    const codes = typeof hotelCodes === 'string' ? hotelCodes.split(',') : [];
+    const group = Number(groupType);
+    if (routeId <= 0 || !Number.isInteger(group) || group < 1 || group > 4 ||
+      codes.length === 0 || codes.length > 20 || codes.some(code => !/^\d{1,15}$/.test(code))) {
+      throw new BadRequestException('A valid hotel stay, recommendation group, and up to 20 VSR hotel codes are required');
+    }
+    return this.hotelDetailsTboService.getSelectedHotelRates(quoteId, routeId, 'tbo', codes, group);
+  }
+
   @Post('hotel_details/:quoteId/reset')
   @ApiOperation({
     summary: 'Reset hotel selections and rebuild availability',

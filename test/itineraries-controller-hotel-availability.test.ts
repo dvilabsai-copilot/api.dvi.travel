@@ -2,6 +2,25 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ItinerariesController } from '../src/modules/itineraries/itineraries.controller';
 
+test('VSR room options use one scoped service call and reject access or oversized batches', async () => {
+  const serviceCalls: unknown[][] = [];
+  let allowed = true;
+  const controller = Object.assign(Object.create(ItinerariesController.prototype), {
+    itineraryAccessService: { getQuoteAccessDecision: async () => ({ exists: true, allowed }) },
+    hotelDetailsTboService: { getSelectedHotelRates: async (...args: unknown[]) => {
+      serviceCalls.push(args);
+      return { hotels: [] };
+    } },
+  }) as ItinerariesController;
+  const request = { user: { role: 1 } };
+  assert.deepEqual(await controller.readVsrRoomOptions('draft', 28333, '1234309,1698796', '1', request), { hotels: [] });
+  assert.deepEqual(serviceCalls, [['draft', 28333, 'tbo', ['1234309', '1698796'], 1]]);
+  await assert.rejects(controller.readVsrRoomOptions('draft', 28333, Array(21).fill('1234309').join(','), '1', request));
+  allowed = false;
+  await assert.rejects(controller.readVsrRoomOptions('draft', 28333, '1234309', '1', request));
+  assert.equal(serviceCalls.length, 1);
+});
+
 test('compact reset response preserves complete per-day hotel inventory for the editor', () => {
   const controller = Object.create(ItinerariesController.prototype) as ItinerariesController;
   const result = (controller as any).buildCompactHotelAvailabilityResponse(

@@ -4,6 +4,10 @@ import { PrismaService } from '../../../prisma.service';
 import { withGlobalSettingsCc } from '../../../common/utils/default-email-cc.util';
 import { renderHotelBlockEmailHtml, type HotelBlockEmailTemplateInput } from '../templates/hotel-block-email.template';
 import { prepareVoucherEmail } from './voucher-email-delivery';
+// DVI SCRUM-466 inline hotel voucher logo
+import { embedOfflineVoucherEmailLogo } from './offline-voucher-email-logo';
+// DVI SCRUM-466 cancellation notes and voucher PDF
+import { offlineVoucherLocalTestRecipient, renderOfflineVoucherPdf, type OfflineVoucherPdf } from './offline-voucher-pdf';
 import type { HoldNotificationRecipient } from '../utils/hotel-hold-recipient.util';
 
 type HoldRequest = {
@@ -67,9 +71,11 @@ export class HotelBlockEmailService {
       : '--';
   }
 
-  private getTransporter(relayPort?: string) {
+  // DVI SCRUM-466 bounded voucher delivery
+  // DVI SCRUM-466 explicit local test SMTP route
+  private getTransporter(relayPort?: string, boundedVoucher = false, directLocalTest = false) {
     const existing = relayPort ? this.voucherRelayTransporter : this.transporter;
-    if (existing) return existing;
+    if (existing && !boundedVoucher) return existing;
     const host = String(process.env.SMTP_HOST || '').trim();
     const from = String(process.env.SMTP_FROM || '').trim();
     if (!host || !from) throw new Error('Hotel block SMTP is not configured.');
@@ -82,6 +88,8 @@ export class HotelBlockEmailService {
       : { host, port };
     const transporter = nodemailer.createTransport({
       ...connection,
+      ...(directLocalTest ? { requireTLS: true } : {}),
+      ...(boundedVoucher ? { dnsTimeout: 8000, connectionTimeout: 12000, greetingTimeout: 12000, socketTimeout: 25000 } : {}),
       secure: ['1', 'true', 'yes'].includes(String(process.env.SMTP_SECURE || '').toLowerCase()),
       auth: process.env.SMTP_USER
         ? {
@@ -90,19 +98,47 @@ export class HotelBlockEmailService {
           }
         : undefined,
     });
-    if (relayPort) this.voucherRelayTransporter = transporter;
-    else this.transporter = transporter;
+    if (!boundedVoucher) {
+      if (relayPort) this.voucherRelayTransporter = transporter;
+      else this.transporter = transporter;
+    }
     return transporter;
   }
 
   async dispatchOfflineVoucher(
     recipients: string[],
-    message: { subject: string; text: string; html: string },
+    message: { subject: string; text: string; html: string; voucherPdf?: OfflineVoucherPdf },
     replyTo?: string,
     recipientScoped = false,
     ccAddress?: string,
     routing: 'configured' | 'intended-recipients' = 'configured',
   ) {
+    const { voucherPdf, ...mailMessage } = message;
+    const localTest = voucherPdf ? offlineVoucherLocalTestRecipient() : undefined;
+    if (voucherPdf && !this.enabled() && !localTest) throw new Error('Hotel email delivery is disabled.');
+    let attachments: Array<{ filename: string; content: Buffer; contentType: string; cid?: string; contentDisposition?: 'inline' }> | undefined;
+    if (voucherPdf) {
+      this.logger.log('[OfflineVoucher] PDF_START');
+      try {
+        const content = await renderOfflineVoucherPdf(voucherPdf);
+        attachments = [{ filename: voucherPdf.filename, content, contentType: 'application/pdf' }];
+        this.logger.log('[OfflineVoucher] PDF_READY (' + content.length + ' bytes)');
+      } catch (error) {
+        this.logger.warn('[OfflineVoucher] PDF_FAILED: ' + (error instanceof Error ? error.message : 'Unknown PDF error'));
+        throw new Error('Voucher PDF could not be generated. Check backend PDF logs and Chromium installation.');
+      }
+    }
+    // Keep the PDF intact and attach only the email-body logo as an inline MIME image.
+    if (voucherPdf && attachments) {
+      const logo = embedOfflineVoucherEmailLogo(mailMessage.html, voucherPdf.logoUrl);
+      if (logo) {
+        mailMessage.html = logo.html;
+        attachments.push(logo.attachment);
+        this.logger.log('[OfflineVoucher] INLINE_LOGO_READY');
+      } else {
+        this.logger.warn('[OfflineVoucher] INLINE_LOGO_UNAVAILABLE');
+      }
+    }
     const cc = ccAddress && !recipients.some((recipient) =>
       recipient.trim().toLowerCase() === ccAddress.toLowerCase())
       ? [ccAddress]
@@ -114,15 +150,42 @@ export class HotelBlockEmailService {
       },
       to: recipients,
       cc,
-      ...message,
+      ...mailMessage,
+      ...(attachments ? { attachments } : {}),
       ...(replyTo ? { replyTo } : {}),
     };
     const addressed = recipientScoped ? options : await withGlobalSettingsCc(this.prisma, options);
     const useIntendedRecipients = routing === 'intended-recipients';
-    const delivery = useIntendedRecipients ? { options: addressed, demo: false } : prepareVoucherEmail(addressed);
-    const relayPort = useIntendedRecipients || delivery.demo ? process.env.HOTEL_VOUCHER_SMTP_RELAY_PORT?.trim() : undefined;
-    const info = await this.getTransporter(relayPort).sendMail(delivery.options);
-    return { demo: delivery.demo, partial: Boolean(info.rejected?.length) };
+    const delivery = localTest ? {
+      options: { ...addressed, to: [localTest], cc: undefined, bcc: undefined, replyTo: undefined, envelope: undefined,
+        subject: '[LOCAL TEST] ' + addressed.subject }, demo: true,
+    } : useIntendedRecipients ? { options: addressed, demo: false } : prepareVoucherEmail(addressed);
+    // Explicit opt-in only: never bypass production routing or redirect a real hotel voucher.
+    const directLocalTest = Boolean(localTest && voucherPdf && process.env.NODE_ENV === 'development' &&
+      ['1', 'true', 'yes'].includes(String(process.env.OFFLINE_HOTEL_VOUCHER_TEST_DIRECT_SMTP || '').trim().toLowerCase()));
+    const relayPort = directLocalTest ? undefined :
+      useIntendedRecipients || delivery.demo ? process.env.HOTEL_VOUCHER_SMTP_RELAY_PORT?.trim() : undefined;
+    if (!voucherPdf) {
+      const info = await this.getTransporter(relayPort).sendMail(delivery.options);
+      return { demo: delivery.demo, partial: Boolean(info.rejected?.length) };
+    }
+    this.logger.log('[OfflineVoucher] SMTP_START (' + (relayPort ? 'local relay' : 'direct SMTP') + ', ' + (localTest ? 'test inbox' : 'configured recipients') + ')');
+    let transport: Transporter | undefined;
+    try {
+      transport = this.getTransporter(relayPort, true, directLocalTest);
+      const info = await transport.sendMail(delivery.options);
+      this.logger.log('[OfflineVoucher] SMTP_ACCEPTED');
+      return { demo: delivery.demo, partial: Boolean(info.rejected?.length) };
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      const diagnostic = error as { command?: string; responseCode?: number };
+      const safe = (value: unknown) => String(value ?? 'unknown').replace(/[^a-zA-Z0-9 _.-]/g, '').slice(0, 50);
+      this.logger.warn('[OfflineVoucher] SMTP_FAILED code=' + safe(code) +
+        ' command=' + safe(diagnostic?.command) + ' responseCode=' + safe(diagnostic?.responseCode));
+      throw new Error('SMTP delivery failed or timed out. Check the backend SMTP logs and the recipient inbox before retrying.');
+    } finally {
+      try { transport?.close?.(); } catch { this.logger.warn('[OfflineVoucher] SMTP_CLEANUP_FAILED'); }
+    }
   }
 
   async dispatch(input: { recipient: string; quotationReference: string; request: HoldRequest }) {

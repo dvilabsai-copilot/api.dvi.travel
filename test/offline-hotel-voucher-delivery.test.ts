@@ -11,13 +11,18 @@ import { HotelBlockingService } from '../src/modules/itineraries/services/hotel-
 import { formatOfflineVoucherOccupancy } from '../src/modules/itineraries/services/offline-hotel-voucher-context';
 import { dailyVoucherRows, loadOfflineVoucherMealPlans } from '../src/modules/itineraries/utils/offline-hotel-voucher-daily.util';
 
+// SCRUM-466: isolate normal delivery tests from local test-inbox settings.
+const previousLocalVoucherRecipient = process.env.OFFLINE_HOTEL_VOUCHER_TEST_RECIPIENT;
 const previousOrigin = process.env.PUBLIC_ITINERARY_BASE_URL;
 const previousSupplierSecret = process.env.SUPPLIER_VOUCHER_SIGNING_SECRET;
 before(() => {
+  delete process.env.OFFLINE_HOTEL_VOUCHER_TEST_RECIPIENT;
   process.env.PUBLIC_ITINERARY_BASE_URL = 'https://staging.example.test';
   process.env.SUPPLIER_VOUCHER_SIGNING_SECRET = 'fixture-supplier-voucher-test-secret';
 });
 after(() => {
+  if (previousLocalVoucherRecipient === undefined) delete process.env.OFFLINE_HOTEL_VOUCHER_TEST_RECIPIENT;
+  else process.env.OFFLINE_HOTEL_VOUCHER_TEST_RECIPIENT = previousLocalVoucherRecipient;
   if (previousOrigin === undefined) delete process.env.PUBLIC_ITINERARY_BASE_URL;
   else process.env.PUBLIC_ITINERARY_BASE_URL = previousOrigin;
   if (previousSupplierSecret === undefined) delete process.env.SUPPLIER_VOUCHER_SIGNING_SECRET;
@@ -63,9 +68,10 @@ test('voucher preview preserves exact dated room rates and rejects dates outside
 
 function setup({
   status = 'pending', delivery = 'sent', withSecondStay = false, expertEmail, savedGuest, noConfirmedGuest = false,
-  logo, confirmedBy = '', hotelResponse, cancellationPolicies = [],
+  logo, confirmedBy = '', hotelResponse, cancellationPolicies = [], selectedRecipient,
 }: {
   status?: keyof typeof statusLabels;
+  selectedRecipient?: string;
   delivery?: 'sent' | 'demo' | 'partial' | 'failed';
   withSecondStay?: boolean;
   expertEmail?: string;
@@ -166,15 +172,16 @@ function setup({
       messages.push(message.html);
       messageTexts.push(message.text);
       copies.push(cc);
-      assert.equal(replyTo, cc);
+      assert.equal(replyTo, selectedRecipient ? expertEmail : cc);
+      if (selectedRecipient) assert.equal(cc, undefined);
       assert.equal(routing, 'intended-recipients');
       const booked = rows.find((entry) => entry.details.emails[0] === recipients[0]);
       assert.ok(booked);
-      assert.deepEqual(recipients, booked.details.emails);
+      assert.deepEqual(recipients, selectedRecipient ? [selectedRecipient] : booked.details.emails);
       const guestName = savedGuest?.name ?? (noConfirmedGuest ? '' : 'Sample Customer');
       assert.equal(message.subject, `DVi Holidays - Hotel Voucher of Itinerary #QUOTE-001${guestName ? ` (${guestName})` : ''}`);
       assert.ok(message.html.includes(`Hotel Voucher - ${statusLabels[booked.details.status]}`));
-      assert.equal(scoped, booked.details.status !== 'cancelled');
+      assert.equal(scoped, Boolean(selectedRecipient) || booked.details.status !== 'cancelled');
       if (delivery === 'failed') throw new Error('SMTP rejected delivery');
       return { demo: delivery === 'demo', partial: delivery === 'partial' };
     },
@@ -447,6 +454,10 @@ test('daily pricing and unverified GST disclosure are included in voucher previe
   assert.match(html, /10 Jan 27<\/td>.*?3,956\.52/);
   assert.match(html, /11 Jan 27<\/td>.*?3,956\.52/);
   assert.match(html, /Total payable to hotel \(Tea Castle\)/);
+  // DVI SCRUM-466 single payable line regression
+  assert.match(html, /Total payable to hotel \(Tea Castle\) = ₹3,956\.52 \+ ₹3,956\.52 = ₹7,913\.04/);
+  assert.match(html, /<p class="payable" data-complete="true">Total payable to hotel \(Tea Castle\)/);
+  assert.doesNotMatch(html, /Hotel Payable Summary|Total payable \(recorded rates\)|>Travel Expert<\/h2>/);
   assert.match(html, /7,913\.04/);
   assert.match(html, /GST Details/);
   // DVI SCRUM-466 compact room table and GST billing details
@@ -455,10 +466,10 @@ test('daily pricing and unverified GST disclosure are included in voucher previe
   assert.match(html, /DHEERAN NAGAR EXTENSION, Trichy-620009/);
   assert.match(html, /AAECD6965A/);
   assert.match(html, /33AAECD6965A1ZW/);
-  assert.match(html, /<td style="[^"]*white-space:nowrap;[^"]*">10 Jan 27<\/td>/);
+  assert.match(html, /<td>10 Jan 27<\/td>/);
   assert.match(html, /<table aria-label="Daily room category details"/);
   assert.doesNotMatch(html, /GST rate|GST amount|Tax inclusion/);
-  assert.match(html, /colspan="2" style="text-align:center;[^"]*">Booking details<\/th>/);
+  assert.match(html, /<table class="info" aria-label="Booking details">/);
   assert.match(html, /Booking ID<\/td><td[^>]*>QUOTE-001/);
   assert.doesNotMatch(html, />Quotation<\/td>|>Location<\/td>/);
   assert.match(html, /Occupancy<\/td><td[^>]*>3 Adults · 2 Children · 1 Infant · 1 Child with bed · 1 Child without bed/);
@@ -466,6 +477,11 @@ test('daily pricing and unverified GST disclosure are included in voucher previe
   const delivery = await controller.sendVouchers(42, 1, { ...body, stays: [{ ...stay, version: saved.version }] }, request);
   assert.equal(delivery.results[0].status, 'sent');
   assert.match(messages[0], /7,913\.04/);
+  assert.match(messages[0], /Total payable to hotel \(Tea Castle\) = ₹3,956\.52 \+ ₹3,956\.52 = ₹7,913\.04/);
+  assert.match(messages[0], /<p style="[^"]*background:#f3e9fc;border:1px solid #e6dfee;[^"]*font-weight:700;[^"]*">Total payable to hotel \(Tea Castle\)/);
+  assert.match(messageTexts[0], /^Total payable to hotel \(Tea Castle\) = ₹3,956\.52 \+ ₹3,956\.52 = ₹7,913\.04$/m);
+  assert.doesNotMatch(messageTexts[0], /Hotel Payable Summary|Total payable \(recorded rates\)/);
+  assert.doesNotMatch(messages[0], /Hotel Payable Summary|>Travel Expert<\/h2>/);
   assert.doesNotMatch(messages[0], /GST rate|GST amount|Tax inclusion/);
   assert.doesNotMatch(messageTexts[0], /GST rate|GST amount|Tax inclusion|^Location:|^Quotation:/m);
   assert.match(messageTexts[0], /^Booking ID: QUOTE-001$/m);
@@ -473,6 +489,43 @@ test('daily pricing and unverified GST disclosure are included in voucher previe
   assert.match(messages[0], /33AAECD6965A1ZW/);
   assert.match(messageTexts[0], /Name of the Legal Entity: DOVIEW HOLIDAYS INDIA PRIVATE LIMITED/);
   assert.match(messageTexts[0], /GSTN No of Bill to Address: 33AAECD6965A1ZW/);
+});
+
+test('voucher booking summary orders occupancy and unique room categories after checkout and identifies the contact company', async () => {
+  const { controller, messages, messageTexts } = setup({ expertEmail: 'expert@example.com' });
+  const room = { category: 'Deluxe', quantity: 1, rate: 1000, extraBeds: 0, extraBedRate: 0, childrenWithoutBed: 0, childWithoutBedRate: 0 };
+  const details = { ...bookingDetails, rooms: [{ ...room, nightDate: '2027-01-10' }, { ...room, nightDate: '2027-01-11' }, { ...room, category: 'Suite & Garden', nightDate: '2027-01-11' }] };
+  const assertSummary = (html: string) => {
+    assert.match(html, /Check-out<\/td><td[^>]*>[^<]+<\/td><\/tr><tr><td[^>]*>Occupancy<\/td><td[^>]*>[^<]+<\/td><\/tr><tr><td[^>]*>Room Category<\/td><td[^>]*>Deluxe · Suite &amp; Garden<\/td>/);
+    if (html.includes('data-voucher-design="dvi-branded-preview-v1"')) {
+      assert.match(html, /Company<\/td><td>DOVIEW HOLIDAY INDIA PVT LTD<\/td>/);
+    } else {
+      assert.match(html, /Contact details<\/th><th[^>]*>DOVIEW HOLIDAY INDIA PVT LTD<\/th>/);
+    }
+    assert.doesNotMatch(html, />Travel Expert<\/h2>/);
+    assert.match(html, /DOVIEW HOLIDAYS INDIA PRIVATE LIMITED/);
+  };
+  const { html } = await controller.previewVoucher(42, 1, { ...body, stay, details }, request);
+  assertSummary(html);
+  const saved = await controller.save(42, 1, { ...stay, details }, request);
+  const delivery = await controller.sendVouchers(42, 1, { ...body, stays: [{ ...stay, version: saved.version }] }, request);
+  assert.equal(delivery.results[0].status, 'sent');
+  assertSummary(messages[0]);
+  assert.match(messageTexts[0], /Check-out: [^\n]+\nOccupancy: [^\n]+\nRoom Category: Deluxe · Suite & Garden\nStatus:/);
+  assert.match(messageTexts[0], /^Contact details - DOVIEW HOLIDAY INDIA PVT LTD$/m);
+});
+
+test('voucher shows a single payable calculation for three nights, retaining the incomplete-data warning', async () => {
+  const { controller } = setup();
+  const fullStay = { ...stay, checkIn: '2026-12-16', checkOut: '2026-12-19' };
+  const room = { category: 'Deluxe', quantity: 1, rate: 1972.61, extraBeds: 0, extraBedRate: 0, childrenWithoutBed: 0, childWithoutBedRate: 0 };
+  const details = { ...bookingDetails, rooms: [room] };
+  const { html } = await controller.previewVoucher(42, 1, { ...body, stay: fullStay, details }, request);
+  assert.match(html, /Total payable to hotel \(Tea Castle\) = ₹1,972\.61 \+ ₹1,972\.61 \+ ₹1,972\.61 = ₹5,917\.83/);
+  assert.doesNotMatch(html, /Hotel Payable Summary|Total payable \(recorded rates\)/);
+  const partial = await controller.previewVoucher(42, 1, { ...body, stay: fullStay, details: { ...details, rooms: [{ ...room, nightDate: '2026-12-16' }] } }, request);
+  assert.match(partial.html, /Recorded subtotal for hotel \(incomplete nights\) \(Tea Castle\) = ₹1,972\.61/);
+  assert.doesNotMatch(partial.html, /Total payable to hotel/);
 });
 
 // DVI SCRUM-466 hotel contact and voucher occupancy
@@ -503,4 +556,55 @@ test('legacy Cancelled vouchers without a cancellation policy cannot be sent', a
   assert.equal(result.status, 'skipped');
   assert.match(result.message ?? '', /valid cancellation policy/);
   assert.deepEqual(calls, []);
+});
+
+// DVI SCRUM-466 branded preview regression (the original email layout stays intact).
+test('branded preview retains saved bed prices and dynamic status', async () => {
+  const { controller, messages } = setup();
+  const details = { ...bookingDetails, rooms: [{ category: 'Deluxe & Garden', quantity: 1, rate: 3500, extraBeds: 1, extraBedRate: 750, childrenWithoutBed: 0, childWithoutBedRate: 0 }] };
+  const saved = await controller.save(42, 1, { ...stay, details }, request);
+  const { html } = await controller.previewVoucher(42, 1, { ...body, stay, details }, request);
+  assert.match(html, /data-voucher-design="dvi-branded-preview-v1"/);
+  assert.match(html, /Awaiting confirmation/);
+  assert.match(html, /Deluxe &amp; Garden/);
+  assert.match(html, /10 Jan 27<\/td>.*?750\.00.*?4,250\.00/);
+  assert.match(html, /11 Jan 27<\/td>.*?750\.00.*?4,250\.00/);
+  assert.match(html, /Total payable to hotel \(Tea Castle\) = ₹4,250\.00 \+ ₹4,250\.00 = ₹8,500\.00/);
+  assert.match(html, /Connect Your Hotel Today/);
+  assert.match(html, /class="hero-image" src="data:image\/jpeg;base64,/);
+  const result = await controller.sendVouchers(42, 1, { ...body, stays: [{ ...stay, version: saved.version }] }, request);
+  assert.equal(result.results[0].status, 'sent');
+  assert.doesNotMatch(messages[0], /data-voucher-design="dvi-branded-preview-v1"/);
+  assert.match(messages[0], /₹8,500\.00/);
+});
+
+
+// DVI SCRUM-466 cancellation notes and voucher PDF
+test('saved cancellation notes remain plain text in preview, email and booking JSON', async () => {
+  const { controller, messages, messageTexts } = setup();
+  const cancellationNotes = 'Contact hotel before cancelling.\n<test> & conditions';
+  const details = plainToInstance(OfflineHotelBookingDetailsDto, { ...bookingDetails, cancellationNotes });
+  assert.deepEqual(validateSync(details, { whitelist: true, forbidNonWhitelisted: true }), []);
+  const saved = await controller.save(42, 1, { ...stay, details }, request);
+  assert.equal((saved.details as any).cancellationNotes, cancellationNotes);
+  const preview = await controller.previewVoucher(42, 1, { ...body, stay, details }, request);
+  assert.ok(preview.html.includes('&lt;test&gt; &amp; conditions'));
+  assert.ok(!preview.html.includes('<test>'));
+  const result = await controller.sendVouchers(42, 1, { ...body, stays: [{ ...stay, version: saved.version }] }, request);
+  assert.equal(result.results[0].status, 'sent');
+  assert.ok(messages[0].includes('&lt;test&gt; &amp; conditions'));
+  assert.ok(messageTexts[0].includes(cancellationNotes));
+});
+
+// DVI SCRUM-466 selected primary recipient and preview notes
+test('explicit selected recipient is scoped to a saved hotel email and has no expert CC', async () => {
+  const { controller, calls } = setup({ expertEmail: 'expert@example.com', selectedRecipient: 'primary@example.com' });
+  const details = { ...bookingDetails, emails: ['primary@example.com', 'other@example.com'], cancellationNotes: 'Saved notes' };
+  const saved = await controller.save(42, 1, { ...stay, details }, request);
+  const wrong = await controller.sendVouchers(42, 1, { ...body, stays: [{ ...stay, version: saved.version, recipientEmail: 'outside@example.com' }] }, request);
+  assert.equal(wrong.results[0].status, 'skipped');
+  assert.ok(!calls.includes('send'));
+  const result = await controller.sendVouchers(42, 1, { ...body, stays: [{ ...stay, version: saved.version, recipientEmail: 'primary@example.com' }] }, request);
+  assert.equal(result.results[0].status, 'sent');
+  assert.equal(calls.filter(call => call === 'send').length, 1);
 });
