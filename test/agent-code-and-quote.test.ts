@@ -98,7 +98,7 @@ test('agent code generation expands from five to six characters', async () => {
   assert.match(code, /^MMT[A-Z]{3}$/);
 });
 
-test('admin quotes retain DVI while non-admin quotes use the agent code', async () => {
+test('admin quote prefixes use VSR and non-admin prefixes use the agent code', async () => {
   const service = new PlanEngineService();
   const tx = {
     dvi_agent: {
@@ -123,7 +123,7 @@ test('admin quotes retain DVI while non-admin quotes use the agent code', async 
     4,
   );
 
-  assert.equal(adminPrefix, 'DVI202609');
+  assert.equal(adminPrefix, 'VSR202609');
   assert.equal(agentPrefix, 'GOT202609');
 });
 
@@ -187,4 +187,63 @@ test('non-admin quote IDs keep the date/month and continue the sequence', async 
   );
 
   assert.equal(quoteId, 'DVDT202609176');
+});
+
+function vsrQuoteTransaction(lastSequence: number, quoteIds: string[] = []) {
+  const counter = { last_sequence: lastSequence };
+  let historyReads = 0;
+  const tx = {
+    $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      if (strings.join('').includes('SET last_sequence')) counter.last_sequence = Number(values[0]);
+    },
+    $queryRaw: async (strings: TemplateStringsArray) => {
+      assert.match(strings.join(''), /FOR UPDATE/);
+      return [{ ...counter }];
+    },
+    dvi_itinerary_plan_details: {
+      findMany: async (args: unknown) => {
+        historyReads += 1;
+        assert.deepEqual(args, {
+          where: {
+            OR: [
+              { itinerary_quote_ID: { startsWith: 'DVI202612' } },
+              { itinerary_quote_ID: { startsWith: 'VSR202612' } },
+            ],
+          },
+          select: { itinerary_quote_ID: true },
+        });
+        return quoteIds.map(itinerary_quote_ID => ({ itinerary_quote_ID }));
+      },
+    },
+  };
+  return { tx, counter, historyReads: () => historyReads };
+}
+
+test('VSR quotes start at 0001 and keep incrementing the saved counter', async () => {
+  const service = new PlanEngineService();
+  const { tx, historyReads } = vsrQuoteTransaction(0);
+  const now = new Date(2026, 11, 2);
+  assert.equal(await (service as any).buildSafeQuoteId(tx, now, 'VSR202612'), 'VSR2026120001');
+  assert.equal(await (service as any).buildSafeQuoteId(tx, now, 'VSR202612'), 'VSR2026120002');
+  assert.equal(historyReads(), 1);
+});
+
+test('VSR quotes continue after legacy quotes and route or revision suffixes', async () => {
+  const service = new PlanEngineService();
+  const { tx, counter } = vsrQuoteTransaction(0, ['DVI2026126-R2-V1', 'VSR2026120005-V3']);
+  const now = new Date(2026, 11, 2);
+  assert.equal(await (service as any).buildSafeQuoteId(tx, now, 'VSR202612'), 'VSR2026120007');
+  assert.equal(counter.last_sequence, 7);
+});
+
+test('VSR issues 9999 and rejects the next allocation without advancing the counter', async () => {
+  const service = new PlanEngineService();
+  const { tx, counter } = vsrQuoteTransaction(9998);
+  const now = new Date(2026, 11, 2);
+  assert.equal(await (service as any).buildSafeQuoteId(tx, now, 'VSR202612'), 'VSR2026129999');
+  await assert.rejects(
+    () => (service as any).buildSafeQuoteId(tx, now, 'VSR202612'),
+    /VSR quote limit of 9999 has been reached for 2026-12/,
+  );
+  assert.equal(counter.last_sequence, 9999);
 });
