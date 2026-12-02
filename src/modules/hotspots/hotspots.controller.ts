@@ -196,8 +196,8 @@ export class HotspotsController {
 // GET /hotspots/parking-charge/sample.csv
 @Get('parking-charge/sample.csv')
 @ApiOperation({ summary: 'Download parking charge sample CSV' })
-async downloadParkingChargeSample(@Res() res: Response) {
-  const csv = await this.svc.buildParkingChargeSampleCsv();
+async downloadParkingChargeSample(@Res() res: Response, @Query('format') format?: string) {
+  const csv = await this.svc.buildParkingChargeSampleCsv({ includeActualLocation: format === 'excel' });
 
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader(
