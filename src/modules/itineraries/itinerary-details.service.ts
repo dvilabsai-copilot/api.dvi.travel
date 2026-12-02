@@ -561,6 +561,8 @@ interface HotelCostOverride {
   breakdown?: CostBreakdownDto['hotelRateBreakdown'];
 }
 
+class HotelRateSnapshotMismatch extends BadRequestException {}
+
 @Injectable()
 export class ItineraryDetailsService {
   private readonly vehicleKmService = new ItineraryDetailsVehicleKmService();
@@ -722,7 +724,7 @@ export class ItineraryDetailsService {
       .filter((selection: any) => selection && !selection.__coveredByMultiNight);
     const snapshotRows = await this.hotelAvailabilitySnapshotService.getActiveRows(params.quoteId);
     if (!snapshotRows) {
-      throw new BadRequestException({
+      throw new HotelRateSnapshotMismatch({
         message: 'No persisted hotel availability snapshot exists. Reopen the itinerary to validate availability automatically.',
         code: 'HOTEL_AVAILABILITY_SNAPSHOT_MISSING',
       });
@@ -1037,7 +1039,7 @@ export class ItineraryDetailsService {
 
         const match = candidates[0]?.row;
         if (!match) {
-          throw new BadRequestException({
+          throw new HotelRateSnapshotMismatch({
             message: 'No current hotel availability for this stay',
             routeId,
             provider: selection.provider,
@@ -1230,9 +1232,8 @@ export class ItineraryDetailsService {
 
   /**
    * Build the details response from the just-persisted hotel selections.
-   * Selection-intent confirmation is a read-after-write operation; using the
-   * ordinary snapshot reconciliation here can reintroduce the previous
-   * availability selection before the next refresh updates that snapshot.
+   * The availability rows can still omit a newly restored Own Stay night.
+   * The saved recommendation can be priced from the committed rows in that case.
    */
   async getItineraryDetailsForSelectedHotelRates(
     planId: number,
@@ -1240,12 +1241,13 @@ export class ItineraryDetailsService {
     groupType: number,
     selections: Record<string, any> | any[],
   ): Promise<ItineraryDetailsResponseDto> {
-    const override = await this.buildSelectedHotelCostOverride({
-      planId,
-      quoteId,
-      selections,
-      groupType,
-    });
+    let override: HotelCostOverride;
+    try {
+      override = await this.buildSelectedHotelCostOverride({ planId, quoteId, selections, groupType });
+    } catch (error) {
+      if (!(error instanceof HotelRateSnapshotMismatch)) throw error;
+      return this.getItineraryDetails(quoteId, groupType);
+    }
     return this.getItineraryDetails(quoteId, groupType, undefined, override);
   }
 
