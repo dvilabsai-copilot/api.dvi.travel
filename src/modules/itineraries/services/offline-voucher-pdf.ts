@@ -29,7 +29,7 @@ export async function voucherDeliveryDeadline<T>(task: Promise<T>, ms: number, l
 // requests except the exact trusted logo image are blocked by the route below.
 export function prepareOfflineVoucherPrintHtml(html: string): string {
   const policy = '<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; script-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; img-src data: http: https:; base-uri &#39;none&#39;; form-action &#39;none&#39;; object-src &#39;none&#39;; frame-src &#39;none&#39;; connect-src &#39;none&#39;">';
-  const styles = '<style>' + "@media print { .panel {break-inside:auto!important} .room-panel tr,.info tr,.gst tr,.policy tr{break-inside:avoid} .room-panel thead{display:table-header-group} .bar,.room-heading{break-after:avoid} .room-scroll{overflow:visible!important} .room-panel table{min-width:0!important} .marketing{break-inside:avoid} .contact-art{display:block} }" + '</style>';
+  const styles = '<style>' + "@media print { .panel {break-inside:auto!important} .room-panel tr,.info tr,.gst tr,.policy tr{break-inside:avoid} .room-panel thead{display:table-header-group} .bar,.room-heading{break-after:avoid} .room-scroll{overflow:visible!important} .room-panel table{min-width:0!important} .marketing{break-inside:avoid} .contact-art{display:block} main{width:1000px!important;max-width:1000px!important;margin:0 auto!important;box-shadow:none!important} .hero{min-height:240px!important;padding-top:12px!important;padding-bottom:8px!important} .content{padding-bottom:8px!important} .intro,.top-grid,.bottom-grid,.room-panel,.payable{margin-bottom:10px!important} .info td,.gst td,.policy td{padding-top:4px!important;padding-bottom:4px!important} .room-panel th,.room-panel td{padding-top:5px!important;padding-bottom:5px!important} .action{margin:7px 0!important;padding:8px!important} .marketing{padding-top:12px!important;padding-bottom:12px!important} .marketing p,.benefits,.cta{margin-top:7px!important;margin-bottom:7px!important} .empty{padding:20px 12px!important} }" + '</style>';
   if (/<head\b[^>]*>/i.test(html)) return html.replace(/<head\b[^>]*>/i, tag => tag + policy + styles);
   if (/<html\b[^>]*>/i.test(html)) return html.replace(/<html\b[^>]*>/i, tag => tag + '<head>' + policy + styles + '</head>');
   throw new Error('Voucher PDF requires a complete HTML document.');
@@ -65,7 +65,21 @@ export async function renderOfflineVoucherPdf(voucher: OfflineVoucherPdf): Promi
     // PDF should not be sent with a missing corporate logo or artwork.
     const imagesOk = await voucherDeliveryDeadline(page.locator('img').evaluateAll(images => images.every(image => (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth > 0)), 5000, 'Voucher artwork verification');
     if (!imagesOk) throw new Error('Voucher artwork or company logo could not be loaded.');
-    const pdf = await page.pdf({ format: 'A4', scale: 0.72, printBackground: true, margin: { top: '6mm', right: '6mm', bottom: '6mm', left: '6mm' } });
+    // DVI stay-level voucher V1: size the complete print layout before rendering.
+    await page.emulateMedia({ media: 'print' });
+    const height = await page.locator('main').evaluate(main => Math.max(main.scrollHeight, main.getBoundingClientRect().height));
+    // A4 printable height, CSS pixels at 96dpi, with a small rounding reserve.
+    const available = (297 - 12) * 96 / 25.4 - 12;
+    const scale = Math.min(0.72, Math.floor(available / height * 1000) / 1000);
+    if (!Number.isFinite(scale) || scale < 0.55) throw new Error('Voucher PDF could not be generated. Hotel details exceed the readable single-page A4 layout.');
+    const options = { format: 'A4' as const, printBackground: true, margin: { top: '6mm', right: '6mm', bottom: '6mm', left: '6mm' } };
+    let pdf = await page.pdf({ ...options, scale });
+    // Chromium emits an uncompressed page-tree dictionary. Fail closed rather
+    // than dropping the second page or sending a partially clipped voucher.
+    const pageCount = (buffer: Buffer) => [...buffer.toString('latin1').matchAll(/\/Type\s*\/Pages\b[\s\S]{0,20000}?\/Count\s+(\d+)\b/g)].map(match => Number(match[1]));
+    const isOnePage = (buffer: Buffer) => { const counts = pageCount(buffer); return counts.length > 0 && Math.max(...counts) === 1; };
+    if (!isOnePage(pdf) && scale - 0.025 >= 0.55) pdf = await page.pdf({ ...options, scale: scale - 0.025 });
+    if (!isOnePage(pdf)) throw new Error('Voucher PDF could not be generated. Single-page output could not be verified.');
     if (pdf.subarray(0, 5).toString() !== '%PDF-') throw new Error('Voucher PDF generation failed.');
     return pdf;
     })(), 30000, "Voucher PDF rendering");

@@ -1299,7 +1299,7 @@ const locations = Array.from(locMap.values()).sort(
  * Generate the same parking-charge sample structure used by B2B.
  * One CSV row represents one hotspot + one vehicle type.
  */
-async buildParkingChargeSampleCsv(): Promise<string> {
+async buildParkingChargeSampleCsv(options: { includeActualLocation?: boolean } = {}): Promise<string> {
   const [hotspots, vehicleTypes, parkingCharges] = await Promise.all([
     this.prisma.dvi_hotspot_place.findMany({
       where: {
@@ -1313,6 +1313,7 @@ async buildParkingChargeSampleCsv(): Promise<string> {
         hotspot_ID: true,
         hotspot_name: true,
         hotspot_location: true,
+        hotspot_address: true,
       },
     }),
 
@@ -1369,6 +1370,7 @@ async buildParkingChargeSampleCsv(): Promise<string> {
       'Hotspot Location',
       'Vehicle Type',
       'Parking Charge',
+      ...(options.includeActualLocation ? ['Hotspot Address', 'Hotspot ID'] : []),
     ]
       .map(csvCell)
       .join(','),
@@ -1392,6 +1394,7 @@ async buildParkingChargeSampleCsv(): Promise<string> {
           hotspot.hotspot_location ?? '',
           vehicleType.vehicle_type_title ?? '',
           parkingCharge,
+          ...(options.includeActualLocation ? [hotspot.hotspot_address ?? '', hotspot.hotspot_ID] : []),
         ]
           .map(csvCell)
           .join(','),
