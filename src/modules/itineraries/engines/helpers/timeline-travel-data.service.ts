@@ -2,6 +2,8 @@ import { Prisma } from '@prisma/client';
 import { addSeconds, timeToSeconds } from './time.helper';
 import { DistanceHelper } from './distance.helper';
 import { TimelineAnchorPolicyService } from './timeline-anchor-policy.service';
+import { parseHotelSelectionSnapshot } from '../../utils/hotel-selection-identity.util';
+import { isHouseboatHotel } from '../../utils/hotel-category.util';
 
 type Tx = Prisma.TransactionClient;
 
@@ -15,6 +17,14 @@ export interface HotelRouteDetails {
   hotelCity: string | null;
   isHouseboat?: boolean;
   coords?: { lat: number; lon: number };
+}
+
+/** The route popup choice suppresses sightseeing even before hotel allocation. */
+export function resolveHouseboatSightseeingDay(
+  preference: unknown,
+  hotel: Pick<HotelRouteDetails, 'isHouseboat'> | null | undefined,
+): boolean {
+  return preference === true || hotel?.isHouseboat === true;
 }
 
 export interface ProjectedArrival {
@@ -68,20 +78,42 @@ export class TimelineTravelDataService {
     tx: Tx,
     planId: number,
     routeId: number,
+    groupType?: number,
   ): Promise<HotelRouteDetails | null> {
+    const plan = groupType == null
+      ? await tx.dvi_itinerary_plan_details.findUnique({
+          where: { itinerary_plan_ID: planId },
+          select: { selected_hotel_group_type: true },
+        })
+      : null;
+    const selectedGroup = groupType ?? plan?.selected_hotel_group_type ?? 1;
     const details = await (tx as any).dvi_itinerary_plan_hotel_details?.findFirst({
       where: {
         itinerary_plan_id: planId,
         itinerary_route_id: routeId,
-        group_type: 1,
+        group_type: selectedGroup,
         deleted: 0,
         status: 1,
       },
-      select: { hotel_id: true },
+      orderBy: { itinerary_plan_hotel_details_ID: 'desc' },
+      select: {
+        hotel_id: true,
+        selected_price_snapshot: true,
+      },
     });
 
-    const hotelId = Number(details?.hotel_id ?? 0) || 0;
-    if (!hotelId) return null;
+    if (!details) return null;
+    const snapshot = parseHotelSelectionSnapshot(details);
+    const snapshotIsHouseboat = isHouseboatHotel(snapshot);
+    const snapshotName = String(snapshot.hotelName ?? '').trim() || null;
+    const hotelId = Number(details.hotel_id ?? 0) || 0;
+    if (!hotelId) {
+      // Supplier houseboats may have no corresponding local hotel master ID.
+      // Keep the existing ordinary supplier hotel fallback unchanged.
+      return snapshotIsHouseboat
+        ? { hotelId, hotelName: snapshotName, hotelCity: null, isHouseboat: true }
+        : null;
+    }
 
     const hotel = await (tx as any).dvi_hotel?.findFirst({
       where: { hotel_id: hotelId },
@@ -94,7 +126,11 @@ export class TimelineTravelDataService {
       },
     });
 
-    if (!hotel) return { hotelId, hotelName: null, hotelCity: null };
+    if (!hotel) {
+      return snapshotIsHouseboat
+        ? { hotelId, hotelName: snapshotName, hotelCity: null, isHouseboat: true }
+        : { hotelId, hotelName: null, hotelCity: null };
+    }
 
     let hotelCity: string | null = null;
     const citySafe = Number(hotel.hotel_city) || 0;
@@ -134,7 +170,7 @@ export class TimelineTravelDataService {
       hotelId,
       hotelName: (hotel.hotel_name as string) ?? null,
       hotelCity,
-      isHouseboat: /house\s*boat/i.test(houseboatTag),
+      isHouseboat: snapshotIsHouseboat || /house\s*boat/i.test(houseboatTag),
       coords: hasCoords ? { lat, lon } : undefined,
     };
   }

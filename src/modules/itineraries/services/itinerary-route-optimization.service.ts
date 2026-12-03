@@ -1,4 +1,6 @@
 import { Injectable } from '@nestjs/common';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { ItineraryRouteRoadMatrix } from './itinerary-route-road-matrix.service';
 import { PrismaService } from '../../../prisma.service';
 import {
   ItineraryRouteNormalizationService,
@@ -74,6 +76,7 @@ export type RouteOptimizationCandidate = {
   routes: any[];
 
   metrics: RouteOptimizationScoreBreakdown;
+  segmentDistancesKm?: number[];
 };
 
 export type RouteOptimizationPreview = {
@@ -82,6 +85,9 @@ export type RouteOptimizationPreview = {
   originalRouteCount: number;
 
   originalRouteLocations: string[];
+  originalDistanceKm?: number;
+  searchExhaustive?: boolean;
+  distanceSource?: 'osrm' | 'stored';
 
   fixedArrival: string;
 
@@ -99,6 +105,9 @@ type EvaluatedCandidate = {
 
 @Injectable()
 export class ItineraryRouteOptimizationService {
+  // Nest providers are singletons: never keep the current itinerary matrix in
+  // a shared field. This scope follows only the async work of one preview.
+  private readonly roadMatrixScope = new AsyncLocalStorage<{ matrix?: ItineraryRouteRoadMatrix }>();
   private readonly routeMetricCache =
     new Map<
       string,
@@ -124,15 +133,31 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       return routes;
     }
 
-    // Existing Show Better Route behaviour remains automatic.
-    // The first candidate is always Best Overall.
-    return preview.candidates[0].routes;
+    // The ranking remains distance-first. Automatic saving must never
+    // replace a route unless the same road catalogue proves a saving.
+    const best = preview.candidates[0];
+    return typeof preview.originalDistanceKm === 'number' &&
+      best.metrics.totalDistanceKm < preview.originalDistanceKm
+      ? best.routes : routes;
   }
 
   async previewRouteOptions(
     routes: any[],
     plan?: any,
   ): Promise<RouteOptimizationPreview> {
+    // Explicit opt-in permits a safe deployment and a one-setting rollback.
+    // An enabled road request NEVER falls back to estimated master distance.
+    if (process.env.DVI_ROUTE_OPT_ROAD_MATRIX_ENABLED === 'true') {
+      return this.roadMatrixScope.run({}, () => this.previewRouteOptionsInternal(routes, plan));
+    }
+    return this.previewRouteOptionsInternal(routes, plan);
+  }
+
+  private async previewRouteOptionsInternal(
+    routes: any[],
+    plan?: any,
+  ): Promise<RouteOptimizationPreview> {
+    const roadScope = this.roadMatrixScope.getStore();
     const safeRoutes =
       Array.isArray(routes) ? routes : [];
 
@@ -190,7 +215,9 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       }
     };
 
-    const optimizerRoutes = safeRoutes.map((route) => {
+    // Exact selected location identity is required for coordinates. City aliases
+    // remain supported by the existing stored-distance mode.
+    const optimizerRoutes = roadScope ? safeRoutes : safeRoutes.map((route) => {
       const source = route?.location_name;
       const destination = route?.next_visiting_location;
       const resolvedSource = this.resolveRoadCityAlias(source);
@@ -277,12 +304,42 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       }`,
     );
 
-    // Load each unique road metric once before factorial candidate scoring.
-    await this.preloadRouteMetrics([
-      context.start,
-      ...middleLocations,
-      context.end,
-    ]);
+    if (roadScope) {
+      const literalChain = this.buildRawRouteLocations(optimizerRoutes);
+      if (literalChain.length !== optimizerRoutes.length + 1 ||
+          optimizerRoutes.some((route, index) =>
+            !this.sameLiteralLocation(route?.location_name, literalChain[index])) ||
+          (plan?.arrival_point && !this.sameLiteralLocation(plan.arrival_point, context.start)) ||
+          (plan?.departure_point && !this.sameLiteralLocation(plan.departure_point, context.end))) {
+        return this.buildFallbackPreview(safeRoutes, plan, 'Route endpoints are inconsistent. Your route remains unchanged.');
+      }
+      // Explicit via journeys are not represented by a direct city-pair matrix.
+      // Until via-aware scoring is integrated, preserve those itineraries exactly.
+      if (optimizerRoutes.some(route => String(route?.via_route ?? '').trim() ||
+          (Array.isArray(route?.via_routes) && route.via_routes.length > 0))) {
+        return this.buildFallbackPreview(safeRoutes, plan, 'Selected enroute visits require the original route.');
+      }
+      try {
+        roadScope.matrix = await ItineraryRouteRoadMatrix.load(this.prisma, literalChain);
+      } catch (error) {
+        console.warn('[RouteOptimization] Road matrix unavailable', {
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        return this.buildFallbackPreview(safeRoutes, plan, 'Verified road-distance data is unavailable. Your route remains unchanged.');
+      }
+    } else {
+      // Existing stored-distance workflow remains available for rollback.
+      await this.preloadRouteMetrics([context.start, ...middleLocations, context.end]);
+    }
+
+    const baselineChain = this.buildRawRouteLocations(optimizerRoutes);
+    const originalMetrics = baselineChain.length === optimizerRoutes.length + 1
+      ? await this.getChainSegmentDistances(baselineChain) : null;
+    if (!originalMetrics) {
+      return this.buildFallbackPreview(safeRoutes, plan,
+        'Original road distance unavailable. Your route remains unchanged.');
+    }
+    const originalDistanceKm = this.round(originalMetrics.reduce((sum, km) => sum + km, 0));
 
     let movableOrders: string[][];
 
@@ -355,10 +412,32 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       );
     }
 
-    const selected =
-      this.selectDisplayCandidates(
-        evaluated,
-      );
+    let selected = this.selectDisplayCandidates(evaluated);
+    if (roadScope?.matrix) {
+      // Do not replace equal-distance or longer journeys. Matrix distances are
+      // compared at the same displayed precision as the existing scorer.
+      if (evaluated[0].metrics.totalDistanceKm >= originalDistanceKm) {
+        return {
+          ...await this.buildFallbackPreview(safeRoutes, plan, 'No shorter valid route was found. Your route remains unchanged.'),
+          originalDistanceKm, searchExhaustive: useExhaustiveSearch, distanceSource: 'osrm',
+        };
+      }
+      const matrix = roadScope.matrix;
+      const verifiedOriginal = await matrix.verifyJourney(baselineChain);
+      if (!verifiedOriginal) {
+        return this.buildFallbackPreview(safeRoutes, plan, 'Original road journey could not be verified. Your route remains unchanged.');
+      }
+      // Only publish verified display candidates. If the minimum-distance
+      // candidate disagrees with the road provider, do not guess a replacement.
+      const baselineKey = this.routeLocationsKey(baselineChain);
+      const verified = await Promise.all(selected.map(({ candidate }) =>
+        this.routeLocationsKey(candidate.routeLocations) === baselineKey
+          ? Promise.resolve(verifiedOriginal) : matrix.verifyJourney(candidate.routeLocations)));
+      if (!verified[0] || verified[0].distanceKm >= verifiedOriginal.distanceKm) {
+        return this.buildFallbackPreview(safeRoutes, plan, 'Optimized road journey could not be verified. Your route remains unchanged.');
+      }
+      selected = selected.filter((_, index) => verified[index]);
+    }
 
     const bestCost =
       Math.max(
@@ -366,9 +445,9 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
         evaluated[0].metrics.totalCost,
       );
 
-    const candidates =
+    const candidates = await Promise.all(
       selected.map(
-        (selection, index) => {
+        async (selection, index) => {
           const optimizedRoutes =
             this.buildOptimizedRouteDtos(
               optimizerRoutes,
@@ -378,6 +457,23 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
               log,
             );
 
+          const segmentDistancesKm = (await this.getChainSegmentDistances(selection.candidate.routeLocations)) ?? undefined;
+          if (roadScope?.matrix && segmentDistancesKm) {
+            optimizedRoutes.forEach((route, i) => {
+              // Do not turn a local/stay-day billing allowance into zero km.
+              if (!this.sameLiteralLocation(route.location_name, route.next_visiting_location) &&
+                  !this.hasProtectedRouteSelection(route)) {
+                route.no_of_km = String(segmentDistancesKm[i]);
+              }
+              if (!this.sameLiteralLocation(route.location_name, optimizerRoutes[i].location_name) ||
+                  !this.sameLiteralLocation(route.next_visiting_location, optimizerRoutes[i].next_visiting_location)) {
+                route.itinerary_route_id = 0;
+              }
+              // Preserve the exact input calendar date and day number.
+              route.itinerary_route_date = optimizerRoutes[i].itinerary_route_date;
+              route.no_of_days = optimizerRoutes[i].no_of_days;
+            });
+          }
           return {
             rank: index + 1,
 
@@ -405,9 +501,11 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
               selection
                 .candidate
                 .metrics,
+            segmentDistancesKm,
           } satisfies RouteOptimizationCandidate;
         },
-      );
+      ),
+    );
 
     const best = candidates[0];
 
@@ -428,6 +526,9 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
         safeRoutes.length,
 
       originalRouteLocations,
+      originalDistanceKm,
+      searchExhaustive: useExhaustiveSearch,
+      distanceSource: roadScope ? 'osrm' : 'stored',
 
       fixedArrival:
         context.start,
@@ -647,6 +748,8 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
             !usedPairTemplateIndexes.has(
               candidateIndex,
             ) &&
+            (!this.hasProtectedRouteSelection(candidate) || candidateIndex === index) &&
+            (!this.hasProtectedRouteSelection(dayTemplate) || candidateIndex === index) &&
             this.sameLiteralLocation(
               candidate?.location_name,
               source,
@@ -726,6 +829,8 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
         newRoute,
       );
     }
+
+    if (this.roadMatrixScope.getStore()?.matrix) return optimizedRoutes;
 
         const startDate =
       new Date(
@@ -807,6 +912,32 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
         continue;
       }
 
+      // Preserve every literal destination occurrence and any day with
+      // selected via/houseboat/explore preferences. Existing stay expansion
+      // and repeated-destination ordering remain unchanged.
+      const originalChain = this.buildRawRouteLocations(routes);
+      if (!this.hasSameLocationMultiset(routeLocations, originalChain) ||
+          routes.some((route, i) => this.hasProtectedRouteSelection(route) &&
+            (!this.sameLiteralLocation(route.location_name, routeLocations[i]) ||
+             !this.sameLiteralLocation(route.next_visiting_location, routeLocations[i + 1])))) {
+        continue;
+      }
+      // Save-time master lookup must not be broken by an otherwise valid
+      // OSRM leg. Existing road pairs are left alone; new pairs need an active
+      // exact master record. No insert/update of Locations Master is performed.
+      const roadMatrix = this.roadMatrixScope.getStore()?.matrix;
+      if (roadMatrix && routeLocations.slice(1).some((destination, i) => {
+        const source = routeLocations[i];
+        const existed = routes.some(route => this.sameLiteralLocation(route.location_name, source) &&
+          this.sameLiteralLocation(route.next_visiting_location, destination));
+        return !existed && !roadMatrix.canSavePair(source, destination);
+      })) continue;
+      // Keep explicit dates and stay locations even for repeated visits. Do not
+      // move an explicit stay day to a different occurrence in road mode.
+      if (roadMatrix && routes.some((route, i) =>
+        this.sameLiteralLocation(route.location_name, route.next_visiting_location) &&
+        (!this.sameLiteralLocation(route.location_name, routeLocations[i]) ||
+         !this.sameLiteralLocation(route.next_visiting_location, routeLocations[i + 1])))) continue;
       const key =
         this.routeLocationsKey(
           routeLocations,
@@ -911,6 +1042,26 @@ return scoredCandidates.sort(
     }
 
     return expanded;
+  }
+
+  private hasProtectedRouteSelection(route: any): boolean {
+    return Boolean(String(route?.via_route ?? '').trim() ||
+      (Array.isArray(route?.via_routes) && route.via_routes.length) ||
+      route?.prefer_houseboats === true || Number(route?.prefer_houseboats) === 1 ||
+      Number(route?.direct_to_next_visiting_place) === 1);
+  }
+
+  // Baseline and candidate segment distances use exactly the same directional
+  // road metric cache as scoreRouteLocations. No air-distance or reverse fallback.
+  private async getChainSegmentDistances(chain: string[]): Promise<number[] | null> {
+    if (chain.length < 2) return null;
+    const distances: number[] = [];
+    for (let i = 0; i < chain.length - 1; i++) {
+      const metric = await this.getRouteMetric(chain[i], chain[i + 1]);
+      if (!metric.valid || !Number.isFinite(metric.distanceKm) || metric.distanceKm < 0) return null;
+      distances.push(metric.distanceKm);
+    }
+    return distances;
   }
 
   private async scoreRouteLocations(
@@ -2465,6 +2616,13 @@ const metrics =
       };
     }
 
+    const roadScope = this.roadMatrixScope.getStore();
+    if (roadScope) {
+      const metric = roadScope.matrix?.get(source, destination);
+      return metric
+        ? { source, destination, ...metric, valid: true }
+        : { source, destination, distanceKm: Infinity, durationMinutes: Infinity, valid: false };
+    }
     const cacheKey =
       `${this.routeLocationIdentity(source)}|` +
       `${this.routeLocationIdentity(destination)}`;

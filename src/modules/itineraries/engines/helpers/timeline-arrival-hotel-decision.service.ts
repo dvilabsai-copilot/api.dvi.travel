@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { DistanceHelper } from './distance.helper';
+import { resolveHouseboatSightseeingDay } from './timeline-travel-data.service';
 import { secondsToTime, timeToSeconds, wrapToDay } from './time.helper';
 import {
   ArrivalWindow,
@@ -429,8 +430,11 @@ const firstSightseeingMovementTime =
         shouldHotelLastByDistance,
       });
 
-      let forceNoSightseeingOnThisRoute =
-        !!hotelInfoForRoute?.isHouseboat;
+      const isHouseboatDay = resolveHouseboatSightseeingDay(
+        route.prefer_houseboats,
+        hotelInfoForRoute,
+      );
+      let forceNoSightseeingOnThisRoute = isHouseboatDay;
 
       const wrappedLastRouteArrivalDeadlineSeconds = wrapToDay(lastRouteArrivalDeadlineSeconds);
       const isTransferOnlyLastRouteByReportDeadline =
@@ -466,7 +470,7 @@ const firstSightseeingMovementTime =
         });
       }
 
-      if (!!hotelInfoForRoute?.isHouseboat) {
+     if (isHouseboatDay) {
         this.callbacks.logBookingRule({
           rule: 'HOUSEBOAT_SUPPRESSION',
           quoteId: (plan as any).quote_id ?? (plan as any).quoteId ?? (plan as any).quote_ID ?? null,
@@ -533,7 +537,8 @@ const firstSightseeingMovementTime =
       hotelDistanceFromArrivalKm,
       shouldHotelFirstByDistance,
       shouldHotelLastByDistance,
-      forceNoSightseeingOnThisRoute,
+isHouseboatDay,
+forceNoSightseeingOnThisRoute,
       wrappedLastRouteArrivalDeadlineSeconds,
       isTransferOnlyLastRouteByReportDeadline,
       effectiveRouteStartTime,
