@@ -21,6 +21,7 @@ import { TransportVoucherDetails } from "./dto/transport-voucher-details.dto";
 import { PlanEngineService } from "./engines/plan-engine.service";
 import { RouteEngineService } from "./engines/route-engine.service";
 import { HotspotEngineService } from "./engines/hotspot-engine.service";
+import { TimelineTravelDataService, resolveHouseboatSightseeingDay } from "./engines/helpers/timeline-travel-data.service";
 import { HotelEngineService } from "./engines/hotel-engine.service";
 import { TravellersEngineService } from "./engines/travellers-engine.service";
 import { VehiclesEngineService } from "./engines/vehicles-engine.service";
@@ -1815,6 +1816,7 @@ timingStepStartedAt =
           : await this.hotelAvailabilitySnapshotService.resetAndPersist(
               String(result.quoteId), Number(req?.user?.userId || 0),
             );
+        await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
         if (result.revisionCreated) {
           const details = await this.itineraryDetails.getItineraryDetails(String(result.quoteId));
           await publishItineraryRevision(this.prisma, result.planId, hotelSearch.searchRunId, String(details.overallCost));
@@ -1892,6 +1894,7 @@ timingStepStartedAt =
     }
 
     if (!isNewPlan || !hotelsRequired || !hasHotelNights || !result?.quoteId) {
+      await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
       this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'create-plan-complete-no-hotel-search',
@@ -1911,6 +1914,7 @@ timingStepStartedAt =
         String(result.quoteId),
         Number(req?.user?.userId || 0),
       );
+      await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
       timingStepStartedAt = this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'hotel-availability-reset',
@@ -1951,6 +1955,50 @@ timingStepStartedAt =
         hotelSearch: { status: 'FAILED' },
         cause: String((error as any)?.response?.message || (error as any)?.message || 'Hotel search failed'),
       });
+    }
+  }
+
+  /** Reconcile after the actual hotel selection is persisted, not before supplier allocation. */
+  private async reconcileHouseboatTimelineAfterSave(
+    planId: number,
+    changedRouteIds: readonly number[],
+    userId: number,
+  ): Promise<void> {
+    const changed = new Set(changedRouteIds.map(Number));
+    const travelData = new TimelineTravelDataService();
+    const rebuiltRouteIds = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${planId} FOR UPDATE`;
+      const routes = await tx.dvi_itinerary_route_details.findMany({
+        where: { itinerary_plan_ID: planId, deleted: 0, status: 1 },
+        select: { itinerary_route_ID: true, prefer_houseboats: true },
+        orderBy: { itinerary_route_ID: 'asc' },
+      });
+      const rebuilt: number[] = [];
+      for (const route of routes) {
+        const routeId = Number(route.itinerary_route_ID);
+        const selectedHotel = route.prefer_houseboats === true
+          ? null
+          : await travelData.getHotelDetailsForRoute(tx, planId, routeId);
+        const houseboatDay = resolveHouseboatSightseeingDay(route.prefer_houseboats, selectedHotel);
+        const visitWhere = { itinerary_plan_ID: planId, itinerary_route_ID: routeId, item_type: 4, deleted: 0, status: 1 };
+        const staleVisits = houseboatDay
+          ? await tx.dvi_itinerary_route_hotspot_details.count({ where: visitWhere }) : 0;
+        if (!changed.has(routeId) && staleVisits === 0) continue;
+        await this.hotspotEngine.rebuildRouteHotspots(tx, planId, undefined, {
+          scopeToRouteId: routeId,
+          preserveExistingHotspots: false,
+        });
+        if (houseboatDay && await tx.dvi_itinerary_route_hotspot_details.count({ where: visitWhere }) !== 0) {
+          throw new Error('Houseboat route still contains attractions after rebuild: ' + routeId);
+        }
+        rebuilt.push(routeId);
+        console.log('[HOUSEBOAT_TIMELINE_RECONCILED]', { planId, routeId, houseboatDay, staleVisits });
+      }
+      return rebuilt;
+    }, { timeout: 120000 });
+    if (rebuiltRouteIds.length > 0) {
+      await this.hotspotEngine.rebuildParkingCharges(planId, userId);
+      await this.forceRebuildVehiclePricingAfterHotspotChange(planId, rebuiltRouteIds.length === 1 ? rebuiltRouteIds[0] : undefined);
     }
   }
 

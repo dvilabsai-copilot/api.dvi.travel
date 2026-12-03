@@ -1,6 +1,10 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
-import { SystemRole, getRoleId } from '../../auth/constants/system-role.constants';
+import {
+  SystemRole,
+  getRoleId,
+  isLegacyTravelExpertUser,
+} from '../../auth/constants/system-role.constants';
 import {
   VEHICLE_ONLY_PREFERENCE,
   assertVehicleAgentHotelMutation,
@@ -20,6 +24,7 @@ export type ItineraryViewer = {
   guide_id?: unknown;
   vendorId?: unknown;
   vendor_id?: unknown;
+  permissionRoleId?: unknown;
 };
 
 export type ItineraryAccessDecision = {
@@ -89,7 +94,10 @@ async getQuoteAccessDecision(
 
 const isSharedTravelExpert =
   staffId > 0 &&
-  role === SystemRole.TRAVEL_EXPERT;
+  (
+    role === SystemRole.TRAVEL_EXPERT ||
+    isLegacyTravelExpertUser(viewer)
+  );
 
   if (
     allowSharedTravelExpertRead &&
@@ -195,8 +203,11 @@ if (
 
 // Allow Travel Experts to open shared unconfirmed itineraries for editing.
 if (
-  role === SystemRole.TRAVEL_EXPERT &&
   staffId > 0 &&
+  (
+    role === SystemRole.TRAVEL_EXPERT ||
+    isLegacyTravelExpertUser(viewer)
+  ) &&
   Number(plan.quotation_status) !== 1
 ) {
   return true;

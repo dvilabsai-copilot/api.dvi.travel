@@ -474,12 +474,31 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     }
   }
 
-  const result = await this.svc.createPlan(
-    dto,
-    req,
-    shouldOptimizeRoute,
-    type,
+const editingPlanId = Number(
+  dto?.plan?.itinerary_plan_id || 0
+);
+
+const editor = (req as any)?.user;
+
+if (
+  editingPlanId > 0 &&
+  (
+    getSavedLegRole(editor) === SavedLegRole.TRAVEL_EXPERT ||
+    isSavedLegLegacyTE(editor)
+  )
+) {
+  await this.itineraryAccessService.assertCanEditPlan(
+    editingPlanId,
+    editor,
   );
+}
+
+const result = await this.svc.createPlan(
+  dto,
+  req,
+  shouldOptimizeRoute,
+  type,
+);
 
   this.logger.log(`[ITINERARY_CREATE_TIMING] response ${JSON.stringify({
         planId: (result as any)?.planId || null,
