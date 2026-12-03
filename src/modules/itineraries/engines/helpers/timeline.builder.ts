@@ -71,6 +71,7 @@ import {
   buildSameCityRoutePolicyContexts,
   calculateSameCityPriorityLimit,
   filterSameCityAutomaticCandidates,
+  findIneligibleSameCityGapFillCandidates,
   findSameCityPolicyViolations,
   shouldDeferSameCityAutomaticCandidate,
   SameCityHotspotPolicyConfig,
@@ -5665,6 +5666,18 @@ if (!sharedFeasibility.feasible) {
           : 0;
         const dayOfWeekForGapFill = (jsDayForGapFill + 6) % 7;
 
+        const blockedGapFillCandidates = findIneligibleSameCityGapFillCandidates({
+          routeId: route.itinerary_route_ID,
+          candidates: selectedHotspots,
+          allHotspots,
+          contexts: sameCityRoutePolicyContexts,
+          config: sameCityHotspotPolicyConfig,
+          protectedHotspotIds: protectedScopedHotspotIds,
+          routeOnlyHotspotIds: sameCityRouteOnlyHotspotIds,
+          hotspotLocationMatchesCity: (location, cityKey) =>
+            this.hotspotLocationMatchesCity(location, cityKey),
+        });
+
         const persistedRouteRows = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
           where: {
             itinerary_plan_ID: planId,
@@ -5712,6 +5725,10 @@ if (!sharedFeasibility.feasible) {
             }
             if (this.isHotspotClosedOnDay(timingMap, hotspotId, dayOfWeekForGapFill)) {
               cycle4PrefilterRejects.push({ hotspotId, reason: 'closed_on_visit_day' });
+              return false;
+            }
+            if (blockedGapFillCandidates.has(h)) {
+              cycle4PrefilterRejects.push({ hotspotId, reason: 'outside_same_city_priority_range' });
               return false;
             }
             return true;

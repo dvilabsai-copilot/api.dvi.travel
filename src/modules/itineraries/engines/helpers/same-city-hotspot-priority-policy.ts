@@ -529,3 +529,32 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
   return violations;
 }
 
+export function findIneligibleSameCityGapFillCandidates<T extends CandidateLike>({
+  routeId,
+  candidates,
+  ...policy
+}: Omit<Parameters<typeof findSameCityPolicyViolations>[0], "rows"> & {
+  routeId: number;
+  candidates: T[];
+}): Set<T> {
+  if (!policy.config.enabled || policy.config.distributionMode !== "BALANCED" ||
+      !policy.contexts.get(routeId)?.eligible) return new Set();
+
+  const automaticCandidates = candidates.filter((candidate) =>
+    candidate.isManualSelection !== true && candidate.isManual !== true &&
+    Number(candidate.hotspot_plan_own_way) !== 1,
+  );
+  const violations = findSameCityPolicyViolations({
+    ...policy,
+    // Validate the fields the gap-fill visit will persist. The priority then
+    // comes from the hotspot master, just as it does in final validation.
+    rows: automaticCandidates.map((candidate) => ({
+      item_type: 4,
+      itinerary_route_ID: routeId,
+      hotspot_ID: candidate.hotspot_ID,
+    })),
+  });
+  const blockedIds = new Set(violations.map(({ hotspotId }) => hotspotId));
+  return new Set(automaticCandidates.filter((candidate) => blockedIds.has(Number(candidate.hotspot_ID))));
+}
+
