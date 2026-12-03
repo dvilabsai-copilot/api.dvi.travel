@@ -4,6 +4,7 @@ import {
   buildSameCityPoolDiagnostics,
   buildSameCityRoutePolicyContexts,
   calculateSameCityPriorityLimit,
+  findIneligibleSameCityGapFillCandidates,
   findSameCityPolicyViolations,
   filterSameCityAutomaticCandidates,
   shouldDeferSameCityAutomaticCandidate,
@@ -229,6 +230,45 @@ const main = (): void => {
     [],
     "final validation ignores explicitly route-only hotspots",
   );
+
+  const hyderabadRoutes = [1, 2, 3].map((day) => ({
+    itinerary_route_ID: day,
+    itinerary_route_date: `2026-12-${13 + day}`,
+    location_name: "Hyderabad",
+    next_visiting_location: "Hyderabad",
+  }));
+  const hyderabadPool = Array.from({ length: 22 }, (_, index) => ({
+    hotspot_ID: index + 1,
+    hotspot_location: "Hyderabad",
+    hotspot_to_location: "Hyderabad",
+    hotspot_priority: index + 1,
+  }));
+  const boundary = hyderabadPool[13];
+  const locked = { ...hyderabadPool[14], matched_bucket: "source" };
+  const manual = { ...locked, isManualSelection: true };
+  const protectedVisit = hyderabadPool[16];
+  const routeOnly = hyderabadPool[17];
+  const gapFill = {
+    routeId: 2,
+    candidates: [boundary, locked, manual, protectedVisit, routeOnly],
+    allHotspots: hyderabadPool,
+    contexts: buildSameCityRoutePolicyContexts(hyderabadRoutes, cityKey),
+    config: { enabled: true, maxPriority: 30, baseIncrement: 10, distributionMode: "BALANCED" },
+    hotspotLocationMatchesCity: matchesCity,
+    protectedHotspotIds: new Set([protectedVisit.hotspot_ID]),
+    routeOnlyHotspotIds: new Set([routeOnly.hotspot_ID]),
+  };
+  assert.deepEqual(
+    [...findIneligibleSameCityGapFillCandidates(gapFill)],
+    [locked],
+    "Day 2 gap fill skips priority 15 while admitting priority 14 and preserving manual and exempt visits",
+  );
+  assert.equal(findIneligibleSameCityGapFillCandidates({ ...gapFill, routeId: 3 }).size, 0);
+  assert.equal(findIneligibleSameCityGapFillCandidates({ ...gapFill, candidates: [] }).size, 0);
+  assert.equal(findIneligibleSameCityGapFillCandidates({
+    ...gapFill,
+    config: { ...gapFill.config, enabled: false },
+  }).size, 0);
 
   const capacityLimited = filterSameCityAutomaticCandidates({
     candidates: [
