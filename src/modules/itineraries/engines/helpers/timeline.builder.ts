@@ -545,7 +545,7 @@ const reservedSameCityHotspotIdsByRoute =
       routes,
       (value: string) => this.canonicalCityKey(value),
     );
-    const sameCityRouteOnlyHotspotIds = new Set<number>();
+    const routeOnlyHotspotIdsByRoute = new Map<number, ReadonlySet<number>>();
 
  // Create hotspot lookup map for O(1) access (avoid repeated DB queries)
     const hotspotMap = new Map();
@@ -800,9 +800,7 @@ for (const route of scopedRoutes) {
         .map((candidate: any) => Number(candidate?.hotspot_ID || 0))
         .filter((hotspotId) => hotspotId > 0),
     );
-    for (const hotspotId of routeOnlyHotspotIds) {
-      sameCityRouteOnlyHotspotIds.add(hotspotId);
-    }
+    routeOnlyHotspotIdsByRoute.set(route.itinerary_route_ID, routeOnlyHotspotIds);
 
     const futureSameCityCapacity = sameCityRoutePolicyContext?.eligible
       ? routes.reduce((total, futureRoute) => {
@@ -5673,7 +5671,7 @@ if (!sharedFeasibility.feasible) {
           contexts: sameCityRoutePolicyContexts,
           config: sameCityHotspotPolicyConfig,
           protectedHotspotIds: protectedScopedHotspotIds,
-          routeOnlyHotspotIds: sameCityRouteOnlyHotspotIds,
+          routeOnlyHotspotIdsByRoute,
           hotspotLocationMatchesCity: (location, cityKey) =>
             this.hotspotLocationMatchesCity(location, cityKey),
         });
@@ -8105,7 +8103,7 @@ if (
         contexts: sameCityRoutePolicyContexts,
         config: sameCityHotspotPolicyConfig,
         protectedHotspotIds: protectedScopedHotspotIds,
-        routeOnlyHotspotIds: sameCityRouteOnlyHotspotIds,
+        routeOnlyHotspotIdsByRoute,
         hotspotLocationMatchesCity: (location: string, cityKey: string) =>
           this.hotspotLocationMatchesCity(location, cityKey),
       });

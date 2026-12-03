@@ -222,7 +222,7 @@ const main = (): void => {
     ],
     contexts,
     config: { enabled: true, maxPriority: 5, baseIncrement: 2, distributionMode: "BALANCED" },
-    routeOnlyHotspotIds: new Set([8]),
+    routeOnlyHotspotIdsByRoute: new Map([[1, new Set([8])]]),
     hotspotLocationMatchesCity: matchesCity,
   });
   assert.deepEqual(
@@ -256,7 +256,7 @@ const main = (): void => {
     config: { enabled: true, maxPriority: 30, baseIncrement: 10, distributionMode: "BALANCED" },
     hotspotLocationMatchesCity: matchesCity,
     protectedHotspotIds: new Set([protectedVisit.hotspot_ID]),
-    routeOnlyHotspotIds: new Set([routeOnly.hotspot_ID]),
+    routeOnlyHotspotIdsByRoute: new Map([[2, new Set([routeOnly.hotspot_ID])]]),
   };
   assert.deepEqual(
     [...findIneligibleSameCityGapFillCandidates(gapFill)],
@@ -269,6 +269,28 @@ const main = (): void => {
     ...gapFill,
     config: { ...gapFill.config, enabled: false },
   }).size, 0);
+
+  const crossRoutePolicy = {
+    ...gapFill,
+    candidates: [locked],
+    allHotspots: [...hyderabadPool, ...[23, 24].map((id) => ({
+      ...boundary, hotspot_ID: id, hotspot_priority: id,
+    }))],
+    routeOnlyHotspotIdsByRoute: new Map([[3, new Set([23, 24])]]),
+  };
+  const day2Row = { item_type: 4, itinerary_route_ID: 2, hotspot_ID: locked.hotspot_ID };
+  assert.equal(findIneligibleSameCityGapFillCandidates(crossRoutePolicy).size, 0);
+  assert.deepEqual(
+    findSameCityPolicyViolations({ ...crossRoutePolicy, rows: [day2Row] }),
+    [],
+    "Day 3 corridor classifications do not reduce Day 2's already scheduled priority range",
+  );
+  const sameRoutePolicy = {
+    ...crossRoutePolicy,
+    routeOnlyHotspotIdsByRoute: new Map([[2, new Set([23, 24])]]),
+  };
+  assert.deepEqual([...findIneligibleSameCityGapFillCandidates(sameRoutePolicy)], [locked]);
+  assert.equal(findSameCityPolicyViolations({ ...sameRoutePolicy, rows: [day2Row] })[0]?.limit, 14);
 
   const capacityLimited = filterSameCityAutomaticCandidates({
     candidates: [
