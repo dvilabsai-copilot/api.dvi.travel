@@ -28,7 +28,10 @@ import { getFinalTerminalDepartureText } from './utils/final-terminal-departure-
 import { shouldOmitSyntheticDepartureStart } from './utils/departure-timeline-display.util';
 import { getTransportEarlyArrivalMessage } from './transport-early-arrival';
 import { ItineraryHotelDetailsTboService } from './itinerary-hotel-details-tbo.service';
-import { SystemRole } from '../auth/constants/system-role.constants';
+import {
+  SystemRole,
+  isLegacyTravelExpertUser,
+} from '../auth/constants/system-role.constants';
 import { HotelAvailabilitySnapshotService } from './services/hotel-availability-snapshot.service';
 import { GlobalSettingsService } from '../settings/global-settings/global-settings.service';
 import { hotelStayTotal } from './utils/hotel-stay-pricing.util';
@@ -53,6 +56,10 @@ import {
 import { shouldSkipRepeatedHotelNight } from './utils/hotel-route-total.util';
 import { resolveVehicleTermsCondition } from './utils/vehicle-terms.util';
 import { getHotspotClosingGraceMinutes } from './utils/hotspot-closing-grace.util';
+import {
+  TimelineTravelDataService,
+  resolveHouseboatSightseeingDay,
+} from './engines/helpers/timeline-travel-data.service';
 
 // ---------------------------------------------------------------------------
 // DTOs for Itinerary Details response (shared shape with frontend)
@@ -523,6 +530,7 @@ guestFoodPreferenceName?: string | null;
 days: {
   id: number;
   dayNumber: number;
+  preferHouseboats?: boolean;
   date: Date | string;
   locationId: number;
   departure: string;
@@ -2570,9 +2578,24 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
 
     const days: any[] = [];
     const entryTicketBreakdown: EntryTicketBreakdownDto[] = [];
+    const timelineTravelData = new TimelineTravelDataService();
 
     for (let index = 0; index < routes.length; index++) {
       const route = routes[index];
+      // Match the persisted draft timeline, not a temporary recommendation preview.
+      // Keep confirmed and transport-only lookups on their existing preference path.
+      const selectedRouteHotel = confirmedPlan || isVehicleOnly || route.prefer_houseboats === true
+        ? null
+        : await timelineTravelData.getHotelDetailsForRoute(
+            this.prisma,
+            planId,
+            route.itinerary_route_ID,
+            savedHotelGroupType ?? 1,
+          );
+      const isHouseboatDay = resolveHouseboatSightseeingDay(
+        route.prefer_houseboats,
+        selectedRouteHotel,
+      );
       const finalTerminalDepartureText = getFinalTerminalDepartureText({
         routeIndex: index,
         routeCount: routes.length,
@@ -2733,12 +2756,16 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
 
  // Push CTA immediately before the upcoming travel segment so it renders:
  // Attraction CTA Travel Attraction CTA Travel
-      const pushHotspotAnchorPlaceholder = (payload: {
-        from: string;
-        to: string;
-        timeRange: string | null;
-      }) => {
-        segments.push({
+    const pushHotspotAnchorPlaceholder = (payload: {
+  from: string;
+  to: string;
+  timeRange: string | null;
+}) => {
+  if (isHouseboatDay) {
+    return;
+  }
+
+  segments.push({
           type: 'hotspot' as const,
           text: 'Click to Add Hotspot',
           locationId: route.location_id ? Number(route.location_id) : null,
@@ -4788,9 +4815,10 @@ const dayDistance = this.formatKm(totalDistanceNum);
         });
       }
 
-     days.push({
+days.push({
   id: route.itinerary_route_ID,
   dayNumber: index + 1,
+  preferHouseboats: isHouseboatDay,
   date: route.itinerary_route_date,
   locationId: Number(route.location_id || 0),
   departure:
@@ -8186,7 +8214,10 @@ let roleOr: any | null = null;
 // Only Travel Experts can view all Latest Itineraries.
 const canViewAllLatestItineraries =
   input_staff_id > 0 &&
-  logged_user_level === SystemRole.TRAVEL_EXPERT;
+  (
+    logged_user_level === SystemRole.TRAVEL_EXPERT ||
+    isLegacyTravelExpertUser(u)
+  );
 
 if (canViewAllLatestItineraries) {
   // No creator or assigned-Agent restriction.

@@ -18,6 +18,11 @@ import {
   assertVehicleAgentUpdatePolicy,
 } from '../policies/vehicle-agent.policy';
 import {
+  SystemRole,
+  getRoleId,
+  isLegacyTravelExpertUser,
+} from '../../auth/constants/system-role.constants';
+import {
   inferCanonicalHotelRatePlanCode,
   inferCanonicalHotelRatePlanCodeFromMealFlags,
 } from '../../hotels/hotel-rate-plans';
@@ -564,27 +569,61 @@ export class ItineraryPlanPersistenceService {
     const shouldCheckLocalDbHotels =
       String(process.env.LOCAL_DB_HOTEL_CHECK || 'true').toLowerCase() === 'true';
 
-    const existingPlanId = Number((dto?.plan as any)?.itinerary_plan_id || 0);
-    assertVehicleAgentNoHotelPayload(u, dto);
-    if (existingPlanId > 0) {
-      const existingPlan = await this.prisma.dvi_itinerary_plan_details.findUnique({
-        where: { itinerary_plan_ID: existingPlanId },
-        select: { agent_id: true, itinerary_preference: true },
-      });
-      if (!existingPlan) throw new NotFoundException('Itinerary plan not found');
-      assertVehicleAgentUpdatePolicy(u, existingPlan, dto.plan);
-    } else {
-      assertVehicleAgentCreatePolicy(u, dto.plan);
-    }
+ const existingPlanId = Number(
+  (dto?.plan as any)?.itinerary_plan_id || 0
+);
 
- // If user is an agent, force their agentId
-    if (agentId > 0) {
-      dto.plan.agent_id = agentId;
-    }
- // If user is a staff/travel expert, force their staffId
-    if (staffId > 0) {
-      dto.plan.staff_id = staffId;
-    }
+const isTravelExpertEditor =
+  Number(u.staffId ?? u.staff_id ?? 0) > 0 &&
+  (
+    getRoleId(u) === SystemRole.TRAVEL_EXPERT ||
+    isLegacyTravelExpertUser(u)
+  );
+
+let preserveSharedDraftOwner = false;
+
+assertVehicleAgentNoHotelPayload(u, dto);
+
+if (existingPlanId > 0) {
+  const existingPlan =
+    await this.prisma.dvi_itinerary_plan_details.findUnique({
+      where: { itinerary_plan_ID: existingPlanId },
+      select: {
+        agent_id: true,
+        staff_id: true,
+        quotation_status: true,
+        itinerary_preference: true,
+      },
+    });
+
+  if (!existingPlan) {
+    throw new NotFoundException('Itinerary plan not found');
+  }
+
+  assertVehicleAgentUpdatePolicy(u, existingPlan, dto.plan);
+
+  if (
+    isTravelExpertEditor &&
+    Number(existingPlan.quotation_status) !== 1
+  ) {
+    preserveSharedDraftOwner = true;
+
+    dto.plan.agent_id = existingPlan.agent_id;
+    dto.plan.staff_id = existingPlan.staff_id;
+  }
+} else {
+  assertVehicleAgentCreatePolicy(u, dto.plan);
+}
+
+if (!preserveSharedDraftOwner) {
+  if (agentId > 0) {
+    dto.plan.agent_id = agentId;
+  }
+
+  if (staffId > 0) {
+    dto.plan.staff_id = staffId;
+  }
+}
 
     let createPlanStage = 'route_optimization';
     let pendingRevisionPlanId: number | undefined;
@@ -1064,7 +1103,8 @@ stepStartedAt = this.logItineraryApiTiming({
 const shouldRebuildTimeline =
   shouldRebuildRouteData ||
   itineraryStartTimeChanged ||
-  itineraryEndTimeChanged;
+  itineraryEndTimeChanged ||
+  houseboatPreferenceRouteIds.length > 0;
       // Hotel selections are derived from these plan-level preferences. Keep
       // route rows/hotspots intact for a preference-only edit, but rebuild the
       // hotel rows so stale category/meal/room selections cannot survive.
@@ -1853,13 +1893,14 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
     const shouldBuildVehicles =
       Number(dto?.plan?.itinerary_preference || 0) === 2 ||
       Number(dto?.plan?.itinerary_preference || 0) === 3;
-    const shouldRebuildVehicleRates = shouldBuildVehicles && (
-      !isPlanUpdate ||
-      result.routeChanged ||
-      itineraryStartTimeChanged ||
-      itineraryEndTimeChanged ||
-      result.vehicleSelectionChanged
-    );
+const shouldRebuildVehicleRates = shouldBuildVehicles && (
+  !isPlanUpdate ||
+  result.routeChanged ||
+  itineraryStartTimeChanged ||
+  itineraryEndTimeChanged ||
+  result.vehicleSelectionChanged ||
+  result.houseboatPreferenceRouteIds.length > 0
+);
 
     if (shouldRebuildVehicleRates) {
       createPlanStage = 'post_transaction_vehicle_build_sync';

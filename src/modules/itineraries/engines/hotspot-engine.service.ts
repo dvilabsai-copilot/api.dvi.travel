@@ -87,7 +87,54 @@ export class HotspotEngineService {
 // 1.5) EXTRACT MANUAL HOTSPOTS BEFORE DELETION
 // During a route-scoped rebuild, only manual hotspots from that route
 // must participate. Other days must remain untouched.
+const houseboatRoutes =
+  await tx.dvi_itinerary_route_details.findMany({
+    where: {
+      itinerary_plan_ID: planId,
+      prefer_houseboats: true,
+      deleted: 0,
+      status: 1,
+    },
+    select: {
+      itinerary_route_ID: true,
+    },
+  });
+
+const houseboatRouteIds = new Set(
+  houseboatRoutes.map(
+    route => Number(route.itinerary_route_ID),
+  ),
+);
+
+// Houseboat days must not restore previous manual attractions after the builder skips sightseeing.
+const houseboatManualRouteIds = new Set<number>();
+const manualCandidateRouteIds = [...new Set<number>(existingHotspots
+  .filter((h: any) => Number(h.hotspot_plan_own_way || 0) === 1 && Number(h.deleted || 0) === 0)
+  .map((h: any) => Number(h.itinerary_route_ID || 0))
+  .filter((id: number) => id > 0 && (!options?.scopeToRouteId || id === Number(options.scopeToRouteId))))];
+if (manualCandidateRouteIds.length > 0) {
+  const travelData = new TimelineTravelDataService();
+  const manualRoutes = await tx.dvi_itinerary_route_details.findMany({
+    where: { itinerary_plan_ID: planId, itinerary_route_ID: { in: manualCandidateRouteIds }, deleted: 0, status: 1 },
+    select: { itinerary_route_ID: true, prefer_houseboats: true },
+  });
+  for (const route of manualRoutes) {
+    const hotel = route.prefer_houseboats === true ? null : await travelData.getHotelDetailsForRoute(tx, planId, route.itinerary_route_ID);
+    if (route.prefer_houseboats === true || hotel?.isHouseboat === true) {
+      houseboatManualRouteIds.add(Number(route.itinerary_route_ID));
+    }
+  }
+}
 const manualHotspots = existingHotspots.filter((h: any) => {
+  if (houseboatManualRouteIds.has(Number(h.itinerary_route_ID || 0))) return false;
+  if (
+    houseboatRouteIds.has(
+      Number(h.itinerary_route_ID),
+    )
+  ) {
+    return false;
+  }
+
   const isActiveManual =
     Number(h.hotspot_plan_own_way || 0) === 1 &&
     Number(h.deleted || 0) === 0;

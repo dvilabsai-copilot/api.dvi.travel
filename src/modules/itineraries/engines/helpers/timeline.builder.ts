@@ -1142,7 +1142,8 @@ for (const route of scopedRoutes) {
         hotelDistanceFromArrivalKm,
         shouldHotelFirstByDistance,
         shouldHotelLastByDistance,
-        forceNoSightseeingOnThisRoute,
+isHouseboatDay,
+forceNoSightseeingOnThisRoute,
         wrappedLastRouteArrivalDeadlineSeconds,
                 isTransferOnlyLastRouteByReportDeadline,
         skipInitialRefreshmentForImmediateHotelCheckin,
@@ -1562,7 +1563,7 @@ const getTransportDay1CandidateEndSeconds = (
       ) as SelectedHotspot[];
       const { routeDesiredMovableSet, desiredMovableOrderRank, routePreferredAdjacencyPairs } = manualPlacementOrdering;
 
-      selectedHotspots = await this.destinationReservationService.apply({
+      selectedHotspots = isHouseboatDay ? [] : await this.destinationReservationService.apply({
         tx,
         planId,
         routeIndex,
@@ -1619,7 +1620,7 @@ const getTransportDay1CandidateEndSeconds = (
       const { hasOnlySourceFallbackCandidates } = carryForwardAttachment;
       this.logTimeline('[TIMELINE] Selected hotspots for route:', selectedHotspots.length);
  // Matrix-assisted auto-build merge (optional, behind feature flag)
-      selectedHotspots = await this.matrixAutobuildService.apply({
+      selectedHotspots = isHouseboatDay ? [] : await this.matrixAutobuildService.apply({
         tx,
         route,
         plan,
@@ -1679,6 +1680,7 @@ const getTransportDay1CandidateEndSeconds = (
  * - reorder the remaining sightseeing unnecessarily
  */
 if (
+  !isHouseboatDay &&
   options?.scopeToRouteId &&
   Array.isArray(existingHotspots) &&
   options?.preserveExistingHotspots !== false
@@ -1952,7 +1954,11 @@ let hotspotQueryCount = 0;
 let distanceCalcCount = 0;
 let operatingHoursCount = 0;
 
-if (isDay1DifferentCities) {
+if (isHouseboatDay) {
+  // Do not enter either sightseeing scheduler. Hotel transfer/check-in below stays intact.
+  selectedHotspots = [];
+  this.logBookingRule({ rule: 'HOUSEBOAT_SCHEDULER_BYPASSED', planId, routeId: route.itinerary_route_ID });
+} else if (isDay1DifferentCities) {
  // DAY-1 DIFFERENT CITIES: Strict priority walk with operating hour waiting
  // Process each hotspot in priority order, wait for next operating window if needed
 
@@ -7163,7 +7169,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
  // - only candidates already selected/classified for this route
  // - still respects duplicate guard, operating hours, route end, and
  // final departure/arrival deadline.
-      if (isLastRoute) {
+      if (isLastRoute && !isHouseboatDay) {
         const currentRouteId = Number(route.itinerary_route_ID || 0);
 
         const hasAttractionOnCurrentRoute = hotspotRows.some(
