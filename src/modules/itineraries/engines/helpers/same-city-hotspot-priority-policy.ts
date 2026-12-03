@@ -457,7 +457,7 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
   config,
   hotspotLocationMatchesCity,
   protectedHotspotIds = new Set<number>(),
-  routeOnlyHotspotIds = new Set<number>(),
+  routeOnlyHotspotIdsByRoute,
 }: {
   rows: T[];
   allHotspots: HotspotLike[];
@@ -465,7 +465,7 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
   config: SameCityHotspotPolicyConfig;
   hotspotLocationMatchesCity: (location: string, cityKey: string) => boolean;
   protectedHotspotIds?: Set<number>;
-  routeOnlyHotspotIds?: Set<number>;
+  routeOnlyHotspotIdsByRoute?: ReadonlyMap<number, ReadonlySet<number>>;
 }): SameCityPolicyViolation[] {
   if (!config.enabled || config.distributionMode !== "BALANCED") return [];
 
@@ -486,13 +486,14 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
 
     const context = contexts.get(routeId);
     if (!context?.eligible || !context.cityKey) continue;
+    const routeOnlyHotspotIds = routeOnlyHotspotIdsByRoute?.get(routeId);
 
     const master = poolById.get(hotspotId) || row;
     const bucket = String((row as any).matched_bucket || (row as any).__bucket || "").toLowerCase();
     const location = String(master.hotspot_location || row.hotspot_location || "");
     const toLocation = String(master.hotspot_to_location || row.hotspot_to_location || "").trim();
     if (["en_route", "enroute", "source_to_destination", "via", "boundary", "corridor"].includes(bucket)) continue;
-    if (routeOnlyHotspotIds.has(hotspotId)) continue;
+    if (routeOnlyHotspotIds?.has(hotspotId)) continue;
     if (!hotspotLocationMatchesCity(location, context.cityKey)) continue;
     if (toLocation && !hotspotLocationMatchesCity(toLocation, context.cityKey)) continue;
 
@@ -501,7 +502,7 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
       const candidateLocation = String(candidate.hotspot_location || "");
       const candidateToLocation = String(candidate.hotspot_to_location || "").trim();
       return candidateId > 0 &&
-        !routeOnlyHotspotIds.has(candidateId) &&
+        !routeOnlyHotspotIds?.has(candidateId) &&
         Number(candidate.deleted || 0) === 0 &&
         Number(candidate.status ?? 1) !== 0 &&
         hotspotLocationMatchesCity(candidateLocation, context.cityKey) &&
