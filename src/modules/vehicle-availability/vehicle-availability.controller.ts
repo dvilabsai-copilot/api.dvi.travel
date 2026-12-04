@@ -1,3 +1,5 @@
+import { AuthGuard } from '@nestjs/passport';
+import { Req, ForbiddenException } from '@nestjs/common';
 // REPLACE-WHOLE-FILE
 // src/modules/vehicle-availability/vehicle-availability.controller.ts
 
@@ -39,6 +41,15 @@ class TransportAvailabilityAdminGuard implements CanActivate {
 @ApiBearerAuth()
 @Controller('vehicle-availability')
 export class VehicleAvailabilityController {
+@Get('vendor-own-chart')
+  @UseGuards(AuthGuard('jwt'))
+  async vendorOwnChart(@Req() req: any, @Query() query: VehicleAvailabilityQueryDto) {
+    if (getRoleId(req?.user) !== SystemRole.VENDOR) {
+      throw new ForbiddenException('Vendor access required.');
+    }
+    return this.service.getVendorOwnAvailabilityChart(String(req?.user?.userId ?? ''), query);
+  }
+
  constructor(private readonly service: VehicleAvailabilityService) {}
 
 // ---------------------------------------------------------------------------

@@ -1010,6 +1010,71 @@ async login(
   email: string,
   password: string,
 ) {
+    // DVI_VENDOR_AUTH_LOGIN_DIRECT_V3: Only handle ambiguous duplicate VENDOR logins here.
+    // Verify password on the uniquely active linked Vendor, never on a shadow legacy row.
+    const dviVendorNormalizedEmail = String(email ?? '').trim().toLowerCase();
+    const dviVendorLoginRows = await this.prisma.$queryRaw<Array<{
+      userID: bigint; roleID: number | null; vendor_id: bigint | null;
+      status: number | null; deleted: number | null;
+      userapproved: number | null; userbanned: number | null;
+    }>>`
+      SELECT userID, roleID, vendor_id, status, deleted, userapproved, userbanned
+      FROM dvi_users
+      WHERE LOWER(TRIM(useremail)) = ${dviVendorNormalizedEmail}
+        AND deleted = 0
+      ORDER BY userID ASC
+    `;
+    if (
+      dviVendorLoginRows.length > 1 &&
+      dviVendorLoginRows.every((row) => Number(row.roleID ?? 0) === 2)
+    ) {
+      const dviVendorValidRows = dviVendorLoginRows.filter((row) =>
+        Number(row.status ?? 0) === 1 &&
+        Number(row.deleted ?? 0) === 0 &&
+        Number(row.userapproved ?? 0) === 1 &&
+        Number(row.userbanned ?? 0) === 0 &&
+        Number(row.vendor_id ?? 0) > 0
+      );
+      if (dviVendorValidRows.length !== 1) {
+        throw new UnauthorizedException('Unable to identify a unique active Vendor login.');
+      }
+      const dviVendorTargetRow = dviVendorValidRows[0];
+      const dviVendorId = Number(dviVendorTargetRow.vendor_id);
+      if (!Number.isSafeInteger(dviVendorId) || dviVendorId <= 0) {
+        throw new UnauthorizedException('Invalid linked Vendor account.');
+      }
+      const dviVendorRecord = await this.prisma.dvi_vendor_details.findFirst({
+        where: { vendor_id: dviVendorId, deleted: 0, status: 1 },
+        select: { vendor_id: true },
+      });
+      if (!dviVendorRecord) {
+        throw new UnauthorizedException('Linked Vendor record is unavailable.');
+      }
+      const dviVendorTargetUser = await this.prisma.dvi_users.findUnique({
+        where: { userID: dviVendorTargetRow.userID },
+      });
+      if (
+        !dviVendorTargetUser || Number(dviVendorTargetUser.roleID) !== 2 ||
+        Number(dviVendorTargetUser.status) !== 1 ||
+        Number(dviVendorTargetUser.deleted) !== 0 ||
+        Number(dviVendorTargetUser.userapproved) !== 1 ||
+        Number(dviVendorTargetUser.userbanned) !== 0 ||
+        Number(dviVendorTargetUser.vendor_id) !== dviVendorId ||
+        String(dviVendorTargetUser.useremail ?? '').trim().toLowerCase() !== dviVendorNormalizedEmail
+      ) {
+        throw new UnauthorizedException('Vendor login record changed. Please retry.');
+      }
+      this.assertLoginAllowed(dviVendorTargetUser);
+      const dviVendorHash = String(dviVendorTargetUser.password ?? '');
+      const dviVendorPasswordIsValid = isBcryptPasswordHash(dviVendorHash)
+        ? await bcrypt.compare(password, dviVendorHash)
+        : verifyLegacyPhpPassword(password, dviVendorHash);
+      if (!dviVendorPasswordIsValid) {
+        throw new UnauthorizedException('Invalid credentials');
+      }
+      return this.buildLoginResponse(dviVendorTargetUser);
+    }
+
     const user =
       await this.validateUser(
         email,

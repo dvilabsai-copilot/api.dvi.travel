@@ -1,3 +1,4 @@
+import { ForbiddenException } from '@nestjs/common';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
   Prisma,
@@ -21,6 +22,37 @@ type Nullable<T> = T | null;
 
 @Injectable()
 export class VehicleAvailabilityService {
+async getVendorOwnAvailabilityChart(userId: string, query: VehicleAvailabilityQueryDto) {
+    // DVI_VENDOR_CHART_NO_SCHEMA_SAFE_V1: never use a missing availability-period table.
+    let userKey: bigint;
+    try { userKey = BigInt(userId); } catch { throw new ForbiddenException('Invalid Vendor identity.'); }
+    if (userKey <= 0n) throw new ForbiddenException('Invalid Vendor identity.');
+    const user = await this.prisma.dvi_users.findFirst({
+      where: { userID: userKey, roleID: 2, status: 1, deleted: 0, userapproved: 1, userbanned: 0 },
+      select: { vendor_id: true },
+    });
+    const ownVendorId = Number(user?.vendor_id ?? 0);
+    if (!Number.isSafeInteger(ownVendorId) || ownVendorId <= 0) {
+      throw new ForbiddenException('Your Vendor account has no valid vendor association.');
+    }
+    const vendor = await this.prisma.dvi_vendor_details.findFirst({
+      where: { vendor_id: ownVendorId, status: 1, deleted: 0 },
+      select: { vendor_name: true },
+    });
+    if (!vendor) throw new ForbiddenException('Your Vendor account has no active vendor record.');
+    // Do not permit a forged vendorId/vendorIds from the browser to override logged-in identity.
+    const chart = await this.getVehicleAvailabilityChart({
+      ...query, vendorId: ownVendorId, vendorIds: [ownVendorId],
+      agentId: undefined, agentIds: undefined,
+    });
+    if (!chart || !Array.isArray(chart.rows) ||
+        chart.rows.some(row => Number(row.vendorId) !== ownVendorId)) {
+      throw new ForbiddenException('Vehicle availability returned a record outside this vendor.');
+    }
+    // Important: unbooked dates are NOT certified available without the restrictions table.
+    return { ...chart, vendorName: vendor.vendor_name || '', periods: [], restrictionsVerified: false };
+  }
+
   constructor(private readonly prisma: PrismaService) {}
 
   private async resolveCityByLabel(labelRaw: string): Promise<{

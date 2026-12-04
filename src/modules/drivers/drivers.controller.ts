@@ -179,6 +179,14 @@ async findOne(@Param('id') id: string) {
  */
   @Get()
   async findAll(@Req() req: any, @Query('vendorId') vendorId?: string) {
+    // DVI_VENDOR_DRIVER_LIST_SCOPE_V1 - use only the authenticated vendor, never a query override
+    const vendorRole = Number(req?.user?.roleID ?? req?.user?.role ?? 0);
+    if (vendorRole === 2) {
+      const ownVendorId = Number(req?.user?.vendorId ?? req?.user?.vendor_id ?? 0);
+      if (!Number.isSafeInteger(ownVendorId) || ownVendorId <= 0) return [];
+      return this.driversService.findAll(ownVendorId);
+    }
+
     const userVendorId =
       req && req.user && (req.user.vendor_id || req.user.vendorId);
 
