@@ -75,6 +75,7 @@ function makeFixture(roomTypes?: string[]) {
     },
   };
   const prisma: any = {
+    dvi_itinerary_route_details: { count: async () => 0 },
     dvi_itinerary_plan_details: { findUnique: async () => ({ nationality: 'IN' }), update: async () => undefined },
     dvi_confirmed_itinerary_plan_details: { update: async () => undefined },
     dvi_itinerary_plan_hotel_details: hotelModel,

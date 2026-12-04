@@ -345,3 +345,17 @@ test('route reset detection fires when via-route stops change', () => {
 
   assert.equal(hasItineraryRouteChanged(previous, next), true);
 });
+
+
+test('switching to No Vehicle clears only service fields without resetting the hotel stay', () => {
+  const previous = [{ itinerary_route_date: '2026-12-15', location_name: 'Coonor', next_visiting_location: 'Cochin', vehicle_usage: 'ACTIVE', direct_to_next_visiting_place: 1, via_routes: [{ itinerary_via_location_ID: 20, itinerary_via_location_name: 'Via stop' }] }];
+  const next = [{ ...previous[0], vehicle_usage: 'STANDBY', direct_to_next_visiting_place: 0, via_routes: [] }];
+  const changed = hasItineraryRouteChanged(previous, next);
+  assert.equal(changed, false);
+  assert.equal(shouldRebuildHotelData({ routeChanged: changed }), false);
+  assert.equal(hasItineraryRouteChanged(previous, [{ ...next[0], next_visiting_location: 'Munnar' }]), true);
+  assert.equal(hasItineraryRouteChanged(previous, [{ ...next[0], itinerary_route_date: '2026-12-16' }]), true);
+  assert.equal(hasItineraryRouteChanged(previous, [{ ...next[0], vehicle_usage: 'ACTIVE' }]), true);
+  assert.equal(hasItineraryRouteChanged(previous, [{ ...next[0], via_routes: previous[0].via_routes }]), true);
+  assert.equal(shouldRebuildHotelData({ routeChanged: changed, roomCountChanged: true }), true);
+});

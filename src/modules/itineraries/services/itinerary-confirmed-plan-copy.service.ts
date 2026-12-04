@@ -49,6 +49,8 @@ export class ItineraryConfirmedPlanCopyService {
           no_of_days: r.no_of_days,
           no_of_km: r.no_of_km,
           direct_to_next_visiting_place: r.direct_to_next_visiting_place,
+          vehicle_usage: r.vehicle_usage ?? 'ACTIVE',
+          own_transport_confirmed: r.own_transport_confirmed === true,
           next_visiting_location: r.next_visiting_location,
           route_start_time: r.route_start_time,
           route_end_time: r.route_end_time,

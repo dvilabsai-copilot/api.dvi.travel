@@ -73,6 +73,8 @@ export class HotspotEngineService {
  // 1) Fetch current hotspots for the rebuild context. Full route reset callers
  // may intentionally provide active-only rows so cleared user exclusions can
  // be reconsidered by the automatic candidate selector.
+    const noVehicleRoutes = await tx.dvi_itinerary_route_details.findMany({ where: { itinerary_plan_ID: planId, vehicle_usage: 'STANDBY', deleted: 0 }, select: { itinerary_route_ID: true } });
+    const noVehicleIds = new Set(noVehicleRoutes.map(route => Number(route.itinerary_route_ID)));
     let existingHotspots = existingHotspotsFromService;
 
     if (!existingHotspots) {
@@ -84,6 +86,7 @@ export class HotspotEngineService {
       });
     }
 
+    existingHotspots = existingHotspots.filter((row: any) => !noVehicleIds.has(Number(row.itinerary_route_ID)));
 // 1.5) EXTRACT MANUAL HOTSPOTS BEFORE DELETION
 // During a route-scoped rebuild, only manual hotspots from that route
 // must participate. Other days must remain untouched.
@@ -2060,7 +2063,7 @@ const sortedRowsAfterTravelRepair = [...travelRepairRows].sort((a: any, b: any) 
     });
 
  // 6) Insert hotspot details (using the final sorted, deduped, normalized rows)
-    const dbHotspotRows = sortedRowsAfterTravelRepair.map(row => {
+    const dbHotspotRows = sortedRowsAfterTravelRepair.filter((row: any) => !noVehicleIds.has(Number(row.itinerary_route_ID)) || (Number(row.item_type) === 3 && Number(row.allow_break_hours) === 1 && String(row.via_location_name ?? '').startsWith('No Vehicle'))).map(row => {
       const normalizedRow = normalizePersistedTravelDistance(row);
  // Strip out UI-only fields before saving to DB
       const {
@@ -2444,7 +2447,7 @@ if (missingTravelLegRows.length > 0) {
  // 6) Insert parking charge rows (if any)
     if (filteredParkingRows.length) {
       await (tx as any).dvi_itinerary_route_hotspot_parking_charge.createMany({
-        data: filteredParkingRows,
+        data: filteredParkingRows.filter((row: any) => !noVehicleIds.has(Number(row.itinerary_route_ID))),
       });
     }
 
@@ -2552,8 +2555,11 @@ if (missingTravelLegRows.length > 0) {
         orderBy: { route_hotspot_ID: 'asc' },
       });
 
+      const noVehicleRoutes = await tx.dvi_itinerary_route_details.findMany({ where: { itinerary_plan_ID: planId, vehicle_usage: 'STANDBY', deleted: 0 }, select: { itinerary_route_ID: true } });
+      const noVehicleIds = new Set(noVehicleRoutes.map(route => Number(route.itinerary_route_ID)));
       const parkingRows = [];
       for (const detail of hotspotDetails) {
+        if (noVehicleIds.has(Number(detail.itinerary_route_ID))) continue;
         const parkingRowsForHotspot = await this.timelineBuilder.parkingBuilder.buildForHotspot(tx, {
           planId,
           routeId: detail.itinerary_route_ID,

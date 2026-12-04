@@ -3,6 +3,8 @@
 
 import { Injectable, BadRequestException, NotFoundException, ConflictException, InternalServerErrorException, UnprocessableEntityException } from "@nestjs/common";
 import { savedVsrSupplierFare } from './utils/vsr-supplier-fare.util';
+import { getDailyVehicleUsageBookingError } from './utils/daily-vehicle-usage.util';
+import { hasNoVehicleInDraftChain } from './utils/no-vehicle-draft-chain.util';
 import { createTboHoldPriceApproval, normalizeTboHoldAmount, verifyTboHoldPriceApproval } from './utils/tbo-hold-price-approval.util';
 import { describeSplitVsrFareUpdates, persistApprovedSplitVsrFares, type SplitVsrFareUpdate } from './utils/split-vsr-fare-approval.util';
 import { TBO_SEARCH_SESSION_VALIDITY_MS } from '../hotels/utils/tbo-search-session';
@@ -1620,6 +1622,8 @@ private getGuideSlotLabel(slotId: number): string {
   async previewRouteOptimization(
     dto: CreateItineraryDto,
   ) {
+    const vehicleUsageError = getDailyVehicleUsageBookingError(dto?.routes);
+    if (vehicleUsageError) throw new BadRequestException(vehicleUsageError);
     if (
       !Array.isArray(dto?.routes) ||
       dto.routes.length === 0
@@ -5449,6 +5453,7 @@ private async syncAccountsAfterConfirmation(
   }
 
 async confirmQuotation(dto: ConfirmQuotationDto, actorId?: number) {
+  if (await hasNoVehicleInDraftChain(this.prisma, dto.itinerary_plan_ID)) throw new BadRequestException('No Vehicle local test drafts cannot be confirmed.');
   const manualHotelHoldWorkflow = (dto as ConfirmQuotationDto & { manualHotelHoldWorkflow?: boolean }).manualHotelHoldWorkflow;
   if (manualHotelHoldWorkflow && dto.hotel_bookings?.some(isTboBatchBooking)) {
     throw new BadRequestException('Split VSR stays require direct confirmation.');
@@ -9322,5 +9327,3 @@ transportEarlyArrivalLocationName,
 
 
 }
-
-

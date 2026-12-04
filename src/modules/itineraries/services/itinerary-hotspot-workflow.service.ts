@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { HotspotEngineService } from '../engines/hotspot-engine.service';
 import { TimeConverter } from '../engines/helpers/time-converter';
@@ -57,7 +57,7 @@ export class ItineraryHotspotWorkflowService {
       where: { itinerary_route_ID: routeId, deleted: 0 },
     });
 
-    if (!route || !route.location_id) return [];
+    if (!route || !route.location_id || route.vehicle_usage === 'STANDBY') return [];
 
  // 2) Location master
     const location = await (this.prisma as any).dvi_stored_locations.findFirst({
@@ -1121,6 +1121,7 @@ const hotspotFilterMeta = {
    * Add a hotspot to an itinerary route
  */
   async addHotspot(data: { planId: number; routeId: number; hotspotId: number }) {
+    if (await this.prisma.dvi_itinerary_route_details.count({ where: { itinerary_plan_ID: data.planId, itinerary_route_ID: data.routeId, deleted: 0, vehicle_usage: 'STANDBY' } })) throw new BadRequestException('Enable vehicle service before adding sightseeing.');
     const userId = 1;
 
  // 1) Insert the manual hotspot record first

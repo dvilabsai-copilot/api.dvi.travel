@@ -18,6 +18,7 @@ import { filterActiveVendorCandidateRows } from "../utils/active-vendor-candidat
 import { getVehicleRateAvailability } from "../utils/vehicle-rate-availability.util";
 import { resolveVehicleOriginCoordinates } from "../utils/vehicle-origin-coordinates.util";
 import { withVehicleRebuildLock } from '../utils/vehicle-rebuild-lock.util';
+import { hasActiveVehicleInPreferredBranch, selectVehicleBranchIds } from "../utils/vehicle-branch-preference.util";
 
 type VehicleRebuildArgs = {
   planId: number;
@@ -1022,6 +1023,8 @@ const tAny: any = tx;
         next_visiting_location: true,
         route_start_time: true,
         route_end_time: true,
+        vehicle_usage: true,
+        own_transport_confirmed: true,
       },
       orderBy: { itinerary_route_ID: "asc" },
     });
@@ -1509,61 +1512,14 @@ if (scopedRebuild) {
             .filter((id) => id > 0);
         }
 
-     if (
-  strictBranchIds.length > 0 &&
-  !hasAnyStrictBranchForType
-) {
-  if (!scopedRebuild) {
-    // Preserve the existing full-rebuild policy.
-    hasAnyStrictBranchForType = true;
-  } else {
-    // During a scoped rebuild, a preferred branch
-    // must contain a matching active vehicle.
-    const vendorMappings = mappings.filter(
-      (mapping: any) =>
-        Number(mapping.vendor_id) === vendorId,
-    );
-
-    const acceptedVehicleTypeIds = Array.from(
-      new Set<number>([
-        planVehicleTypeId,
-        ...vendorMappings.flatMap((mapping: any) => [
-          Number(mapping.vendor_vehicle_type_ID ?? 0),
-          Number(mapping.vehicle_type_id ?? 0),
-        ]),
-      ]),
-    ).filter((id) => id > 0);
-
-    if (
-      vendorMappings.length > 0 &&
-      acceptedVehicleTypeIds.length > 0
-    ) {
-      const matchingVehicle = await tx.dvi_vehicle.findFirst({
-        where: {
-          vendor_id: vendorId,
-          vendor_branch_id: {
-            in: strictBranchIds,
-          },
-          vehicle_type_id: {
-            in: acceptedVehicleTypeIds,
-          },
-          vehicle_id: {
-            gt: 0,
-          },
-          status: 1,
-          deleted: 0,
-        },
-        select: {
-          vehicle_id: true,
-        },
-      });
-
-      if (matchingVehicle) {
-        hasAnyStrictBranchForType = true;
-      }
-    }
-  }
-}
+        // A city match alone must not exclude other branches. Use the same
+        // active-fleet check for full and scoped rebuilds.
+        if (!hasAnyStrictBranchForType && strictBranchIds.length > 0) {
+          hasAnyStrictBranchForType = await hasActiveVehicleInPreferredBranch(
+            { vendorId, strictBranchIds, planVehicleTypeId, mappings },
+            (where) => tx.dvi_vehicle.findFirst({ where, select: { vehicle_id: true } }),
+          );
+        }
 
         vendorBranchCache.set(Number(vendorId), {
           branches: branchesWithCityName,
@@ -1636,9 +1592,11 @@ if (scopedRebuild) {
         const fallbackBranchIds = allowedBranches
           .map((b) => Number(b.vendor_branch_id ?? 0))
           .filter((id) => id > 0);
-        const allowedBranchIds = hasAnyStrictBranchForType
-          ? cachedBranchData?.strictBranchIds ?? []
-          : fallbackBranchIds;
+        const allowedBranchIds = selectVehicleBranchIds(
+          hasAnyStrictBranchForType,
+          cachedBranchData?.strictBranchIds ?? [],
+          fallbackBranchIds,
+        );
 
         if (!allowedBranchIds.length) {
           appendSkippedReason(
@@ -2588,6 +2546,8 @@ const updRes =
             location_name: fromLoc,
             next_visiting_location: toLoc,
             no_of_km: r.no_of_km,
+            vehicle_usage: r.vehicle_usage,
+            own_transport_confirmed: r.own_transport_confirmed,
             route_start_time: r.route_start_time instanceof Date
               ? [
                   r.route_start_time.getUTCHours(),
@@ -3497,6 +3457,3 @@ if (inserted === 0) {
     return { planId, inserted };
   }
 }
-
-
-

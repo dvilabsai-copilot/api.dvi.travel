@@ -1,0 +1,10 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { getDailyVehicleUsageBookingError, findNoVehicleRepositioning, sameNoVehicleCity } from '../src/modules/itineraries/utils/daily-vehicle-usage.util';
+const row = (location_name: string, next_visiting_location: string, own_transport_confirmed = true) => ({location_name,next_visiting_location,vehicle_usage:'STANDBY',own_transport_confirmed});
+test('any complete own-transfer day is accepted only with local release flag',()=>{const r=[row('Airport','Coimbatore'),row('Coimbatore','Basara, Telangana, India'),row('Basara, Telangana, India','Coimbatore')];assert.equal(getDailyVehicleUsageBookingError(r,true),undefined);assert.ok(getDailyVehicleUsageBookingError(r));});
+test('single day and houseboat preference preserve independent service state',()=>assert.equal(getDailyVehicleUsageBookingError([{...row('Coimbatore','Coimbatore',false),prefer_houseboats:true}],true),undefined));
+test('Bangalore/Bengaluru aliases do not force a fictitious transfer',async()=>{assert.equal(sameNoVehicleCity('Bangalore','Bengaluru'),true);assert.equal(sameNoVehicleCity('Bangalore International Airport','Bengaluru'),false);assert.deepEqual(await findNoVehicleRepositioning('Bangalore','Bengaluru',async()=>{throw Error('unexpected lookup')}),{km:0,seconds:0,locationId:undefined});});
+test('known alias lookup uses real directional master metrics',async()=>{const m=await findNoVehicleRepositioning('Coonor','Cochin',async(a,b)=>a.toLowerCase()==='coonoor'&&b.toLowerCase()==='kochi'?{location_ID:42n,distance:'260',duration:'06:30:00'}:null);assert.deepEqual(m,{km:260,seconds:23400,locationId:42n});});
+test('missing actual intercity data is not converted to zero',async()=>assert.equal(await findNoVehicleRepositioning('Coimbatore','Basara, Telangana, India',async()=>null),undefined));
+test('same city is not the same as a terminal',()=>assert.equal(sameNoVehicleCity('Coimbatore International Airport','Coimbatore'),false));
