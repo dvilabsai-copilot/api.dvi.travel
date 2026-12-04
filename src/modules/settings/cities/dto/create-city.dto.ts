@@ -1,13 +1,24 @@
-import { IsInt, IsNotEmpty, IsString, Min } from "class-validator";
+import {
+  IsInt,
+  IsNotEmpty,
+  IsString,
+  Min,
+  IsBoolean,
+  IsOptional,
+} from "class-validator";
 import { Type } from "class-transformer";
 
 export class CreateCityDto {
   @IsNotEmpty()
   @IsString()
- city_name!: string; // keep php-style naming too
+  city_name!: string;
 
   @Type(() => Number)
   @IsInt()
   @Min(1)
- state_id!: number; // keep php-style naming too
+  state_id!: number;
+
+  @IsOptional()
+  @IsBoolean()
+  is_hill_station?: boolean;
 }

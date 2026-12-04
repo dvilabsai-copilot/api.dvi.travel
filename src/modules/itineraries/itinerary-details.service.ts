@@ -60,6 +60,7 @@ import {
   TimelineTravelDataService,
   resolveHouseboatSightseeingDay,
 } from './engines/helpers/timeline-travel-data.service';
+import { TimelineRoutePolicyService } from './engines/helpers/timeline-route-policy.service';
 
 // ---------------------------------------------------------------------------
 // DTOs for Itinerary Details response (shared shape with frontend)
@@ -531,6 +532,7 @@ days: {
   id: number;
   dayNumber: number;
   preferHouseboats?: boolean;
+  hillStationLongJourney?: boolean;
   date: Date | string;
   locationId: number;
   departure: string;
@@ -2579,6 +2581,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
     const days: any[] = [];
     const entryTicketBreakdown: EntryTicketBreakdownDto[] = [];
     const timelineTravelData = new TimelineTravelDataService();
+    const timelineRoutePolicy = new TimelineRoutePolicyService();
 
     for (let index = 0; index < routes.length; index++) {
       const route = routes[index];
@@ -2615,6 +2618,54 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
               },
             })
           : null;
+
+      // Identify long hill-station journeys for the itinerary message.
+      const baseRouteKm = Number(
+        String(route.no_of_km ?? '').trim(),
+      );
+
+      const destinationKey = timelineRoutePolicy.canonicalCityKey(
+        String(route.next_visiting_location || ''),
+      );
+
+      const storedDestinationMatches =
+        !destinationKey ||
+        [
+          location?.destination_location,
+          location?.destination_location_city,
+        ].some(
+          (name) =>
+            timelineRoutePolicy.canonicalCityKey(
+              String(name || ''),
+            ) === destinationKey,
+        );
+
+      const destinationCityId =
+        location &&
+        Number(location.status) === 1 &&
+        storedDestinationMatches
+          ? Number(location.destination_city_id || 0)
+          : 0;
+
+      const hillStationCity =
+        !isHouseboatDay &&
+        (itineraryPreference === 2 || itineraryPreference === 3) &&
+        destinationCityId > 0 &&
+        Number.isFinite(baseRouteKm) &&
+        baseRouteKm > 250
+          ? await this.prisma.dvi_cities.findFirst({
+              where: {
+                id: destinationCityId,
+                deleted: 0,
+                is_hill_station: true,
+              },
+              select: {
+                id: true,
+              },
+            })
+          : null;
+
+      const hillStationLongJourney = hillStationCity !== null;
 
  // route-hotspot rows
       const routeHotspots =
@@ -4819,6 +4870,7 @@ days.push({
   id: route.itinerary_route_ID,
   dayNumber: index + 1,
   preferHouseboats: isHouseboatDay,
+  hillStationLongJourney,
   date: route.itinerary_route_date,
   locationId: Number(route.location_id || 0),
   departure:

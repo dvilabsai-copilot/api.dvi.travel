@@ -42,6 +42,7 @@ export class CitiesService {
       country_id: number | null;
       status: number;
       deleted: number;
+      is_hill_station: boolean | number | bigint;
     }>
   >`
     SELECT
@@ -51,7 +52,8 @@ export class CitiesService {
       s.name    AS state_name,
       s.country_id AS country_id,
       c.status  AS status,
-      c.deleted AS deleted
+      c.deleted AS deleted,
+      c.is_hill_station AS is_hill_station
     FROM dvi_cities c
     LEFT JOIN dvi_states s ON c.state_id = s.id
     WHERE s.country_id = ${cid}
@@ -70,6 +72,7 @@ export class CitiesService {
       country_id: r.country_id ?? cid,
       status: r.status,
       deleted: r.deleted,
+      is_hill_station: Number(r.is_hill_station) === 1,
     })),
   };
 }
@@ -77,7 +80,7 @@ export class CitiesService {
   async getOne(id: number) {
     const row = await this.prisma.dvi_cities.findUnique({
       where: { id },
-      select: { id: true, name: true, state_id: true, status: true, deleted: true },
+      select: { id: true, name: true, state_id: true, status: true, deleted: true, is_hill_station: true },
     });
     if (!row || row.deleted === 1) throw new NotFoundException("City not found");
 
@@ -97,6 +100,7 @@ export class CitiesService {
         country_id: st?.country_id ?? 0,
         status: row.status,
         deleted: row.deleted,
+        is_hill_station: row.is_hill_station,
       },
     };
   }
@@ -106,12 +110,13 @@ export class CitiesService {
     if (!dto.state_id) throw new BadRequestException("state_id required");
 
     const created = await this.prisma.dvi_cities.create({
-      data: {
-        state_id: dto.state_id,
-        name: dto.city_name.trim(),
-        status: typeof (dto as any).status === "number" ? (dto as any).status : 1,
-        deleted: 0,
-      },
+    data: {
+  state_id: dto.state_id,
+  name: dto.city_name.trim(),
+  is_hill_station: dto.is_hill_station ?? false,
+  status: typeof (dto as any).status === "number" ? (dto as any).status : 1,
+  deleted: 0,
+},
       select: { id: true },
     });
 
@@ -127,10 +132,19 @@ export class CitiesService {
     });
     if (!existing || existing.deleted === 1) throw new NotFoundException("City not found");
 
-    const data: any = {};
-    if (typeof dto.state_id === "number") data.state_id = dto.state_id;
-    if (typeof dto.city_name === "string") data.name = dto.city_name.trim();
-    if (typeof (dto as any).status === "number") data.status = (dto as any).status;
+  const data: any = {};
+
+if (typeof dto.state_id === "number")
+  data.state_id = dto.state_id;
+
+if (typeof dto.city_name === "string")
+  data.name = dto.city_name.trim();
+
+if (typeof dto.is_hill_station === "boolean")
+  data.is_hill_station = dto.is_hill_station;
+
+if (typeof (dto as any).status === "number")
+  data.status = (dto as any).status;
 
     await this.prisma.dvi_cities.update({ where: { id }, data });
 
@@ -229,7 +243,7 @@ export class CitiesService {
 async getCitiesByIds(cityIds: number[]) {
   const cities = await this.prisma.dvi_cities.findMany({
     where: { id: { in: cityIds }, deleted: 0 },
-    select: { id: true, name: true, state_id: true, status: true },
+    select: { id: true, name: true, state_id: true, status: true, is_hill_station: true },
   });
 
   const stateIds = [...new Set(cities.map((c) => c.state_id))];
@@ -247,6 +261,7 @@ async getCitiesByIds(cityIds: number[]) {
       state_id: c.state_id,
       state_name: stateMap.get(c.state_id) ?? "",
       status: c.status,
+      is_hill_station: c.is_hill_station,
     })),
   };
 }
@@ -290,7 +305,7 @@ async debug(countryId = 101) {
   const cities = await this.prisma.dvi_cities.findMany({
     where: { deleted: 0, state_id: stateId },
  orderBy: { id: "desc" }, // PHP style (latest first)
-    select: { id: true, name: true, state_id: true, status: true, deleted: true },
+    select: { id: true, name: true, state_id: true, status: true, deleted: true, is_hill_station: true },
   });
 
   return {
@@ -302,6 +317,7 @@ async debug(countryId = 101) {
       state_id: c.state_id,
       state_name: st.name,
       status: c.status,
+      is_hill_station: c.is_hill_station,
       deleted: c.deleted,
       country_id: st.country_id,
     })),
@@ -366,7 +382,7 @@ async debug(countryId = 101) {
     orderBy: { id: "desc" },
     skip: (page - 1) * pageSize,
     take: pageSize,
-    select: { id: true, name: true, state_id: true, status: true },
+    select: { id: true, name: true, state_id: true, status: true, is_hill_station: true },
   });
 
   return {
@@ -379,6 +395,7 @@ async debug(countryId = 101) {
         state_name: stateMap.get(c.state_id) ?? "",
       },
       status: (c.status === 1 ? 1 : 0) as 0 | 1,
+      is_hill_station: c.is_hill_station,
     })),
     meta: { page, pageSize, total },
   };
