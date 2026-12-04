@@ -125,6 +125,10 @@ const mysql = require('mysql2/promise');
   }
 })().catch(() => { console.error('Expected the deployment database in strict mode'); process.exitCode = 1; });
 CHECK_DATABASE
+    if [[ "$target" == staging ]]; then
+        echo 'Synchronizing staging database schema with Prisma...'
+        env -u DATABASE_URL ./node_modules/.bin/prisma db push --skip-generate
+    fi
 else
     test -s index.html
     test -d assets
