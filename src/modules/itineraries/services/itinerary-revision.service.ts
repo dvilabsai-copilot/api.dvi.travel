@@ -211,10 +211,73 @@ export function getFrozenRevisionHotels(
   options: { groupType?: number; itineraryRouteId?: number },
 ): ItineraryHotelDetailsResponseDto {
   const result = value as unknown as ItineraryHotelDetailsResponseDto;
-  if (!options.groupType && !options.itineraryRouteId) return result;
+  const hotels = result.hotels || [];
+  const dateOnly = (input: unknown) => String(input ?? '').slice(0, 10);
+  const finiteAmount = (input: unknown): input is number =>
+    typeof input === 'number' && Number.isFinite(input) && input >= 0;
+  const sameMoney = (a: unknown, b: unknown) => finiteAmount(a) && finiteAmount(b) &&
+    Math.round(a * 100) === Math.round(b * 100);
+  const fields = ['roomRate', 'totalRoomCost', 'hotelMarginBaseAmount',
+    'hotelMarginPercentage', 'hotelMarginAmount'] as const;
+  // Compatibility for incomplete legacy frozen views only. Copy saved
+  // components from the same selection/night, never calculate a new price.
+  const repaired = new Map<string, Record<string, unknown>>();
+  const keyOf = (group: number, route: number, id: number, date: string) =>
+    `${group}|${route}|${id}|${date}`;
+  const hotelSelectionState = result.hotelSelectionState?.map(group => ({
+    ...group,
+    routes: group.routes.map(route => {
+      const selected = route.selected;
+      if (route.selectionStatus !== 'SELECTED' || !selected ||
+          selected.provider || selected.rateOptionId || selected.supplierBookingCode ||
+          selected.selectedPriceSnapshot != null ||
+          !fields.every(field => selected[field] == null || selected[field] === 0)) return route;
+      const id = Number(selected.itineraryPlanHotelDetailsId);
+      const date = dateOnly(route.routeDate);
+      if (!Number.isSafeInteger(id) || id <= 0 || !date) return route;
+      const candidates = hotels.filter((row: any) =>
+        row.isSelected === true && Number(row.groupType) === Number(group.groupType) &&
+        Number(row.itineraryRouteId) === Number(route.routeId) &&
+        Number(row.itineraryPlanHotelDetailsId ?? row.selectionId) === id &&
+        dateOnly(row.date) === date && sameMoney(row.totalHotelCost, selected.pricePerNight) &&
+        row.hotelCode != null && selected.hotelCode != null &&
+        String(row.hotelCode) === String(selected.hotelCode) &&
+        row.roomType === selected.roomType && row.mealPlan === selected.mealPlan);
+      if (candidates.length !== 1) return route;
+      const row = candidates[0] as any;
+      if (!fields.every(field => finiteAmount(row[field])) || row.totalRoomCost <= 0 ||
+          row.roomRate <= 0) return route;
+      const components = {
+        roomRate: row.roomRate,
+        totalRoomCost: row.totalRoomCost,
+        hotelMarginBaseAmount: row.hotelMarginBaseAmount,
+        hotelMarginPercentage: row.hotelMarginPercentage,
+        hotelMarginAmount: row.hotelMarginAmount,
+        hotelMarginTotalAmount: row.hotelMarginAmount,
+      };
+      const quote = (selected as any).cardQuote;
+      const correctedQuote = quote?.basis === 'ROUTE_NIGHT' &&
+        Number(quote.routeId) === Number(route.routeId) && dateOnly(quote.date) === date &&
+        sameMoney(quote.payableAmount, selected.pricePerNight) && quote.baseAmount === 0
+        ? { ...quote, baseAmount: row.totalRoomCost } : undefined;
+      if (correctedQuote) repaired.set(keyOf(group.groupType, route.routeId, id, date), correctedQuote);
+      return { ...route, selected: { ...selected, ...components,
+        ...(correctedQuote ? { cardQuote: correctedQuote } : {}) } };
+    }),
+  }));
+  const responseHotels = hotels.map((row: any) => {
+    const quote = repaired.get(keyOf(Number(row.groupType), Number(row.itineraryRouteId),
+      Number(row.itineraryPlanHotelDetailsId ?? row.selectionId), dateOnly(row.date)));
+    const current = row.cardQuote;
+    return quote && row.isSelected === true && current?.basis === 'ROUTE_NIGHT' &&
+      Number(current.routeId) === Number(row.itineraryRouteId) && dateOnly(current.date) === dateOnly(row.date) &&
+      current.baseAmount === 0 && sameMoney(current.payableAmount, quote.payableAmount)
+      ? { ...row, cardQuote: { ...current, baseAmount: quote.baseAmount } } : row;
+  });
   return {
     ...result,
-    hotels: (result.hotels || []).filter((hotel) =>
+    ...(hotelSelectionState ? { hotelSelectionState } : {}),
+    hotels: responseHotels.filter(hotel =>
       (!options.groupType || hotel.groupType === options.groupType) &&
       (!options.itineraryRouteId || hotel.itineraryRouteId === options.itineraryRouteId)),
   };

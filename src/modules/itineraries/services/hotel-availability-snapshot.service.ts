@@ -7434,7 +7434,25 @@ export class HotelAvailabilitySnapshotService {
       // A VSR fallback can span several nights while its legacy scalar base
       // describes just the anchor. Save the same nightly pricing used by
       // Choose and availability previews.
-      const vsrPricing = (provider === 'tbo' || provider === 'vsr') && (tboMapFallbackApplied || includesPreviousNight)
+      const hasNativeVsrNightBreakdown =
+  (provider === 'tbo' || provider === 'vsr') &&
+  authoritativeRouteIds.length > 1 &&
+  !option.tboMultiBatchStay &&
+  !option.tboRoomBatches?.length &&
+  !option.roomTypeBreakdown?.length &&
+  !tboMapFallbackApplied &&
+  !includesPreviousNight &&
+  supplementTotal === 0 &&
+  Number(option.totalHotelMealPlanCost || 0) === 0 &&
+  Number(option.hotelMealPlanCost || 0) === 0 &&
+  Array.isArray(option.tboRoomNightBreakdown) &&
+  option.tboRoomNightBreakdown.length > 0;
+
+const vsrPricing =
+  (provider === 'tbo' || provider === 'vsr') &&
+  (tboMapFallbackApplied ||
+    includesPreviousNight ||
+    hasNativeVsrNightBreakdown)
         ? await this.priceVsrAvailabilityOption(
             { itinerary_route_date: option.date || option.checkInDate, selected_price_snapshot: option },
             option,
@@ -7445,7 +7463,22 @@ export class HotelAvailabilitySnapshotService {
       if (includesPreviousNight && provider === 'tbo' && !vsrPricing) continue;
       if (vsrPricing) {
         option = vsrPricing;
-        if (includesPreviousNight) baseTotalPrice = option.baseTotalPrice;
+
+        if (includesPreviousNight || hasNativeVsrNightBreakdown) {
+          baseTotalPrice = option.baseTotalPrice;
+        }
+
+        if (hasNativeVsrNightBreakdown) {
+          option = {
+            ...option,
+            roomRate: option.basePricePerNight,
+            nightlyRates: option.nightlyRates.map((night: any) => ({
+              ...night,
+              roomRate: night.basePricePerNight,
+            })),
+          };
+        }
+
         marginBaseTotal = option.hotelMarginBaseAmount;
         calculatedMargin = option.hotelMarginAmount;
         totalPrice = option.totalPrice;
@@ -7696,7 +7729,8 @@ export class HotelAvailabilitySnapshotService {
           hotel_approval_status: provider === 'offline' ? 'PENDING_APPROVAL' : 'NOT_REQUIRED',
           manual_confirmation_status: 'NOT_STARTED',
           total_no_of_rooms: roomCount,
-          total_room_cost: includesPreviousNight && provider === 'tbo' ? baseTotalPrice : hotelStayTotal({
+          total_room_cost: ((includesPreviousNight && provider === 'tbo') ||
+            (hasNativeVsrNightBreakdown && Boolean(vsrPricing))) ? baseTotalPrice : hotelStayTotal({
             ...option,
             totalStayPrice: provider === 'staah' && baseTotalPrice > 0
               ? baseTotalPrice

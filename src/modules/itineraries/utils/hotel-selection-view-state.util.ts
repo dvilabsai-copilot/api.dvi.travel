@@ -583,7 +583,16 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
               : projected.selectedTotalPrice,
         };
       })()
-    : {});
+    : {
+        roomRate: row?.roomRate ?? row?.room_rate,
+        totalRoomCost: row?.totalRoomCost ?? row?.total_room_cost,
+        hotelMarginBaseAmount:
+          row?.hotelMarginBaseAmount ?? row?.hotel_margin_base_amount,
+        hotelMarginPercentage:
+          row?.hotelMarginPercentage ?? row?.hotel_margin_percentage,
+        hotelMarginAmount:
+          row?.hotelMarginAmount ?? row?.hotel_margin_amount,
+      });
   const selectedPriceSnapshot = snapshot
     ? {
         ...identity,
@@ -615,13 +624,27 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
   const payable = hotelCardPayableAmount({ ...row, ...identity });
   // A saved VSR meal fallback has its exact payable on the priced night.
   // The legacy route row may still expose the supplier base plus margin.
-  const vsrFallbackNightPayable = routeNightProjection?.tboMapFallbackApplied === true &&
-    ['tbo', 'vsr'].includes(String(identity.provider ?? row?.provider ?? '').trim().toLowerCase()) &&
-    routeNight?.pricingIncludesHotelMargin === true
+const vsrExactNightPayable =
+  routeNightProjection &&
+  ['tbo', 'vsr'].includes(
+    String(identity.provider ?? row?.provider ?? '')
+      .trim()
+      .toLowerCase()
+  ) &&
+  routeNight?.pricingIncludesHotelMargin === true &&
+  (
+    routeNightProjection.tboMapFallbackApplied === true ||
+    (
+      !verifiedEarlyStay &&
+      routeNight?.marginAmount != null &&
+      Number.isFinite(Number(routeNight.marginAmount)) &&
+      Number(routeNight.sellAmount) > 0
+    )
+  )
     ? routeNightProjection.pricePerNight
     : undefined;
   const pricePerNight = Number(
-    splitNight?.pricePerNight ?? vsrFallbackNightPayable ?? (roomTypeBreakdown.length > 0
+    splitNight?.pricePerNight ?? vsrExactNightPayable?? (roomTypeBreakdown.length > 0
       ? snapshot?.selectedPricePerNight ?? snapshot?.pricePerNight ?? payable
       : row?.selectedPricePerNight ?? row?.selected_price_per_night ??
         row?.totalHotelCost ?? row?.total_hotel_cost ??

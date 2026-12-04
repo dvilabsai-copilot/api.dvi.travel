@@ -1325,11 +1325,15 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
             // reset), so they must not overwrite the snapshot values.
             return {
               ...route,
-              selected: {
-                ...selected,
-                ...snapshot,
-                itineraryPlanHotelDetailsId: selected.itineraryPlanHotelDetailsId,
-              },
+         selected: {
+  ...selected,
+  ...snapshot,
+  itineraryPlanHotelDetailsId:
+    selected.itineraryPlanHotelDetailsId,
+  ...(selected.cardQuote !== undefined
+    ? { cardQuote: selected.cardQuote }
+    : {}),
+},
             };
           }),
         })),
