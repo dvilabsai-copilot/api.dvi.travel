@@ -1,3 +1,5 @@
+import { VendorOwnershipGuard } from './vendor-ownership.guard';
+import { UseGuards } from '@nestjs/common';
 // FILE: src/modules/vendors/vendors.controller.ts
 
 import {
@@ -27,6 +29,7 @@ type DropdownItem = {
 };
 
 @ApiTags('vendors')
+@UseGuards(VendorOwnershipGuard)
 @Controller('vendors')
 export class VendorsController {
   constructor(private readonly vendorsService: VendorsService) {}
@@ -40,7 +43,6 @@ export class VendorsController {
    * NOTE: Marked as @Public() so it can be used before auth is fully wired.
    * You can remove @Public() later if needed.
  */
-  @Public()
   @Get()
   @ApiOperation({
     summary: 'List vendors',
@@ -56,7 +58,6 @@ export class VendorsController {
    * Get full vendor details (basic info + branches) for the edit form.
    * This is what the React "Edit Vendor" form should call for pre-fill.
  */
-  @Public()
   @Get(':id')
   @ApiOperation({
     summary: 'Get vendor detail',
@@ -118,7 +119,6 @@ export class VendorsController {
     return this.vendorsService.updateVendorBasicInfo(id, body);
   }
 
-  @Public()
   @Post(':id/status-toggle')
   @ApiOperation({ summary: 'Toggle vendor active status' })
   async toggleStatus(
@@ -130,7 +130,6 @@ export class VendorsController {
     return { success: true, status };
   }
 
-  @Public()
   @Delete(':id')
   @ApiOperation({
     summary: 'Soft delete vendor',
@@ -146,14 +145,12 @@ export class VendorsController {
 
  // --- Step 3: Driver Costs ---
 
-  @Public()
   @Get(':id/vehicle-types')
   @ApiOperation({ summary: 'Get vendor vehicle types (Driver Costs)' })
   async getVehicleTypes(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorVehicleTypes(id);
   }
 
-  @Public()
   @Post(':id/vehicle-types')
   @ApiOperation({ summary: 'Update vendor vehicle type (Driver Cost)' })
   async updateVehicleType(
@@ -163,14 +160,12 @@ export class VendorsController {
     return this.vendorsService.updateVendorVehicleType(id, body);
   }
 
-  @Public()
   @Get(':id/vehicle-type-costs')
   @ApiOperation({ summary: 'Alias: get vendor vehicle type costs' })
   async getVehicleTypeCosts(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorVehicleTypes(id);
   }
 
-  @Public()
   @Post(':id/vehicle-type-costs')
   @ApiOperation({ summary: 'Alias: update vendor vehicle type costs' })
   async updateVehicleTypeCosts(
@@ -180,7 +175,6 @@ export class VendorsController {
     return this.vendorsService.updateVendorVehicleType(id, body);
   }
 
-  @Public()
 @Patch(':id/vehicle-type-costs/:rowId')
 @ApiOperation({ summary: 'Update one vendor vehicle type cost row' })
 async patchVehicleTypeCost(
@@ -191,7 +185,6 @@ async patchVehicleTypeCost(
   return this.vendorsService.patchVendorVehicleTypeCost(id, rowId, body);
 }
 
-@Public()
 @Delete(':id/vehicle-type-costs/:rowId')
 @ApiOperation({ summary: 'Delete one vendor vehicle type cost row' })
 async deleteVehicleTypeCost(
@@ -204,14 +197,12 @@ async deleteVehicleTypeCost(
 
  // --- Step 4: Vehicle Info ---
 
-  @Public()
   @Get(':id/vehicles')
   @ApiOperation({ summary: 'Get vendor vehicles' })
   async getVehicles(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorVehicles(id);
   }
 
-  @Public()
   @Post(':id/vehicles')
   @ApiOperation({ summary: 'Create vendor vehicle' })
   async createVehicle(
@@ -221,7 +212,6 @@ async deleteVehicleTypeCost(
     return this.vendorsService.createVendorVehicle(id, body);
   }
 
-  @Public()
   @Put('vehicles/:vehicleId')
   @ApiOperation({ summary: 'Update vendor vehicle' })
   async updateVehicle(
@@ -231,7 +221,6 @@ async deleteVehicleTypeCost(
     return this.vendorsService.updateVendorVehicle(vehicleId, body);
   }
 
-  @Public()
   @Post('vehicles/:vehicleId/status-toggle')
   @ApiOperation({ summary: 'Toggle vendor vehicle status' })
   async toggleVehicleStatus(
@@ -243,7 +232,6 @@ async deleteVehicleTypeCost(
     return { success: true, status };
   }
 
-  @Public()
   @Delete('vehicles/:vehicleId')
   @ApiOperation({ summary: 'Delete vendor vehicle' })
   async deleteVehicle(@Param('vehicleId', ParseIntPipe) vehicleId: number): Promise<void> {
@@ -252,14 +240,12 @@ async deleteVehicleTypeCost(
 
  // --- Step 5: Pricebook ---
 
-  @Public()
   @Get(':id/pricebook/local')
   @ApiOperation({ summary: 'Get vendor local pricebook' })
   async getLocalPricebook(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorLocalPricebook(id);
   }
 
-  @Public()
   @Post(':id/pricebook/local')
   @ApiOperation({ summary: 'Update vendor local pricebook' })
   async updateLocalPricebook(
@@ -269,21 +255,18 @@ async deleteVehicleTypeCost(
     return this.vendorsService.updateVendorLocalPricebook(id, body);
   }
 
-  @Public()
   @Get(':id/local-pricebook')
   @ApiOperation({ summary: 'Alias: get vendor local pricebook' })
   async getLocalPricebookAlias(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorLocalPricebook(id);
   }
 
-  @Public()
   @Get(':id/pricebook/local/form-rows')
   @ApiOperation({ summary: 'Get PHP-parity local pricebook form rows (branch + vehicle type + time limit)' })
   async getLocalPricebookFormRows(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorLocalPricebookFormRows(id);
   }
 
-  @Public()
   @Get(':id/pricebook/local/preview')
   @ApiOperation({ summary: 'Get local pricebook date-range preview (PHP ajax parity)' })
   async getLocalPricebookPreview(
@@ -294,7 +277,6 @@ async deleteVehicleTypeCost(
     return this.vendorsService.getVendorLocalPricebookPreview(id, startDate, endDate);
   }
 
-  @Public()
   @Get(':id/pricebook/outstation/preview')
   @ApiOperation({ summary: 'Get outstation pricebook date-range preview (PHP ajax parity)' })
   async getOutstationPricebookPreview(
@@ -305,7 +287,6 @@ async deleteVehicleTypeCost(
     return this.vendorsService.getVendorOutstationPricebookPreview(id, startDate, endDate);
   }
 
-  @Public()
   @Post(':id/local-pricebook')
   @ApiOperation({ summary: 'Alias: update vendor local pricebook' })
   async updateLocalPricebookAlias(
@@ -315,14 +296,12 @@ async deleteVehicleTypeCost(
     return this.vendorsService.updateVendorLocalPricebook(id, body);
   }
 
-  @Public()
   @Get(':id/pricebook/outstation')
   @ApiOperation({ summary: 'Get vendor outstation pricebook' })
   async getOutstationPricebook(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorOutstationPricebook(id);
   }
 
-  @Public()
   @Post(':id/pricebook/outstation')
   @ApiOperation({ summary: 'Update vendor outstation pricebook' })
   async updateOutstationPricebook(
@@ -332,21 +311,18 @@ async deleteVehicleTypeCost(
     return this.vendorsService.updateVendorOutstationPricebook(id, body);
   }
 
-  @Public()
   @Get(':id/outstation-pricebook')
   @ApiOperation({ summary: 'Alias: get vendor outstation pricebook' })
   async getOutstationPricebookAlias(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorOutstationPricebook(id);
   }
 
-  @Public()
   @Get(':id/pricebook/outstation/form-rows')
   @ApiOperation({ summary: 'Get PHP-parity outstation pricebook form rows (branch + vehicle type + kms limit)' })
   async getOutstationPricebookFormRows(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorOutstationPricebookFormRows(id);
   }
 
-  @Public()
   @Post(':id/outstation-pricebook')
   @ApiOperation({ summary: 'Alias: update vendor outstation pricebook' })
   async updateOutstationPricebookAlias(
@@ -385,21 +361,18 @@ async deleteVehicleTypeCost(
     return this.vendorsService.deleteVendorPermitCostGroup(id, vendorVehicleTypeId, sourceStateId);
   }
 
-  @Public()
   @Get(':id/outstation-km-limits')
   @ApiOperation({ summary: 'Get vendor outstation KM limits' })
   async getOutstationKmLimits(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorOutstationKmLimits(id);
   }
 
-  @Public()
   @Get(':id/vehicle-extra-costs')
   @ApiOperation({ summary: 'Get vendor vehicle extra cost rows (PHP parity)' })
   async getVehicleExtraCosts(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorVehicleExtraCosts(id);
   }
 
-  @Public()
   @Post(':id/vehicle-extra-costs')
   @ApiOperation({ summary: 'Update vendor vehicle extra costs (PHP parity)' })
   async updateVehicleExtraCosts(
@@ -409,7 +382,6 @@ async deleteVehicleTypeCost(
     return this.vendorsService.updateVendorVehicleExtraCosts(id, body);
   }
 
-  @Public()
   @Post(':id/outstation-km-limits')
   @ApiOperation({ summary: 'Create or update vendor outstation KM limit' })
   async upsertOutstationKmLimit(
@@ -419,14 +391,12 @@ async deleteVehicleTypeCost(
     return this.vendorsService.upsertVendorOutstationKmLimit(id, body);
   }
 
-  @Public()
   @Get(':id/local-km-limits')
   @ApiOperation({ summary: 'Get vendor local KM limits' })
   async getLocalKmLimits(@Param('id', ParseIntPipe) id: number): Promise<any[]> {
     return this.vendorsService.getVendorLocalKmLimits(id);
   }
 
-  @Public()
   @Post(':id/local-km-limits')
   @ApiOperation({ summary: 'Create or update vendor local KM limit' })
   async upsertLocalKmLimit(
@@ -436,7 +406,6 @@ async deleteVehicleTypeCost(
     return this.vendorsService.upsertVendorLocalKmLimit(id, body);
   }
 
-  @Public()
   @Delete(':id/local-km-limits/:timeLimitId')
   @ApiOperation({ summary: 'Soft-delete a vendor local KM limit' })
   async deleteLocalKmLimit(
@@ -446,7 +415,6 @@ async deleteVehicleTypeCost(
     return this.vendorsService.deleteLocalKmLimit(id, timeLimitId);
   }
 
-  @Public()
   @Delete(':id/outstation-km-limits/:kmsLimitId')
   @ApiOperation({ summary: 'Soft-delete a vendor outstation KM limit' })
   async deleteOutstationKmLimit(
@@ -460,7 +428,6 @@ async deleteVehicleTypeCost(
    * List all branches for a vendor.
    * Can be used to hydrate a separate Branches tab if needed.
  */
-  @Public()
   @Get(':id/branches')
   @ApiOperation({
     summary: 'List vendor branches',

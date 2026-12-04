@@ -1,3 +1,5 @@
+import { VendorDriverGuard } from './vendor-driver.guard';
+import { UseGuards } from '@nestjs/common';
 // NEW FILE: src/modules/drivers/drivers.controller.ts
 import {
   BadRequestException,
@@ -69,13 +71,19 @@ function driverGalleryStorage() {
   });
 }
 
+@UseGuards(VendorDriverGuard)
 @Controller('drivers')
 export class DriversController {
   constructor(private readonly driversService: DriversService) {}
 
   @Get('lookups')
-  async lookups() {
-    return this.driversService.getLookups();
+  async lookups(@Req() req: any) {
+    const data = await this.driversService.getLookups();
+    if (Number(req?.user?.roleID ?? req?.user?.role ?? 0) === 2) {
+      const vendorId = Number(req.vendorScopeId ?? 0);
+      return { ...data, vendors: data.vendors.filter(v => Number(v.id) === vendorId) };
+    }
+    return data;
   }
 
   @Post()
