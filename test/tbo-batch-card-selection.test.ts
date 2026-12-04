@@ -66,6 +66,51 @@ test('mapped city candidates supplement only ordinary TBO city searches', async 
   ]);
 });
 
+test('a single selected TBO hotel supplies the city for an unresolved four-night Vizag stay', async () => {
+  const hotelCode = '1137678';
+  const lookups: string[] = [];
+  const supplierRequests: unknown[] = [];
+  const provider: TBOHotelProvider = Object.assign(Object.create(TBOHotelProvider.prototype), {
+    logger: { log() {}, warn() {}, debug() {}, error() {} },
+    prisma: { tbo_hotel_master: {
+      findUnique: async ({ where }: { where: { tbo_hotel_code: string } }) => {
+        lookups.push(where.tbo_hotel_code);
+        return where.tbo_hotel_code === hotelCode ? { tbo_city_code: '142198' } : null;
+      },
+    } },
+    resolveTboCityCode: async (cityCode: string) => ({ tboCityCode: cityCode === '142198' ? cityCode : null }),
+    ensureCityAndHotelsInDb: async () => {},
+    getPriorityHotelCodesForCity: async () => new Set(),
+    executeTBOSearch: async ({ CityCode, HotelCodes, CheckIn, CheckOut, PaxRooms }: any) => {
+      supplierRequests.push({ CityCode, HotelCodes, CheckIn, CheckOut, PaxRooms });
+      return [];
+    },
+  });
+  const criteria = {
+    cityCode: 'Vizag, Andhra Pradesh, India',
+    hotelCodes: hotelCode,
+    checkInDate: '2026-12-18',
+    checkOutDate: '2026-12-22',
+    roomCount: 1,
+    guestCount: 2,
+    guestNationality: 'IN',
+    occupancies: [{ adults: 2, children: 0, childAges: [] }],
+  };
+
+  assert.deepEqual(await provider.search(criteria), []);
+  assert.deepEqual(await provider.search({ ...criteria, cityCode: '142198' }), []);
+  await assert.rejects(provider.search({ ...criteria, hotelCodes: '1234567' }), /Unable to resolve TBO city code/);
+  await assert.rejects(provider.search({ ...criteria, hotelCodes: '1137678,1234567' }), /Unable to resolve TBO city code/);
+  await assert.rejects(provider.search({ ...criteria, hotelCodes: undefined }), /Unable to resolve TBO city code/);
+
+  assert.deepEqual(lookups, [hotelCode, '1234567']);
+  const supplierRequest = {
+    CityCode: '142198', HotelCodes: hotelCode, CheckIn: '2026-12-18', CheckOut: '2026-12-22',
+    PaxRooms: [{ Adults: 2, Children: 0, ChildrenAges: [] }],
+  };
+  assert.deepEqual(supplierRequests, [supplierRequest, supplierRequest]);
+});
+
 test('expanded VSR results quote the same occupancy as the default room search', async () => {
   const hotelCode = '1234309';
   const requestedLimits: number[] = [];

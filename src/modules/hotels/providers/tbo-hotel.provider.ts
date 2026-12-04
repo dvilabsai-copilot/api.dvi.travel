@@ -267,16 +267,20 @@ export class TBOHotelProvider implements IHotelProvider {
  this.logger.log(`\n TBO PROVIDER: Starting hotel search for city: ${criteria.cityCode}`);
 
  // Step 1: Resolve TBO city code from existing schema fields.
- // Supports: direct TBO city code, dvi_cities.id, and fallback via dvi_hotel.tbo_city_code.
-      const savedHotel = options.refreshSelectedRate && criteria.hotelCodes
+      const destinationCity = options.refreshSelectedRate
+        ? null
+        : await this.resolveTboCityCode(criteria.cityCode);
+      const selectedHotelCode = criteria.hotelCodes?.trim();
+      // A selected hotel's catalog city can resolve itinerary labels such as "Vizag, Andhra Pradesh, India".
+      const savedHotel = !destinationCity?.tboCityCode && selectedHotelCode && !selectedHotelCode.includes(',')
         ? await this.prisma.tbo_hotel_master.findUnique({
-            where: { tbo_hotel_code: criteria.hotelCodes },
+            where: { tbo_hotel_code: selectedHotelCode },
             select: { tbo_city_code: true },
           })
         : null;
       const resolvedCity = savedHotel?.tbo_city_code
         ? { tboCityCode: savedHotel.tbo_city_code, source: 'selected hotel master record' }
-        : await this.resolveTboCityCode(criteria.cityCode);
+        : destinationCity ?? await this.resolveTboCityCode(criteria.cityCode);
       if (!resolvedCity?.tboCityCode) {
         throw new Error(
           `Unable to resolve TBO city code for input: ${criteria.cityCode}. ` +
