@@ -42,7 +42,7 @@ export class CitiesService {
       country_id: number | null;
       status: number;
       deleted: number;
-      is_hill_station: boolean | number | bigint;
+      is_hill_station: boolean | number | bigint | null;
     }>
   >`
     SELECT
@@ -100,7 +100,7 @@ export class CitiesService {
         country_id: st?.country_id ?? 0,
         status: row.status,
         deleted: row.deleted,
-        is_hill_station: row.is_hill_station,
+        is_hill_station: row.is_hill_station === true,
       },
     };
   }
@@ -113,7 +113,7 @@ export class CitiesService {
     data: {
   state_id: dto.state_id,
   name: dto.city_name.trim(),
-  is_hill_station: dto.is_hill_station ?? false,
+  is_hill_station: dto.is_hill_station ?? null,
   status: typeof (dto as any).status === "number" ? (dto as any).status : 1,
   deleted: 0,
 },
@@ -261,7 +261,7 @@ async getCitiesByIds(cityIds: number[]) {
       state_id: c.state_id,
       state_name: stateMap.get(c.state_id) ?? "",
       status: c.status,
-      is_hill_station: c.is_hill_station,
+      is_hill_station: c.is_hill_station === true,
     })),
   };
 }
@@ -317,7 +317,7 @@ async debug(countryId = 101) {
       state_id: c.state_id,
       state_name: st.name,
       status: c.status,
-      is_hill_station: c.is_hill_station,
+      is_hill_station: c.is_hill_station === true,
       deleted: c.deleted,
       country_id: st.country_id,
     })),
@@ -395,7 +395,7 @@ async debug(countryId = 101) {
         state_name: stateMap.get(c.state_id) ?? "",
       },
       status: (c.status === 1 ? 1 : 0) as 0 | 1,
-      is_hill_station: c.is_hill_station,
+      is_hill_station: c.is_hill_station === true,
     })),
     meta: { page, pageSize, total },
   };

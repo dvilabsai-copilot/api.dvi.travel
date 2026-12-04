@@ -1287,7 +1287,7 @@ model dvi_cities {
   deleted         Int       @default(0)
   tbo_city_code   String?   @db.VarChar(10)
   hobse_city_code String?   @db.VarChar(50)
-  is_hill_station Boolean   @default(false)
+  is_hill_station Boolean?
 
   @@index([state_id], map: "idx_city_agent_id")
   @@index([createdon], map: "idx_city_createdon")
