@@ -1604,7 +1604,9 @@ export class ItinerarySelectionWorkflowService {
             transactionClient: tx,
           }, {
             selectionResolvedFromFreshSearch,
-            preserveAllocatedTboNightPricing: hotel.preserveAllocatedTboNightPricing === true,
+            ...(selectionResolvedFromFreshSearch && hotel.preserveAllocatedTboNightPricing === true
+              ? { preserveAllocatedTboNightPricing: true }
+              : {}),
           });
         }
       });
