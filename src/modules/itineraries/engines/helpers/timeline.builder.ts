@@ -1014,6 +1014,7 @@ for (const route of scopedRoutes) {
       let destCityCoords: { lat: number; lon: number } | undefined = undefined;
       let sourceCity = "";
       let destinationCity = "";
+      let destinationCityId = 0;
 
  // RULE 1: ENFORCE 22:00 CUTOFF (destination arrival deadline)
  // Calculate: latestAllowedHotspotEnd = 22:00 - (travel to destination + buffer)
@@ -1044,6 +1045,15 @@ for (const route of scopedRoutes) {
         });
 
         if (storedLoc) {
+          const destinationKey = this.canonicalCityKey(routeDestinationCity);
+          const storedDestinationMatches = !destinationKey || [
+            storedLoc.destination_location,
+            storedLoc.destination_location_city,
+          ].some((name) => this.canonicalCityKey(String(name || '')) === destinationKey);
+
+          if (storedDestinationMatches) {
+            destinationCityId = Number(storedLoc.destination_city_id || 0);
+          }
  // Use stored_locations only for coordinates.
  // Do NOT overwrite sourceCity/destinationCity when route fields already exist.
           currentCoords = {
@@ -1142,11 +1152,43 @@ for (const route of scopedRoutes) {
         shouldHotelFirstByDistance,
         shouldHotelLastByDistance,
 isHouseboatDay,
-forceNoSightseeingOnThisRoute,
+forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
         wrappedLastRouteArrivalDeadlineSeconds,
                 isTransferOnlyLastRouteByReportDeadline,
         skipInitialRefreshmentForImmediateHotelCheckin,
       } = arrivalHotelDecision;
+
+      const baseRouteKm = Number(String((route as any).no_of_km ?? '').trim());
+      const hillStationCity =
+        destinationCityId > 0 && Number.isFinite(baseRouteKm) && baseRouteKm > 250
+          ? await tx.dvi_cities.findFirst({
+              where: { id: destinationCityId, deleted: 0, is_hill_station: true },
+              select: { id: true },
+            })
+          : null;
+      const skipAutomaticHillStationSightseeing = hillStationCity !== null;
+      const forceNoSightseeingOnThisRoute =
+        existingForceNoSightseeingOnThisRoute || skipAutomaticHillStationSightseeing;
+
+      console.log('[HILL_STATION_POLICY_CHECK]', {
+        planId,
+        routeId: route.itinerary_route_ID,
+        sourceCity,
+        destinationCity,
+        destinationCityId,
+        baseRouteKm,
+        skipAutomaticHillStationSightseeing,
+      });
+
+      if (skipAutomaticHillStationSightseeing) {
+        this.logBookingRule({
+          rule: 'HILL_STATION_AUTO_SIGHTSEEING_SKIPPED',
+          planId,
+          routeId: route.itinerary_route_ID,
+          destinationCityId,
+          baseRouteKm,
+        });
+      }
 
       const isArrivalDayRoute =
         Number(routes[0]?.itinerary_route_ID || 0) ===
@@ -1562,7 +1604,7 @@ const getTransportDay1CandidateEndSeconds = (
       ) as SelectedHotspot[];
       const { routeDesiredMovableSet, desiredMovableOrderRank, routePreferredAdjacencyPairs } = manualPlacementOrdering;
 
-      selectedHotspots = isHouseboatDay ? [] : await this.destinationReservationService.apply({
+      selectedHotspots = isHouseboatDay ? [] : skipAutomaticHillStationSightseeing ? selectedHotspots : await this.destinationReservationService.apply({
         tx,
         planId,
         routeIndex,
@@ -1619,7 +1661,7 @@ const getTransportDay1CandidateEndSeconds = (
       const { hasOnlySourceFallbackCandidates } = carryForwardAttachment;
       this.logTimeline('[TIMELINE] Selected hotspots for route:', selectedHotspots.length);
  // Matrix-assisted auto-build merge (optional, behind feature flag)
-      selectedHotspots = isHouseboatDay ? [] : await this.matrixAutobuildService.apply({
+      selectedHotspots = isHouseboatDay ? [] : skipAutomaticHillStationSightseeing ? selectedHotspots : await this.matrixAutobuildService.apply({
         tx,
         route,
         plan,
@@ -1680,6 +1722,7 @@ const getTransportDay1CandidateEndSeconds = (
  */
 if (
   !isHouseboatDay &&
+  !skipAutomaticHillStationSightseeing &&
   options?.scopeToRouteId &&
   Array.isArray(existingHotspots) &&
   options?.preserveExistingHotspots !== false
@@ -1843,6 +1886,13 @@ selectedHotspots = applySameCityPriorityPolicy(
   'post-scoped-preservation',
 ) as SelectedHotspot[];
 
+// Restricted transfer days keep only manually selected hotspots.
+if (skipAutomaticHillStationSightseeing && !isHouseboatDay) {
+  selectedHotspots = selectedHotspots.filter((hotspot: any) =>
+    hotspot.isManualSelection === true,
+  );
+}
+
 // Both the Day-1 priority walk and the multi-pass scheduler use these policies.
 const directionRoads = new TimelineRouteDirectionService(undefined, options?.osrmRouteCache);
 const directionRejectedIds = new Set<number>();
@@ -1957,6 +2007,8 @@ if (isHouseboatDay) {
   // Do not enter either sightseeing scheduler. Hotel transfer/check-in below stays intact.
   selectedHotspots = [];
   this.logBookingRule({ rule: 'HOUSEBOAT_SCHEDULER_BYPASSED', planId, routeId: route.itinerary_route_ID });
+} else if (skipAutomaticHillStationSightseeing && selectedHotspots.length === 0) {
+  // Skip the sightseeing scheduler; retain the existing hotel/transfer flow.
 } else if (isDay1DifferentCities) {
  // DAY-1 DIFFERENT CITIES: Strict priority walk with operating hour waiting
  // Process each hotspot in priority order, wait for next operating window if needed
@@ -2995,7 +3047,8 @@ selectedHotspots = (
    * if today's normal direct-route candidate classification would not
    * select it again.
    */
-  if (isScopedProtectedHotspot(hotspotId)) {
+  if (isScopedProtectedHotspot(hotspotId) ||
+      (skipAutomaticHillStationSightseeing && hs?.isManualSelection === true)) {
     return true;
   }
 
@@ -3079,7 +3132,8 @@ selectedHotspots = (
     hs?.hotspot_ID || 0,
   );
 
-  if (isScopedProtectedHotspot(hotspotId)) {
+  if (isScopedProtectedHotspot(hotspotId) ||
+      (skipAutomaticHillStationSightseeing && hs?.isManualSelection === true)) {
     return true;
   }
 
@@ -3451,6 +3505,7 @@ const PASS_STRICT = 1;
         let enRoutePhaseStarted = false;
  // Cycle 4 relaxed-fill currently remains intentionally scoped to same-city routes.
         const isCycle4GapFillRoute =
+          !skipAutomaticHillStationSightseeing &&
           this.isSameCity(String(sourceCity || currentLocationName), String(destinationCity || route.next_visiting_location || currentLocationName));
 
         const previousDaySameCityHotspotIds = sameCityContinuationContextForRoute.previousDayHotspotIds;
@@ -6331,7 +6386,7 @@ if (!sharedCycle4Feasibility.feasible) {
           });
         }
       } else if (!cycleMadeProgress || optimizationCycle >= MAX_SCHEDULER_OPTIMIZATION_CYCLES) {
-        if (nextRouteSameCityContinuation && unscheduledStrictIds.length > 0) {
+                if (!skipAutomaticHillStationSightseeing && nextRouteSameCityContinuation && unscheduledStrictIds.length > 0) {
           const carryQueuedIds: number[] = [];
           const carryExistingIds = new Set<number>(
             carryForwardHotspots
@@ -6560,8 +6615,8 @@ if (!sharedCycle4Feasibility.feasible) {
           let canInsert =
             sharedManualFeasibility.feasible;
 
- // If direct insert failed, try removing lower-priority auto hotspots
-          if (!canInsert) {
+  // If direct insert failed, try removing lower-priority auto hotspots
+          if (!canInsert && !skipAutomaticHillStationSightseeing) {
             this.logBookingRule({
               rule: 'CYCLE5_DIRECT_INSERT_FAILED_ATTEMPTING_EVICTION',
               quoteId: (plan as any).quote_id ?? (plan as any).quoteId ?? (plan as any).quote_ID ?? null,

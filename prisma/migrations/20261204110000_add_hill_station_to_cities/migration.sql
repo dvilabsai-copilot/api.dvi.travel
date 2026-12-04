@@ -1,0 +1,3 @@
+ALTER TABLE `dvi_cities`
+ADD COLUMN `is_hill_station`
+BOOLEAN NULL DEFAULT NULL;

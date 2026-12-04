@@ -6,6 +6,42 @@ import { autoSelectionIdentityMatches, buildAutoSelectionIdentity, hotelOptionKe
 import { projectHotelPayablePricing } from '../src/modules/itineraries/utils/hotel-payable-pricing.util';
 import { prepareTboBatchRecommendation, projectTboBatchRecommendationNight } from '../src/modules/itineraries/utils/tbo-map-fallback.util';
 
+// Isolated tests do not use these dependencies. Fail if a real read is attempted.
+type SnapshotDependencies = ConstructorParameters<typeof HotelAvailabilitySnapshotService>;
+const unusedOfflineCatalog = {
+  fetchOfflineHotelsForRoutes: async () => {
+    throw new Error('Unexpected offline catalog call in isolated test');
+  },
+} as Pick<SnapshotDependencies[2], 'fetchOfflineHotelsForRoutes'> as SnapshotDependencies[2];
+const unusedPersistedHotelDetails = {
+  getHotelDetailsByQuoteId: async () => {
+    throw new Error('Unexpected persisted hotel reader call in isolated test');
+  },
+} as Pick<SnapshotDependencies[3], 'getHotelDetailsByQuoteId'> as SnapshotDependencies[3];
+
+// The projection adds these fields to supplier inputs at runtime. Declare them
+// in test fixtures without widening the production generic or changing prices.
+type PricingProjectionFixture = Record<string, unknown> & {
+  roomRate?: number;
+  totalRoomCost?: number;
+  basePricePerNight?: number;
+  baseTotalPrice?: number;
+  pricePerNight?: number;
+  totalPrice?: number;
+  hotelMarginBaseAmount?: number;
+  hotelMarginAmount?: number;
+  hotelMarginTotalAmount?: number;
+  hotelMealPlanCost?: number;
+  extraBedAmount?: number;
+  amountIncludesHotelMargin?: boolean;
+  rateOptions?: Array<Record<string, unknown> & {
+    baseTotalPrice?: number;
+    totalPrice?: number;
+    amountIncludesHotelMargin?: boolean;
+  }>;
+};
+
+
 test('persisted hotel cards mark only configured TBO fallback rates for their own property', (t) => {
   const key = 'TBO_AVAILABILITY_FALLBACK_HOTEL_CODES';
   const previous = process.env[key];
@@ -108,7 +144,7 @@ function persistedReaderFromFixture(prisma: any) {
 }
 
 test('AxisRooms DOUBLE price is resolved from the matching occupancy row', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const tx = {
     dvi_hotel_occupancy_rate: {
       findMany: async () => [{
@@ -134,7 +170,7 @@ test('AxisRooms DOUBLE price is resolved from the matching occupancy row', async
 });
 
 test('selected component pricing derives a missing child-without-bed amount from its rate', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const pricing = (service as any).normalizeSelectedComponentPricing(
     {
       hotel_provider: 'axisrooms',
@@ -165,7 +201,7 @@ test('selected component pricing derives a missing child-without-bed amount from
 });
 
 test('AxisRooms base price is pure room cost and uses the plan room count', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const tx = {
     dvi_hotel_occupancy_rate: {
       findMany: async () => [{
@@ -186,7 +222,7 @@ test('AxisRooms base price is pure room cost and uses the plan room count', asyn
 });
 
 test('nested STAAH authoritative rate inherits only omitted parent identity fields', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const rows = (service as any).expandRateOptions([{
     provider: 'staah', canonicalHotelId: 232, providerHotelCode: 'STAAHTESTHOTELPROD',
     roomId: 'DELUXEROOM', rateId: 'CP_PLAN', mealPlan: 'CP',
@@ -281,7 +317,7 @@ test('complete split reconciliation publishes the hotel card page without applyi
       return [[{ acquired: 1 }]];
     },
     end: async () => undefined,
-  }));
+  } as unknown as Awaited<ReturnType<typeof mysql.createConnection>>));
   const prisma = makePrisma();
   const plan = {
     itinerary_plan_ID: 44, preferred_room_count: 8, no_of_nights: 2,
@@ -311,7 +347,7 @@ test('complete split reconciliation publishes the hotel card page without applyi
       __offlineHotelsByRoute: new Map(),
       hotelAvailability: { sharedHotelInventory: inventory, providerErrors },
     }),
-  } as any, {} as any);
+  } as any, {} as any, unusedPersistedHotelDetails);
   const snapshot = service as any;
   snapshot.applyCompleteStayAvailability = async (rows: any[]) => rows;
   snapshot.reconcileSelections = async (...args: unknown[]) => {
@@ -339,7 +375,8 @@ test('complete split reconciliation publishes the hotel card page without applyi
   const secondPage = await service.readPersisted(quoteId, { page: 1, pageSize: 20, groupType: 2, itineraryRouteId: 11 },
     async () => ({ hotels: [], hotelTabs: [] } as any));
   assert.equal(secondPage.hotels[0].date, '2026-11-27');
-  assert.equal(secondPage.hotels[0].checkInDate, date);
+  const secondNight = secondPage.hotels[0] as (typeof secondPage.hotels)[number] & { checkInDate?: string };
+  assert.equal(secondNight.checkInDate, date);
   assert.deepEqual(snapshot.normalizeRowsToCurrentRouteDates(
     [{ ...candidate, checkOutDate: '2026-11-29' }],
     await prisma.dvi_itinerary_route_details.findMany(),
@@ -361,7 +398,7 @@ test('complete split reconciliation publishes the hotel card page without applyi
 
 test('a proposed split stay leaves the saved offline room categories on both route rows', async () => {
   const prisma = makePrisma();
-  const service = new HotelAvailabilitySnapshotService(prisma, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService(prisma, {} as any, {} as any, unusedPersistedHotelDetails);
   const snapshot = service as any;
   const date = '2026-11-26';
   const routes = [
@@ -391,7 +428,7 @@ test('a proposed split stay leaves the saved offline room categories on both rou
 });
 
 test('client hotel payload strips recommendation internals and shared inventory deduplicates groups', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const rows = [1, 2, 3, 4].map((groupType) => ({
     groupType,
     itineraryRouteId: 10,
@@ -435,7 +472,7 @@ test('reset preserves explicit USER_REMOVED own-stay rows', async () => {
       count: async () => 0,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
 
   await (service as any).clearEditableHotelSelections(tx, 42);
 
@@ -450,7 +487,7 @@ test('reset preserves explicit USER_REMOVED own-stay rows', async () => {
 });
 
 test('reset keeps authoritative group rows separate from shared inventory rows', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const rows = (service as any).extractAuthoritativeRecommendationRows({
     hotels: [
       { groupType: 0, hotelCode: 'shared' },
@@ -465,7 +502,7 @@ test('reset keeps authoritative group rows separate from shared inventory rows',
 });
 
 test('client hotel payload keeps every rate option but removes unused supplier fields', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const clientRow = (service as any).toClientHotelRow({
     hotelName: 'Shared Hotel',
     rateOptions: [{
@@ -495,7 +532,7 @@ test('client hotel payload keeps every rate option but removes unused supplier f
 });
 
 test('client hotel payload does not expose TBO room-night breakdown on other providers', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const clientRow = (service as any).toClientHotelRow({
     provider: 'axisrooms',
     rateOptions: [{
@@ -509,7 +546,7 @@ test('client hotel payload does not expose TBO room-night breakdown on other pro
 });
 
 test('canonicalizes raw and normalized HOBSE copies into one rate and one room identity', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const reference = JSON.stringify({ provider: 'HOBSE', roomCode: 'supplier-room-1', ratePlanCode: 'ep-1' });
   const options = (service as any).canonicalizeRateOptions(
     { provider: 'HOBSE', hotelCode: 'fe1d1c893b009365', roomType: 'Superior Room', mealPlan: 'European Plan' },
@@ -526,7 +563,7 @@ test('canonicalizes raw and normalized HOBSE copies into one rate and one room i
 });
 
 test('client recommendation tabs never carry nested hotel inventories', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const tab = (service as any).toClientHotelTab({
     groupType: 1,
     label: 'Recommended #1',
@@ -554,7 +591,7 @@ test('client recommendation tabs never carry nested hotel inventories', () => {
 });
 
 test('complete persisted reads expose one hotel summary row per recommendation group and stay', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const rows = [1, 2, 3, 4].map((groupType) => ({
     groupType,
     itineraryRouteId: 10,
@@ -576,7 +613,7 @@ test('complete persisted reads expose one hotel summary row per recommendation g
 });
 
 test('complete persisted reads prefer a live supplier over offline fallback per stay', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const summary = (service as any).buildClientStaySummaryRows([
     {
       itineraryRouteId: 10,
@@ -601,7 +638,7 @@ test('complete persisted reads prefer a live supplier over offline fallback per 
 });
 
 test('canonical selected rate id never falls back to another nested option', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const selected = (service as any).selectedRateOption(
     {
       selected_rate_option_id: 'fresh-suite-map',
@@ -631,7 +668,7 @@ test('canonical selected rate id never falls back to another nested option', () 
 
 test('authoritative unavailable groups do not invent a cheapest automatic selection', async () => {
   const created: any[] = [];
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const tx: any = {
     dvi_itinerary_plan_hotel_details: {
       findMany: async () => [],
@@ -663,7 +700,7 @@ test('authoritative unavailable groups do not invent a cheapest automatic select
 });
 
 test('authoritative identity rejects a different nested room or meal rate', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const identity = {
     provider: 'staah',
     canonicalHotelId: 101,
@@ -685,7 +722,7 @@ test('authoritative identity rejects a different nested room or meal rate', () =
 });
 
 test('strict authoritative identity rejects a different rate when room fields are absent', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const identity = {
     provider: 'staah', canonicalHotelId: 101, providerHotelCode: 'H1',
     rateOptionId: 'suite-map', mealPlan: 'MAP', roomId: '', roomType: '', rateId: '',
@@ -711,7 +748,7 @@ test('continuous logical stay persists one parent selection and one full-stay to
       updateMany: async () => ({}),
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 102,
     routeId: 102,
@@ -774,7 +811,7 @@ test('canonical Chennai city mapping keeps one online property across Chennai Ce
       updateMany: async () => ({}),
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const routes = [
     { itinerary_route_ID: 101, location_id: 1n, itinerary_route_date: '2026-08-02', next_visiting_location: 'Chennai' },
     { itinerary_route_ID: 102, location_id: 2n, itinerary_route_date: '2026-08-03', next_visiting_location: 'Chennai Central' },
@@ -818,7 +855,7 @@ test('canonical Chennai city mapping keeps one online property across Chennai Ce
 });
 
 test('genuine G4 recommendation clears stale G3 fallback metadata', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const fallbackSelection: any = {
     hotel_id: 101,
     hotel_code: 'A',
@@ -906,7 +943,7 @@ test('persisted read does not synthesize recommendation groups from unscoped inv
 });
 
 test('offline materialization creates rows for valid recommendation groups only', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const rows = (service as any).materializeOfflineRows(
     new Map([[10, [{ hotelId: 101, hotelName: 'Offline Hotel', provider: 'offline' }]]]),
     [{ itinerary_route_ID: 10, itinerary_route_date: new Date('2026-07-28T00:00:00.000Z'), next_visiting_location: 'Munnar' }],
@@ -921,7 +958,7 @@ test('offline materialization creates rows for valid recommendation groups only'
 });
 
 test('authoritative recommendation metadata wins when generic and authoritative rows dedupe', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const rows = (service as any).dedupeRows([
     {
       itineraryRouteId: 10,
@@ -962,7 +999,7 @@ test('authoritative recommendation metadata wins when generic and authoritative 
 });
 
 test('decorated nested MAP selection replaces parent CP identity and money atomically', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const date = '2026-08-25';
   const row: any = {
     itineraryRouteId: 10,
@@ -1020,7 +1057,7 @@ test('decorated nested MAP selection replaces parent CP identity and money atomi
 });
 
 test('persisted early-arrival selection exposes Day 0 metadata without changing selection identity', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const row: any = {
     itineraryRouteId: 11045,
     itineraryRouteDate: '2026-08-31',
@@ -1073,7 +1110,7 @@ test('persisted early-arrival selection exposes Day 0 metadata without changing 
 });
 
 test('fresh reset response keeps the Day 0 billing marker on the selected arrival row', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const planId = 12081;
   const marker = {
     itinerary_route_id: 25944,
@@ -1123,7 +1160,7 @@ test('fresh reset response keeps the Day 0 billing marker on the selected arriva
 });
 
 test('fresh reset response exposes Day 0 markers for routes without selected hotel rows', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const markers = (service as any).buildEarlyArrivalMarkers([
     {
       itinerary_route_id: 25944,
@@ -1156,7 +1193,7 @@ test('fresh recommendation groups are preserved when reset has no persisted sele
       findMany: async () => [],
     },
   };
-  const service = new HotelAvailabilitySnapshotService(prisma, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService(prisma, {} as any, {} as any, unusedPersistedHotelDetails);
 
   const groups = await (service as any).getRecommendationGroupTypes(44, [], [
     { groupType: 1 },
@@ -1169,7 +1206,7 @@ test('fresh recommendation groups are preserved when reset has no persisted sele
 });
 
 test('tab totals use one full-stay recommendation per logical stay', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const routes = [
     {
       itinerary_route_ID: 10,
@@ -1197,7 +1234,7 @@ test('tab totals use one full-stay recommendation per logical stay', () => {
 });
 
 test('persisted recommendation totals are preferred over availability-row sums', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const tabs = (service as any).buildTabs(
     [
       { groupType: 1, itineraryRouteId: 10, provider: 'tbo', totalHotelCost: 500000 },
@@ -1212,7 +1249,7 @@ test('persisted recommendation totals are preferred over availability-row sums',
 });
 
 test('route-specific selected totals do not inherit the itinerary night count', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const tabs = (service as any).buildTabs(
     [{
       groupType: 1,
@@ -1232,7 +1269,7 @@ test('route-specific selected totals do not inherit the itinerary night count', 
 });
 
 test('incomplete persisted packages use partial totals instead of returning null tab rates', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const tabs = (service as any).buildTabs(
     [],
     [],
@@ -1244,7 +1281,7 @@ test('incomplete persisted packages use partial totals instead of returning null
 });
 
 test('incomplete persisted packages cannot retain totals from unavailable stays', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const tabs = (service as any).buildTabs(
     [],
     [],
@@ -1267,7 +1304,7 @@ test('incomplete persisted packages cannot retain totals from unavailable stays'
 });
 
 test('an explicitly empty recommendation tab is not rebuilt from shared group inventory', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const route = {
     itinerary_route_ID: 10,
     itinerary_route_date: new Date('2026-08-17T00:00:00.000Z'),
@@ -1315,7 +1352,7 @@ test('an explicitly empty recommendation tab is not rebuilt from shared group in
 });
 
 test('recommendation tabs retain category group identity instead of payable-total ranking', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const persistedTabs = [
     {
       groupType: 1,
@@ -1498,7 +1535,7 @@ test('persisted read sanitizes only the supplied persisted-selection response', 
 });
 
 test('option identity includes provider, property, room and rate dimensions', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const first = service.optionKey({ provider: 'tbo', hotelCode: 'H-1', roomId: 'room-1', rateId: 'rate-1', mealPlan: 'BB' });
   const second = service.optionKey({ provider: 'tbo', hotelCode: 'H-1', roomId: 'room-2', rateId: 'rate-1', mealPlan: 'BB' });
   assert.notEqual(first, second);
@@ -1608,7 +1645,7 @@ test('explicit persisted fallback is authoritative and is not merged with old in
     }),
   }];
 
-  const service = new HotelAvailabilitySnapshotService(prisma, {} as any);
+  const service = new HotelAvailabilitySnapshotService(prisma, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const response = await service.readPersisted(
     'DVI2026072701',
     // A complete read returns saved selections; paged reads request inventory.
@@ -1768,7 +1805,7 @@ function makeReconciliationTx() {
 }
 
 test('AxisRooms reconciliation compares the margin-inclusive payable price', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const { tx, selections } = makeReconciliationTx();
   const selection = selections[0];
   Object.assign(selection, {
@@ -1840,7 +1877,7 @@ test('AxisRooms reconciliation compares the margin-inclusive payable price', asy
 });
 
 test('reconciliation is idempotent and updates the existing selected room in place', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const { tx, selections, rooms } = makeReconciliationTx();
   const option = {
     groupType: 1,
@@ -1858,7 +1895,7 @@ test('reconciliation is idempotent and updates the existing selected room in pla
     pricePerNight: 100,
     totalStayPrice: 100,
   };
-  option.optionKey = hotelOptionKey(option);
+  Object.assign(option, { optionKey: hotelOptionKey(option) });
 
   await (service as any).reconcileSelections(tx, 44, [option], 'run-1', 1);
   await (service as any).reconcileSelections(tx, 44, [option], 'run-2', 1);
@@ -1870,7 +1907,7 @@ test('reconciliation is idempotent and updates the existing selected room in pla
 });
 
 test('same hotel with unchanged rate does not rewrite the durable selection', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const { tx, selections } = makeReconciliationTx();
   const refreshed: any = {
     groupType: 1,
@@ -1900,7 +1937,7 @@ test('same hotel with unchanged rate does not rewrite the durable selection', as
 });
 
 test('Check Availability ignores equivalent refreshed references and reviews material offer changes', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any) as any;
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails) as any;
   const baseOption = {
     groupType: 1, itineraryRouteId: 10, date: '2026-07-28',
     provider: 'tbo', hotelCode: 'H-1', hotelId: 101, hotelName: 'Stable Hotel',
@@ -1946,7 +1983,7 @@ test('Check Availability ignores equivalent refreshed references and reviews mat
 });
 
 test('persisted selection matches a nested supplier rate without marking the hotel unavailable', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const selection = {
     hotel_id: 101,
     hotel_code: 'H-1',
@@ -1981,7 +2018,7 @@ test('persisted selection matches a nested supplier rate without marking the hot
 });
 
 test('price reconciliation stages the complete nested option until acknowledgement', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const { tx, selections, getLastUpdateData } = makeReconciliationTx();
   selections[0].selected_rate_option_id = 'rate-1';
   selections[0].selected_total_price = 2304;
@@ -2067,7 +2104,7 @@ test('price reconciliation stages the complete nested option until acknowledgeme
 });
 
 test('reconciliation preview checks USER_SELECTED price changes without mutating them', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const { tx, selections } = makeReconciliationTx();
   const refreshed: any = {
     groupType: 1,
@@ -2099,7 +2136,7 @@ test('reconciliation preview checks USER_SELECTED price changes without mutating
 });
 
 test('ordinary availability checks keep the saved payable until the exact proposal is accepted', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any) as any;
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails) as any;
   const { tx, selections } = makeReconciliationTx();
   selections[0].selected_total_price = 100.72;
   const refreshed = {
@@ -2292,7 +2329,7 @@ test('VSR meal fallback compares a legacy single night with its saved meals alre
 });
 
 test('unavailable exact USER_SELECTED rate is preserved and reports the fresh same-hotel proposal', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const { tx, selections } = makeReconciliationTx();
   const refreshed: any = {
     groupType: 1,
@@ -2324,7 +2361,7 @@ test('unavailable exact USER_SELECTED rate is preserved and reports the fresh sa
 });
 
 test('authoritative identity treats CP and Continental Plan as the same meal plan', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const identity = {
     provider: 'axisrooms', canonicalHotelId: 232, providerHotelCode: 'AX_DVI_HOTEL_232',
     rateOptionId: 'axisrooms:232:605:CP_PLAN:2026-09-06',
@@ -2342,7 +2379,7 @@ test('authoritative identity treats CP and Continental Plan as the same meal pla
 });
 
 test('unavailable USER_SELECTED hotel is not replaced automatically', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const { tx, selections } = makeReconciliationTx();
   const nearest: any = {
     groupType: 1,
@@ -2378,7 +2415,7 @@ test('unavailable USER_SELECTED hotel is not replaced automatically', async () =
 });
 
 test('provider failure preserves the selection as unknown instead of treating it as sold out', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const { tx, selections } = makeReconciliationTx();
   selections[0].selected_price_snapshot = JSON.stringify({
     selectionOrigin: 'AUTO_SELECTED',
@@ -2443,7 +2480,7 @@ test('initial availability creates one canonical auto-selection per missing stay
       },
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -2513,7 +2550,7 @@ test('materializes a missing recommendation group from the nearest valid prior g
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const makeOption = (groupType: number, hotelId: number, totalHotelCost: number, overrides: any = {}) => {
     const option: any = {
       itineraryRouteId: 24868,
@@ -2579,7 +2616,7 @@ test('does not materialize a fallback for a user-removed recommendation group', 
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const makeOption = (groupType: number, hotelId: number) => ({
     itineraryRouteId: 24868,
     groupType,
@@ -2628,7 +2665,7 @@ test('uses Group 1 when Group 2 has no usable authoritative hotel', async () => 
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const groupOne: any = {
     itineraryRouteId: 24868,
     groupType: 1,
@@ -2694,7 +2731,7 @@ test('authoritative normal hotel is not discarded by an unrelated houseboat in t
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const normalHotel: any = {
     itineraryRouteId: 24804,
     groupType: 1,
@@ -2766,7 +2803,7 @@ test('empty persisted placeholder does not reserve an authoritative recommendati
     },
     dvi_itinerary_plan_hotel_room_details: { findMany: async () => [], create: async ({ data }: any) => data },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const option: any = {
     itineraryRouteId: 11326, groupType: 2, date: '2026-09-03', provider: 'staah',
     hotelId: 232, hotelCode: 'STAAH-232', hotelName: 'STAAH TEST HOTEL PROD',
@@ -2819,7 +2856,7 @@ test('legacy hotel-engine rows do not block a fresh automatic selection', async 
       updateMany: async () => ({}),
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 24803,
@@ -2879,7 +2916,7 @@ test('explicit legacy USER_SELECTED rows remain protected from automatic replace
     },
     dvi_itinerary_plan_hotel_room_details: { findMany: async () => [], create: async ({ data }: any) => data },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 24803,
@@ -2915,7 +2952,7 @@ test('initial availability persists the authoritative offline category selection
       updateMany: async () => ({}),
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const authoritativeOffline = {
     itineraryRouteId: 10,
     groupType: 2,
@@ -2932,10 +2969,10 @@ test('initial availability persists the authoritative offline category selection
     authoritativeRecommendation: true,
     autoSelectionCandidate: true,
   };
-  authoritativeOffline.autoSelectionIdentity = {
+  Object.assign(authoritativeOffline, { autoSelectionIdentity: {
     provider: 'offline', canonicalHotelId: 232, providerHotelCode: 'OFFLINE-232',
     rateOptionId: 'offline-232-cp', mealPlan: 'CONTINENTAL PLAN',
-  };
+  } });
 
   await (service as any).ensureAutoSelections(tx, 44, [authoritativeOffline, {
     itineraryRouteId: 10,
@@ -2973,7 +3010,7 @@ test('persists authoritative offline selections used to fill later recommendatio
       updateMany: async () => ({}),
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const rows = [
     { groupType: 1, provider: 'tbo', hotelId: 801, hotelCode: 'LIVE-801', hotelName: 'Live Hotel A' },
     { groupType: 2, provider: 'axisrooms', hotelId: 802, hotelCode: 'LIVE-802', hotelName: 'Live Hotel B' },
@@ -3031,7 +3068,7 @@ test('MAP fallback auto-selects live CP without relabelling it as MAP', async ()
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -3073,7 +3110,7 @@ test('Reset saves each VSR MAP night with one dinner supplement and one margin',
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const dates = ['2027-01-10', '2027-01-11'];
   await (service as any).ensureAutoSelections(tx, 12235, [{
     itineraryRouteId: 26685, groupType: 4, date: dates[0],
@@ -3118,7 +3155,7 @@ test('MAP fallback auto-selects EP when CP is unavailable without relabelling it
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -3185,7 +3222,7 @@ test('auto-selection falls back to CP without relabelling it when MAP has no pri
       },
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -3217,7 +3254,7 @@ test('auto-selection falls back to CP without relabelling it when MAP has no pri
 });
 
 test('meal-plan notice keeps CP inventory selectable and explains the MAP fallback', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const cpOption = {
     itineraryRouteId: 10,
     groupType: 1,
@@ -3248,7 +3285,7 @@ test('meal-plan notice keeps CP inventory selectable and explains the MAP fallba
 });
 
 test('meal-plan blocker is absent when an exact MAP option is priced', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const rows = (service as any).decorateMealPlanAutoSelectionBlockers([{
     itineraryRouteId: 10,
     groupType: 1,
@@ -3267,7 +3304,7 @@ test('meal-plan blocker is absent when an exact MAP option is priced', () => {
 });
 
 test('authoritative recommendation scope falls back to complete CP inventory when MAP is unavailable', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const authoritativeEp = {
     provider: 'tbo',
     hotelId: 24188,
@@ -3300,7 +3337,7 @@ test('authoritative recommendation scope falls back to complete CP inventory whe
 });
 
 test('empty authoritative MAP scope uses complete CP inventory when available', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const completeCp = {
     provider: 'tbo',
     hotelId: 24188,
@@ -3324,7 +3361,7 @@ test('empty authoritative MAP scope uses complete CP inventory when available', 
 });
 
 test('refresh replaces an incompatible AUTO_SELECTED rate with the permitted CP fallback', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const { tx, selections, rooms } = makeReconciliationTx();
   selections[0].selected_price_snapshot = JSON.stringify({
     selectionOrigin: 'AUTO_SELECTED',
@@ -3391,7 +3428,7 @@ test('auto-selection uses a requested nested rate option instead of the parent d
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -3444,7 +3481,7 @@ test('auto-selection accepts explicit offline approval candidates when no meal p
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -3475,7 +3512,7 @@ test('reset retries the live availability rebuild when the first snapshot has no
   const service = new HotelAvailabilitySnapshotService(
     {} as any,
     {} as any,
-    { clearCache: () => { offlineCacheCleared += 1; } } as any,
+    { clearCache: () => { offlineCacheCleared += 1; } } as any, unusedPersistedHotelDetails,
   );
   const calls: any[] = [];
   (service as any).searchAndPersist = async (
@@ -3501,7 +3538,7 @@ test('reset retries the live availability rebuild when the first snapshot has no
 });
 
 test('live reset rows exclude synthetic departure-route availability rows', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const searchableRouteIds = (service as any).getSearchableRouteIds([
     { itinerary_route_ID: 10208 },
     { itinerary_route_ID: 10209 },
@@ -3516,7 +3553,7 @@ test('live reset rows exclude synthetic departure-route availability rows', () =
 });
 
 test('missing auto selection is replaced in place and reports AUTO_SELECTION_CHANGED', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const { tx, selections, rooms } = makeReconciliationTx();
   selections[0].selected_price_snapshot = JSON.stringify({ selectionOrigin: 'AUTO_SELECTED', hotelName: 'Old Auto Hotel' });
   selections[0].selected_rate_option_id = 'rate-old';
@@ -3553,7 +3590,7 @@ test('missing auto selection is replaced in place and reports AUTO_SELECTION_CHA
 });
 
 test('AUTO_SELECTED replacement prefers comparable room and closest payable total over lowest price', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const { tx, selections } = makeReconciliationTx();
   selections[0].selected_total_price = 9000;
   selections[0].total_hotel_cost = 9000;
@@ -3593,7 +3630,7 @@ test('AUTO_SELECTED chooses the cheapest eligible live provider before determini
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, unusedOfflineCatalog, unusedPersistedHotelDetails);
   const rows = ['axisrooms', 'tbo', 'staah'].map((provider, index) => ({
     itineraryRouteId: 10, groupType: 1, date: '2026-07-28', provider,
     hotelId: 300 + index, hotelCode: `${provider}-hotel`, hotelName: provider,
@@ -3623,7 +3660,7 @@ test('selected totals include a positive supplement cost when the normalized amo
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const row: any = {
     itineraryRouteId: 10, groupType: 1, date: '2026-07-28', provider: 'offline',
     hotelId: 301, hotelCode: 'axis-hotel', hotelName: 'Axis Hotel', roomId: 'room-1',
@@ -3664,7 +3701,7 @@ test('automatic offline MAP selection persists meal breakdown and aggregate meal
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const row: any = {
     itineraryRouteId: 25603,
     groupType: 4,
@@ -3723,7 +3760,7 @@ test('automatic offline MAP selection persists meal breakdown and aggregate meal
 });
 
 test('refresh replaces a persisted AUTO_SELECTED offline row when live exists for the same day', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const { tx, selections } = makeReconciliationTx();
   selections[0].hotel_id = 987;
   selections[0].hotel_code = 'OFFLINE-987';
@@ -3790,7 +3827,16 @@ function splitRecommendations(mixed = false) {
       supplierNetAmount: roomCount * 900, supplierTotalFare: roomCount * 1000,
       occupancies: Array.from({ length: roomCount }, () => ({ adults: 2, children: 0, childrenAges: [] })),
     })),
-  }, stay, { roomCount: 8, margin: 5, config: { enabled: true, breakfastRate: 400 } });
+  }, stay, { roomCount: 8, margin: 5, config: {
+  enabled: true,
+  breakfastRate: 400,
+  dinnerRate3Star: 0,
+  dinnerRate4Star: 0,
+  dinnerRate5Star: 0,
+  lunchRate3Star: 0,
+  lunchRate4Star: 0,
+  lunchRate5Star: 0,
+} });
   assert.ok(option);
   const recommendation = {
     ...option, groupType: 1, authoritativeRecommendation: true, autoSelectionCandidate: true,
@@ -3802,7 +3848,7 @@ function splitRecommendations(mixed = false) {
 }
 
 test('auto-selection saves all split nights with the original batch codes and breakfast', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const { tx, selections, rooms } = makeReconciliationTx();
   selections.length = 0;
   rooms.length = 0;
@@ -3833,7 +3879,7 @@ test('auto-selection saves all split nights with the original batch codes and br
 });
 
 test('availability review proposes an online upgrade and saves both nights only after approval', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const { tx, selections } = makeReconciliationTx();
   const offline = { ...selections[0], hotel_provider: 'offline', hotel_approval_status: 'PENDING',
     selected_price_snapshot: JSON.stringify({ selectionOrigin: 'AUTO_SELECTED', hotelName: 'Offline hotel',
@@ -3889,7 +3935,7 @@ test('live reconciliation falls back to offline inventory only when live is abse
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -3932,7 +3978,7 @@ test('TBO/VSR complete fare stays ahead of offline when supplements are requeste
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -3994,7 +4040,7 @@ test('authoritative live recommendation may include an explicitly free child-wit
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const option: any = {
     itineraryRouteId: 24803,
     groupType: 1,
@@ -4043,7 +4089,7 @@ test('ordinary live inventory with a missing child-with-bed supplement remains r
     },
     dvi_itinerary_plan_hotel_room_details: { findMany: async () => [], create: async ({ data }: any) => data },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 24803,
@@ -4081,7 +4127,7 @@ test('stay-level live inventory does not fabricate a missing recommendation grou
       updateMany: async () => ({}),
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -4136,7 +4182,7 @@ test('automatic replacement prefers live providers even when offline is cheaper'
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -4181,7 +4227,7 @@ test('a live rate remains the automatic choice when offline has the requested me
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
 
   await (service as any).ensureAutoSelections(tx, 44, [{
     itineraryRouteId: 10,
@@ -4230,7 +4276,7 @@ test('explicit offline fetch can auto-select only its requested stay group', asy
       create: async ({ data }: any) => data,
     },
   };
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const offline = (routeId: number) => ({
     itineraryRouteId: routeId,
     groupType: 1,
@@ -4260,7 +4306,7 @@ test('explicit offline fetch can auto-select only its requested stay group', asy
 });
 
 test('empty availability is reported as one continuous destination stay block', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const routes = [
     { itinerary_route_ID: 10, itinerary_route_date: new Date('2026-07-28T00:00:00.000Z'), next_visiting_location: 'Munnar', day_number: 1 },
     { itinerary_route_ID: 11, itinerary_route_date: new Date('2026-07-29T00:00:00.000Z'), next_visiting_location: 'Kabini', day_number: 2 },
@@ -4283,7 +4329,7 @@ test('empty availability is reported as one continuous destination stay block', 
 });
 
 test('validated complete logical child route is excluded from empty diagnostics', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const routes = [
     { itinerary_route_ID: 101, itinerary_route_date: new Date('2026-09-04T00:00:00.000Z'), next_visiting_location: 'Pondicherry' },
     { itinerary_route_ID: 102, itinerary_route_date: new Date('2026-09-05T00:00:00.000Z'), next_visiting_location: 'Pondicherry' },
@@ -4303,7 +4349,7 @@ test('validated complete logical child route is excluded from empty diagnostics'
 });
 
 test('missing physical logical-stay route remains in empty diagnostics', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const routes = [
     { itinerary_route_ID: 101, itinerary_route_date: new Date('2026-09-04T00:00:00.000Z'), next_visiting_location: 'Thekkady' },
     { itinerary_route_ID: 102, itinerary_route_date: new Date('2026-09-05T00:00:00.000Z'), next_visiting_location: 'Thekkady' },
@@ -4316,7 +4362,7 @@ test('missing physical logical-stay route remains in empty diagnostics', () => {
 });
 
 test('partial continuous hotel coverage is unavailable on every linked route pane', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const routes = [
     { itinerary_route_ID: 101, itinerary_route_date: new Date('2026-09-05T00:00:00.000Z'), next_visiting_location: 'Thekkady', day_number: 3 },
     { itinerary_route_ID: 102, itinerary_route_date: new Date('2026-09-06T00:00:00.000Z'), next_visiting_location: 'Thekkady', day_number: 4 },
@@ -4347,7 +4393,7 @@ test('partial continuous hotel coverage is unavailable on every linked route pan
 });
 
 test('partial offline catalog coverage keeps both route rows and reports the exact missing night', async () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const routes = [
     { itinerary_route_ID: 201, itinerary_route_date: new Date('2026-09-05T00:00:00.000Z'), next_visiting_location: 'Thekkady' },
     { itinerary_route_ID: 202, itinerary_route_date: new Date('2026-09-06T00:00:00.000Z'), next_visiting_location: 'Thekkady' },
@@ -4392,8 +4438,8 @@ test('partial offline catalog coverage keeps both route rows and reports the exa
 });
 
 test('TBO selection normalization exposes canonical room pricing', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
-  const projected = projectHotelPayablePricing({
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
+  const projected = projectHotelPayablePricing<PricingProjectionFixture>({
     provider: 'tbo',
     totalStayPrice: 1562.37,
     roomCount: 1,
@@ -4406,7 +4452,7 @@ test('TBO selection normalization exposes canonical room pricing', () => {
   assert.equal(projected.totalPrice, 1718.61);
 });
 test('property reconciliation keeps the current availability price', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const row = {
     provider: 'offline',
     hotelId: 687,
@@ -4447,7 +4493,7 @@ test('property reconciliation keeps the current availability price', () => {
 });
 
 test('property reconciliation keeps the persisted payable total for the same provider', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const row = {
     provider: 'offline',
     hotelId: 618,
@@ -4491,7 +4537,7 @@ test('property reconciliation keeps the persisted payable total for the same pro
 });
 
 test('persisted selected rows expose per-room category assignments', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const roomSelections = [
     { room_number: 1, room_type_title: 'Suite Room', room_qty: 1 },
     { room_number: 2, room_type_title: 'Club Room', room_qty: 1 },
@@ -4548,7 +4594,7 @@ test('persisted selected rows expose per-room category assignments', () => {
 });
 
 test('room-category reconciliation uses the current nested rate instead of a stale selected total', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const row = {
     provider: 'tbo',
     itineraryRouteId: 10107,
@@ -4606,7 +4652,7 @@ test('room-category reconciliation uses the current nested rate instead of a sta
 });
 
 test('supplier rows are normalized to the current route date before persistence', () => {
-  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any);
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
   const [normalized] = (service as any).normalizeRowsToCurrentRouteDates([
     {
       itineraryRouteId: 10107,
@@ -4738,4 +4784,153 @@ test('offline catalogue requires the extra night for the property and each room 
   assert.deepEqual(unavailable.hotelStayUnavailableDates, ['2026-12-31']);
   assert.equal(unavailable.rateOptions[0].completeStayBookable, false);
   assert.equal(hotels.find(row => row.hotelName === 'Both nights').hotelStayIsSelectable, true);
+});
+
+
+
+
+test('Reset preserves actual nightly rates for native TBO stays', async () => {
+  const created: any[] = [];
+
+  const tx: any = {
+    dvi_itinerary_plan_details: {
+      findUnique: async () => ({
+        preferred_room_count: 1,
+        total_adult: 2,
+      }),
+    },
+    dvi_global_settings: {
+      findFirst: async () => ({
+        hotel_margin: 10,
+      }),
+    },
+    dvi_itinerary_plan_hotel_details: {
+      findMany: async () => [],
+      create: async ({ data }: any) => {
+        created.push(data);
+        return {
+          ...data,
+          itinerary_plan_hotel_details_ID: 502,
+        };
+      },
+    },
+    dvi_itinerary_plan_hotel_room_details: {
+      findMany: async () => [],
+      create: async ({ data }: any) => data,
+    },
+  };
+  const service = new HotelAvailabilitySnapshotService(
+    {} as any,
+    {} as any,
+    {} as any,
+    {} as any,
+  );
+
+  const dates = [
+    '2026-12-18',
+    '2026-12-19',
+    '2026-12-20',
+    '2026-12-21',
+  ];
+
+  const actualRates = [
+    16033.21,
+    9567.34,
+    9567.33,
+    9567.33,
+  ];
+
+  const averageRates = [
+    11183.80,
+    11183.80,
+    11183.80,
+    11183.81,
+  ];
+
+  await (service as any).ensureAutoSelections(
+    tx,
+    12235,
+    [{
+      itineraryRouteId: 26685,
+      groupType: 4,
+      date: dates[0],
+      provider: 'tbo',
+      hotelCode: 'TEST-HOTEL',
+      hotelName: 'Variable Nightly Rate Hotel',
+      roomType: 'Deluxe Room',
+      rateOptionId: 'test-native-cp',
+      mealPlan: 'CP',
+
+      isBookable: true,
+      isSelectable: true,
+
+      authoritativeStayKey: 'test-stay',
+      authoritativeParentRouteId: 26685,
+      authoritativeRouteIds: [
+        26685, 26686, 26687, 26688
+      ],
+      authoritativeCheckInDate: dates[0],
+      authoritativeCheckOutDate: '2026-12-22',
+
+      baseTotalPrice: 44735.21,
+      totalStayPrice: 44735.21,
+      pricePerNight: 11183.80,
+      tboMapFallbackApplied: false,
+
+      nightlyRates: dates.map((date, index) => ({
+        date,
+        baseAmount: averageRates[index],
+        sellAmount: averageRates[index],
+      })),
+
+      tboRoomNightBreakdown: dates.map(
+        (date, index) => ({
+          date,
+          roomNumber: 1,
+          allInAmount: actualRates[index],
+          nightTotal: actualRates[index],
+        })
+      ),
+    }],
+    'native-tbo-reset-test',
+    7,
+    false,
+    undefined,
+    'CP'
+  );
+
+  assert.equal(created.length, 1);
+
+  const snapshot = JSON.parse(
+    created[0].selected_price_snapshot
+  );
+
+  assert.deepEqual(
+    snapshot.nightlyRates.map(
+      (night: any) => night.baseAmount
+    ),
+    actualRates
+  );
+
+  assert.deepEqual(
+    snapshot.nightlyRates.map(
+      (night: any) => night.sellAmount
+    ),
+    [17636.53, 10524.08, 10524.06, 10524.06]
+  );
+
+  assert.equal(
+    created[0].selected_total_price,
+    49208.73
+  );
+
+  assert.equal(
+    created[0].selected_price_per_night,
+    17636.53
+  );
+
+  assert.equal(
+    created[0].hotel_margin_rate,
+    4473.52
+  );
 });

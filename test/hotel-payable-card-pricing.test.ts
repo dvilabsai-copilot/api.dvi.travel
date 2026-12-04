@@ -298,3 +298,62 @@ test('mixed-room selected view ignores stale flattened total and recalculates ma
   assert.equal(group.routes[0].selected?.hotelMarginAmount, 1170);
 });
 
+
+test('preserves legacy hotel pricing without a selection snapshot', () => {
+  const [group] = buildHotelSelectionState({
+    tabs: [
+      {
+        groupType: 1,
+        label: 'Recommended #1',
+        totalAmount: 1120.02,
+      },
+    ],
+    requiredRoutes: [
+      {
+        routeId: 28751,
+        routeDate: '2027-01-18',
+      },
+    ],
+    rows: [
+      {
+        groupType: 1,
+        itineraryRouteId: 28751,
+        date: '2027-01-18',
+        hotelId: 150,
+        hotelCode: '150',
+        hotelName: 'WAYANAD VILLAGE RESORT',
+        roomType: 'STANDARD COTTAGE',
+        mealPlan: 'CP',
+        isSelected: true,
+        selectionOrigin: 'AUTO_SELECTED',
+        selectionId: 67905,
+        noOfRooms: 1,
+
+        roomRate: 1000,
+        totalRoomCost: 1000,
+        baseTotalPrice: 1000,
+        hotelMarginBaseAmount: 1000,
+        hotelMarginPercentage: 12,
+        hotelMarginAmount: 120,
+        hotelMarginTotalAmount: 120,
+
+        pricePerNight: 1120.02,
+        totalHotelCost: 1120.02,
+        selectedPricePerNight: 1120.02,
+        selectedTotalPrice: 1120.02,
+      },
+    ],
+  });
+
+  const selected = group.routes[0].selected;
+
+  assert.ok(selected);
+
+  assert.equal(selected.roomRate, 1000);
+  assert.equal(selected.totalRoomCost, 1000);
+  assert.equal(selected.hotelMarginBaseAmount, 1000);
+  assert.equal(selected.hotelMarginPercentage, 12);
+  assert.equal(selected.hotelMarginAmount, 120);
+  assert.equal(selected.pricePerNight, 1120.02);
+  assert.equal(selected.totalPrice, 1120.02);
+});
