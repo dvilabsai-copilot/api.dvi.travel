@@ -28,7 +28,8 @@
 // So: for tripStartTime/EndTime we extract the "wall-clock" HH:mm:ss directly
 // from the incoming string.
 
-import { Injectable } from "@nestjs/common";
+import { BadRequestException, Injectable } from "@nestjs/common";
+import { getDailyVehicleUsageBookingError, findNoVehicleRepositioning } from "../utils/daily-vehicle-usage.util";
 import { Prisma } from "@prisma/client";
 import { CreatePlanDto, CreateRouteDto } from "../dto/create-itinerary.dto";
 import { normalizeCityName } from "../utils/city-normalization.util";
@@ -711,17 +712,39 @@ private normalizeKmValue(value: unknown): string {
  /**
    * Main entry: rebuild all routes for a plan.
  */
+  async resolveDailyUsageRouteFields(tx: Tx, source: string, destination: string, standby: boolean, day: number) {
+    if (standby) {
+      const metrics = await findNoVehicleRepositioning(source, destination, (from, to) => tx.dvi_stored_locations.findFirst({
+        where: { source_location: from, destination_location: to, status: 1, deleted: 0 },
+        orderBy: { location_ID: "desc" },
+        select: { location_ID: true, distance: true, duration: true },
+      }));
+      if (!metrics) throw new BadRequestException(`Day ${day}: Reserved vehicle road distance/time is unavailable for ${source} → ${destination}. Verify the Locations master.`);
+      return { no_of_km: metrics.km.toFixed(2), ...(metrics.locationId === undefined ? {} : { location_id: metrics.locationId }) };
+    }
+    // Reactivating a day restores normal route master KM rather than the previous standby KM.
+    const resolved = await this.resolveSourceLocationAndKm(tx, source, destination);
+    if (source.trim().toLowerCase() !== destination.trim().toLowerCase() && (!resolved.distanceKm || Number(resolved.distanceKm) <= 0)) {
+      throw new BadRequestException(`Day ${day}: Recalculate the active route distance before saving.`);
+    }
+    return { no_of_km: resolved.distanceKm || "0", ...(resolved.locationId > 0n ? { location_id: resolved.locationId } : {}) };
+  }
+
   async rebuildRoutes(
     planId: number,
     plan: CreatePlanDto,
     routes: CreateRouteDto[],
     tx: Tx,
     userId: number,
+    allowStationaryDraft = false,
   ) {
     const anyPlan: any = plan || {};
     const arrivalLocation = String(anyPlan.arrival_point ?? "").trim();
     const departureLocation = String(anyPlan.departure_point ?? "").trim();
     const departureType = Number(anyPlan.departure_type ?? 0) || 0;
+
+    const vehicleUsageError = getDailyVehicleUsageBookingError(routes, allowStationaryDraft);
+    if (vehicleUsageError) throw new BadRequestException(vehicleUsageError);
 
     const normalizedRoutes = this.normalizeSparseRouteDays(Array.isArray(routes) ? routes : []);
     const totalRoutes = normalizedRoutes.length;
@@ -857,15 +880,20 @@ const finalKm = pairChanged
  // Prisma requires a Date object for @db.Time fields. This helper builds a Date-like
  // value that Prisma can write into MySQL TIME. The IMPORTANT part is: startHms/endHms
  // must be IST wall-clock (fixed above), not UTC-shifted.
+      const noVehicleFields = r.vehicle_usage === "STANDBY"
+        ? await this.resolveDailyUsageRouteFields(tx, sourceName, destName, true, dayNumber)
+        : undefined;
       const prismaData = {
     itinerary_plan_ID: planId,
-    location_id: locationId,
+    location_id: noVehicleFields?.location_id ?? locationId,
     location_name: sourceName,
     itinerary_route_date: routeDate,
     no_of_days: dayNumber,
- no_of_km: finalKm, // prefer request payload value; fallback to master distance
+ no_of_km: noVehicleFields?.no_of_km ?? finalKm, // reserved vehicle movement, not passenger service
     direct_to_next_visiting_place: Number(r.direct_to_next_visiting_place || 0),
     prefer_houseboats: r.prefer_houseboats === true,
+    vehicle_usage: r.vehicle_usage ?? "ACTIVE",
+    own_transport_confirmed: r.own_transport_confirmed === true,
     next_visiting_location: destName,
     route_start_time: timeStringToPrismaTime(startHms),
     route_end_time: timeStringToPrismaTime(endHms),

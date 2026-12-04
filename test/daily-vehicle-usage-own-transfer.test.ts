@@ -1,0 +1,11 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { getDailyVehicleUsageBookingError, resolveNoVehicleRepositioningMetrics } from '../src/modules/itineraries/utils/daily-vehicle-usage.util';
+const rows = () => [{location_name:'Chennai Airport',next_visiting_location:'Coonor'}, {location_name:'Coonor',next_visiting_location:'Cochin',vehicle_usage:'STANDBY',own_transport_confirmed:true}, {location_name:'Cochin',next_visiting_location:'Chennai Airport'}];
+test('allows explicitly confirmed own transfer on intermediate day',()=>assert.equal(getDailyVehicleUsageBookingError(rows(),true),undefined));
+test('unconfirmed transfer is rejected',()=>{const r=rows();r[1].own_transport_confirmed=false;assert.match(getDailyVehicleUsageBookingError(r,true)||'',/Confirm own transport/);});
+test('route discontinuity is rejected',()=>{const r=rows();r[2].location_name='Other';assert.match(getDailyVehicleUsageBookingError(r,true)||'',/continuous/);});
+test('confirmed own terminal transport supported only in local draft scope',()=>{const r=rows();assert.ok(getDailyVehicleUsageBookingError(r));r[1].location_name='Coonor Airport';r[0].next_visiting_location='Coonor Airport';assert.equal(getDailyVehicleUsageBookingError(r,true),undefined);});
+test('via stops still blocked',()=>{const r=rows();Object.assign(r[1],{via_routes:[1]});assert.ok(getDailyVehicleUsageBookingError(r,true));});
+test('direct stored KM and duration preserved',()=>{for(const duration of ['06:30:00','6 hours 30 mins','390'])assert.deepEqual(resolveNoVehicleRepositioningMetrics({distance:263.45,duration}),{km:263.45,seconds:23400});});
+test('missing or invalid data never becomes a zero-distance transfer',()=>{for(const input of [null,{}, {distance:0,duration:'6 hours'},{distance:20,duration:''},{distance:20,duration:'unknown'},{distance:20,duration:'00:00:00'},{distance:20,duration:'02:99:00'}])assert.equal(resolveNoVehicleRepositioningMetrics(input),undefined);});

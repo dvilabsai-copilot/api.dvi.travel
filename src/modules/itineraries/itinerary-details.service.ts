@@ -9,6 +9,7 @@ import {
 } from './utils/itinerary-cost-visibility.util';
 import { resolveItineraryPreference } from './utils/itinerary-preference.util';
 import { resolveIntercityDisplayDistanceKm } from './utils/itinerary-distance.util';
+import { resolveTimelineDistance } from './utils/itinerary-timeline-distance.util';
 import { ItineraryPricingService, money } from './itinerary-pricing.service';
 import { PrismaService } from '../../prisma.service';
 import { LatestItineraryQueryDto } from './dto/latest-itinerary-query.dto';
@@ -532,6 +533,8 @@ days: {
   id: number;
   dayNumber: number;
   preferHouseboats?: boolean;
+  vehicle_usage?: "ACTIVE" | "STANDBY";
+  own_transport_confirmed?: boolean;
   hillStationLongJourney?: boolean;
   date: Date | string;
   locationId: number;
@@ -540,6 +543,8 @@ days: {
   distance: string;
   intercityDistance: string;
   sightseeingDistance: string;
+  /** Complete visible travel timeline; undefined for a legacy no-travel day. */
+  timelineDistance?: string;
   startTime: string;
   endTime: string;
   viaRoutes: { id: number; name: string }[];
@@ -4850,7 +4855,33 @@ const dayDistance = this.formatKm(totalDistanceNum);
       segments.splice(0, segments.length, ...sanitizeSegments(segments));
 
  // Ensure timeline never moves backward when source rows contain overlaps/reversed ranges.
+      if (route.vehicle_usage === 'STANDBY') {
+        const start = this.formatTime(route.route_start_time as any);
+        const end = this.formatTime(route.route_end_time as any);
+        const ownTransfer = String(route.location_name ?? '').trim().toLowerCase() !== String(route.next_visiting_location ?? '').trim().toLowerCase();
+        segments.splice(0, segments.length, {
+          type: 'break', location: ownTransfer
+            ? `No Vehicle — Own transport: ${route.location_name} → ${route.next_visiting_location}`
+            : 'No Vehicle — Free day / own arrangements',
+          duration: ownTransfer ? '' : start && end ? this.formatDurationFromDisplayRange(start, end) ?? '' : '',
+          timeRange: ownTransfer ? null : start && end ? this.orderedTimeRange(start, end) : null,
+        });
+        // Guests arrange their own arrival; don't fabricate a check-in time.
+        const stay = routeHotelMap.get(route.itinerary_route_ID);
+        if (ownTransfer && itineraryPreference === 3 && stay?.hotel_name) {
+          segments.push({ type: 'checkin', hotelName: stay.hotel_name, hotelAddress: stay.hotel_address ?? '', time: null });
+        }
+      }
       this.normalizeSegmentChronology(segments);
+
+      // Sum the final visible travel rows, not the city master or vehicle tariff KM.
+      // Never add the persisted sightseeing subtotal to this already-inclusive sum.
+      const timelineDistance = route.vehicle_usage === 'STANDBY' ? '0.00 KM' : resolveTimelineDistance(
+        segments,
+        viaRoutesList.length > 0 ||
+          !this.isSamePlaceLike(sourceName, destinationName) ||
+          segments.some((segment) => segment?.type === 'attraction'),
+      );
 
       if (proofQuoteEnabled) {
  console.log('[SegmentChronology][SORT_APPLIED][PROOF]', {
@@ -4870,6 +4901,8 @@ days.push({
   id: route.itinerary_route_ID,
   dayNumber: index + 1,
   preferHouseboats: isHouseboatDay,
+  vehicle_usage: route.vehicle_usage,
+  own_transport_confirmed: route.own_transport_confirmed,
   hillStationLongJourney,
   date: route.itinerary_route_date,
   locationId: Number(route.location_id || 0),
@@ -4884,6 +4917,7 @@ days.push({
     plan.departure_location ??
     '',
   distance: dayDistance,
+  timelineDistance,
 intercityDistance,
 sightseeingDistance, // local sightseeing separately
       startTime: dayStartTimeText,

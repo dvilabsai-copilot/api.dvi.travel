@@ -1,0 +1,30 @@
+name: SCRUM-471 vehicle usage regression
+on:
+  pull_request:
+    paths:
+      - 'src/modules/itineraries/**'
+      - 'test/**'
+      - 'prisma/**'
+      - 'scripts/deploy/hostinger-receive.sh'
+      - '.github/workflows/scrum471-vehicle-usage-ci.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    # Pin to a Playwright-supported runner; ubuntu-latest moved to 26.04.
+    runs-on: ubuntu-24.04
+    env:
+      DATABASE_URL: mysql://test:test@127.0.0.1:3306/dvi_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit --no-fund
+      - run: npx --no-install prisma generate
+      - run: npx --no-install prisma validate
+      - run: npm run build
+      - run: npx --no-install tsx --test test/daily-vehicle-usage*.test.ts test/itinerary-timeline-distance.test.ts test/itinerary-confirmation.test.ts test/itinerary-plan-persistence.test.ts test/vsr-confirmation-precheck.test.ts test/vsr-multi-batch-confirmation.test.ts
+      - run: bash -n scripts/deploy/hostinger-receive.sh

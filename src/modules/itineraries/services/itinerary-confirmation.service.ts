@@ -4,6 +4,7 @@ import { Injectable, BadRequestException, NotFoundException } from '@nestjs/comm
 import { Prisma } from '@prisma/client';
 import { isTboBatchBooking } from '../../hotels/utils/tbo-complete-batch-validation.util';
 import { PrismaService } from '../../../prisma.service';
+import { hasNoVehicleInDraftChain } from '../utils/no-vehicle-draft-chain.util';
 import { ConfirmQuotationDto } from '../dto/confirm-quotation.dto';
 import { ItineraryDetailsService } from '../itinerary-details.service';
 import { HotelStayBlockValidationService } from './hotel-stay-block-validation.service';
@@ -114,6 +115,7 @@ export class ItineraryConfirmationService {
       throw new NotFoundException('Itinerary plan not found');
     }
 
+    if (await hasNoVehicleInDraftChain(this.prisma, dto.itinerary_plan_ID)) throw new BadRequestException('No Vehicle local test drafts cannot be confirmed.');
     const itineraryStartDate = this.formatDateOnly(plan.trip_start_date_and_time);
     const todayDate = this.formatDateOnly(new Date());
     if (itineraryStartDate && todayDate && itineraryStartDate < todayDate) {

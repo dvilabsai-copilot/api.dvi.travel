@@ -1,6 +1,6 @@
 // FILE: src/modules/itineraries/services/itinerary-manual-hotspot-mutation.service.ts
 
-import { Injectable, InternalServerErrorException } from '@nestjs/common';
+import { BadRequestException, Injectable, InternalServerErrorException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { HotspotEngineService } from '../engines/hotspot-engine.service';
 import { getRouteHotspotOperatingStatus } from '../utils/route-hotspot-operating-hours.util';
@@ -161,6 +161,7 @@ private forceRebuildVehiclePricingAfterHotspotChange(...args: any[]) {
       };
     },
   ) {
+if (await this.prisma.dvi_itinerary_route_details.count({ where: { itinerary_plan_ID: Number(planId), itinerary_route_ID: Number(routeId), deleted: 0, vehicle_usage: 'STANDBY' } })) throw new BadRequestException('Enable vehicle service before adding sightseeing.');
 const normalizedApplyHotspotIds = this.normalizeManualHotspotIds(hotspotIds);
 
 // SCRUM-440: Track the actual database state across post-save stages.

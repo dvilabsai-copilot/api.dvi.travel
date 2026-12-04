@@ -7,6 +7,7 @@ import {
   IsString,
   IsEnum,
   ValidateNested,
+  ValidateIf,
   IsISO8601,
   Min,
   Matches,
@@ -15,6 +16,7 @@ import {
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { TransportEarlyArrivalOption } from '../transport-early-arrival';
+import { DailyVehicleUsage } from '../utils/daily-vehicle-usage.util';
 
 export { TransportEarlyArrivalOption } from '../transport-early-arrival';
 
@@ -262,6 +264,16 @@ export class CreateRouteDto {
   @IsOptional()
   @IsBoolean()
   prefer_houseboats?: boolean;
+
+  @ApiPropertyOptional({ enum: DailyVehicleUsage, default: DailyVehicleUsage.ACTIVE })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsEnum(DailyVehicleUsage)
+  vehicle_usage?: DailyVehicleUsage;
+
+  @ApiPropertyOptional({ default: false })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsBoolean()
+  own_transport_confirmed?: boolean;
 
   @ApiProperty({
     example: '',

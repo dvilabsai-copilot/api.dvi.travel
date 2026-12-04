@@ -10,6 +10,7 @@ import {
 } from '../utils/city-normalization.util';
 import { getCachedStoredLocationPair } from '../../locations/stored-location-cache.helper';
 import { shouldSuppressSyntheticLocalPickup } from './helpers/local-pickup-policy.helper';
+import { findNoVehicleRepositioning, sameNoVehicleCity } from '../utils/daily-vehicle-usage.util';
 
 function toNum(v: any): number {
   const n = typeof v === 'number' ? v : Number(String(v ?? '').trim());
@@ -357,6 +358,8 @@ export interface RouteData {
   location_name: string;
   next_visiting_location: string;
   no_of_km: string | number;
+  vehicle_usage?: "ACTIVE" | "STANDBY";
+  own_transport_confirmed?: boolean;
   route_start_time?: string;
   route_end_time?: string;
   location_latitude?: number;
@@ -2452,6 +2455,9 @@ export async function calculateRouteVehicleDetails(
 ): Promise<RouteCalculationResult> {
   const { prisma, itinerary_plan_ID, vehicle_type_id, vendor_id, vendor_vehicle_type_ID, vendor_branch_id } = ctx;
   const cache = ctx.buildCache;
+  const noVehicle = route.vehicle_usage === 'STANDBY';
+  const needsRepositioning = noVehicle && !sameNoVehicleCity(route.location_name, route.next_visiting_location);
+  if (noVehicle && (!route.location_name?.trim() || !route.next_visiting_location?.trim() || (needsRepositioning && route.own_transport_confirmed !== true))) throw new Error('Invalid No Vehicle route for draft pricing.');
   const debugVehicleTrace =
     process.env.DEBUG_DVI20260594_INSERT === 'true' ||
     process.env.DEBUG_VEHICLE_DUPLICATE_TRACE === 'true';
@@ -2979,12 +2985,12 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
         Boolean(ctx.vehicle_origin_has_custom_coordinates),
       );
       let dropKm = toNum(dropDistance.distance);
-      if (travel_type === 1 && isFinalItineraryRoute && dropKm <= 0) {
+      if (!noVehicle && travel_type === 1 && isFinalItineraryRoute && dropKm <= 0) {
         dropKm = toNum(route.no_of_km);
       }
       TOTAL_DROP_KM = String(dropKm.toFixed(2));
       TOTAL_DROP_DURATION = dropDistance.duration;
-    } else if (toNum(TOTAL_DROP_KM) <= 0 && travel_type === 1 && isFinalItineraryRoute) {
+    } else if (!noVehicle && toNum(TOTAL_DROP_KM) <= 0 && travel_type === 1 && isFinalItineraryRoute) {
       const fallbackKm = toNum(route.no_of_km);
       TOTAL_DROP_KM = String(fallbackKm.toFixed(2));
       const speed = travel_type === 1 ? localSpeed : outstationSpeed;
@@ -3055,6 +3061,24 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
     }
   }
 
+  if (noVehicle) {
+    effectiveRunningKm = 0; effectiveRunningTimeSeconds = 0;
+    if (needsRepositioning) {
+      const repositioning = await findNoVehicleRepositioning(route.location_name, route.next_visiting_location, (from, to) => prisma.dvi_stored_locations.findFirst({
+        where: { source_location: from, destination_location: to, status: 1, deleted: 0 },
+        orderBy: { location_ID: 'desc' },
+        select: { location_ID: true, distance: true, duration: true },
+      }));
+      if (!repositioning || Math.abs(repositioning.km - plannedRouteKm) > 0.001) throw new Error('No Vehicle repositioning distance is missing or has changed. Recreate the draft.');
+      effectiveRunningKm = repositioning.km;
+      effectiveRunningTimeSeconds = repositioning.seconds;
+    }
+    effectiveSightseeingKm = 0; effectiveSightseeingTimeSeconds = 0;
+    // The reserved vehicle still has to leave/return to its base on itinerary edges.
+    // Mid-trip passenger pickup/drop is not scheduled.
+    if (route_count !== 1) { TOTAL_PICKUP_KM = '0'; TOTAL_PICKUP_DURATION = '00:00:00'; }
+    if (route_count !== total_routes) { TOTAL_DROP_KM = '0'; TOTAL_DROP_DURATION = '00:00:00'; }
+  }
   TOTAL_RUNNING_KM = String(effectiveRunningKm.toFixed(2));
   SIGHT_SEEING_TRAVELLING_KM = String(effectiveSightseeingKm.toFixed(2));
   SIGHT_SEEING_TRAVELLING_TIME = secondsToHms(effectiveSightseeingTimeSeconds);
@@ -3178,7 +3202,7 @@ if (debugInsert) {
 
  // Duty time should use pickup + timed route/hotspot usage + drop.
   let routeServiceHours = totalRouteSeconds / 3600;
-  if (travel_type !== 1 && route.route_start_time && route.route_end_time) {
+  if ((travel_type !== 1 || noVehicle) && route.route_start_time && route.route_end_time) {
     const parseTimeToSeconds = (value: any): number | null => {
       if (!value) return null;
       if (value instanceof Date) {
@@ -3209,7 +3233,7 @@ if (debugInsert) {
   }
 
  // Calculate toll charges
-  let tollChargesResult = await calculateRouteTollCharges(
+  let tollChargesResult = noVehicle && !needsRepositioning ? { total: 0, breakup: [] } : await calculateRouteTollCharges(
     prisma,
     vehicle_type_id,
     route.location_name,
@@ -3222,7 +3246,7 @@ if (debugInsert) {
   const VEHICLE_TOLL_CHARGE = tollCharges;
 
  // Calculate parking charges
-  const parkingCharges = ctx.draftQuote ? 0 : await calculateHotspotParkingCharges(
+  const parkingCharges = ctx.draftQuote || noVehicle ? 0 : await calculateHotspotParkingCharges(
     prisma,
     vehicle_type_id,
     itinerary_plan_ID,

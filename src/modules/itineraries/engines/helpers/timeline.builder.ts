@@ -951,6 +951,15 @@ for (const route of scopedRoutes) {
  // These are set by user manual edits via PATCH /api/v1/itineraries/:planId/route/:routeId/times
  // Do NOT override with hardcoded times here.
  // Conditional overrides (e.g., early-arrival deferred flow) are applied later after arrival policy evaluation.
+      if ((route as any).vehicle_usage === 'STANDBY') {
+        const leisure = this.buildFreeTimeBreakRow({ planId, routeId: route.itinerary_route_ID, order, startTime: routeStartTime, endTime: routeEndTime, userId: createdByUserId });
+        const ownTransfer = String(route.location_name ?? '').trim().toLowerCase() !== String(route.next_visiting_location ?? '').trim().toLowerCase();
+        leisure.via_location_name = ownTransfer
+          ? `No Vehicle — Own transport: ${route.location_name} → ${route.next_visiting_location}`
+          : 'No Vehicle — Free day / own arrangements';
+        hotspotRows.push(leisure);
+        continue;
+      }
       let effectiveRouteStartTime = routeStartTime;
 
       const computeRouteEndSeconds = (startSeconds: number): number => {
