@@ -4,6 +4,7 @@ import { BadRequestException } from '@nestjs/common';
 import { ItinerariesService } from '../src/modules/itineraries/itineraries.service';
 import { ItinerarySelectionWorkflowService } from '../src/modules/itineraries/services/itinerary-selection-workflow.service';
 import { resolvePersistedHotelIdentity } from '../src/modules/itineraries/utils/hotel-selection-identity.util';
+import { buildHotelSelectionState } from '../src/modules/itineraries/utils/hotel-selection-view-state.util';
 import { applyMapDinnerFallbackToRows } from '../src/modules/itineraries/utils/tbo-map-fallback.util';
 
 const stay = {
@@ -1021,6 +1022,14 @@ test('manual TBO selection persists the stay-rounded margin across four Vizag ni
   assert.deepEqual(rows.map((row) => row.total_hotel_cost), expectedPrices);
   assert.deepEqual(result.hotelDetails.map((row: any) => row.totalPrice), expectedPrices);
   assert.equal(Math.round(result.totals.totalPrice * 100), 4920873);
+  const [reloaded] = buildHotelSelectionState({
+    tabs: [{ groupType: 1 }],
+    rows,
+    requiredRoutes: routeIds.map((routeId, index) => ({ routeId, date: dates[index] })),
+  });
+  assert.deepEqual(reloaded.routes.map((route) => route.selected?.totalPrice), expectedPrices);
+  assert.deepEqual(reloaded.routes.map((route) => route.selected?.hotelMarginAmount), [1603.32, 956.74, 956.73, 956.73]);
+  assert.equal(reloaded.totalAmount, 49208.73);
 });
 
 test('TBO HOTEL intent prices each continuous-stay route from its room-night breakdown', async () => {

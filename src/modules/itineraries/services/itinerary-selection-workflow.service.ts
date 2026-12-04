@@ -734,6 +734,7 @@ export class ItinerarySelectionWorkflowService {
         hotelMarginAmount: hotelMarginRate,
         hotelMarginTotalAmount: hotelMarginRate,
       } : {}),
+      ...(hasAllocatedTboNightPrice ? { pricingScope: 'ROUTE_NIGHT' } : {}),
       ...(Number(data.numberOfNights || 0) > 0 ? { numberOfNights: Number(data.numberOfNights) } : {}),
       ...(Array.isArray(data.nightlyRates) ? { nightlyRates: data.nightlyRates } : {}),
       ...(Array.isArray(data.tboRoomNightBreakdown)
@@ -1559,6 +1560,10 @@ export class ItinerarySelectionWorkflowService {
             // in the persistence handoff so selectHotel can include them in
             // the saved price snapshot. Do not infer them from another rate.
             tboRoomNightBreakdown: hotel.tboRoomNightBreakdown,
+            ...(selectionResolvedFromFreshSearch && hotel.preserveAllocatedTboNightPricing === true ? {
+              nightlyRates: hotel.nightlyRates,
+              numberOfNights: 1,
+            } : {}),
             tboChildWithBedRooming: hotel.tboChildWithBedRooming,
             tboMultiBatchStay: hotel.tboMultiBatchStay,
             hotelMarginPercentage: hotel.hotelMarginPercentage,

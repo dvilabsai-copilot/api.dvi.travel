@@ -3957,7 +3957,13 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
         hotelMarginStayAmount: hotelMarginTotalAmount,
         hotelMarginTotalAmount,
         numberOfNights: routeScopedOffline || routeTboPricing ? 1 : Number(selected.numberOfNights || 1),
-        nightlyRates: routeScopedOffline ? [routeNight] : selected.nightlyRates,
+        nightlyRates: preserveAllocatedTboNightPricing && routeTboPricing ? [{
+          date: routeDate,
+          baseAmount: routeTboPricing.baseTotalPrice,
+          marginAmount: routeTboPricing.hotelMarginAmount,
+          sellAmount: routeTboPricing.totalPrice,
+          pricingIncludesHotelMargin: true,
+        }] : routeScopedOffline ? [routeNight] : selected.nightlyRates,
         // Persist the room-night rates resolved with this selected supplier
         // rate. Scope them to this route so a later read cannot reuse the
         // previous hotel's breakdown or another night in a continuous stay.
