@@ -2780,12 +2780,13 @@ timingStepStartedAt =
       };
     }
 
-    const previewSettings = data.previewOnly ? await this.prisma.dvi_global_settings?.findFirst?.({
+    const hotelSettings = data.previewOnly || provider === 'tbo' ? await this.prisma.dvi_global_settings?.findFirst?.({
       where: { deleted: 0, status: 1 },
       orderBy: { global_settings_ID: 'asc' },
       select: { hotel_margin: true, hotel_choose_rate_reuse_minutes: true },
     }) : undefined;
-    const reuseMinutes = Number(previewSettings?.hotel_choose_rate_reuse_minutes ?? 0);
+    const reuseMinutes = Number(hotelSettings?.hotel_choose_rate_reuse_minutes ?? 0);
+    const configuredHotelMargin = Math.max(Number(hotelSettings?.hotel_margin ?? process.env.HOTEL_MARGIN ?? 0), 0);
 
     // The logical stay is known before any supplier work. When the browser
     // supplies the search run that produced the visible card, reuse that
@@ -3616,7 +3617,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       );
       let previewMarginPercentage = Number(data.hotelMarginPercentage || 0);
       if (previewMarginPercentage <= 0 && this.prisma.dvi_global_settings?.findFirst) {
-        previewMarginPercentage = Math.max(Number(previewSettings?.hotel_margin ?? process.env.HOTEL_MARGIN ?? 0), 0);
+        previewMarginPercentage = configuredHotelMargin;
       }
       const checkedAt = Date.now();
       // All requested nights must stay valid. Reopening a quote must not
@@ -3774,13 +3775,18 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       )
       : [];
 
+    // Supplier fares with no added meal supplement use the same stay-level
+    // margin allocation as Reset Hotels and the selected-rate preview.
+    const allocateTboStayMargin = provider === 'tbo' &&
+      selectedByRoute.every((selection) => !selection.tboMapFallbackApplied);
     const tboNightPricingByRoute = provider === 'tbo'
       ? allocateTboRouteNightPricing(selectedByRoute.map((selection: any) => ({
           routeId: Number(selection.routeId),
           routeDate: String(selection.date || '').slice(0, 10),
           breakdown: selection.tboRoomNightBreakdown,
           mealPlanAmount: selection.tboMapFallbackApplied ? Number(selection.tboMapFallbackDinnerPerNight || 0) : 0,
-          marginPercentage: Math.max(Number(selection.hotelMarginPercentage ?? 0), 0),
+          marginPercentage: Math.max(Number(selection.hotelMarginPercentage ||
+            (allocateTboStayMargin ? configuredHotelMargin : 0)), 0),
         })))
       : undefined;
 
@@ -3794,6 +3800,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       const routeTboPricing = selectedProvider === 'tbo'
         ? tboNightPricingByRoute?.get(Number(selected.routeId))
         : undefined;
+      const preserveAllocatedTboNightPricing = Boolean(routeTboPricing && allocateTboStayMargin);
       const requestedBasePricePerNight = Number(data.basePricePerNight ?? data.base_price_per_night ?? 0);
       const requestedPayablePricePerNight = Number(data.pricePerNight ?? data.price_per_night ?? 0);
       const routeNight = Array.isArray(selected.nightlyRates)
@@ -3818,7 +3825,10 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
           : selected.baseTotalPrice ?? 0),
       );
       const hotelMarginPercentage = Number(
-        routeScopedOffline?.marginPercentage ?? selected.hotelMarginPercentage ?? 0,
+        routeScopedOffline?.marginPercentage ??
+        (preserveAllocatedTboNightPricing
+          ? selected.hotelMarginPercentage || configuredHotelMargin
+          : selected.hotelMarginPercentage ?? 0),
       );
       let hotelMarginAmount = Number(
         routeTboPricing?.hotelMarginAmount ?? routeScopedOffline?.marginAmount ?? selected.hotelMarginAmount ?? 0,
@@ -3967,9 +3977,10 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
                 return validatedBreakdown ? { tboRoomNightBreakdown: validatedBreakdown } : {};
               })()
             : {}),
-        amountIncludesHotelMargin: selected.amountIncludesHotelMargin === true,
+        preserveAllocatedTboNightPricing,
+        amountIncludesHotelMargin: preserveAllocatedTboNightPricing || selected.amountIncludesHotelMargin === true,
         tboChildWithBedRooming: selected.tboChildWithBedRooming,
-        pricingIncludesHotelMargin: selected.pricingIncludesHotelMargin === true,
+        pricingIncludesHotelMargin: preserveAllocatedTboNightPricing || selected.pricingIncludesHotelMargin === true,
         bookingCode: selectedProvider === 'tbo'
           ? selected.bookingCode
           : selected.bookingCode || selected.rateOptionId || selected.optionKey,

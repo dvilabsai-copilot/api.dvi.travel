@@ -241,7 +241,7 @@ export class ItinerarySelectionWorkflowService {
      requestedBy?: number;
     /** Internal transaction client used by atomic multi-route saves. */
     transactionClient?: any;
-  }, options: { selectionResolvedFromFreshSearch?: boolean } = {}) {
+  }, options: { selectionResolvedFromFreshSearch?: boolean; preserveAllocatedTboNightPricing?: boolean } = {}) {
     // groupType is the target recommendation package being edited. It must be
     // explicit; never infer it from the selected inventory row or default it
     // to Group 1 because that can overwrite a different package's row.
@@ -395,6 +395,8 @@ export class ItinerarySelectionWorkflowService {
     });
     // VSR is a UI representation of TBO, not a second supplier path.
     const providerForPricing = canonicalHotelProvider(data.provider);
+    const hasAllocatedTboNightPrice = providerForPricing === 'tbo' &&
+      options.selectionResolvedFromFreshSearch === true && options.preserveAllocatedTboNightPricing === true;
     const axisRoomsMealRooms = options.selectionResolvedFromFreshSearch && data.transactionClient &&
       providerForPricing === 'axisrooms' && data.selectionIntent === 'MEAL_PLAN'
       ? data.axisRoomsMealRooms
@@ -607,7 +609,7 @@ export class ItinerarySelectionWorkflowService {
     let hotelMarginBaseAmount = providerForPricing === 'axisrooms' && axisRoomsBasePrice > 0
       ? Number((axisRoomsBasePrice + extraBedAmount + childWithBedAmount + childWithoutBedAmount).toFixed(2))
       : Number((authoritativeBaseTotal + (tboMapFallbackApplied ? tboMapFallbackDinnerTotal : 0)).toFixed(2));
-    let hotelMarginRate = axisRoomsMealRooms || isSplitStay
+    let hotelMarginRate = axisRoomsMealRooms || isSplitStay || hasAllocatedTboNightPrice
       ? suppliedMarginAmount
       : providerForPricing === 'axisrooms'
       ? hotelMarginBaseAmount > 0
@@ -657,7 +659,7 @@ export class ItinerarySelectionWorkflowService {
     // The projection is idempotent. Apply it to a MAP dinner fallback from
     // any provider as well, so the supplement reaches the persisted payable
     // total and margin calculation consistently.
-    if (providerForPricing === 'tbo' || tboMapFallbackApplied) {
+    if ((providerForPricing === 'tbo' || tboMapFallbackApplied) && !hasAllocatedTboNightPrice) {
       const projectedHotel = projectHotelPayablePricing({
         ...data,
         baseTotalPrice: authoritativeBaseTotal || undefined,
@@ -1600,7 +1602,10 @@ export class ItinerarySelectionWorkflowService {
             } : {}),
             requestedBy,
             transactionClient: tx,
-          }, { selectionResolvedFromFreshSearch });
+          }, {
+            selectionResolvedFromFreshSearch,
+            preserveAllocatedTboNightPricing: hotel.preserveAllocatedTboNightPricing === true,
+          });
         }
       });
     } finally {

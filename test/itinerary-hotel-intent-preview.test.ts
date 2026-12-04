@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BadRequestException } from '@nestjs/common';
 import { ItinerariesService } from '../src/modules/itineraries/itineraries.service';
+import { ItinerarySelectionWorkflowService } from '../src/modules/itineraries/services/itinerary-selection-workflow.service';
 import { resolvePersistedHotelIdentity } from '../src/modules/itineraries/utils/hotel-selection-identity.util';
 import { applyMapDinnerFallbackToRows } from '../src/modules/itineraries/utils/tbo-map-fallback.util';
 
@@ -958,6 +959,68 @@ test('offline confirm preserves route-night pricing in persistence payload and s
     assert.equal(selection.selectedPriceSnapshot.rateOptionId, rateOptionId);
   });
   assert.equal(result.totals.totalPrice, 11400);
+});
+
+test('manual TBO selection persists the stay-rounded margin across four Vizag nights', async () => {
+  const { service } = createService(async () => []);
+  const routeIds = [20101, 20102, 20103, 20104];
+  const dates = ['2026-12-18', '2026-12-19', '2026-12-20', '2026-12-21'];
+  const baseRates = [16033.21, 9567.34, 9567.33, 9567.33];
+  const fullStay = {
+    routeIds, stayDates: dates, nights: 4, checkInDate: dates[0], checkOutDate: '2026-12-22',
+  };
+  const rows: any[] = [];
+  const prisma = service.prisma;
+  prisma.$transaction = async (save: (tx: any) => Promise<unknown>) => save(prisma);
+  prisma.dvi_global_settings = { findFirst: async () => ({ hotel_margin: 10 }) };
+  prisma.dvi_itinerary_route_details.findFirst = async ({ where }: any) => ({
+    itinerary_route_date: new Date(dates[routeIds.indexOf(where.itinerary_route_ID)]),
+  });
+  prisma.dvi_itinerary_plan_hotel_details = {
+    findFirst: async () => null,
+    findMany: async ({ where }: any) => rows.filter((row) =>
+      where.itinerary_route_id.in?.includes(row.itinerary_route_id) ||
+      where.itinerary_route_id === row.itinerary_route_id),
+    create: async ({ data }: any) => {
+      const row = { ...data, itinerary_plan_hotel_details_ID: rows.length + 1 };
+      rows.push(row);
+      return row;
+    },
+  };
+  prisma.dvi_itinerary_plan_hotel_room_details = {
+    findFirst: async () => null, findMany: async () => [], create: async () => ({}),
+  };
+  service.hotelStayBlockValidationService.buildContinuousStayCandidate = async () => fullStay;
+  service.hotelDetailsTboService = {
+    clearCacheForQuote() {},
+    searchSelectedHotelForContinuousStay: async () => [{
+      provider: 'tbo', hotelCode: '1137678', hotelName: 'Welcomhotel', roomType: 'Deluxe Room',
+      mealPlan: 'CP', totalPrice: 44735.21, numberOfNights: 4, roomCount: 1,
+      tboRoomNightBreakdown: dates.map((date, index) => ({
+        roomNumber: 1, date, adults: 2, children: 0, childrenAges: [],
+        allInAmount: baseRates[index], nightTotal: baseRates[index],
+      })),
+    }],
+  };
+  const workflow = new ItinerarySelectionWorkflowService(prisma, null as any, null as any, service.hotelDetailsTboService);
+  service.selectionWorkflowService = Object.assign(workflow, {
+    withHotelSelectionLock: async (_planId: number, _groupType: number, save: () => Promise<unknown>) => save(),
+  });
+  service.hotelBlockingService = { cancelHoldsAfterHotelChange: async () => undefined };
+  service.itineraryDetails = { getItineraryDetailsForSelectedHotelRates: async () => null };
+
+  const result = await service.selectHotelIntent(payload({
+    routeId: routeIds[0], routeDate: dates[0], provider: 'tbo', hotelCode: '1137678',
+    providerHotelCode: '1137678', canonicalHotelId: undefined, hotelId: undefined,
+    roomType: 'Deluxe Room', mealPlanCode: 'CP',
+  }));
+
+  const expectedPrices = [17636.53, 10524.08, 10524.06, 10524.06];
+  assert.deepEqual(rows.map((row) => row.total_room_cost), baseRates);
+  assert.deepEqual(rows.map((row) => row.hotel_margin_rate), [1603.32, 956.74, 956.73, 956.73]);
+  assert.deepEqual(rows.map((row) => row.total_hotel_cost), expectedPrices);
+  assert.deepEqual(result.hotelDetails.map((row: any) => row.totalPrice), expectedPrices);
+  assert.equal(Math.round(result.totals.totalPrice * 100), 4920873);
 });
 
 test('TBO HOTEL intent prices each continuous-stay route from its room-night breakdown', async () => {
