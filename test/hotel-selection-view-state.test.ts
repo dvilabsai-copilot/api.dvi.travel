@@ -311,6 +311,7 @@ test('a saved VSR MAP night price takes precedence over the legacy route price',
       selectedPriceSnapshot: {
         provider: 'tbo', hotelCode: '1089764', pricePerNight: 12545.84,
         tboMapFallbackApplied: true, tboMapFallbackDinnerPerNight: 4500,
+        tboMapFallbackDinnerComponentPerNight: 2700, tboMapFallbackDinnerComponentTotal: 5400,
         authoritativeRouteIds: [26685, 26686],
         nightlyRates: dates.map(date => ({
           date, baseAmount: 7448.42, marginAmount: 597.42, sellAmount: 12545.84,
@@ -321,6 +322,9 @@ test('a saved VSR MAP night price takes precedence over the legacy route price',
     requiredRoutes: dates.map((routeDate, index) => ({ routeDate, routeId: 26685 + index })),
   });
   assert.deepEqual(state[0].routes.map(route => route.selected?.pricePerNight), [12545.84, 12545.84]);
+  assert.deepEqual(state[0].routes.map(route =>
+    (route.selected?.selectedPriceSnapshot as Record<string, unknown>)?.tboMapFallbackDinnerComponentTotal,
+  ), [2700, 2700]);
   assert.equal(state[0].totalAmount, 25091.68);
 });
 

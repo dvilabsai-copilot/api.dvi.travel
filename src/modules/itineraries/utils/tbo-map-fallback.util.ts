@@ -137,6 +137,7 @@ const createFallbackOption = (
       ? (!['tbo', 'vsr'].includes(provider) || !['CP', 'MAP'].includes(targetMealPlan))
       : (!dinnerRate || sourceMealPlan !== 'CP' || targetMealPlan === 'CP')) ||
     source?.tboMapFallbackApplied === true ||
+    (targetMealPlan === 'MAP' && dinnerRate <= 0) ||
     !['CP', 'MAP', 'AP'].includes(targetMealPlan) ||
     (targetMealPlan === 'AP' && !['tbo', 'vsr'].includes(provider))
   ) return null;

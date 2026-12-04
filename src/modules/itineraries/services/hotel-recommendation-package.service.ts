@@ -429,7 +429,12 @@ export class HotelRecommendationPackageService {
                 unusedOptions.filter((option) => !isHouseboatOption(option)),
               )
             )
-          : this.selectCategoryOption(evaluation.options, slot, used);
+          : this.selectCategoryOption(
+              evaluation.options,
+              slot,
+              used,
+              groupIndex === 0 && categories.length > 1 ? categories : undefined,
+            );
 
         if (!selected) return;
 
@@ -527,10 +532,27 @@ export class HotelRecommendationPackageService {
     ];
   }
 
-  private selectCategoryOption(options: StayOption[], slot: CategorySlot, used: Set<string>): StayOption | undefined {
-    const orderedCategories = this.categoryFallbackOrder(slot.category);
+  private selectCategoryOption(
+    options: StayOption[],
+    slot: CategorySlot,
+    used: Set<string>,
+    primaryCategories?: number[],
+  ): StayOption | undefined {
     const liveOptions = options.filter((option) => !option.fallback);
     const eligible = liveOptions.length ? liveOptions : options;
+    if (primaryCategories) {
+      const preferred = eligible
+        .map(option => ({ option, category: this.categoryNumber(option.hotel) }))
+        .filter(({ category }) => category !== null && primaryCategories.includes(category))
+        .sort((left, right) =>
+          left.option.mealPlanRank - right.option.mealPlanRank ||
+          this.compareRecommendationOptions(left.option, right.option),
+        )[0];
+      if (preferred && preferred.category !== null) {
+        return this.withCategoryMetadata(preferred.option, { ...slot, category: preferred.category }, preferred.category);
+      }
+    }
+    const orderedCategories = this.categoryFallbackOrder(slot.category);
     return this.selectFromCategoryPool(eligible, orderedCategories, slot, used, false) ||
       this.selectFromCategoryPool(eligible, orderedCategories, slot, used, true);
   }
