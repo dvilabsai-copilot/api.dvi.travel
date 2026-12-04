@@ -194,7 +194,7 @@ export class HotelPricingService {
    * Hotel picker:
    * - Filters by category
    * - Tries exact city match (case insensitive) if provided
-   * - Falls back to any hotel in that category
+   * - Falls back to the resolved city's state when available
    * - NOW: Only picks hotels with valid (non-zero) rates for the date
  */
   async pickHotelByCategory(hotel_category: number, city?: string | null, onDate?: Date) {
@@ -263,34 +263,6 @@ export class HotelPricingService {
           return stateHotels[Math.floor(Math.random() * stateHotels.length)];
         }
       }
-    }
-
- // 3. Final Fallback: Any hotel in category (only if city and state search failed)
-    const fallbacks = await this.prisma.dvi_hotel.findMany({
-      where: whereBase,
-      select: {
-        hotel_id: true,
-        hotel_margin: true,
-        hotel_margin_gst_type: true,
-        hotel_margin_gst_percentage: true,
-        hotel_hotspot_status: true,
-        hotel_city: true,
-        hotel_state: true,
-      },
-    });
-
-    if (fallbacks.length > 0) {
-      const validFallbacks = await this.filterHotelsWithValidRates(fallbacks, onDate);
-      if (validFallbacks.length > 0) {
-        const selected = validFallbacks[Math.floor(Math.random() * validFallbacks.length)];
-        return selected;
-      }
-
-      if (onDate) return null;
-
- // No date filtering
-      const selected = fallbacks[Math.floor(Math.random() * fallbacks.length)];
-      return selected;
     }
 
     return null;
@@ -378,23 +350,6 @@ export class HotelPricingService {
         },
       });
       allHotels = stateHotels;
-    }
-
- // 3. Final fallback: any hotel in category
-    if (allHotels.length === 0) {
-      allHotels = await this.prisma.dvi_hotel.findMany({
-        where: whereBase,
-        select: {
-          hotel_id: true,
-          hotel_name: true,
-          hotel_margin: true,
-          hotel_margin_gst_type: true,
-          hotel_margin_gst_percentage: true,
-          hotel_hotspot_status: true,
-          hotel_city: true,
-          hotel_state: true,
-        },
-      });
     }
 
     allHotels = await this.filterHotelsWithValidRates(allHotels, onDate);
