@@ -80,6 +80,7 @@ test('auto-selects the lower payable two-night rate when hotel margins reverse s
     [
       option('Snow Line Resort', 4196.35, 'CP', {
         hotelCode: 'SNOW', providerHotelCode: 'SNOW', canonicalHotelId: 88,
+        rating: 2, category: '2-star',
       }),
       option('Clouds Valley', 4250, 'CP', {
         provider: 'axisrooms', hotelCode: '95', canonicalHotelId: 95,
@@ -91,7 +92,7 @@ test('auto-selects the lower payable two-night rate when hotel margins reverse s
   const input = {
     routes: stayRoutes,
     hotelsByRoute,
-    preferredCategories: [3],
+    preferredCategories: [2, 3],
     preferredMealPlanCode: 'CP',
     occupancy: { childWithBedCount: 1 },
   };

@@ -34,7 +34,7 @@ function setup(travellers: ReadonlyArray<(typeof savedTravellers)[number]>) {
       },
     },
   };
-  service.logger = { log: () => undefined };
+  service.logger = { log: () => undefined, warn: () => undefined };
   service.getTboMapFallbackConfig = async () => ({});
   service.hotelSearchService = {
     searchHotels: async (criteria: Record<string, unknown>) => {

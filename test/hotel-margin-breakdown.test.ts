@@ -89,10 +89,18 @@ test('effective margin precedence is hotel, global DB, then environment', async 
 });
 
 test('offline two-night pricing exposes one coherent 20 percent breakdown', async () => {
+  const routes = [
+    { itinerary_route_ID: 9, itinerary_route_date: new Date('2099-01-01') },
+    { itinerary_route_ID: 10, itinerary_route_date: new Date('2099-01-02') },
+  ];
   const prisma = {
     dvi_global_settings: { findFirst: async () => ({ hotel_margin: 20 }) },
     dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_plan_ID: 1, total_adult: 2, total_children: 0 }) },
-    dvi_itinerary_route_details: { findFirst: async () => ({ itinerary_route_ID: 10, itinerary_route_date: new Date('2099-01-02') }) },
+    dvi_itinerary_route_details: {
+      findFirst: async () => routes[1],
+      findMany: async () => routes,
+    },
+    dvi_itinerary_plan_hotel_details: { findFirst: async () => null },
     dvi_hotel: { findFirst: async () => ({ hotel_id: 436, hotel_name: 'BLOSSOM HILL RESORT', hotel_category: 3, hotel_margin: 0 }) },
     dvi_hotel_rooms: { findMany: async () => [{ room_ID: 1251, room_type_id: 612, room_title: 'Cottage', breakfast_included: 1 }] },
     dvi_hotel_room_price_book: { findMany: async () => [{ room_type_id: 612, year: '2099', month: 'January', day_1: 2600, day_2: 2600 }] },

@@ -245,6 +245,17 @@ test('converts VSR EP to MAP with breakfast and configured dinner supplements', 
   assert.equal(rows[0].pricePerNight, 8900);
 });
 
+test('does not label VSR room only as MAP when dinner is unpriced', () => {
+  const roomOnly = { provider: 'tbo', hotelCode: 'BUDGET', rating: 2, mealPlan: 'EP', price: 4000 };
+  const context = { preferredMealPlanCode: 'MAP', adultCount: 2, childCount: 0, roomCount: 1, numberOfNights: 2 };
+  assert.deepEqual(applyMapDinnerFallbackToRows([roomOnly], context, config), []);
+  assert.deepEqual(applyMapDinnerFallbackToRows([roomOnly], context, config, true), [roomOnly]);
+
+  const breakfast = applyMapDinnerFallbackToRows([roomOnly], { ...context, preferredMealPlanCode: 'CP' }, config);
+  assert.equal(breakfast[0].mealPlan, 'CP');
+  assert.equal(breakfast[0].tboMapFallbackBreakfastTotal, 1600);
+});
+
 test('retains EP only as a source for requested VSR CP/MAP fallbacks', () => {
   assert.equal(isEpFallbackSourceForMealPlan('CP', 'EP'), true);
   assert.equal(isEpFallbackSourceForMealPlan('MAP', 'Room Only'), true);

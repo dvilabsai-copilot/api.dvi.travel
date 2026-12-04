@@ -305,6 +305,10 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
           0,
         )
       : 0;
+    const dinnerComponentForNight = night?.tboMapFallbackDinnerComponentPerNight ??
+      night?.tboMapFallbackDinnerComponentTotal ??
+      snapshot?.tboMapFallbackDinnerComponentPerNight ??
+      row?.tboMapFallbackDinnerComponentPerNight;
     const mealPlanCost = tboMapFallbackApplied
       ? tboMapFallbackDinnerPerNight
       : resolveOrdinaryMealPlanCostForNight({
@@ -357,6 +361,10 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
         ? {
             tboMapFallbackDinnerPerNight,
             tboMapFallbackDinnerTotal: tboMapFallbackDinnerPerNight,
+            ...(dinnerComponentForNight != null ? {
+              tboMapFallbackDinnerComponentPerNight: Number(dinnerComponentForNight),
+              tboMapFallbackDinnerComponentTotal: Number(dinnerComponentForNight),
+            } : {}),
           }
         : {}),
       pricePerNight: payableTotal,
