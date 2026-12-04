@@ -1361,8 +1361,11 @@ const hotels: ItineraryHotelRowDto[] = hotelRowsExpanded.map((h) => {
           })
         : null;
       const displayHotelMarginBaseAmount = offlinePayablePricing?.subtotal ?? hotelMarginBaseAmount;
+      const hasAllocatedTboNightPrice = (provider === 'tbo' || provider === 'vsr') &&
+        snapshotPricingScope === 'ROUTE_NIGHT' && snapshotNightlyRates.length === 1 &&
+        snapshotNightlyRates[0]?.pricingIncludesHotelMargin === true;
       const hotelMarginAmount = offlinePayablePricing?.marginAmount ?? (
-        effectiveMarginPercentage > 0
+        effectiveMarginPercentage > 0 && !hasAllocatedTboNightPrice
           ? Number((hotelMarginBaseAmount * effectiveMarginPercentage / 100).toFixed(2))
           : storedHotelMarginAmount
       );
