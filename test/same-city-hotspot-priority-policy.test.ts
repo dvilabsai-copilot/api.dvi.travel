@@ -319,6 +319,37 @@ const main = (): void => {
     "only candidates outside the unlocked priority range are removed",
   );
 
+  const localDay = { ...context, isArrivalRoute: false, isLocalSameCityRoute: true };
+  const localPool = Array.from({ length: 8 }, (_, index) => ({
+    ...pool[0], hotspot_ID: index + 1, hotspot_priority: index + 1,
+  }));
+  const localConfig = { enabled: true, maxPriority: 30, baseIncrement: 10, distributionMode: "BALANCED" };
+  const allocation = filterSameCityAutomaticCandidates({
+    candidates: localPool,
+    allHotspots: localPool,
+    context: localDay,
+    config: localConfig,
+    estimatedCapacity: 5,
+    unavailableHotspotIds: new Set([1, 2, 4]),
+    hotspotLocationMatchesCity: matchesCity,
+  });
+  assert.equal(allocation.limit, 5);
+  assert.equal(allocation.capacity.softTarget, 2);
+  assert.deepEqual(allocation.candidates.filter(({ hotspot_ID }) => ![1, 2, 4].includes(hotspot_ID))
+    .map(({ hotspot_ID }) => hotspot_ID), [3, 5]);
+
+  const adjustedViolations = findSameCityPolicyViolations({
+    rows: [3, 5, 6].map((hotspot_ID) => ({
+      item_type: 4, itinerary_route_ID: localDay.routeId, hotspot_ID,
+    })),
+    allHotspots: localPool,
+    contexts: new Map([[localDay.routeId, localDay]]),
+    config: localConfig,
+    priorityLimitsByRoute: new Map([[localDay.routeId, allocation.limit]]),
+    hotspotLocationMatchesCity: matchesCity,
+  });
+  assert.deepEqual(adjustedViolations.map(({ hotspotId }) => hotspotId), [6]);
+
   const routePolicy = new TimelineRoutePolicyService();
   assert.equal(
     routePolicy.estimateRouteHotspotCapacity({
