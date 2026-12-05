@@ -411,6 +411,9 @@ export class VendorConfirmedBookingService {
         day: n(route.no_of_days) || index + 1,
         routeId,
         date: route.itinerary_route_date || null,
+        routeStartTime: route.route_start_time || null,
+        routeEndTime: route.route_end_time || null,
+        distanceKm: str(route.no_of_km) || null,
         from: location,
         to: destination,
         stops: (hotspots as any[]).filter((h: any) => n(h.itinerary_route_ID) === routeId).map((h: any) => ({
@@ -419,12 +422,17 @@ export class VendorConfirmedBookingService {
           type: n(h.item_type),
           name: hotspotNames.get(n(h.hotspot_ID)) ||
             ([6, 7].includes(n(h.item_type)) ? destination : str(h.hotspot_name)) || 'Route stop',
+          viaLocation: str(h.via_location_name) || null,
+          distanceKm: str(h.hotspot_travelling_distance) || null,
           time: h.hotspot_start_time || null,
           endTime: h.hotspot_end_time || null,
         })),
         hotels: (hotels as any[]).filter((h: any) => n(h.itinerary_route_id) === routeId).map((h: any) => ({
           name: str(h.hotel_name) || hotelNames.get(n(h.hotel_id)) || 'Confirmed hotel',
-          location: destination,
+          location: str(h.itinerary_route_location) || destination,
+          checkIn: h.hotel_check_in_date || null,
+          checkOut: h.hotel_check_out_date || null,
+          rooms: n(h.total_no_of_rooms),
         })),
       };
     });
@@ -434,6 +442,18 @@ export class VendorConfirmedBookingService {
       bookingId: str(confirmed.itinerary_quote_ID) || String(scope.planId),
       vendorName: scope.vendorName,
       primaryCustomer: str(customer?.customer_name),
+      // DVI_VENDOR_FULL_SAFE_DETAILS_V14: operational details only, never expose financial data.
+      arrivalLocation: str(confirmed.arrival_location) || str(customer?.arrival_place),
+      departureLocation: str(confirmed.departure_location) || str(customer?.departure_place),
+      arrivalAt: customer?.arrival_date_and_time || scope.start,
+      departureAt: customer?.departure_date_and_time || scope.end,
+      arrivalTransport: str(customer?.arrival_flight_details),
+      departureTransport: str(customer?.departure_flight_details),
+      travellers: { adults: n(confirmed.total_adult), children: n(confirmed.total_children),
+        infants: n(confirmed.total_infants) },
+      totalDays: n(confirmed.no_of_days),
+      totalNights: n(confirmed.no_of_nights),
+      specialInstructions: str(confirmed.special_instructions),
       startDate: scope.start,
       endDate: scope.end,
       days: routeDays,
@@ -533,6 +553,55 @@ export class VendorConfirmedBookingService {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000 });
   }
 
+  // DVI_VENDOR_CONFIRM_ASSIGNED_PAIR_V14
+  // A client cannot bypass the Vehicle -> Driver steps by POSTing Confirm directly.
+  // Validate a single persisted, matching and available pair for THIS Vendor,
+  // THIS booking and THIS eligible vehicle category in the same transaction.
+  private async requireSavedPair(db: any, scope: Scope, vehicleTypeId: number): Promise<{ vehicleId: number; driverId: number }> {
+    const requirements = await this.requirements(db, scope);
+    const matches = requirements.filter(r => r.masterVehicleTypeId === vehicleTypeId);
+    if (matches.length !== 1) {
+      throw new BadRequestException('The Vendor vehicle category is missing or ambiguous. Contact DVI.');
+    }
+    const typeId = matches[0].vendorVehicleTypeId;
+    const [assignedVehicles, assignedDrivers] = await Promise.all([
+      this.must(db, 'dvi_confirmed_itinerary_vendor_vehicle_assigned').findMany({
+        where: { itinerary_plan_id: scope.planId, vendor_id: scope.vendorId,
+          vendor_vehicle_type_id: typeId, ...active, assigned_vehicle_status: 1 },
+        select: { vehicle_id: true },
+      }),
+      this.must(db, 'dvi_confirmed_itinerary_vendor_driver_assigned').findMany({
+        where: { itinerary_plan_id: scope.planId, vendor_id: scope.vendorId,
+          vendor_vehicle_type_id: typeId, ...active, assigned_driver_status: 1 },
+        select: { vehicle_id: true, driver_id: true },
+      }),
+    ]);
+    if (assignedVehicles.length !== 1 || assignedDrivers.length !== 1) {
+      throw new BadRequestException('Assign and save exactly one Vendor vehicle and matching driver before confirming.');
+    }
+    const vehicleId = n(assignedVehicles[0].vehicle_id);
+    const driverId = n(assignedDrivers[0].driver_id);
+    if (!vehicleId || !driverId || n(assignedDrivers[0].vehicle_id) !== vehicleId) {
+      throw new BadRequestException('Saved Vendor vehicle and driver assignments do not match. Recheck the booking.');
+    }
+    // Check master records, overlap, registration conflicts and actual Vendor ownership.
+    // Pass all requirements so an untyped driver cannot become eligible for
+    // a multi-category booking simply because one category was selected.
+    const [fleet, drivers] = await Promise.all([
+      this.fleet(db, scope, requirements),
+      this.driverOptions(db, scope, requirements),
+    ]);
+    if (!fleet.some(v => v.vehicleId === vehicleId && v.vendorVehicleTypeId === typeId &&
+        v.isAssignedToCurrent && v.isAvailable)) {
+      throw new BadRequestException('The saved Vendor vehicle is no longer available for these travel dates.');
+    }
+    if (!drivers.some(d => d.driverId === driverId && d.vendorVehicleTypeId === typeId &&
+        d.isAssignedToCurrent && d.isAvailable)) {
+      throw new BadRequestException('The saved Vendor driver is no longer available for these travel dates.');
+    }
+    return { vehicleId, driverId };
+  }
+
   // DVI_VENDOR_CONFIRM_WAITLIST_SEPARATE_V7
   // Status 4 = Vendor Confirmed; status 2 = Waitlist with mandatory reason.
   async saveStatus(userId: string, planId: number,
@@ -556,9 +625,13 @@ export class VendorConfirmedBookingService {
       if (![0, 1, 2, 3].includes(target.bookingStatus)) {
         throw new BadRequestException('This Vendor booking has already been confirmed or closed.');
       }
+      const savedPair = input.status === 'confirmed'
+        ? await this.requireSavedPair(db, scope, target.vehicleTypeId)
+        : null;
       const now = new Date();
       const model = this.must(db, 'dvi_confirmed_itinerary_plan_vehicle_voucher_details');
       const common = {
+        ...(savedPair ? { vehicle_id: savedPair.vehicleId } : {}),
         vehicle_booking_status: nextStatus,
         vehicle_confirmation_status_remarks: input.status === 'waitlist' ? reason : '',
         vehicle_confirmation_verified_by: input.status === 'confirmed' ? scope.vendorName : '',
@@ -590,7 +663,7 @@ export class VendorConfirmedBookingService {
           vendor_id: scope.vendorId,
           vendor_branch_id: target.vendorBranchId,
           vehicle_type_id: target.vehicleTypeId,
-          vehicle_id: 0,
+          vehicle_id: savedPair?.vehicleId ?? 0,
           createdby: scope.userId,
           createdon: now,
           status: 1,
