@@ -936,8 +936,12 @@ const operatingAdjustment = this.adjustManualFitVisitStartToOperatingWindow(
     ),
   );
 
+      const hotelTravelDisplay = savedHotelLeg
+        ? this.buildManualFitTravelReplicaDisplayFields(null, hotelTravelMinutes, savedHotelLeg.distanceKm)
+        : {};
       rebuilt.push({
         ...(fallbackHotelTravel || {}),
+        ...hotelTravelDisplay,
         type: 'travel',
         item_type: 5,
         text: `Travel to ${hotelName}`,
@@ -951,6 +955,8 @@ const operatingAdjustment = this.adjustManualFitVisitStartToOperatingWindow(
         matrixDurationMin: hotelTravelMinutes,
         duration: `${hotelTravelMinutes} min`,
         timeRange: this.minutesRangeToFitPreviewLabel(cursor, cursor + hotelTravelMinutes),
+        hotspot_start_time: null,
+        hotspot_end_time: null,
         isMatrixReconnectedTravel: true,
         id: undefined,
         locationId: undefined,

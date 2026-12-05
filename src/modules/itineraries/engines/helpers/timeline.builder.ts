@@ -546,6 +546,7 @@ const reservedSameCityHotspotIdsByRoute =
       (value: string) => this.canonicalCityKey(value),
     );
     const routeOnlyHotspotIdsByRoute = new Map<number, ReadonlySet<number>>();
+    const priorityLimitsByRoute = new Map<number, number>();
 
  // Create hotspot lookup map for O(1) access (avoid repeated DB queries)
     const hotspotMap = new Map();
@@ -707,6 +708,10 @@ for (const route of scopedRoutes) {
     sameCityRoutePolicyContexts.get(Number(route.itinerary_route_ID || 0));
   let sameCityStrictPriorityLimit = 3;
   let sameCityDailySoftTarget: number | null = null;
+  const unavailableSameCityHotspotIds = new Set([
+    ...addedHotspotIds,
+    ...(reservedSameCityHotspotIdsByRoute.get(route.itinerary_route_ID) || []),
+  ]);
 
   const isRouteOnlyHotspotBucket = (value: unknown): boolean =>
     ['en_route', 'enroute', 'source_to_destination', 'via', 'boundary', 'corridor'].includes(
@@ -837,6 +842,7 @@ for (const route of scopedRoutes) {
       }),
       futureCapacity: futureSameCityCapacity,
       routeOnlyHotspotIds,
+      unavailableHotspotIds: unavailableSameCityHotspotIds,
       hotspotLocationMatchesCity: (location: string, cityKey: string) =>
         this.hotspotLocationMatchesCity(location, cityKey),
     });
@@ -851,6 +857,7 @@ for (const route of scopedRoutes) {
         : null;
 
     if (sameCityHotspotPolicyConfig.enabled && sameCityRoutePolicyContext?.eligible) {
+      priorityLimitsByRoute.set(route.itinerary_route_ID, result.limit);
       this.logBookingRule({
         rule: 'SAME_CITY_PRIORITY_POOL',
         planId,
@@ -5727,6 +5734,7 @@ if (!sharedFeasibility.feasible) {
           config: sameCityHotspotPolicyConfig,
           protectedHotspotIds: protectedScopedHotspotIds,
           routeOnlyHotspotIdsByRoute,
+          priorityLimitsByRoute,
           hotspotLocationMatchesCity: (location, cityKey) =>
             this.hotspotLocationMatchesCity(location, cityKey),
         });
@@ -8159,6 +8167,7 @@ if (
         config: sameCityHotspotPolicyConfig,
         protectedHotspotIds: protectedScopedHotspotIds,
         routeOnlyHotspotIdsByRoute,
+        priorityLimitsByRoute,
         hotspotLocationMatchesCity: (location: string, cityKey: string) =>
           this.hotspotLocationMatchesCity(location, cityKey),
       });

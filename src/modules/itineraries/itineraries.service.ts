@@ -1194,6 +1194,8 @@ this.planPersistenceService.setCallbacks({
       ),
     );
     this.matrixRescheduledPreviewService.setCallbacks({
+      buildExactAnchorSequentialTimelineAfterRemoval: (...args) =>
+        (this.buildExactAnchorSequentialTimelineAfterRemoval as any)(...args),
       assertTimelineOrderForMatrixPreview: (...args) => (this.assertTimelineOrderForMatrixPreview as any)(...args),
       finalizeMatrixPreviewTimeline: (...args) => (this.finalizeMatrixPreviewTimeline as any)(...args),
       getHotspotDurationMinutesFromMasterFirst: (...args) => (this.getHotspotDurationMinutesFromMasterFirst as any)(...args),
@@ -1368,6 +1370,7 @@ this.planPersistenceService.setCallbacks({
       parseSegmentStartMinutes: (...args) => (this.parseSegmentStartMinutes as any)(...args),
       rememberExactAnchorSequentialTimeline: (...args) => (this.rememberExactAnchorSequentialTimeline as any)(...args),
       resolveSourceToHotspotLeg: (...args) => (this.resolveSourceToHotspotLeg as any)(...args),
+      resolveSavedRuleHotspotToRouteHotelLeg: (...args) => (this.resolveSavedRuleHotspotToRouteHotelLeg as any)(...args),
     });
     this.lowPriorityRemovalService.setCallbacks({
       getPreviewRowDurationMinutes: (...args) => (this.getPreviewRowDurationMinutes as any)(...args),
