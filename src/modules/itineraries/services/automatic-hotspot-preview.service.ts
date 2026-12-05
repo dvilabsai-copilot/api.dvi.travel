@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException, ServiceUnavailableE
 import { PrismaService } from '../../../prisma.service';
 import { buildCandidateMap } from '../../../../scripts/analyze-itinerary-hotspot-scenarios';
 import { parseHotelSelectionSnapshot } from '../utils/hotel-selection-identity.util';
+import { buildHotelSelectionState } from '../utils/hotel-selection-view-state.util';
 import { verifyAutomaticHotspots, type EvidenceCandidate } from './automatic-hotspot-luna';
 import { optimizeAutomaticHotspotPreview, type VisitPreference } from './automatic-hotspot-preview.optimizer';
 
@@ -70,12 +71,7 @@ export class AutomaticHotspotPreviewService {
 
   constructor(private readonly db: PrismaService) {}
 
-  private async hotel(planId: number, routeId: number, group: number, city: string) {
-    const row = await this.db.dvi_itinerary_plan_hotel_details.findFirst({
-      where: { itinerary_plan_id: planId, itinerary_route_id: routeId, group_type: group, deleted: 0,
-        OR: [{ hotel_id: { gt: 0 } }, { hotel_code: { notIn: ['', '0'] } }, { selected_price_snapshot: { not: null } }] },
-      orderBy: { itinerary_plan_hotel_details_ID: 'desc' },
-    });
+  private async hotel(row: Awaited<ReturnType<PrismaService['dvi_itinerary_plan_hotel_details']['findFirst']>> | undefined, city: string) {
     if (!row) return null;
     const snapshot = parseHotelSelectionSnapshot(row);
     const hotel = row.hotel_id ? await this.db.dvi_hotel.findUnique({ where: { hotel_id: row.hotel_id } }) : null;
@@ -128,22 +124,29 @@ export class AutomaticHotspotPreviewService {
     const routeId = route.itinerary_route_ID;
     const date = route.itinerary_route_date.toISOString().slice(0, 10);
     const weekday = (route.itinerary_route_date.getUTCDay() + 6) % 7;
-    const persistedGroups = await this.db.dvi_itinerary_plan_hotel_details.findMany({
-      where: { itinerary_plan_id: planId, deleted: 0, status: 1, group_type: { gt: 0 } },
-      distinct: ['group_type'], select: { group_type: true }, orderBy: { group_type: 'asc' },
+    const hotelRows = await this.db.dvi_itinerary_plan_hotel_details.findMany({
+      where: { itinerary_plan_id: planId, deleted: 0, status: 1, hotel_required: 1, group_type: { gt: 0 } },
+      orderBy: [{ group_type: 'asc' }, { itinerary_plan_hotel_details_ID: 'desc' }],
     });
-    const group = persistedGroups.some(row => row.group_type === plan.selected_hotel_group_type)
-      ? plan.selected_hotel_group_type! : persistedGroups[0]?.group_type ?? 1;
+    const group = hotelRows.some(row => row.group_type === plan.selected_hotel_group_type)
+      ? plan.selected_hotel_group_type! : hotelRows[0]?.group_type ?? 1;
     const party = Math.max(1, plan.total_adult + plan.total_children);
     const previous = routes[day - 2];
+    const [selection] = buildHotelSelectionState({ tabs: [{ groupType: group }], rows: hotelRows,
+      requiredRoutes: [route, ...(previous ? [previous] : [])] });
+    const selectedRow = (id: number) => {
+      const selectedId = selection?.routes.find(item => item.routeId === id)?.selected?.itineraryPlanHotelDetailsId;
+      return hotelRows.find(item => item.itinerary_plan_hotel_details_ID === selectedId) ??
+        hotelRows.find(item => item.group_type === group && item.itinerary_route_id === id && Boolean(item.hotel_id || item.hotel_code));
+    };
     const [saved, viaCount, hotspots, hours, stored, endHotel, startHotel] = await Promise.all([
       this.db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId, deleted: 0, status: 1 } }),
       this.db.dvi_itinerary_via_route_details.count({ where: { itinerary_route_ID: routeId, deleted: 0, status: 1 } }),
       this.db.dvi_hotspot_place.findMany({ where: { deleted: 0, status: 1 } }),
       this.db.dvi_hotspot_timing.findMany({ where: { hotspot_timing_day: weekday, deleted: 0, status: 1 } }),
       this.db.dvi_stored_locations.findUnique({ where: { location_ID: route.location_id } }),
-      this.hotel(planId, routeId, group, String(route.next_visiting_location || '').split('|')[0].trim()),
-      previous ? this.hotel(planId, previous.itinerary_route_ID, group, String(route.location_name || '').split('|')[0].trim()) : Promise.resolve(null),
+      this.hotel(selectedRow(routeId), String(route.next_visiting_location || '').split('|')[0].trim()),
+      previous ? this.hotel(selectedRow(previous.itinerary_route_ID), String(route.location_name || '').split('|')[0].trim()) : Promise.resolve(null),
     ]);
     if (viaCount) throw new BadRequestException('This preview supports routes without required via stops.');
     const startPoint = startHotel?.point || coordinates(stored?.source_location_lattitude, stored?.source_location_longitude);
