@@ -46,6 +46,7 @@ import { ItineraryClipboardService } from './itinerary-clipboard.service';
 import { ItineraryPdfService } from './itinerary-pdf.service';
 import { ItineraryScenarioSourceController } from './itinerary-scenario-source.controller';
 import { ItineraryScenarioSourceService } from './itinerary-scenario-source.service';
+import { AutomaticHotspotPreviewService } from './services/automatic-hotspot-preview.service';
 import { ItineraryGuideAssignmentService } from './services/itinerary-guide-assignment.service';
 import { ItineraryGuideAssignmentWriteService } from './services/itinerary-guide-assignment-write.service';
 import { ItineraryConfirmedGuideAssignmentService } from './services/itinerary-confirmed-guide-assignment.service';
@@ -257,6 +258,7 @@ ItineraryRouteNormalizationService,
     HotelStayBlockValidationService,
     ItineraryPdfService,
     ItineraryScenarioSourceService,
+    AutomaticHotspotPreviewService,
   ],
   exports: [
     ItineraryAccessService,

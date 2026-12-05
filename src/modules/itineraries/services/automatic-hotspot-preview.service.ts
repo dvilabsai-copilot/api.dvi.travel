@@ -1,0 +1,199 @@
+import { BadRequestException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { PrismaService } from '../../../prisma.service';
+import { buildCandidateMap } from '../../../../scripts/analyze-itinerary-hotspot-scenarios';
+import { parseHotelSelectionSnapshot } from '../utils/hotel-selection-identity.util';
+import { verifyAutomaticHotspots, type EvidenceCandidate } from './automatic-hotspot-luna';
+import { optimizeAutomaticHotspotPreview, type VisitPreference } from './automatic-hotspot-preview.optimizer';
+
+type Point = { lat: number; lon: number };
+type Candidate = EvidenceCandidate & { point: Point; phase: number; priority: number; rating: number; duration: number };
+type Evidence = Awaited<ReturnType<typeof verifyAutomaticHotspots>>;
+const START = 0;
+const HOTEL = -1;
+
+function coordinates(lat: unknown, lon: unknown): Point | null {
+  const latitude = Number(lat);
+  const longitude = Number(lon);
+  return latitude && longitude && Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180 ? { lat: latitude, lon: longitude } : null;
+}
+
+function clock(value: Date | null | undefined): number | undefined {
+  return value instanceof Date ? value.getUTCHours() * 60 + value.getUTCMinutes() : undefined;
+}
+
+function roadPoint(point: Point) { return `${point.lon},${point.lat}`; }
+
+function distanceToSegment(point: Point, a: number[], b: number[]) {
+  const xScale = 111 * Math.cos(point.lat * Math.PI / 180);
+  const x = (point.lon - a[0]) * xScale;
+  const y = (point.lat - a[1]) * 111;
+  const dx = (b[0] - a[0]) * xScale;
+  const dy = (b[1] - a[1]) * 111;
+  const t = Math.max(0, Math.min(1, (x * dx + y * dy) / (dx * dx + dy * dy || 1)));
+  return Math.hypot(x - t * dx, y - t * dy);
+}
+
+function roadUrl(): string {
+  return (process.env.OSRM_BASE_URL || 'https://router.project-osrm.org/route/v1/driving').replace(/\/$/, '');
+}
+
+export async function previewRoadMatrix(points: { id: number; point: Point }[]) {
+  const endpoint = roadUrl().replace('/route/v1/', '/table/v1/');
+  const response = await fetch(`${endpoint}/${points.map(row => roadPoint(row.point)).join(';')}?annotations=duration,distance`, {
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new Error('Road matrix unavailable');
+  const data = await response.json() as { code: string; durations?: (number | null)[][]; distances?: (number | null)[][] };
+  const { durations, distances } = data;
+  if (data.code !== 'Ok' || !durations || !distances || durations.length !== points.length || distances.length !== points.length) {
+    throw new Error('Road matrix unavailable');
+  }
+  const roads = new Map<number, Map<number, number>>();
+  points.forEach((from, i) => roads.set(from.id, new Map(points.flatMap((to, j) => {
+    const seconds = durations[i]?.[j];
+    return typeof seconds === 'number' ? [[to.id, Math.ceil(seconds / 60 * 1.35) + (to.id === HOTEL ? 15 : 5)]] : [];
+  }))));
+  const destination = points.length - 1;
+  const corridorFits = (index: number) => {
+    const legs = [durations[0]?.[index], durations[index]?.[destination], durations[0]?.[destination],
+      distances[0]?.[index], distances[index]?.[destination], distances[0]?.[destination]];
+    if (!legs.every(value => typeof value === 'number')) return false;
+    const [first, second, direct, firstDistance, secondDistance, directDistance] = legs as number[];
+    return first + second - direct <= 900 && firstDistance + secondDistance - directDistance <= 5000;
+  };
+  return { roads, corridorFits };
+}
+
+@Injectable()
+export class AutomaticHotspotPreviewService {
+  private readonly evidenceCache = new Map<string, { expires: number; data: Promise<Evidence> }>();
+
+  constructor(private readonly db: PrismaService) {}
+
+  private async hotel(planId: number, routeId: number, group: number) {
+    const row = await this.db.dvi_itinerary_plan_hotel_details.findFirst({
+      where: { itinerary_plan_id: planId, itinerary_route_id: routeId, group_type: group, deleted: 0, status: 1, hotel_required: 1 },
+      orderBy: { itinerary_plan_hotel_details_ID: 'desc' },
+    });
+    if (!row) return null;
+    const snapshot = parseHotelSelectionSnapshot(row);
+    const hotel = row.hotel_id ? await this.db.dvi_hotel.findUnique({ where: { hotel_id: row.hotel_id } }) : null;
+    const name = snapshot.hotelName || hotel?.hotel_name;
+    const code = row.hotel_code || hotel?.tbo_hotel_code;
+    const supplier = code ? await this.db.tbo_hotel_master.findUnique({ where: { tbo_hotel_code: code } }) : null;
+    const point = coordinates(hotel?.hotel_latitude, hotel?.hotel_longitude) || coordinates(supplier?.hotel_latitude, supplier?.hotel_longitude);
+    if (point) return { point, name: name || supplier?.hotel_name || 'Selected hotel' };
+    if (!name) return null;
+    const matches = await this.db.tbo_hotel_master.findMany({ where: { hotel_name: name }, take: 2 });
+    const match = matches.length === 1 ? matches[0] : null;
+    const matchedPoint = coordinates(match?.hotel_latitude, match?.hotel_longitude);
+    return matchedPoint ? { name, point: matchedPoint } : null;
+  }
+
+  private async timing(candidates: Candidate[], date: string, party: number, key?: string) {
+    const venues = candidates.map(({ id, name, location, address }) => ({ id, name, location, address }));
+    const cacheKey = JSON.stringify({ date, party, venues });
+    const cached = this.evidenceCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) return cached.data;
+    if (!key) throw new ServiceUnavailableException('Luna timing verification is not configured. Enter a one-time API key to run this preview.');
+    for (const [entry, value] of this.evidenceCache) if (value.expires <= Date.now()) this.evidenceCache.delete(entry);
+    if (this.evidenceCache.size >= 32) throw new ServiceUnavailableException('Too many timing previews are in progress.');
+    const data = verifyAutomaticHotspots(venues, date, party, key);
+    this.evidenceCache.set(cacheKey, { data, expires: Date.now() + 5 * 60_000 });
+    try { return await data; }
+    catch {
+      this.evidenceCache.delete(cacheKey);
+      throw new ServiceUnavailableException('Luna could not finish verifying this day. Please try again.');
+    }
+  }
+
+  async preview(quoteId: string, day: number, preferences: ReadonlyMap<number, VisitPreference>, testKey?: string) {
+    const key = testKey || process.env.OPENAI_API_KEY?.trim();
+    const plan = await this.db.dvi_itinerary_plan_details.findFirst({ where: { itinerary_quote_ID: quoteId, deleted: 0 } });
+    if (!plan) throw new NotFoundException('Itinerary not found.');
+    const planId = plan.itinerary_plan_ID;
+    const routes = await this.db.dvi_itinerary_route_details.findMany({
+      where: { itinerary_plan_ID: planId, deleted: 0, status: 1 },
+      orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_ID: 'asc' }],
+    });
+    const route = routes[day - 1];
+    if (!route?.itinerary_route_date) throw new NotFoundException('Itinerary day not found.');
+    const routeId = route.itinerary_route_ID;
+    const date = route.itinerary_route_date.toISOString().slice(0, 10);
+    const weekday = (route.itinerary_route_date.getUTCDay() + 6) % 7;
+    const group = plan.selected_hotel_group_type || 1;
+    const party = Math.max(1, plan.total_adult + plan.total_children);
+    const previous = routes[day - 2];
+    const [saved, viaCount, hotspots, hours, stored, endHotel, startHotel] = await Promise.all([
+      this.db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId, deleted: 0, status: 1 } }),
+      this.db.dvi_itinerary_via_route_details.count({ where: { itinerary_route_ID: routeId, deleted: 0, status: 1 } }),
+      this.db.dvi_hotspot_place.findMany({ where: { deleted: 0, status: 1 } }),
+      this.db.dvi_hotspot_timing.findMany({ where: { hotspot_timing_day: weekday, deleted: 0, status: 1 } }),
+      this.db.dvi_stored_locations.findUnique({ where: { location_ID: route.location_id } }),
+      this.hotel(planId, routeId, group),
+      previous ? this.hotel(planId, previous.itinerary_route_ID, group) : Promise.resolve(null),
+    ]);
+    if (viaCount) throw new BadRequestException('This preview supports routes without required via stops.');
+    const startPoint = startHotel?.point || coordinates(stored?.source_location_lattitude, stored?.source_location_longitude);
+    if (!startPoint || !endHotel) throw new BadRequestException('Pickup or selected overnight hotel coordinates are unavailable.');
+    const routeRows = saved.filter(row => row.itinerary_route_ID === routeId);
+    const before = new Set(routes.slice(0, day - 1).map(item => item.itinerary_route_ID));
+    const visited = new Set(saved.filter(row => row.item_type === 4 && before.has(row.itinerary_route_ID)).map(row => row.hotspot_ID));
+    const excluded = new Set(Array.isArray(route.excluded_hotspot_ids) ? route.excluded_hotspot_ids.map(Number) : []);
+    const start = Math.max(clock(route.route_start_time) ?? 0, ...routeRows.filter(row => row.item_type === 1).map(row => clock(row.hotspot_end_time) ?? 0));
+    const deadline = clock(route.route_end_time);
+    if (deadline == null || deadline <= start) throw new BadRequestException('This preview requires a same-day hotel deadline.');
+    const catalogue = new Map(hotspots.map(row => [row.hotspot_ID, row]));
+    const pool = buildCandidateMap(route, routeRows, [], hotspots, stored, visited);
+    const sameCity = route.location_name?.split('|')[0].trim().toLowerCase() === route.next_visiting_location?.split('|')[0].trim().toLowerCase();
+    let geometry: number[][] = [];
+    if (!sameCity) {
+      try {
+        const response = await fetch(`${roadUrl()}/${roadPoint(startPoint)};${roadPoint(endHotel.point)}?overview=simplified&geometries=geojson`, { signal: AbortSignal.timeout(7000) });
+        if (response.ok) geometry = (await response.json()).routes?.[0]?.geometry?.coordinates ?? [];
+      } catch { /* The city candidate pool can still be previewed. */ }
+    }
+    const matched = new Set(pool.mergedCandidates.map(candidate => candidate.hotspotId));
+    const candidates = [...pool.candidateMap.values()].flatMap(candidate => {
+      const master = catalogue.get(candidate.hotspotId);
+      const point = coordinates(master?.hotspot_latitude, master?.hotspot_longitude);
+      if (!master || !point || candidate.manual || excluded.has(candidate.hotspotId)) return [];
+      const phase = sameCity ? 0 : candidate.destinationMatch ? 2 : candidate.sourceMatch ? 0 : 1;
+      const nearRoad = phase === 1 && (candidate.boundaryMatch || geometry.some((a, i) => i > 0 && distanceToSegment(point, geometry[i - 1], a) <= 1.5));
+      if (!matched.has(candidate.hotspotId) && !nearRoad) return [];
+      return [{ id: candidate.hotspotId, name: candidate.name, location: candidate.location,
+        address: master.hotspot_address ?? '', point, phase, priority: candidate.rawPriority,
+        rating: master.hotspot_rating, duration: Math.ceil(candidate.durationSeconds / 60) }];
+    }).sort((a, b) => (a.priority || 9999) - (b.priority || 9999) || b.rating - a.rating || a.id - b.id).slice(0, 14);
+    const points = [{ id: START, point: startPoint }, ...candidates, { id: HOTEL, point: endHotel.point }];
+    const matrix = await previewRoadMatrix(points).catch(() => { throw new ServiceUnavailableException('Road travel times are unavailable for this preview.'); });
+    const held = new Map<number, string>();
+    const eligible = candidates.filter((candidate, i) => {
+      const timing = hours.filter(row => row.hotspot_ID === candidate.id);
+      if (timing.length && timing.every(row => row.hotspot_closed === 1)) held.set(candidate.id, 'DVi marks this venue closed on the travel weekday.');
+      else if (candidate.phase === 1 && !matrix.corridorFits(i + 1)) held.set(candidate.id, 'The road detour exceeds the corridor allowance.');
+      return !held.has(candidate.id);
+    });
+    const evidence = eligible.length ? await this.timing(eligible, date, party, key) : new Map() as Evidence;
+    const schedule = optimizeAutomaticHotspotPreview({ roads: matrix.roads, start, deadline, origin: START, hotel: HOTEL,
+      candidates: eligible.flatMap(candidate => {
+        const result = evidence.get(candidate.id);
+        if (!result?.windows.length) {
+          held.set(candidate.id, result?.note || 'Timing or admission is unverified.');
+          return [];
+        }
+        return [{ ...candidate, preference: preferences.get(candidate.id), windows: result.windows }];
+      }),
+    });
+    const selected = new Set(schedule?.stops.map(stop => stop.id));
+    return {
+      quoteId, day, date, start, deadline, pickup: startHotel?.name || route.location_name, hotel: endHotel.name,
+      hotelArrival: schedule?.hotelArrival ?? null,
+      stops: (schedule?.stops ?? []).map(stop => ({ ...stop, sources: evidence.get(stop.id)?.sources ?? [] })),
+      skipped: candidates.filter(candidate => !selected.has(candidate.id)).map(candidate => ({
+        id: candidate.id, name: candidate.name, reason: held.get(candidate.id) || 'Omitted by route and time optimization.',
+        sources: evidence.get(candidate.id)?.sources ?? [],
+      })),
+    };
+  }
+}

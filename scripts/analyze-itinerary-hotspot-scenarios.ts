@@ -698,7 +698,7 @@ async function buildCrossDayOptimizerNotes(params: {
   }
 }
 
-function buildCandidateMap(
+export function buildCandidateMap(
   route: RouteRow,
   routeRows: RouteHotspotRow[],
   viaNames: string[],
