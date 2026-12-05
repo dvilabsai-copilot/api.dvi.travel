@@ -3124,6 +3124,26 @@ const clientIp = String(
     return this.svc.rebuildRouteHotspotsForDay(planId, routeId, userId);
   }
 
+   @Patch(':id/route/:routeId/via-routes')
+  @ApiOperation({ summary: 'Update Via Routes for an editable Travel Expert itinerary day' })
+  async updateDayViaRoutes(
+    @Param('id', ParseIntPipe) planId: number,
+    @Param('routeId', ParseIntPipe) routeId: number,
+    @Body() body: { viaRouteIds?: unknown; expectedViaRouteIds?: unknown },
+    @Req() req: any,
+  ) {
+    const viewer = req.user;
+    if (getSavedLegRole(viewer) !== SavedLegRole.TRAVEL_EXPERT && !isSavedLegLegacyTE(viewer)) {
+      throw new ForbiddenException('Via Route editing is available only to Travel Experts.');
+    }
+    const userId = Number(viewer?.userId);
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      throw new ForbiddenException('An authenticated user is required.');
+    }
+    await this.itineraryAccessService.assertCanEditPlan(planId, viewer);
+    return this.svc.updateDayViaRoutes(planId, routeId, userId, body?.viaRouteIds, body?.expectedViaRouteIds);
+  }
+
   @Patch(':id/route/:routeId/times')
   @ApiOperation({ summary: 'Update route start and end times' })
   async updateRouteTimes(
