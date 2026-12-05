@@ -8582,6 +8582,18 @@ async processConfirmationWithTboBookings(
     return this.routeHotspotRebuildService.rebuildRouteHotspotsForDay(planId, routeId, userId);
   }
 
+  async updateDayViaRoutes(
+    planId: number,
+    routeId: number,
+    userId: number,
+    viaRouteIds: unknown,
+    expectedViaRouteIds: unknown,
+  ) {
+    return this.routeHotspotRebuildService.updateDayViaRoutes(
+      planId, routeId, userId, viaRouteIds, expectedViaRouteIds,
+    );
+  }
+
  /** Compatibility facade for route timing persistence and rebuild. */
   async updateRouteTimes(
     planId: number,

@@ -2082,6 +2082,12 @@ const foodTypeMap: Record<string, string> = {
      * 02:13 PM - 06:22 PM
  */
     if (seg?.type === 'break') {
+      // Lunch is a fixed persisted reservation, not a flexible waiting gap.
+      if (seg.location === 'Lunch Break') {
+        previousEnd = previousEnd === null ? end : Math.max(previousEnd, end);
+        continue;
+      }
+
       if (previousEnd !== null && start < previousEnd) {
         start = previousEnd;
       }
@@ -3357,6 +3363,17 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
  // BREAK HOURS (Lunch break, waiting time, etc.)
             const toName = master?.hotspot_name ?? viaLocationName ?? previousStopName;
             const breakRange = this.orderedTimeRange(startTimeText, endTimeText);
+
+            // A persisted lunch break is not an opening-hours waiting gap.
+            if (viaLocationName === 'Lunch Break') {
+              segments.push({
+                type: 'break' as const,
+                location: 'Lunch Break',
+                duration: this.formatDuration(travelDuration),
+                timeRange: breakRange,
+              });
+              continue;
+            }
 
  // If the guest is already travelling from the selected hotel to this hotspot,
  // leave the hotel late enough to arrive when the hotspot opens. Do not expose
