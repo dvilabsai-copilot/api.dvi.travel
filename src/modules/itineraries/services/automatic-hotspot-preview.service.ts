@@ -22,7 +22,7 @@ function clock(value: Date | null | undefined): number | undefined {
   return value instanceof Date ? value.getUTCHours() * 60 + value.getUTCMinutes() : undefined;
 }
 
-function roadPoint(point: Point) { return `${point.lon},${point.lat}`; }
+function roadPoint(point: Point) { return `${point.lon.toFixed(6)},${point.lat.toFixed(6)}`; }
 
 function distanceToSegment(point: Point, a: number[], b: number[]) {
   const xScale = 111 * Math.cos(point.lat * Math.PI / 180);
@@ -35,20 +35,37 @@ function distanceToSegment(point: Point, a: number[], b: number[]) {
 }
 
 function roadUrl(): string {
-  return (process.env.OSRM_BASE_URL || 'https://router.project-osrm.org/route/v1/driving').replace(/\/$/, '');
+  return (process.env.OSRM_BASE_URL?.trim() || 'https://router.project-osrm.org/route/v1/driving').replace(/\/+$/, '');
 }
 
-export async function previewRoadMatrix(points: { id: number; point: Point }[]) {
-  const endpoint = roadUrl().replace('/route/v1/', '/table/v1/');
-  const response = await fetch(`${endpoint}/${points.map(row => roadPoint(row.point)).join(';')}?annotations=duration,distance`, {
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error('Road matrix unavailable');
-  const data = await response.json() as { code: string; durations?: (number | null)[][]; distances?: (number | null)[][] };
-  const { durations, distances } = data;
-  if (data.code !== 'Ok' || !durations || !distances || durations.length !== points.length || distances.length !== points.length) {
-    throw new Error('Road matrix unavailable');
+type RoadTable = { code: string; durations?: (number | null)[][]; distances?: (number | null)[][] };
+
+async function fetchRoadTable(points: Point[], request: typeof fetch) {
+  const configured = process.env.ROUTE_OPT_OSRM_TABLE_URL?.trim().replace(/\/+$/, '');
+  const endpoints = [...new Set([configured, roadUrl().replace('/route/v1/', '/table/v1/'),
+    'https://routing.openstreetmap.de/routed-car/table/v1/driving', 'https://router.project-osrm.org/table/v1/driving']
+    .filter((url): url is string => Boolean(url) && /\/table\/v1\/[^/?#]+$/.test(url!)))];
+  const coordinates = points.map(roadPoint).join(';');
+  const errors: string[] = [];
+  for (const endpoint of endpoints) {
+    try {
+      const response = await request(`${endpoint}/${coordinates}?annotations=distance,duration`, {
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!response.ok) { errors.push(`HTTP ${response.status}`); continue; }
+      const { code, durations, distances } = await response.json() as RoadTable;
+      if (code === 'Ok' && durations?.length === points.length && distances?.length === points.length &&
+          Number.isFinite(durations[0]?.[points.length - 1]) && Number.isFinite(distances[0]?.[points.length - 1])) {
+        return { durations, distances };
+      }
+      errors.push('incomplete matrix');
+    } catch (error) { errors.push(error instanceof Error ? error.name : 'connection error'); }
   }
+  throw new ServiceUnavailableException(`Road travel times are unavailable (${errors.join(', ')}).`);
+}
+
+export async function previewRoadMatrix(points: { id: number; point: Point }[], request: typeof fetch = fetch) {
+  const { durations, distances } = await fetchRoadTable(points.map(row => row.point), request);
   const roads = new Map<number, Map<number, number>>();
   points.forEach((from, i) => roads.set(from.id, new Map(points.flatMap((to, j) => {
     const seconds = durations[i]?.[j];
@@ -182,7 +199,7 @@ export class AutomaticHotspotPreviewService {
         rating: master.hotspot_rating, duration: Math.ceil(candidate.durationSeconds / 60) }];
     }).sort((a, b) => (a.priority || 9999) - (b.priority || 9999) || b.rating - a.rating || a.id - b.id).slice(0, 14);
     const points = [{ id: START, point: startPoint }, ...candidates, { id: HOTEL, point: endHotel.point }];
-    const matrix = await previewRoadMatrix(points).catch(() => { throw new ServiceUnavailableException('Road travel times are unavailable for this preview.'); });
+    const matrix = await previewRoadMatrix(points);
     const held = new Map<number, string>();
     const eligible = candidates.filter((candidate, i) => {
       const timing = hours.filter(row => row.hotspot_ID === candidate.id);
