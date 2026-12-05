@@ -16,6 +16,7 @@ function setup(prebook: (selection: { bookingCode: string; routeId: number }) =>
   const dates = ['2027-01-10', '2027-01-11'];
   Object.assign(service, {
     prisma: {
+      dvi_itinerary_route_details: { count: async () => 0 },
       dvi_itinerary_plan_details: { findUnique: async () => null },
       dvi_itinerary_plan_hotel_details: { findMany: async () => [{
         itinerary_route_id: 10, hotel_code: '123', total_no_of_rooms: 2, total_room_cost: 8543.11,

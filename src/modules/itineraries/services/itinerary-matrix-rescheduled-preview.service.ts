@@ -364,6 +364,7 @@ public buildMatrixMergedPreviewTimeline(params: {
     } = params;
 
   let isTransportOnlyDay1 = false;
+  let planId = 0;
 
 if (tx && Number(routeId || 0) > 0) {
   const currentRoute = await tx.dvi_itinerary_route_details.findFirst({
@@ -377,7 +378,7 @@ if (tx && Number(routeId || 0) > 0) {
   });
 
   if (currentRoute) {
-    const planId = Number(currentRoute.itinerary_plan_ID);
+    planId = Number(currentRoute.itinerary_plan_ID);
 
     const plan = await tx.dvi_itinerary_plan_details.findFirst({
       where: {
@@ -409,6 +410,35 @@ if (tx && Number(routeId || 0) > 0) {
     }
   }
 }
+
+    const endpointSlot = manualInsertionFit?.bestSlot || manualInsertionFit?.chosenSlot;
+    if (
+      planId > 0 &&
+      Number(selectedHotspotId) > 0 &&
+      endpointSlot &&
+      Array.isArray(baselineTimeline) &&
+      (manualInsertionFit.emptyRouteCityEndpointMode === true ||
+        endpointSlot.emptyRouteCityEndpointMode === true ||
+        String(endpointSlot.slotContext || '').toUpperCase() === 'CITY_TO_CITY') &&
+      !baselineTimeline.some((row) => Number(row?.item_type) === 4 || row?.type === 'attraction') &&
+      baselineTimeline.some((row) => Number(row?.item_type) === 6 || row?.type === 'hotel')
+    ) {
+      // Generated leisure represents time available for the visit. Preserve breakfast
+      // and let the sequential rebuild recalculate the hotel leg after the visit.
+      const fixedRows = baselineTimeline.filter((row) =>
+        Number(row?.allow_break_hours) !== 1 ||
+        row?.via_location_name !== 'Leisure / Shopping Time',
+      );
+      if (fixedRows.length < baselineTimeline.length) {
+        return this.callbacks.buildExactAnchorSequentialTimelineAfterRemoval(tx, fixedRows, {
+          planId,
+          routeId: Number(routeId),
+          targetHotspotId: Number(selectedHotspotId),
+          anchorIntent: 'AFTER_START',
+          removedHotspotIds: [],
+        });
+      }
+    }
 
 const baseMerged = this.buildMatrixMergedPreviewTimeline({
   baselineTimeline,

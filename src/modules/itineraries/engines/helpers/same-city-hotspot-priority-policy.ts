@@ -347,6 +347,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
   estimatedCapacity = Number.MAX_SAFE_INTEGER,
   futureCapacity = 0,
   routeOnlyHotspotIds = new Set<number>(),
+  unavailableHotspotIds = new Set<number>(),
   hotspotLocationMatchesCity,
 }: {
   candidates: T[];
@@ -356,6 +357,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
   estimatedCapacity?: number;
   futureCapacity?: number;
   routeOnlyHotspotIds?: Set<number>;
+  unavailableHotspotIds?: ReadonlySet<number>;
   hotspotLocationMatchesCity: (location: string, cityKey: string) => boolean;
 }): SameCityCandidatePolicyResult<T> {
   if (!config.enabled || !context?.eligible || !context.cityKey || config.distributionMode !== "BALANCED") {
@@ -413,8 +415,24 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
       (!toLocation || hotspotLocationMatchesCity(toLocation, context.cityKey));
   };
 
+  const availablePriorities = new Set<number>();
+  const usedPriorities = new Set<number>();
+  for (const hotspot of pool) {
+    const priority = Number(hotspot.hotspot_priority);
+    if (!Number.isInteger(priority) || priority < 1 || priority > calculation.effectiveCount) continue;
+    const priorities = unavailableHotspotIds.has(Number(hotspot.hotspot_ID)) ? usedPriorities : availablePriorities;
+    priorities.add(priority);
+  }
+
+  // A priority used on another route leaves room for the next available priority.
+  let limit = calculation.limit;
+  for (let priority = 1; priority <= limit && limit < calculation.effectiveCount; priority++) {
+    if (usedPriorities.has(priority) && !availablePriorities.has(priority)) limit++;
+  }
+
   const localAutomaticCandidates = (candidates || []).filter(
-    (candidate) => !isManual(candidate) && isLocalCandidate(candidate),
+    (candidate) => !isManual(candidate) && isLocalCandidate(candidate) &&
+      !unavailableHotspotIds.has(Number(candidate.hotspot_ID)),
   );
   const capacity = buildSameCityCapacityAllocation({
     candidateCount: new Set(
@@ -432,7 +450,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
   const priorityEligible = (candidates || []).filter((candidate) => {
     if (isManual(candidate) || !isLocalCandidate(candidate)) return true;
     const priority = Number(candidate.hotspot_priority ?? poolById.get(Number(candidate.hotspot_ID || 0))?.hotspot_priority ?? 0);
-    const allowed = Number.isInteger(priority) && priority >= 1 && priority <= calculation.limit;
+    const allowed = Number.isInteger(priority) && priority >= 1 && priority <= limit;
     if (!allowed) removed.push(candidate);
     return allowed;
   });
@@ -444,7 +462,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
     // trimming here caused valid lower-priority candidates to disappear.
     candidates: priorityEligible,
     removed,
-    limit: calculation.limit,
+    limit,
     diagnostics,
     capacity,
   };
@@ -458,6 +476,7 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
   hotspotLocationMatchesCity,
   protectedHotspotIds = new Set<number>(),
   routeOnlyHotspotIdsByRoute,
+  priorityLimitsByRoute,
 }: {
   rows: T[];
   allHotspots: HotspotLike[];
@@ -466,6 +485,7 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
   hotspotLocationMatchesCity: (location: string, cityKey: string) => boolean;
   protectedHotspotIds?: Set<number>;
   routeOnlyHotspotIdsByRoute?: ReadonlyMap<number, ReadonlySet<number>>;
+  priorityLimitsByRoute?: ReadonlyMap<number, number>;
 }): SameCityPolicyViolation[] {
   if (!config.enabled || config.distributionMode !== "BALANCED") return [];
 
@@ -508,19 +528,19 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
         hotspotLocationMatchesCity(candidateLocation, context.cityKey) &&
         (!candidateToLocation || hotspotLocationMatchesCity(candidateToLocation, context.cityKey));
     });
-    const calculation = calculateSameCityPriorityLimit(
+    const limit = priorityLimitsByRoute?.get(routeId) ?? calculateSameCityPriorityLimit(
       new Set(pool.map((candidate) => Number(candidate.hotspot_ID || 0))).size,
       config.maxPriority,
       config.baseIncrement,
       context.cityDay,
-    );
+    ).limit;
     const priority = Number(row.hotspot_priority ?? master.hotspot_priority ?? 0);
-    if (!Number.isInteger(priority) || priority < 1 || priority > calculation.limit) {
+    if (!Number.isInteger(priority) || priority < 1 || priority > limit) {
       violations.push({
         routeId,
         hotspotId,
         priority,
-        limit: calculation.limit,
+        limit,
         cityKey: context.cityKey,
         reason: "automatic hotspot is outside the unlocked same-city priority range",
       });

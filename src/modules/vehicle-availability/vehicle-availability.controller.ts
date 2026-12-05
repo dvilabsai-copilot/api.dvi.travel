@@ -1,3 +1,5 @@
+import { AuthGuard } from '@nestjs/passport';
+import { Req, ForbiddenException } from '@nestjs/common';
 // REPLACE-WHOLE-FILE
 // src/modules/vehicle-availability/vehicle-availability.controller.ts
 
@@ -35,10 +37,31 @@ class TransportAvailabilityAdminGuard implements CanActivate {
   }
 }
 
+@Injectable()
+class VendorAvailabilitySurfaceGuard implements CanActivate {
+  canActivate(context: ExecutionContext): boolean {
+    const request = context.switchToHttp().getRequest<{ user?: unknown }>();
+    // A Vendor must use the independently verified own-chart endpoint.
+    // Deny the old global chart AND every vendor/driver allocation lookup.
+    if (getRoleId(request.user) !== SystemRole.VENDOR) return true;
+    return context.getHandler().name === 'vendorOwnChart';
+  }
+}
+
 @ApiTags('vehicle-availability')
 @ApiBearerAuth()
+@UseGuards(VendorAvailabilitySurfaceGuard)
 @Controller('vehicle-availability')
 export class VehicleAvailabilityController {
+@Get('vendor-own-chart')
+  @UseGuards(AuthGuard('jwt'))
+  async vendorOwnChart(@Req() req: any, @Query() query: VehicleAvailabilityQueryDto) {
+    if (getRoleId(req?.user) !== SystemRole.VENDOR) {
+      throw new ForbiddenException('Vendor access required.');
+    }
+    return this.service.getVendorOwnAvailabilityChart(String(req?.user?.userId ?? ''), query);
+  }
+
  constructor(private readonly service: VehicleAvailabilityService) {}
 
 // ---------------------------------------------------------------------------

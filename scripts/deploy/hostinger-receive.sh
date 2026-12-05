@@ -120,6 +120,22 @@ const mysql = require('mysql2/promise');
   try {
     const [[row]] = await connection.query('SELECT DATABASE() AS name, @@GLOBAL.sql_mode AS mode');
     if (row.name !== expected || !row.mode.split(',').includes('STRICT_TRANS_TABLES')) throw new Error();
+    // SCRUM-471: even Active reads require these fields.
+    const [columns] = await connection.query(`SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+      FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME IN ('dvi_itinerary_route_details','dvi_confirmed_itinerary_route_details')
+      AND COLUMN_NAME IN ('vehicle_usage','own_transport_confirmed')`);
+    for (const table of ['dvi_itinerary_route_details','dvi_confirmed_itinerary_route_details']) {
+      const usage = columns.find(c => c.TABLE_NAME === table && c.COLUMN_NAME === 'vehicle_usage');
+      const own = columns.find(c => c.TABLE_NAME === table && c.COLUMN_NAME === 'own_transport_confirmed');
+      if (!usage || !own || usage.COLUMN_TYPE.toLowerCase() !== "enum('active','standby')" || usage.IS_NULLABLE !== 'NO' || usage.COLUMN_DEFAULT !== 'ACTIVE' || own.COLUMN_TYPE.toLowerCase() !== 'tinyint(1)' || own.IS_NULLABLE !== 'NO' || String(own.COLUMN_DEFAULT) !== '0') {
+        console.error('SCRUM-471 migration required before deploying API: ' + table);
+        throw new Error();
+      }
+    }
+    const [migrations] = await connection.query(`SELECT migration_name FROM _prisma_migrations
+      WHERE migration_name = '20261204130000_add_daily_vehicle_usage' AND finished_at IS NOT NULL AND rolled_back_at IS NULL`);
+    if (migrations.length !== 1) { console.error('SCRUM-471 migration is not recorded as applied'); throw new Error(); }
   } finally {
     await connection.end();
   }

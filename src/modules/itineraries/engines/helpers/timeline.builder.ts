@@ -546,6 +546,7 @@ const reservedSameCityHotspotIdsByRoute =
       (value: string) => this.canonicalCityKey(value),
     );
     const routeOnlyHotspotIdsByRoute = new Map<number, ReadonlySet<number>>();
+    const priorityLimitsByRoute = new Map<number, number>();
 
  // Create hotspot lookup map for O(1) access (avoid repeated DB queries)
     const hotspotMap = new Map();
@@ -707,6 +708,10 @@ for (const route of scopedRoutes) {
     sameCityRoutePolicyContexts.get(Number(route.itinerary_route_ID || 0));
   let sameCityStrictPriorityLimit = 3;
   let sameCityDailySoftTarget: number | null = null;
+  const unavailableSameCityHotspotIds = new Set([
+    ...addedHotspotIds,
+    ...(reservedSameCityHotspotIdsByRoute.get(route.itinerary_route_ID) || []),
+  ]);
 
   const isRouteOnlyHotspotBucket = (value: unknown): boolean =>
     ['en_route', 'enroute', 'source_to_destination', 'via', 'boundary', 'corridor'].includes(
@@ -837,6 +842,7 @@ for (const route of scopedRoutes) {
       }),
       futureCapacity: futureSameCityCapacity,
       routeOnlyHotspotIds,
+      unavailableHotspotIds: unavailableSameCityHotspotIds,
       hotspotLocationMatchesCity: (location: string, cityKey: string) =>
         this.hotspotLocationMatchesCity(location, cityKey),
     });
@@ -851,6 +857,7 @@ for (const route of scopedRoutes) {
         : null;
 
     if (sameCityHotspotPolicyConfig.enabled && sameCityRoutePolicyContext?.eligible) {
+      priorityLimitsByRoute.set(route.itinerary_route_ID, result.limit);
       this.logBookingRule({
         rule: 'SAME_CITY_PRIORITY_POOL',
         planId,
@@ -951,6 +958,15 @@ for (const route of scopedRoutes) {
  // These are set by user manual edits via PATCH /api/v1/itineraries/:planId/route/:routeId/times
  // Do NOT override with hardcoded times here.
  // Conditional overrides (e.g., early-arrival deferred flow) are applied later after arrival policy evaluation.
+      if ((route as any).vehicle_usage === 'STANDBY') {
+        const leisure = this.buildFreeTimeBreakRow({ planId, routeId: route.itinerary_route_ID, order, startTime: routeStartTime, endTime: routeEndTime, userId: createdByUserId });
+        const ownTransfer = String(route.location_name ?? '').trim().toLowerCase() !== String(route.next_visiting_location ?? '').trim().toLowerCase();
+        leisure.via_location_name = ownTransfer
+          ? `No Vehicle — Own transport: ${route.location_name} → ${route.next_visiting_location}`
+          : 'No Vehicle — Free day / own arrangements';
+        hotspotRows.push(leisure);
+        continue;
+      }
       let effectiveRouteStartTime = routeStartTime;
 
       const computeRouteEndSeconds = (startSeconds: number): number => {
@@ -5727,6 +5743,7 @@ if (!sharedFeasibility.feasible) {
           config: sameCityHotspotPolicyConfig,
           protectedHotspotIds: protectedScopedHotspotIds,
           routeOnlyHotspotIdsByRoute,
+          priorityLimitsByRoute,
           hotspotLocationMatchesCity: (location, cityKey) =>
             this.hotspotLocationMatchesCity(location, cityKey),
         });
@@ -8159,6 +8176,7 @@ if (
         config: sameCityHotspotPolicyConfig,
         protectedHotspotIds: protectedScopedHotspotIds,
         routeOnlyHotspotIdsByRoute,
+        priorityLimitsByRoute,
         hotspotLocationMatchesCity: (location: string, cityKey: string) =>
           this.hotspotLocationMatchesCity(location, cityKey),
       });

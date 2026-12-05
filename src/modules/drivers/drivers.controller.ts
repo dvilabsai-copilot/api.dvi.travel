@@ -1,3 +1,5 @@
+import { VendorDriverGuard } from './vendor-driver.guard';
+import { UseGuards } from '@nestjs/common';
 // NEW FILE: src/modules/drivers/drivers.controller.ts
 import {
   BadRequestException,
@@ -69,13 +71,19 @@ function driverGalleryStorage() {
   });
 }
 
+@UseGuards(VendorDriverGuard)
 @Controller('drivers')
 export class DriversController {
   constructor(private readonly driversService: DriversService) {}
 
   @Get('lookups')
-  async lookups() {
-    return this.driversService.getLookups();
+  async lookups(@Req() req: any) {
+    const data = await this.driversService.getLookups();
+    if (Number(req?.user?.roleID ?? req?.user?.role ?? 0) === 2) {
+      const vendorId = Number(req.vendorScopeId ?? 0);
+      return { ...data, vendors: data.vendors.filter(v => Number(v.id) === vendorId) };
+    }
+    return data;
   }
 
   @Post()
@@ -179,6 +187,14 @@ async findOne(@Param('id') id: string) {
  */
   @Get()
   async findAll(@Req() req: any, @Query('vendorId') vendorId?: string) {
+    // DVI_VENDOR_DRIVER_LIST_SCOPE_V1 - use only the authenticated vendor, never a query override
+    const vendorRole = Number(req?.user?.roleID ?? req?.user?.role ?? 0);
+    if (vendorRole === 2) {
+      const ownVendorId = Number(req?.user?.vendorId ?? req?.user?.vendor_id ?? 0);
+      if (!Number.isSafeInteger(ownVendorId) || ownVendorId <= 0) return [];
+      return this.driversService.findAll(ownVendorId);
+    }
+
     const userVendorId =
       req && req.user && (req.user.vendor_id || req.user.vendorId);
 
