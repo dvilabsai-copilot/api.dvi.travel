@@ -1,3 +1,4 @@
+import { VendorOwnershipGuard } from './vendor-ownership.guard';
 import { Module } from '@nestjs/common';
 import { VendorsController } from './vendors.controller';
 import { VendorsDropdownsController } from './vendors.controller';
@@ -16,6 +17,7 @@ import { VendorBankDetailsService } from './vendor-bank-details.service';
   providers: [
     VendorsService,
     PrismaService,
+    VendorOwnershipGuard,
     VendorBankDetailsService,
   ],
   exports: [VendorsService],

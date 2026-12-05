@@ -1,0 +1,48 @@
+name: Vendor PR - backend clean build and security tests
+on:
+  push:
+    branches:
+      - fix/vendor-availability-api-20261204135704
+  pull_request:
+    branches:
+      - staging
+    paths:
+      - 'src/modules/vendors/**'
+      - 'src/modules/drivers/**'
+      - 'src/modules/vehicle-availability/**'
+      - 'src/modules/auth/**'
+      - 'src/auth/**'
+      - 'test/vendor-ownership-guards.test.ts'
+      - '.github/workflows/vendor-pr-verification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vendor-backend-qa-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  vendor-backend-qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: mysql://build:build@127.0.0.1:3306/build
+    steps:
+      - name: Check out the exact PR commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.5'
+          cache: npm
+      - name: Clean dependency install (skip Playwright postinstall)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Generate and validate Prisma client (no database connection)
+        run: |
+          npx --no-install prisma generate
+          npx --no-install prisma validate
+      - name: Full TypeScript build
+        run: npm run build
+      - name: Vendor ownership regression tests
+        run: npx --no-install tsx --test test/vendor-ownership-guards.test.ts
