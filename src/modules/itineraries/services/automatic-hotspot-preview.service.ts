@@ -70,21 +70,28 @@ export class AutomaticHotspotPreviewService {
 
   constructor(private readonly db: PrismaService) {}
 
-  private async hotel(planId: number, routeId: number, group: number) {
+  private async hotel(planId: number, routeId: number, group: number, city: string) {
     const row = await this.db.dvi_itinerary_plan_hotel_details.findFirst({
-      where: { itinerary_plan_id: planId, itinerary_route_id: routeId, group_type: group, deleted: 0, status: 1, hotel_required: 1 },
+      where: { itinerary_plan_id: planId, itinerary_route_id: routeId, group_type: group, deleted: 0,
+        OR: [{ hotel_id: { gt: 0 } }, { hotel_code: { notIn: ['', '0'] } }, { selected_price_snapshot: { not: null } }] },
       orderBy: { itinerary_plan_hotel_details_ID: 'desc' },
     });
     if (!row) return null;
     const snapshot = parseHotelSelectionSnapshot(row);
     const hotel = row.hotel_id ? await this.db.dvi_hotel.findUnique({ where: { hotel_id: row.hotel_id } }) : null;
     const name = snapshot.hotelName || hotel?.hotel_name;
-    const code = row.hotel_code || hotel?.tbo_hotel_code;
+    const code = [row.hotel_code, snapshot.providerHotelCode, snapshot.hotelCode, hotel?.tbo_hotel_code]
+      .map(value => String(value ?? '').trim()).find(value => value && value !== '0');
     const supplier = code ? await this.db.tbo_hotel_master.findUnique({ where: { tbo_hotel_code: code } }) : null;
-    const point = coordinates(hotel?.hotel_latitude, hotel?.hotel_longitude) || coordinates(supplier?.hotel_latitude, supplier?.hotel_longitude);
+    const linkedHotel = !supplier && code && hotel?.tbo_hotel_code !== code
+      ? await this.db.dvi_hotel.findFirst({ where: { tbo_hotel_code: code, deleted: false } }) : null;
+    const point = coordinates(supplier?.hotel_latitude, supplier?.hotel_longitude) ||
+      coordinates(linkedHotel?.hotel_latitude, linkedHotel?.hotel_longitude) || coordinates(hotel?.hotel_latitude, hotel?.hotel_longitude);
     if (point) return { point, name: name || supplier?.hotel_name || 'Selected hotel' };
     if (!name) return null;
-    const matches = await this.db.tbo_hotel_master.findMany({ where: { hotel_name: name }, take: 2 });
+    const matches = await this.db.tbo_hotel_master.findMany({
+      where: { city_name: city, OR: [{ hotel_name: name }, { hotel_name: `${name} ${city}` }] }, take: 2,
+    });
     const match = matches.length === 1 ? matches[0] : null;
     const matchedPoint = coordinates(match?.hotel_latitude, match?.hotel_longitude);
     return matchedPoint ? { name, point: matchedPoint } : null;
@@ -121,7 +128,12 @@ export class AutomaticHotspotPreviewService {
     const routeId = route.itinerary_route_ID;
     const date = route.itinerary_route_date.toISOString().slice(0, 10);
     const weekday = (route.itinerary_route_date.getUTCDay() + 6) % 7;
-    const group = plan.selected_hotel_group_type || 1;
+    const persistedGroups = await this.db.dvi_itinerary_plan_hotel_details.findMany({
+      where: { itinerary_plan_id: planId, deleted: 0, status: 1, group_type: { gt: 0 } },
+      distinct: ['group_type'], select: { group_type: true }, orderBy: { group_type: 'asc' },
+    });
+    const group = persistedGroups.some(row => row.group_type === plan.selected_hotel_group_type)
+      ? plan.selected_hotel_group_type! : persistedGroups[0]?.group_type ?? 1;
     const party = Math.max(1, plan.total_adult + plan.total_children);
     const previous = routes[day - 2];
     const [saved, viaCount, hotspots, hours, stored, endHotel, startHotel] = await Promise.all([
@@ -130,12 +142,13 @@ export class AutomaticHotspotPreviewService {
       this.db.dvi_hotspot_place.findMany({ where: { deleted: 0, status: 1 } }),
       this.db.dvi_hotspot_timing.findMany({ where: { hotspot_timing_day: weekday, deleted: 0, status: 1 } }),
       this.db.dvi_stored_locations.findUnique({ where: { location_ID: route.location_id } }),
-      this.hotel(planId, routeId, group),
-      previous ? this.hotel(planId, previous.itinerary_route_ID, group) : Promise.resolve(null),
+      this.hotel(planId, routeId, group, String(route.next_visiting_location || '').split('|')[0].trim()),
+      previous ? this.hotel(planId, previous.itinerary_route_ID, group, String(route.location_name || '').split('|')[0].trim()) : Promise.resolve(null),
     ]);
     if (viaCount) throw new BadRequestException('This preview supports routes without required via stops.');
     const startPoint = startHotel?.point || coordinates(stored?.source_location_lattitude, stored?.source_location_longitude);
-    if (!startPoint || !endHotel) throw new BadRequestException('Pickup or selected overnight hotel coordinates are unavailable.');
+    if (!startPoint) throw new BadRequestException('Pickup coordinates are unavailable.');
+    if (!endHotel) throw new BadRequestException('Coordinates for the selected overnight hotel are unavailable.');
     const routeRows = saved.filter(row => row.itinerary_route_ID === routeId);
     const before = new Set(routes.slice(0, day - 1).map(item => item.itinerary_route_ID));
     const visited = new Set(saved.filter(row => row.item_type === 4 && before.has(row.itinerary_route_ID)).map(row => row.hotspot_ID));
