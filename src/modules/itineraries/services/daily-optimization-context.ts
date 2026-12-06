@@ -45,10 +45,10 @@ function savedDrive(rows: dvi_itinerary_route_hotspot_details[]) {
 export class DailyOptimizationContextService {
   constructor(private readonly db: PrismaService, private readonly advisor: TripAdvisorContextService) {}
 
-  private async matchingHotelPoint(hotelId: number | null) {
+  private async matchingHotelPoint(hotelId: number | null, routeCity: string) {
     if (!hotelId) return null;
     const selected = await this.db.dvi_hotel.findUnique({ where: { hotel_id: hotelId },
-      select: { hotel_name: true, hotel_address: true, hotel_latitude: true, hotel_longitude: true } });
+      select: { hotel_name: true, hotel_address: true, hotel_latitude: true, hotel_longitude: true, hotel_place: true } });
     const direct = tripPoint(selected?.hotel_latitude, selected?.hotel_longitude);
     if (direct || !selected?.hotel_name?.trim() || !selected.hotel_address?.trim()) return direct;
     // Local hotel masters can contain multiple supplier rows for the very same property.
@@ -61,6 +61,21 @@ export class DailyOptimizationContextService {
       const point = tripPoint(row.hotel_latitude, row.hotel_longitude);
       return point ? [point] : [];
     });
+    const city = place(selected.hotel_place || routeCity).split(',')[0].trim();
+    const postcode = selected.hotel_address.match(/\b\d{6}\b/)?.[0];
+    if (!valid.length && city && postcode) {
+      const name = selected.hotel_name.trim();
+      const supplier = await this.db.tbo_hotel_master.findMany({ where: {
+        status: 1, city_name: city, hotel_name: { in: [name, `${name} ${city}`] },
+        hotel_address: { contains: postcode },
+      }, orderBy: { id: 'asc' }, select: { hotel_address: true, hotel_latitude: true, hotel_longitude: true } });
+      const localWords = new Set(selected.hotel_address.toLowerCase().match(/[a-z]{4,}/g));
+      for (const row of supplier) {
+        const common = [...new Set(row.hotel_address?.toLowerCase().match(/[a-z]{4,}/g))].filter(word => localWords.has(word));
+        const point = common.length >= 2 ? tripPoint(row.hotel_latitude, row.hotel_longitude) : null;
+        if (point) valid.push(point);
+      }
+    }
     const locations = new Set(valid.map(point => `${point.lat.toFixed(4)},${point.lon.toFixed(4)}`));
     return locations.size === 1 ? valid[0] : null;
   }
@@ -114,9 +129,9 @@ export class DailyOptimizationContextService {
     const startPoint = { ref: START, name: facts.start.name ?? facts.from, point: facts.start.point };
     const endPoint = { ref: END, name: facts.end.name ?? facts.to, point: facts.end.point };
     const [pickupHotelPoint, overnightHotelPoint] = await Promise.all([
-      facts.pickupHotel ? evidence.pickupHotelPoint ?? this.matchingHotelPoint(evidence.pickupHotelId) : null,
+      facts.pickupHotel ? evidence.pickupHotelPoint ?? this.matchingHotelPoint(evidence.pickupHotelId, facts.from) : null,
       facts.selectedHotel && !facts.departureDay
-        ? evidence.overnightHotelPoint ?? this.matchingHotelPoint(evidence.overnightHotelId) : null,
+        ? evidence.overnightHotelPoint ?? this.matchingHotelPoint(evidence.overnightHotelId, facts.to) : null,
     ]);
     if (facts.pickupHotel) startPoint.point = pickupHotelPoint;
     if (facts.selectedHotel && !facts.departureDay) endPoint.point = overnightHotelPoint;
