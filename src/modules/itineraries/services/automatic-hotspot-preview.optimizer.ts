@@ -34,7 +34,7 @@ function preferredHours(preference?: VisitPreference): [number, number] | undefi
   if (preference === 'evening') return [16 * 60, 24 * 60];
 }
 
-function visitOptions(candidate: PreviewCandidate, arrive: number, lunch: boolean) {
+export function visitOptions(candidate: PreviewCandidate, arrive: number, lunch: boolean) {
   const preferred = preferredHours(candidate.preference);
   return candidate.windows.flatMap(window => {
     const duration = window.fixed ? window.end - window.start : candidate.duration;

@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { PrismaService } from '../src/prisma.service';
+import type { DailyOptimizationContextService } from '../src/modules/itineraries/services/daily-optimization-context';
+import { dailyOptimizationAdvice, dailyOptimizationRequest } from '../src/modules/itineraries/services/daily-optimization-luna';
+import { dailyRoadEligibility, validateDailyDraft } from '../src/modules/itineraries/services/daily-optimization-scheduler';
+import { DailyOptimizationService } from '../src/modules/itineraries/services/daily-optimization.service';
+import type { Candidate, DraftRoads, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
+
+const candidate = (id: number, extra: Partial<Candidate> = {}): Candidate => ({
+  id, name: `Attraction ${id}`, membership: ['source'], type: 'temple', priority: 1, rating: 4,
+  duration: 40, windows: [{ start: 540, end: 1200 }], weeklyClosures: [], hours: 'master', sources: [], preference: null, ...extra,
+});
+const routePoint = (ref: string, i: number) => ({ ref, name: ref, point: { lat: 9.9 + i / 100, lon: 78.1 } });
+function fixture(candidates: Candidate[] = [candidate(1), candidate(2)], extra: Partial<SavedDay> = {}) {
+  const vias = [routePoint('via1', 1)];
+  const points = [routePoint('start', 0), ...vias, ...candidates.map((stop, i) => routePoint(`h${stop.id}`, i + 2)), routePoint('end', 6)];
+  const day: SavedDay = { quoteId: 'DVI-TEST', routeId: 15, day: 2, savedDate: '2026-12-14', date: '2026-12-14',
+    route: { from: 'Madurai', to: 'Rameswaram' }, start: 540, deadline: 1200, arrival: null,
+    departureKind: null, departure: null, lunch: true, vehicle: 'active', sightseeingAllowed: true, points, vias,
+    fixed: [], candidates, blockers: [], warnings: [], approved: [],
+    saved: { stops: [{ ref: 'h2', name: 'Attraction 2', kind: 'visit', start: 590, end: 630 },
+      { ref: 'via1', name: 'via1', kind: 'via', start: 715, end: 715 }], arrival: 1090,
+      scheduledDriveMinutes: 315, recordedDriveMinutes: 536, recordedKm: 446.73,
+      discrepancies: [{ start: 885, end: 1200, recordedDriveMinutes: 536 }] },
+    ...extra,
+  };
+  const roads: DraftRoads = { refs: points.map(point => point.ref),
+    matrix: points.map((_, i) => points.map((__, j) => i === j ? [0, 0] : [12 + j, 5 + j])) };
+  return { day, roads };
+}
+
+test('keeps required vias and fixed commitments, and compares actual ordered journeys', () => {
+  const { day, roads } = fixture([candidate(1), candidate(2, { windows: [{ start: 960, end: 1200 }] }), candidate(3)], { fixed: [
+    { ref: 'h3', id: 3, name: 'Saved manual visit', start: 700, end: 740 },
+    { ref: 'h3', id: 3, name: 'Saved activity', start: 710, end: 750 },
+  ] });
+  const context = dailyRoadEligibility(day, roads);
+  const result = validateDailyDraft(context, [{ id: 1, preference: 'morning' }, { id: 2, preference: 'evening' }]);
+  assert.equal(result.status, 'fits');
+  assert.notEqual(result.saved.road?.minutes, result.direct?.minutes);
+  assert.equal(result.saved.recordedDriveMinutes, 536);
+  assert.equal(result.saved.scheduledDriveMinutes, 315);
+  assert.deepEqual(result.proposed?.stops.filter(row => row.kind === 'via').map(row => row.ref), ['via1']);
+  assert.deepEqual(result.proposed?.stops.filter(row => row.kind === 'fixed').map(row => [row.start, row.end]), [[700, 750]]);
+  assert.deepEqual(result.proposed?.stops.filter(row => row.kind === 'visit').map(row => row.id), [1, 2]);
+  assert.ok((result.proposed?.arrival ?? Infinity) <= day.deadline);
+  const reordered = validateDailyDraft(context, [{ id: 2, preference: 'evening' }, { id: 1, preference: 'morning' }]);
+  assert.deepEqual(reordered.proposed?.stops.filter(row => row.kind === 'visit').map(row => row.id), [2, 1]);
+  assert.equal(reordered.proposed?.stops.find(row => row.id === 1)?.fallback, true);
+});
+
+test('fits a whole temple visit into a later split window when morning cannot work', () => {
+  const { day, roads } = fixture([candidate(1, { duration: 55, windows: [{ start: 360, end: 600 }, { start: 960, end: 1140 }] })],
+    { start: 580, route: { from: 'Madurai', to: 'Madurai' }, saved: { ...fixture().day.saved, stops: [] } });
+  const result = validateDailyDraft(dailyRoadEligibility(day, roads), [{ id: 1, preference: 'morning' }]);
+  const visit = result.proposed?.stops.find(row => row.id === 1);
+  assert.equal(visit?.start, 960);
+  assert.equal(visit?.end, 1015);
+  assert.equal(visit?.fallback, true);
+});
+
+test('does not convert unknown hours or published admission windows into an eligible visit', () => {
+  const { day, roads } = fixture([
+    candidate(1, { hours: 'unknown', windows: [] }),
+    candidate(2, { hours: 'closed', windows: [] }),
+    candidate(3, { hours: 'admission-unverified' }),
+    candidate(4),
+  ]);
+  roads.matrix.forEach((row, i) => { if (i !== 5) row[5] = [111, 100]; });
+  const data = dailyRoadEligibility(day, roads);
+  assert.equal(data.eligible.length, 0);
+  assert.deepEqual(data.ineligible.map(item => item.reason), [
+    'Opening hours are unknown.', 'Closed on this date.', 'The session or admission needs separate confirmation.',
+    'There is no routed insertion within the day’s detour limits.',
+  ]);
+});
+
+test('does not invent a route when running late, standby, or the road estimate is unavailable', () => {
+  const fixtureDay = fixture([candidate(1)], { departureKind: 'flight', departure: 1140, deadline: 1020, start: 1000, lunch: false });
+  const result = validateDailyDraft(dailyRoadEligibility(fixtureDay.day, fixtureDay.roads), [{ id: 1, preference: null }]);
+  assert.equal(result.proposed, null);
+  assert.equal(result.status, 'conflict');
+  assert.match(result.blockers[0], /cutoff/);
+  assert.equal(validateDailyDraft(dailyRoadEligibility(fixtureDay.day, null), []).proposed, null);
+  fixtureDay.day.vehicle = 'standby';
+  fixtureDay.day.blockers = ['The vehicle is on standby for this day.'];
+  assert.equal(validateDailyDraft(dailyRoadEligibility(fixtureDay.day, fixtureDay.roads), []).status, 'conflict');
+});
+
+test('validates structured Luna recommendations against the eligible catalogue', () => {
+  const { day, roads } = fixture();
+  const context = dailyRoadEligibility(day, roads);
+  const request = dailyOptimizationRequest(context, 'gpt-5.6-luna');
+  assert.equal(request.text.format.strict, true);
+  assert.equal(JSON.parse(request.input).requiredVia[0].ref, 'via1');
+  const reply = (id: number) => ({ status: 'completed', output: [{ type: 'message', content: [{
+    type: 'output_text', text: JSON.stringify({ sequence: [{ id, preference: 'morning', reason: 'Priority visit' }],
+      additional: [], alternatives: [] }),
+  }] }] });
+  assert.equal(dailyOptimizationAdvice(reply(1), new Set([1, 2])).sequence[0].id, 1);
+  assert.throws(() => dailyOptimizationAdvice(reply(1000), new Set([1, 2])), /Invalid suggested hotspot/);
+});
+
+test('saves validated drafts, inserts a feasible addition, and recalculates revisions without OpenAI', async t => {
+  const { day, roads } = fixture();
+  const storage: Record<string, any>[] = [];
+  const db = { dvi_daily_optimization_drafts: {
+    findFirst: async ({ where }: any) => storage.toReversed().find(row =>
+      Object.entries(where).every(([key, value]) => key === 'created_at' ? row[key] > (value as { gt: Date }).gt : row[key] === value)),
+    findUnique: async ({ where }: any) => storage.find(row => Object.entries(where).every(([key, value]) => row[key] === value)),
+    create: async ({ data }: any) => {
+      const row = { id: storage.length + 1, created_at: new Date(), root_id: null, ...data };
+      storage.push(row);
+      return row;
+    },
+    update: async ({ where, data }: any) => Object.assign(storage[where.id - 1], data),
+  } } as unknown as PrismaService;
+  const contexts = { load: async (_quote: string, _number: number, date?: string) =>
+    ({ planId: 100, day: { ...day, date: date ?? day.savedDate } }),
+  } as unknown as DailyOptimizationContextService;
+  const previous = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'test-key';
+  t.after(() => { if (previous === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = previous; });
+  let paid = 0;
+  const output = { sequence: [{ id: 1, preference: null, reason: 'Nearby' }],
+    additional: [{ id: 2, preference: null, reason: 'Another eligible stop' }], alternatives: [] };
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.startsWith('https://api.openai.com/')) {
+      paid++;
+      return Response.json({ status: 'completed', usage: { input_tokens: 1200, output_tokens: 150 }, output: [
+        { type: 'message', content: [{ type: 'output_text', text: JSON.stringify(output) }] },
+      ] });
+    }
+    return Response.json({ code: 'Ok', durations: roads.matrix.map(row => row.map(leg => leg ? leg[0] * 60 : null)),
+      distances: roads.matrix.map(row => row.map(leg => leg ? leg[1] * 1000 : null)) });
+  });
+  const service = new DailyOptimizationService(db, contexts);
+  const created = await service.generate(day.quoteId, 2, undefined, false, 1);
+  assert.equal(created.apiRequests, 1);
+  assert.deepEqual(created.autoAdded, [2]);
+  const edit = await service.revise(day.quoteId, 2, created.id, [{ id: 2, preference: 'evening' }], 1);
+  assert.equal(edit.apiRequests, 0);
+  assert.deepEqual(edit.validation.requested, [{ id: 2, preference: 'evening' }]);
+  const cached = await service.generate(day.quoteId, 2, undefined, false, 1);
+  assert.equal(cached.id, edit.id);
+  assert.equal(cached.reused, true);
+  assert.equal(paid, 1);
+  const weekday = await service.generate(day.quoteId, 2, '2026-12-17', false, 1);
+  assert.equal(weekday.date, '2026-12-17');
+  assert.equal(paid, 2);
+  day.approved = [{ id: 1 }];
+  const approved = await service.generate(day.quoteId, 2, undefined, false, 1);
+  assert.equal(approved.source, 'approved');
+  assert.equal(paid, 2);
+});

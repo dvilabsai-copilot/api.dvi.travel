@@ -249,7 +249,13 @@ export class TripAdvisorContextService {
         orderBy: [{ hotspot_timing_day: 'asc' }, { hotspot_start_time: 'asc' }, { hotspot_timing_ID: 'asc' }] }),
       this.db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } } }),
     ]);
-    return { planId, context: {
+    return { planId,
+      endpointSources: routes.map((route, index) => ({
+        routeId: route.itinerary_route_ID,
+        pickupHotelPoint: index > 0 ? hotelByRoute.get(routes[index - 1].itinerary_route_ID)?.point ?? null : null,
+        overnightHotelPoint: hotelByRoute.get(route.itinerary_route_ID)?.point ?? null,
+      })),
+      context: {
       quoteId, timeZone: 'Asia/Kolkata', nights: plan.no_of_nights,
       arrival: travelEvent(plan.arrival_location, plan.trip_start_date_and_time, plan.arrival_type),
       departure: { ...travelEvent(plan.departure_location, plan.trip_end_date_and_time, plan.departure_type),

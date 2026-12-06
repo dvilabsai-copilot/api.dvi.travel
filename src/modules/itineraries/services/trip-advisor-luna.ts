@@ -12,7 +12,11 @@ The saved departure.time is the flight or train departure when departure.mode is
 
 const defaultModel = 'gpt-5.6-luna';
 
-export function tripAdvisorRequest(context: unknown, model = process.env.OPENAI_ITINERARY_MODEL?.trim() || defaultModel) {
+export function itineraryAiModel() {
+  return process.env.OPENAI_ITINERARY_MODEL?.trim() || defaultModel;
+}
+
+export function tripAdvisorRequest(context: unknown, model = itineraryAiModel()) {
   return {
     model, instructions: TRIP_ADVISOR_PROMPT, input: JSON.stringify(context), store: false,
     reasoning: { effort: 'medium' }, max_output_tokens: 6500,

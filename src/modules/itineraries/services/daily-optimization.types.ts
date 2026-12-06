@@ -1,0 +1,62 @@
+import type { PreviewWindow, VisitPreference } from './automatic-hotspot-preview.optimizer';
+import type { ApprovedStop } from './automatic-hotspot-reuse';
+import type { RoadLeg, TripPoint } from './trip-advisor-road';
+
+export const MAX_DRAFT_STOPS = 14;
+export const START = 'start';
+export const END = 'end';
+export const venueRef = (id: number) => `h${id}`;
+export const viaRef = (index: number) => `via${index + 1}`;
+
+export type RoutePoint = { ref: string; name: string; point: TripPoint | null };
+export type DraftStop = { id: number; preference: VisitPreference | null };
+export type Candidate = {
+  id: number;
+  name: string;
+  membership: string[];
+  type: string;
+  priority: number;
+  rating: number;
+  duration: number | null;
+  windows: PreviewWindow[];
+  weeklyClosures: string[];
+  hours: 'master' | 'official' | 'closed' | 'unknown' | 'admission-unverified';
+  sources: string[];
+  preference: VisitPreference | null;
+};
+export type EligibleStop = Candidate & { legs: number[]; detourMinutes: number; detourKm: number };
+export type FixedStop = { ref: string; id: number; name: string; start: number; end: number };
+export type SavedStop = { ref: string; name: string; kind: 'visit' | 'via' | 'fixed'; start: number | null; end: number | null };
+export type SavedDay = {
+  quoteId: string;
+  routeId: number;
+  day: number;
+  savedDate: string;
+  date: string;
+  route: { from: string; to: string };
+  start: number;
+  deadline: number;
+  arrival: number | null;
+  departureKind: 'flight' | 'train' | 'road' | null;
+  departure: number | null;
+  lunch: boolean;
+  vehicle: 'active' | 'standby' | 'own' | 'unavailable';
+  sightseeingAllowed: boolean;
+  points: RoutePoint[];
+  vias: RoutePoint[];
+  fixed: FixedStop[];
+  candidates: Candidate[];
+  saved: {
+    stops: SavedStop[];
+    arrival: number | null;
+    scheduledDriveMinutes: number | null;
+    recordedDriveMinutes: number | null;
+    recordedKm: number | null;
+    discrepancies: { start: number; end: number; recordedDriveMinutes: number }[];
+  };
+  approved: ApprovedStop[];
+  blockers: string[];
+  warnings: string[];
+};
+export type DraftRoads = { refs: string[]; matrix: (RoadLeg | null)[][] } | null;
+export type DraftRoadContext = { day: SavedDay; roads: DraftRoads; eligible: EligibleStop[]; ineligible: { id: number; name: string; reason: string }[] };

@@ -6685,6 +6685,30 @@ model dvi_itinerary_trip_advice_runs {
   @@index([quote_id, id], map: "idx_trip_advice_quote")
 }
 
+model dvi_daily_optimization_drafts {
+  id                  Int      @id @default(autoincrement())
+  plan_id             Int
+  route_id            Int
+  quote_id            String   @db.VarChar(60)
+  context_hash        String   @db.Char(64)
+  requested_by        Int
+  created_at          DateTime @default(now()) @db.DateTime(3)
+  root_id             Int?
+  previous_id         Int?     @unique(map: "uq_daily_optimization_previous")
+  source              String   @db.VarChar(16)
+  status              String   @db.VarChar(16)
+  cacheable           Boolean  @default(true)
+  road_context        Json?
+  result              Json?
+  request_payload     String?  @db.LongText
+  provider_response   String?  @db.LongText
+  provider_request_id String?  @db.VarChar(128)
+  usage               Json?
+
+  @@index([plan_id, route_id, context_hash, status, id], map: "idx_daily_optimization_cache")
+  @@index([root_id, id], map: "idx_daily_optimization_root")
+}
+
 model dvi_approved_hotspot_day_plans {
   route_key    String   @id @db.VarChar(64)
   stops        Json
