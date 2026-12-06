@@ -5,7 +5,8 @@ import type { DailyOptimizationContextService } from '../src/modules/itineraries
 import { dailyOptimizationAdvice, dailyOptimizationRequest } from '../src/modules/itineraries/services/daily-optimization-luna';
 import { dailyRoadEligibility, optimizeDailyDraft, validateDailyDraft } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import { DailyOptimizationService } from '../src/modules/itineraries/services/daily-optimization.service';
-import type { Candidate, DraftRoads, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
+import { adaptTemplate, resolveTemplateOrder, reusableProfileKey } from '../src/modules/itineraries/services/sightseeing-templates.service';
+import type { Candidate, DraftRoads, ReuseProfile, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 
 const candidate = (id: number, extra: Partial<Candidate> = {}): Candidate => ({
   id, name: `Attraction ${id}`, membership: ['source'], type: 'temple', priority: 1, rating: 4,
@@ -132,6 +133,30 @@ test('validates structured Luna recommendations against the eligible catalogue',
   }] }] });
   assert.equal(dailyOptimizationAdvice(reply(1), new Set([1, 2])).sequence[0].id, 1);
   assert.throws(() => dailyOptimizationAdvice(reply(1000), new Set([1, 2])), /Invalid suggested hotspot/);
+});
+
+test('keeps template weekdays, required via order, travel settings and route direction distinct', () => {
+  const profile: ReuseProfile = { routeKey: 'route', storedLocationId: '1', from: { id: 'a', name: 'A' }, to: { id: 'b', name: 'B' },
+    vias: [{ id: 'p', name: 'P' }, { id: 'q', name: 'Q' }], weekday: 1, dayType: 'transfer', exploreDestination: true,
+    vehicle: 'active', sightseeingAllowed: true, departureKind: null, lunch: true };
+  const key = reusableProfileKey(profile);
+  assert.equal(reusableProfileKey({ ...profile, lunch: false }), key);
+  for (const change of [{ weekday: 2 }, { vias: profile.vias.toReversed() }, { vehicle: 'own' as const },
+    { dayType: 'departure' as const, departureKind: 'flight' as const }, { exploreDestination: false }, { from: profile.to, to: profile.from }]) {
+    assert.notEqual(reusableProfileKey({ ...profile, ...change }), key);
+  }
+});
+
+test('uses an approved substitute for updated hours and adapts an impossible order without changing the version', () => {
+  const { day, roads } = fixture([candidate(1, { hours: 'closed', windows: [] }), candidate(2), candidate(3)]);
+  const context = dailyRoadEligibility(day, roads);
+  const steps = [{ id: 1, alternateId: 2, preference: 'morning' as const }, { id: 3 }];
+  const original = JSON.stringify(steps);
+  assert.deepEqual(resolveTemplateOrder(context, steps)?.placed.map(stop => stop.id), [2, 3]);
+  const adapted = adaptTemplate(context, [{ id: 1 }, { id: 3 }]);
+  assert.equal(adapted?.mode, 'adapted');
+  assert.ok(adapted?.validation.placed.every(stop => stop.id !== 1));
+  assert.equal(JSON.stringify(steps), original);
 });
 
 test('saves validated drafts, inserts a feasible addition, and recalculates revisions without OpenAI', async t => {

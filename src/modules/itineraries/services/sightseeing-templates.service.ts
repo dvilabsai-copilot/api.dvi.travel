@@ -1,0 +1,263 @@
+import { createHash } from 'node:crypto';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma, type dvi_hotspot_day_plan_versions } from '@prisma/client';
+import { PrismaService } from '../../../prisma.service';
+import { approvedStops, hotspotVenueKey, validatedHoursRules, type ApprovedStop } from './automatic-hotspot-reuse';
+import { DailyOptimizationContextService } from './daily-optimization-context';
+import { admissionUnconfirmed, loadDailyRoadContext, optimizeDailyDraft, validateDailyDraft } from './daily-optimization-scheduler';
+import type { DraftRoadContext, DraftStop, ReuseProfile, SavedDay } from './daily-optimization.types';
+import { tripAdvisorMasterHours } from './trip-advisor-context';
+import { tripPoint } from './trip-advisor-road';
+
+export type TemplateVersion = dvi_hotspot_day_plan_versions;
+export type TemplateDefinition = { profile: ReuseProfile; start: number; end: number };
+export type TemplateWindow = { start: number; end: number };
+export const templateJson = (value: unknown) => value as Prisma.InputJsonValue;
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const active = { status: 1, deleted: 0 };
+const viable = (validation: ReturnType<typeof validateDailyDraft>) => validation.status === 'verified' || validation.status === 'provisional';
+
+export function reusableProfileKey(profile: ReuseProfile) {
+  return digest([profile.routeKey, profile.from.id, profile.to.id, profile.vias.map(via => via.id), profile.weekday,
+    profile.dayType, profile.exploreDestination, profile.vehicle, profile.sightseeingAllowed, profile.departureKind]);
+}
+
+export function reusableStopIds(stops: ApprovedStop[]) {
+  return stops.flatMap(stop => stop.alternateId === undefined ? [stop.id] : [stop.id, stop.alternateId]);
+}
+
+export function resolveTemplateOrder(context: DraftRoadContext, steps: ApprovedStop[]) {
+  const eligible = new Set(context.eligible.map(stop => stop.id));
+  const choices = steps.map(step => [step.id, step.alternateId].flatMap(id => id !== undefined && eligible.has(id)
+    ? [{ id, preference: step.preference ?? null }] : []));
+  if (!choices.length || choices.some(choice => !choice.length)) return null;
+  // Test complete sequences, preserving approved order even where a prefix cannot end the day.
+  let attempts = 0;
+  const find = (order: DraftStop[], index: number): ReturnType<typeof validateDailyDraft> | null => {
+    if (attempts >= 64) return null;
+    if (index === choices.length) {
+      attempts++;
+      const validation = validateDailyDraft(context, order);
+      return viable(validation) && validation.placed.length === steps.length ? validation : null;
+    }
+    for (const next of choices[index]) {
+      const found = find([...order, next], index + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+  return find([], 0);
+}
+
+export function adaptTemplate(context: DraftRoadContext, steps: ApprovedStop[]) {
+  const exact = resolveTemplateOrder(context, steps);
+  if (exact) return { mode: 'approved-order' as const, validation: exact, autoAdded: [] as number[], rejectedSuggestions: [] as typeof exact.skipped };
+  const seed = steps.map(stop => ({ id: stop.id, preference: stop.preference ?? null }));
+  const substitutes = steps.flatMap(stop => stop.alternateId === undefined ? [] : [{ id: stop.alternateId, preference: stop.preference ?? null }]);
+  const adapted = optimizeDailyDraft(context, seed, substitutes);
+  return viable(adapted.validation) && adapted.validation.placed.length ? { mode: 'adapted' as const, ...adapted } : null;
+}
+
+@Injectable()
+export class SightseeingTemplatesService {
+  constructor(private readonly db: PrismaService, private readonly contexts: DailyOptimizationContextService) {}
+
+  async matches(profile: ReuseProfile, day: SavedDay) {
+    if (!profile.sightseeingAllowed || !['active', 'own'].includes(profile.vehicle)) return [];
+    const rows = await this.db.dvi_hotspot_day_plan_versions.findMany({ where: {
+      route_key: profile.routeKey, profile_key: reusableProfileKey(profile), active_key: { not: null },
+    }, orderBy: { approved_at: 'desc' } });
+    const distance = (definition: TemplateDefinition) => Math.abs(day.start - definition.start) + Math.abs(day.deadline - definition.end);
+    return rows.map(row => ({ row, definition: row.definition as unknown as TemplateDefinition, stops: approvedStops(row.stops) ?? [] }))
+      .filter(({ definition, stops }) => stops.length && day.deadline > definition.start && day.start < definition.end)
+      .sort((a, b) => distance(a.definition) - distance(b.definition) || b.row.id - a.row.id);
+  }
+
+  async list(query: string, before?: number) {
+    const search = query.trim().toLowerCase();
+    // Show the latest revision for each variant, while preserving its independently active approval.
+    const batches = await this.db.dvi_hotspot_day_plan_versions.groupBy({ by: ['template_key'],
+      where: search ? { OR: ['from', 'to'].map(side => ({ definition: { path: `$.profile.${side}.id`, string_contains: search } })) } : undefined,
+      _max: { id: true }, orderBy: { _max: { id: 'desc' } },
+      having: before ? { id: { _max: { lt: before } } } : undefined, take: 31 });
+    const keys = batches.slice(0, 30).map(batch => batch.template_key);
+    const rows = await this.db.dvi_hotspot_day_plan_versions.findMany({ where: { template_key: { in: keys },
+      OR: [{ id: { in: batches.slice(0, 30).map(batch => batch._max.id!) } }, { active_key: { not: null } }] }, orderBy: { id: 'desc' } });
+    const items = await this.describe(rows);
+    return { items: keys.map(key => ({ latest: items.find(item => item.templateKey === key)!,
+      approved: items.find(item => item.templateKey === key && item.active) ?? null })),
+      next: batches.length > 30 ? batches[29]._max.id : null };
+  }
+
+  async history(id: number) {
+    const row = await this.get(id);
+    const history = await this.db.dvi_hotspot_day_plan_versions.findMany({ where: { template_key: row.template_key }, orderBy: { version: 'desc' } });
+    return this.describe(history);
+  }
+
+  async fromDraft(quote: string, dayNumber: number, draftId: number, window: TemplateWindow | undefined, actor: number, previewDate?: string) {
+    const row = await this.db.dvi_daily_optimization_drafts.findFirst({ where: { id: draftId, quote_id: quote, status: 'complete' } });
+    const root = row?.root_id ? await this.db.dvi_daily_optimization_drafts.findUnique({ where: { id: row.root_id } }) : row;
+    const saved = root?.road_context as unknown as DraftRoadContext | null;
+    if (!row || !root || saved?.day.day !== dayNumber) throw new NotFoundException('Daily draft not found.');
+    const validation = (row.result as unknown as { validation: ReturnType<typeof validateDailyDraft> }).validation;
+    if (!validation.proposed || !validation.placed.length || !['fits', 'provisional', 'verified'].includes(validation.status)) {
+      throw new ConflictException('Choose a feasible daily draft with at least one sightseeing stop.');
+    }
+    const stops = validation.placed.map(stop => ({ id: stop.id, ...(stop.preference ? { preference: stop.preference } : {}) }));
+    const date = previewDate ?? saved.day.date;
+    const data = await this.contexts.load(quote, dayNumber, date, reusableStopIds(stops));
+    const admitted = new Set(data.day.candidates.map(stop => stop.id));
+    if (stops.some(stop => !admitted.has(stop.id))) throw new ConflictException('A saved draft stop is no longer available. Recalculate the current day first.');
+    const definition = { profile: data.profile, ...(window ?? { start: data.day.start, end: data.day.deadline }) };
+    return this.append({ definition, stops, quote, day: dayNumber, date, draft: draftId }, actor);
+  }
+
+  async edit(id: number, stops: ApprovedStop[], actor: number) {
+    const row = await this.get(id);
+    const latest = await this.db.dvi_hotspot_day_plan_versions.findFirst({ where: { template_key: row.template_key }, orderBy: { version: 'desc' } });
+    if (latest?.id !== id) throw new ConflictException('Open the newest version before editing.');
+    const ids = reusableStopIds(stops);
+    const available = await this.db.dvi_hotspot_place.count({ where: { hotspot_ID: { in: ids }, ...active } });
+    if (available !== ids.length) throw new BadRequestException('Choose active catalogue hotspots and substitutes.');
+    return this.append({ definition: row.definition as unknown as TemplateDefinition, stops, quote: row.source_quote,
+      day: row.source_day, date: row.source_date, draft: row.source_draft }, actor, row.version);
+  }
+
+  async check(id: number, reference?: { quote: string; day: number; date: string }) {
+    return this.checkRow(await this.get(id), reference);
+  }
+
+  async approve(id: number, actor: number) {
+    const row = await this.get(id);
+    const evidence = await this.checkRow(row);
+    if (!evidence.orderFits) throw new ConflictException('The ordered visits must fit a fresh check before approval.');
+    return this.db.$transaction(async tx => {
+      const latest = await tx.dvi_hotspot_day_plan_versions.findFirst({ where: { template_key: row.template_key }, orderBy: { version: 'desc' } });
+      if (latest?.id !== id || latest.disabled_at) throw new ConflictException('Approve the newest available version.');
+      if (latest.active_key) throw new ConflictException('Save a new version to approve updated evidence.');
+      await tx.dvi_hotspot_day_plan_versions.updateMany({ where: { active_key: row.template_key }, data: { active_key: null } });
+      await tx.dvi_hotspot_day_plan_versions.update({ where: { id }, data: {
+        active_key: row.template_key, approved_by: actor, approved_at: new Date(),
+        verification: templateJson(evidence), dependency_hash: evidence.dependencyHash,
+      } });
+      return { id, approved: true, validation: evidence };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }
+
+  async disable(id: number) {
+    await this.get(id);
+    const result = await this.db.dvi_hotspot_day_plan_versions.updateMany({ where: { id, active_key: { not: null } },
+      data: { active_key: null, disabled_at: new Date() } });
+    if (!result.count) throw new ConflictException('Only a current approval can be disabled.');
+    return { id, disabled: true };
+  }
+
+  async estimatedCallCost() {
+    const samples = await this.db.dvi_daily_optimization_drafts.findMany({ where: { source: 'ai', status: 'complete' },
+      select: { usage: true }, orderBy: { id: 'desc' }, take: 30 });
+    const costs = samples.map(sample => (sample.usage as { estimatedCostUsd?: unknown } | null)?.estimatedCostUsd)
+      .filter((cost): cost is number => typeof cost === 'number' && Number.isFinite(cost) && cost >= 0);
+    return costs.length ? Number((costs.reduce((sum, cost) => sum + cost, 0) / costs.length).toFixed(6)) : null;
+  }
+
+  private async get(id: number) {
+    const row = await this.db.dvi_hotspot_day_plan_versions.findUnique({ where: { id } });
+    if (!row) throw new NotFoundException('Reusable sightseeing version not found.');
+    return row;
+  }
+
+  private async append(input: { definition: TemplateDefinition; stops: ApprovedStop[]; quote: string; day: number; date: string;
+    draft: number | null }, actor: number, expectedVersion?: number) {
+    const { definition, stops, quote, day, date, draft } = input;
+    const profileKey = reusableProfileKey(definition.profile);
+    const templateKey = digest([profileKey, definition.start, definition.end]);
+    if (definition.start >= definition.end || !stops.length) throw new BadRequestException('Choose a valid window and at least one stop.');
+    try {
+      return await this.db.$transaction(async tx => {
+        const latest = await tx.dvi_hotspot_day_plan_versions.findFirst({ where: { template_key: templateKey }, orderBy: { version: 'desc' } });
+        if (expectedVersion !== undefined && latest?.version !== expectedVersion) throw new ConflictException('A newer version exists.');
+        await tx.dvi_approved_hotspot_day_plans.upsert({ where: { route_key: definition.profile.routeKey }, update: {},
+          create: { route_key: definition.profile.routeKey, stops: [], approved_by: actor, approved_at: new Date() } });
+        const row = await tx.dvi_hotspot_day_plan_versions.create({ data: { route_key: definition.profile.routeKey,
+          profile_key: profileKey, template_key: templateKey, version: (latest?.version ?? 0) + 1,
+          definition: templateJson(definition), stops: templateJson(stops), source_quote: quote, source_day: day,
+          source_date: date, source_draft: draft, created_by: actor } });
+        return { id: row.id, version: row.version };
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && ['P2002', 'P2034'].includes(error.code)) {
+        throw new ConflictException('A concurrent edit saved a newer version. Open it and retry.');
+      }
+      throw error;
+    }
+  }
+
+  private async checkRow(row: TemplateVersion, reference?: { quote: string; day: number; date: string }) {
+    const definition = row.definition as unknown as TemplateDefinition;
+    const stops = approvedStops(row.stops) ?? [];
+    const ref = reference ?? { quote: row.source_quote, day: row.source_day, date: row.source_date };
+    const { day, profile } = await this.contexts.load(ref.quote, ref.day, ref.date, reusableStopIds(stops));
+    if (reusableProfileKey(profile) !== row.profile_key) throw new ConflictException('The reference day does not match this template’s route, weekday or travel settings.');
+    const input = reference ? day : { ...day, start: Math.max(day.start, definition.start), deadline: Math.min(day.deadline, definition.end) };
+    const [context, catalogue] = await Promise.all([loadDailyRoadContext(input), this.catalogue(reusableStopIds(stops))]);
+    const order = resolveTemplateOrder(context, stops);
+    const optimized = order ? null : adaptTemplate(context, stops);
+    const result = order ?? optimized?.validation ?? validateDailyDraft(context, stops.map(stop => ({ id: stop.id, preference: stop.preference ?? null })));
+    const dependencyHash = this.dependencies(definition, stops, catalogue);
+    return { kind: 'current-data' as const, checkedAt: new Date(), orderFits: Boolean(order), quote: ref.quote, day: ref.day, date: ref.date,
+      endpoints: day.points.filter(point => point.ref === 'start' || point.ref === 'end'), vias: day.vias,
+      validation: result, eligible: context.eligible.map(stop => ({ id: stop.id, name: stop.name })), dependencyHash };
+  }
+
+  private async catalogue(ids: number[]) {
+    const [venues, timings, verified] = await Promise.all([
+      this.db.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: ids }, ...active }, select: { hotspot_ID: true,
+        hotspot_name: true, hotspot_location: true, hotspot_address: true, hotspot_type: true,
+        hotspot_latitude: true, hotspot_longitude: true, hotspot_duration: true } }),
+      this.db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active }, orderBy: [{ hotspot_start_time: 'asc' },
+        { hotspot_end_time: 'asc' }, { hotspot_timing_ID: 'asc' }] }),
+      this.db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } } }),
+    ]);
+    return { venues: new Map(venues.map(venue => [venue.hotspot_ID, venue])), timings,
+      verified: new Map(verified.map(row => [row.hotspot_id, row])) };
+  }
+
+  private dependencies(definition: TemplateDefinition, stops: ApprovedStop[], catalogue: Awaited<ReturnType<SightseeingTemplatesService['catalogue']>>) {
+    const weekday = definition.profile.weekday;
+    return digest(reusableStopIds(stops).map(id => {
+      const venue = catalogue.venues.get(id);
+      if (!venue) return [id, null];
+      const current = catalogue.verified.get(id);
+      const venueKey = hotspotVenueKey({ name: venue.hotspot_name ?? '', location: venue.hotspot_location ?? '', address: venue.hotspot_address ?? '' });
+      const rules = current?.venue_key === venueKey ? validatedHoursRules(id, current.rules).filter(rule => rule.date
+        ? new Date(rule.date).getUTCDay() === weekday : rule.weekdays.includes(weekday)) : [];
+      const master = tripAdvisorMasterHours(catalogue.timings.filter(row => row.hotspot_ID === id), (weekday + 6) % 7).today;
+      return [id, venueKey, tripPoint(venue.hotspot_latitude, venue.hotspot_longitude), venue.hotspot_duration,
+        venue.hotspot_type, admissionUnconfirmed({ id, name: venue.hotspot_name ?? '', hours: 'master' } as SavedDay['candidates'][number]), master, rules];
+    }));
+  }
+
+  private async describe(rows: TemplateVersion[]) {
+    if (!rows.length) return [];
+    const stopIds = [...new Set(rows.flatMap(row => reusableStopIds(approvedStops(row.stops) ?? [])))];
+    const [catalogue, uses] = await Promise.all([this.catalogue(stopIds), this.db.dvi_hotspot_day_plan_uses.groupBy({
+      by: ['version_id'], where: { version_id: { in: rows.map(row => row.id) } }, _count: { _all: true },
+      _sum: { cache_hits: true, avoided_cost_usd: true },
+    })]);
+    const labels = (id: number) => catalogue.venues.get(id)?.hotspot_name ?? `Hotspot ${id}`;
+    return rows.map(row => {
+      const definition = row.definition as unknown as TemplateDefinition;
+      const stops = approvedStops(row.stops) ?? [];
+      const review = row.active_key && this.dependencies(definition, stops, catalogue) !== row.dependency_hash;
+      const usage = uses.find(item => item.version_id === row.id);
+      return { id: row.id, templateKey: row.template_key, definition, version: row.version, active: Boolean(row.active_key),
+        status: review ? 'needs-review' : row.active_key ? 'approved' : row.disabled_at ? 'disabled' : row.approved_at ? 'superseded' : 'draft',
+        approvedAt: row.approved_at, approvedBy: row.approved_by, createdAt: row.created_at, createdBy: row.created_by,
+        reference: { quote: row.source_quote, day: row.source_day, date: row.source_date, draft: row.source_draft },
+        stops: stops.map(stop => ({ ...stop, name: labels(stop.id), alternateName: stop.alternateId ? labels(stop.alternateId) : null })),
+        verification: row.verification, reuseCount: usage?._count._all ?? 0, cacheHits: usage?._sum.cache_hits ?? 0,
+        aiCallsAvoided: usage?._count._all ?? 0, estimatedSavingsUsd: usage?._sum.avoided_cost_usd?.toNumber() ?? null };
+    });
+  }
+}

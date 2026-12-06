@@ -58,6 +58,20 @@ export type SavedDay = {
   blockers: string[];
   warnings: string[];
 };
+export type ReuseProfile = {
+  routeKey: string;
+  storedLocationId: string;
+  from: { id: string; name: string };
+  to: { id: string; name: string };
+  vias: { id: string; name: string }[];
+  weekday: number;
+  dayType: 'arrival' | 'transfer' | 'sightseeing' | 'departure';
+  exploreDestination: boolean;
+  vehicle: SavedDay['vehicle'];
+  sightseeingAllowed: boolean;
+  departureKind: SavedDay['departureKind'];
+  lunch: boolean;
+};
 export type DraftRoads = { refs: string[]; matrix: (RoadLeg | null)[][] } | null;
 export type DraftRoadContext = { day: SavedDay; roads: DraftRoads; eligible: EligibleStop[];
   ineligible: { id: number; name: string; reason: string; admissionUnconfirmed?: boolean }[] };

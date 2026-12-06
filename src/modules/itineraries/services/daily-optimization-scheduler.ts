@@ -4,12 +4,18 @@ import { TimelineSlotPolicyService } from '../engines/helpers/timeline-slot-poli
 import { secondsToTime } from '../engines/helpers/time.helper';
 import { visitOptions } from './automatic-hotspot-preview.optimizer';
 import { END, MAX_DRAFT_STOPS, START, venueRef, type DraftRoadContext, type DraftRoads, type DraftStop, type EligibleStop, type FixedStop, type SavedDay } from './daily-optimization.types';
-import type { RoadLeg } from './trip-advisor-road';
+import { tripAdvisorRoadTable, type RoadLeg } from './trip-advisor-road';
 
 const slots = new TimelineSlotPolicyService();
 const hours = new TimelineOperatingHoursService();
 const lunchStart = LUNCH_START_SECONDS / 60;
 const lunchEnd = LUNCH_END_SECONDS / 60;
+
+export async function loadDailyRoadContext(day: SavedDay) {
+  const points = day.points.flatMap(item => item.point ? [{ ref: item.ref, point: item.point }] : []);
+  const matrix = await tripAdvisorRoadTable(points.map(item => item.point));
+  return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null);
+}
 
 export function arrivalPolicy(day: SavedDay) {
   const terminal = day.points.find(point => point.ref === END)?.name ?? day.route.to;

@@ -5,18 +5,21 @@ import { Prisma, type dvi_daily_optimization_drafts } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service';
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import { DAILY_OPTIMIZER_PROMPT, dailyOptimizationAdvice, dailyOptimizationRequest, emptyOptimizationAdvice, type OptimizationAdvice } from './daily-optimization-luna';
-import { dailyRoadEligibility, optimizeDailyDraft, validateDailyDraft } from './daily-optimization-scheduler';
+import { dailyRoadEligibility, loadDailyRoadContext, optimizeDailyDraft, validateDailyDraft } from './daily-optimization-scheduler';
 import { type DraftRoadContext, type DraftStop, type SavedDay } from './daily-optimization.types';
 import { itineraryAiModel, tripAdvisorUsage, type TripAdvisorProviderResponse } from './trip-advisor-luna';
-import { tripAdvisorRoadTable } from './trip-advisor-road';
+import { adaptTemplate, resolveTemplateOrder, reusableStopIds, SightseeingTemplatesService } from './sightseeing-templates.service';
 
 const endpoint = 'https://api.openai.com/v1/responses';
 const lifetime = 24 * 60 * 60 * 1000;
 const validationVersion = 1;
 type DraftRow = dvi_daily_optimization_drafts;
-type Source = 'ai' | 'approved' | 'rules' | 'edit' | 'optimize';
+type Source = 'ai' | 'approved' | 'template' | 'rules' | 'edit' | 'optimize';
+type TemplateMatch = Awaited<ReturnType<SightseeingTemplatesService['matches']>>[number];
+type BuildResult = { draft: DraftRow; reused: boolean };
 type DraftValidation = ReturnType<typeof validateDailyDraft>;
-type Result = { recommendation: OptimizationAdvice; validation: DraftValidation; autoAdded: number[]; rejectedSuggestions: DraftValidation['skipped'] };
+type Result = { recommendation: OptimizationAdvice; validation: DraftValidation; autoAdded: number[]; rejectedSuggestions: DraftValidation['skipped'];
+  template?: { versionId: number; version: number; mode: 'approved-order' | 'adapted' } };
 
 const hash = (day: SavedDay, model: string) => createHash('sha256')
   .update(JSON.stringify([validationVersion, DAILY_OPTIMIZER_PROMPT, model, day])).digest('hex');
@@ -44,10 +47,11 @@ function buildModelDraft(context: DraftRoadContext, recommendation: Optimization
     [...recommendation.alternatives.map(stop => ({ id: stop.id, preference: null })), ...recommendation.additional]) };
 }
 
-function view(draft: DraftRow, root: DraftRow, reused: boolean, apiRequests: number) {
+function view(draft: DraftRow, root: DraftRow, reused: boolean, apiRequests: number, currentTemplate = false) {
   const { day, roads } = root.road_context as unknown as DraftRoadContext;
   const { eligible, ineligible } = dailyRoadEligibility(day, roads);
   return { id: draft.id, rootId: root.id, source: root.source, revision: draft.source === 'edit', recalculated: draft.source === 'optimize', reused, apiRequests,
+    validationMode: currentTemplate ? 'current-data' : reused || draft.id !== root.id ? 'stored-evidence' : 'current-data',
     generatedAt: root.created_at, expiresAt: new Date(root.created_at.getTime() + lifetime),
     quoteId: day.quoteId, day: day.day, date: day.date, savedDate: day.savedDate, route: day.route,
     start: day.start, deadline: day.deadline, departureKind: day.departureKind, departure: day.departure,
@@ -58,20 +62,19 @@ function view(draft: DraftRow, root: DraftRow, reused: boolean, apiRequests: num
 
 @Injectable()
 export class DailyOptimizationService {
-  private readonly running = new Map<string, Promise<DraftRow>>();
+  private readonly running = new Map<string, Promise<BuildResult>>();
 
-  constructor(private readonly db: PrismaService, private readonly contexts: DailyOptimizationContextService) {}
+  constructor(private readonly db: PrismaService, private readonly contexts: DailyOptimizationContextService,
+    private readonly templates?: SightseeingTemplatesService) {}
 
   async generate(quoteId: string, number: number, date: string | undefined, regenerate: boolean, actorId: number) {
-    const { planId, day } = await this.contexts.load(quoteId, number, date);
+    const { planId, day, profile } = await this.contexts.load(quoteId, number, date);
     const model = itineraryAiModel();
     const fingerprint = hash(day, model);
-    const cacheKey = `${planId}:${day.routeId}:${fingerprint}`;
-    if (!regenerate) {
-      const prior = await this.db.dvi_daily_optimization_drafts.findFirst({ where: {
-        plan_id: planId, route_id: day.routeId, context_hash: fingerprint, root_id: null, status: 'complete',
-        cacheable: true, created_at: { gt: new Date(Date.now() - lifetime) },
-      }, orderBy: { id: 'desc' } });
+    const matches = !regenerate && profile && this.templates ? await this.templates.matches(profile, day) : [];
+    const cacheKey = `${planId}:${day.routeId}:${fingerprint}:${matches.map(match => match.row.id).join(',')}`;
+    if (!regenerate && !matches.length) {
+      const prior = await this.cachedDraft(planId, day.routeId, fingerprint);
       if (prior) {
         const latest = await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: prior.id }, orderBy: { id: 'desc' } });
         return view(latest ?? prior, prior, true, 0);
@@ -79,37 +82,65 @@ export class DailyOptimizationService {
     }
     const running = this.running.get(cacheKey);
     if (running) {
-      const draft = await running;
-      return view(draft, draft, true, 0);
+      const { draft } = await running;
+      return view(draft, draft, true, 0, draft.source === 'template');
     }
-    const promise = this.build(planId, day, fingerprint, model, regenerate, actorId);
+    const promise = this.build(planId, day, fingerprint, model, regenerate, actorId, matches);
     this.running.set(cacheKey, promise);
     try {
-      const draft = await promise;
-      return view(draft, draft, false, draft.source === 'ai' ? 1 : 0);
+      const { draft, reused } = await promise;
+      const latest = reused ? await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: draft.id }, orderBy: { id: 'desc' } }) : null;
+      return view(latest ?? draft, draft, reused, !reused && draft.source === 'ai' ? 1 : 0, draft.source === 'template' && !latest);
     } finally {
       this.running.delete(cacheKey);
     }
   }
 
-  private async build(planId: number, day: SavedDay, fingerprint: string, model: string, regenerate: boolean, actorId: number) {
-    const points = day.points.flatMap(item => item.point ? [{ ref: item.ref, point: item.point }] : []);
-    const matrix = await tripAdvisorRoadTable(points.map(item => item.point));
-    const context = dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null);
+  private cachedDraft(planId: number, routeId: number, fingerprint: string) {
+    return this.db.dvi_daily_optimization_drafts.findFirst({ where: {
+      plan_id: planId, route_id: routeId, context_hash: fingerprint, root_id: null, status: 'complete',
+      ...(this.templates && { source: { not: 'template' } }),
+      cacheable: true, created_at: { gt: new Date(Date.now() - lifetime) },
+    }, orderBy: { id: 'desc' } });
+  }
+
+  private async build(planId: number, day: SavedDay, fingerprint: string, model: string, regenerate: boolean, actorId: number,
+    matches: TemplateMatch[]): Promise<BuildResult> {
+    const templateIds = [...new Set(matches.flatMap(match => reusableStopIds(match.stops)))];
+    const draftDay = templateIds.some(id => !day.candidates.some(stop => stop.id === id))
+      ? (await this.contexts.load(day.quoteId, day.day, day.date, templateIds)).day : day;
+    const context = await loadDailyRoadContext(draftDay);
+    for (const match of matches) {
+      const order = resolveTemplateOrder(context, match.stops);
+      if (!order) continue;
+      const saved = await this.saveTemplate(planId, fingerprint, actorId, context, match,
+        { mode: 'approved-order', validation: order, autoAdded: [], rejectedSuggestions: [] });
+      if (saved) return saved;
+    }
+    for (const match of matches) {
+      const adapted = adaptTemplate(context, match.stops);
+      if (!adapted) continue;
+      const saved = await this.saveTemplate(planId, fingerprint, actorId, context, match, adapted);
+      if (saved) return saved;
+    }
     const validation = validateDailyDraft(context, []);
     const base = { plan_id: planId, route_id: day.routeId, quote_id: day.quoteId, context_hash: fingerprint,
-      requested_by: actorId, road_context: json(context), cacheable: Boolean(matrix) || day.blockers.length > 0 };
-    const save = (source: Source, result: Result) => this.db.dvi_daily_optimization_drafts.create({
+      requested_by: actorId, road_context: json(context), cacheable: Boolean(context.roads) || day.blockers.length > 0 };
+    const save = async (source: Source, result: Result) => ({ draft: await this.db.dvi_daily_optimization_drafts.create({
       data: { ...base, source, status: 'complete', result: json(result) },
-    });
+    }), reused: false });
     const approved = regenerate ? null : freshApproval(context);
     if (approved) {
       const recommendation = { ...emptyOptimizationAdvice,
         sequence: approved.map(stop => ({ ...stop, reason: 'Reused from a previously approved order and validated against this day.' })) };
       return save('approved', { recommendation, validation: validateDailyDraft(context, approved), autoAdded: [], rejectedSuggestions: [] });
     }
-    if (!matrix || !context.eligible.length || !validation.proposed || validation.status === 'tight') {
+    if (!context.roads || !context.eligible.length || !validation.proposed || validation.status === 'tight') {
       return save('rules', buildModelDraft(context, emptyOptimizationAdvice));
+    }
+    if (matches.length) {
+      const prior = await this.cachedDraft(planId, day.routeId, fingerprint);
+      if (prior) return { draft: prior, reused: true };
     }
     const key = process.env.OPENAI_API_KEY?.trim();
     if (!key) throw new ServiceUnavailableException('The server is missing the OpenAI credential for daily optimization.');
@@ -130,14 +161,47 @@ export class DailyOptimizationService {
       usage = tripAdvisorUsage(reply, model);
       const recommendation = dailyOptimizationAdvice(reply, new Set(context.eligible.map(stop => stop.id)));
       const result = buildModelDraft(context, recommendation);
-      return await this.db.dvi_daily_optimization_drafts.update({ where: { id: run.id },
-        data: { status: 'complete', provider_request_id: providerRequestId, provider_response: raw, usage: json(usage), result: json(result) } });
+      return { draft: await this.db.dvi_daily_optimization_drafts.update({ where: { id: run.id },
+        data: { status: 'complete', provider_request_id: providerRequestId, provider_response: raw, usage: json(usage), result: json(result) } }), reused: false };
     } catch {
       await this.db.dvi_daily_optimization_drafts.update({ where: { id: run.id }, data: {
         status: 'failed', provider_request_id: providerRequestId, provider_response: raw, usage: usage ? json(usage) : undefined,
       } });
       throw new ServiceUnavailableException('Luna did not return a usable daily recommendation. Try again.');
     }
+  }
+
+  private async saveTemplate(planId: number, fingerprint: string, actor: number, context: DraftRoadContext, match: TemplateMatch,
+    adapted: NonNullable<ReturnType<typeof adaptTemplate>>): Promise<BuildResult | null> {
+    const { day } = context;
+    const key = { version_id: match.row.id, plan_id: planId, route_id: day.routeId, visit_date: day.date };
+    const cost = await this.templates!.estimatedCallCost();
+    const recommendation = { ...emptyOptimizationAdvice, sequence: match.stops.map(stop => ({ id: stop.id,
+      preference: stop.preference ?? null, reason: 'From the approved sightseeing version.' })) };
+    const { mode, ...evaluation } = adapted;
+    const result: Result = { ...evaluation, recommendation, template: { versionId: match.row.id, version: match.row.version, mode } };
+    const normalizedRoad = JSON.parse(JSON.stringify(context)) as DraftRoadContext;
+    const normalizedResult = JSON.parse(JSON.stringify(result)) as Result;
+    return this.db.$transaction(async tx => {
+      const active = await tx.dvi_hotspot_day_plan_versions.findFirst({ where: { id: match.row.id, active_key: { not: null } } });
+      if (!active) return null;
+      const where = { version_id_plan_id_route_id_visit_date: key };
+      const used = await tx.dvi_hotspot_day_plan_uses.findUnique({ where });
+      if (used) {
+        const prior = await tx.dvi_daily_optimization_drafts.findUnique({ where: { id: used.draft_id } });
+        if (prior?.context_hash === fingerprint && isDeepStrictEqual(prior.road_context, normalizedRoad) && isDeepStrictEqual(prior.result, normalizedResult)) {
+          await tx.dvi_hotspot_day_plan_uses.update({ where, data: { cache_hits: { increment: 1 } } });
+          return { draft: prior, reused: true };
+        }
+      }
+      const draft = await tx.dvi_daily_optimization_drafts.create({ data: {
+        plan_id: planId, route_id: day.routeId, quote_id: day.quoteId, context_hash: fingerprint,
+        requested_by: actor, road_context: json(normalizedRoad), source: 'template', status: 'complete', result: json(normalizedResult),
+      } });
+      await tx.dvi_hotspot_day_plan_uses.upsert({ where, create: { ...key, draft_id: draft.id, avoided_cost_usd: cost },
+        update: { draft_id: draft.id } });
+      return { draft, reused: false };
+    });
   }
 
   async saved(quoteId: string, number: number, date?: string) {
@@ -155,7 +219,7 @@ export class DailyOptimizationService {
     const latest = await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: root.id }, orderBy: { id: 'desc' } });
     const previousResult = row.result as unknown as Result;
     const checked = dailyRoadEligibility(context.day, context.roads);
-    const result = buildModelDraft(checked, previousResult.recommendation);
+    const result = { ...buildModelDraft(checked, previousResult.recommendation), ...(previousResult.template && { template: previousResult.template }) };
     if (latest && latest.id !== row.id) {
       if (latest.source === 'optimize' && latest.previous_id === row.id && isDeepStrictEqual(latest.result, result)) {
         return view(latest, root, true, 0);

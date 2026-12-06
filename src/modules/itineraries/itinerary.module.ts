@@ -52,6 +52,8 @@ import { TripAdvisorService } from './services/trip-advisor.service';
 import { DailyOptimizationController } from './daily-optimization.controller';
 import { DailyOptimizationContextService } from './services/daily-optimization-context';
 import { DailyOptimizationService } from './services/daily-optimization.service';
+import { SightseeingTemplatesController } from './sightseeing-templates.controller';
+import { SightseeingTemplatesService } from './services/sightseeing-templates.service';
 import { AutomaticHotspotPreviewService } from './services/automatic-hotspot-preview.service';
 import { ItineraryGuideAssignmentService } from './services/itinerary-guide-assignment.service';
 import { ItineraryGuideAssignmentWriteService } from './services/itinerary-guide-assignment-write.service';
@@ -144,12 +146,13 @@ import { TboVoucherRetryScheduler } from './services/tbo-voucher-retry.scheduler
     AccountsManagerModule,
     GlobalSettingsModule,
   ],
-  controllers: [ItinerariesController, ItineraryHotelApprovalController, HotelBlockingController, HotelBlockingPublicController, OfflineHotelBookingController, HotelVoucherConfirmationController, SupplierVoucherController, ResAvenueTestController, ItineraryScenarioSourceController, TripAdvisorController, DailyOptimizationController],
+  controllers: [ItinerariesController, ItineraryHotelApprovalController, HotelBlockingController, HotelBlockingPublicController, OfflineHotelBookingController, HotelVoucherConfirmationController, SupplierVoucherController, ResAvenueTestController, ItineraryScenarioSourceController, TripAdvisorController, DailyOptimizationController, SightseeingTemplatesController],
   providers: [
     TripAdvisorContextService,
     TripAdvisorService,
     DailyOptimizationContextService,
     DailyOptimizationService,
+    SightseeingTemplatesService,
  // core services
     ItinerariesService,
     ItineraryDetailsService,

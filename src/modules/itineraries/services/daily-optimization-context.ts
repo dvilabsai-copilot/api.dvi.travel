@@ -6,7 +6,7 @@ import { resolveHouseboatSightseeingDay } from '../engines/helpers/timeline-trav
 import { approvedStops, hotspotRouteKey, hotspotVenueKey, matchingHours, validatedHoursRules } from './automatic-hotspot-reuse';
 import { TripAdvisorContextService, tripAdvisorMasterHours } from './trip-advisor-context';
 import { distanceFromRoute, tripPoint } from './trip-advisor-road';
-import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
+import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
 const active = { status: 1, deleted: 0 };
 const clock = (value: Date | null | undefined) => value instanceof Date
@@ -80,7 +80,7 @@ export class DailyOptimizationContextService {
     return locations.size === 1 ? valid[0] : null;
   }
 
-  async load(quoteId: string, number: number, previewDate?: string): Promise<{ planId: number; day: SavedDay }> {
+  async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = []): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
     const { planId, context, endpointSources } = await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
     const evidence = endpointSources[number - 1];
@@ -92,6 +92,7 @@ export class DailyOptimizationContextService {
 
     const date = previewDate ?? facts.date;
     const weekday = (new Date(date).getUTCDay() + 6) % 7;
+    const routeKey = hotspotRouteKey(route.location_name, route.next_visiting_location);
     const [rows, vias, catalogue, storedRoute, vehicles, prior] = await Promise.all([
       this.db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_route_ID: evidence.routeId, itinerary_plan_ID: planId, ...active },
         orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }] }),
@@ -104,7 +105,7 @@ export class DailyOptimizationContextService {
       } }),
       this.db.dvi_stored_locations.findUnique({ where: { location_ID: route.location_id } }),
       this.db.dvi_itinerary_plan_vehicle_details.count({ where: { itinerary_plan_id: planId, ...active } }),
-      this.db.dvi_approved_hotspot_day_plans.findUnique({ where: { route_key: hotspotRouteKey(route.location_name, route.next_visiting_location) } }),
+      this.db.dvi_approved_hotspot_day_plans.findUnique({ where: { route_key: routeKey } }),
     ]);
     const approved = vias.length ? [] : approvedStops(prior?.stops) ?? [];
     const approvedPreferences = new Map(approved.flatMap(stop =>
@@ -204,6 +205,7 @@ export class DailyOptimizationContextService {
     const pool = buildCandidateMap(route, rows, routeVias.map(via => via.name), catalogue, storedRoute, others);
     const requiredIds = [...new Set([...savedIds, ...fixedIds])];
     const anchors = [startPoint, ...routeVias, endPoint].flatMap(item => item.point ? [item.point] : []);
+    const preferred = new Set(preferredIds);
     const shortlist = houseboat || vehicle === 'standby' || vehicle === 'unavailable' ? [] : [...pool.candidateMap.values()]
       .flatMap(candidate => {
         const point = tripPoint(master.get(candidate.hotspotId)?.hotspot_latitude, master.get(candidate.hotspotId)?.hotspot_longitude);
@@ -213,7 +215,8 @@ export class DailyOptimizationContextService {
         if (!savedIds.has(candidate.hotspotId) && !matched && offset > 7) return [];
         return [{ candidate, offset, matched }];
       })
-      .sort((a, b) => Number(approvedPreferences.has(b.candidate.hotspotId)) - Number(approvedPreferences.has(a.candidate.hotspotId)) ||
+      .sort((a, b) => Number(preferred.has(b.candidate.hotspotId)) - Number(preferred.has(a.candidate.hotspotId)) ||
+        Number(approvedPreferences.has(b.candidate.hotspotId)) - Number(approvedPreferences.has(a.candidate.hotspotId)) ||
         Number(savedIds.has(b.candidate.hotspotId)) - Number(savedIds.has(a.candidate.hotspotId)) ||
         Number(b.matched) - Number(a.matched) ||
         (a.candidate.rawPriority || 9999) - (b.candidate.rawPriority || 9999) ||
@@ -280,8 +283,15 @@ export class DailyOptimizationContextService {
       }
     }
     if (viaMarkers.size !== routeVias.length) warnings.push('The saved timeline does not locate every via stop, so its road total cannot be recalculated as saved.');
-    return { planId, day: { quoteId, routeId: evidence.routeId, day: number, savedDate: facts.date, date,
-      route: { from: facts.from, to: facts.to }, start, deadline, departureKind: facts.departureDay ? context.departure.mode as 'flight' | 'train' | 'road' : null,
+    const departureKind = facts.departureDay ? context.departure.mode as SavedDay['departureKind'] : null;
+    const profile: ReuseProfile = { routeKey, storedLocationId: String(route.location_id),
+      from: { id: key(facts.from), name: facts.from }, to: { id: key(facts.to), name: facts.to },
+      vias: routeVias.map(via => ({ id: key(via.name), name: via.name })), weekday: new Date(date).getUTCDay(),
+      dayType: facts.departureDay ? 'departure' : number === 1 ? 'arrival' : key(facts.from) === key(facts.to) ? 'sightseeing' : 'transfer',
+      exploreDestination: route.direct_to_next_visiting_place === 1, vehicle, sightseeingAllowed: !houseboat,
+      departureKind, lunch: Boolean(facts.lunch) };
+    return { planId, profile, day: { quoteId, routeId: evidence.routeId, day: number, savedDate: facts.date, date,
+      route: { from: facts.from, to: facts.to }, start, deadline, departureKind,
       departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch), vehicle,
       arrival: number === 1 ? wallClock(context.arrival.time) : null, sightseeingAllowed: !houseboat,
       points, vias: routeVias, fixed, candidates, approved, blockers, warnings,

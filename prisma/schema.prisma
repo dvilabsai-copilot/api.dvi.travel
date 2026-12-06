@@ -6714,6 +6714,48 @@ model dvi_approved_hotspot_day_plans {
   stops        Json
   approved_by  Int
   approved_at  DateTime @db.DateTime(3)
+  versions     dvi_hotspot_day_plan_versions[]
+}
+
+model dvi_hotspot_day_plan_versions {
+  id                Int      @id @default(autoincrement())
+  route_key         String   @db.VarChar(64)
+  profile_key       String   @db.Char(64)
+  template_key      String   @db.Char(64)
+  version           Int
+  active_key        String?  @unique(map: "uq_hotspot_template_active") @db.Char(64)
+  definition        Json
+  stops             Json
+  source_quote      String   @db.VarChar(60)
+  source_day        Int
+  source_date       String   @db.Char(10)
+  source_draft      Int?
+  created_by        Int
+  created_at        DateTime @default(now()) @db.DateTime(3)
+  approved_by       Int?
+  approved_at       DateTime? @db.DateTime(3)
+  disabled_at       DateTime? @db.DateTime(3)
+  verification      Json?
+  dependency_hash   String?  @db.Char(64)
+  plan              dvi_approved_hotspot_day_plans @relation(fields: [route_key], references: [route_key], onDelete: Restrict)
+  uses              dvi_hotspot_day_plan_uses[]
+
+  @@unique([template_key, version], map: "uq_hotspot_template_version")
+  @@index([route_key, profile_key, active_key], map: "idx_hotspot_template_match")
+}
+
+model dvi_hotspot_day_plan_uses {
+  version_id       Int
+  plan_id          Int
+  route_id         Int
+  visit_date       String   @db.Char(10)
+  draft_id         Int
+  cache_hits       Int      @default(0)
+  avoided_cost_usd Decimal? @db.Decimal(12, 6)
+  created_at       DateTime @default(now()) @db.DateTime(3)
+  template         dvi_hotspot_day_plan_versions @relation(fields: [version_id], references: [id], onDelete: Restrict)
+
+  @@id([version_id, plan_id, route_id, visit_date])
 }
 
 model dvi_itinerary_reusable_templates {
