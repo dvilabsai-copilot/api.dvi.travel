@@ -62,8 +62,9 @@ export class DestinationStayService {
     const destination = input.singleDay ? normalizeRouteCityKey(selected.from, selected.to) : cityKey(isTerminalLocation(selected.to) ? selected.from : selected.to);
     const intelligence = await this.intelligence.current(destination);
     const approved = new Map(intelligence.approved.map(item => [item.id, item]));
-    const requestIds = await this.db.dvi_hotspot_place.count({ where: { hotspot_ID: { in: input.required }, status: 1, deleted: 0 } });
-    if (requestIds !== input.required.length) throw new BadRequestException('Choose known active hotspot IDs for required visits.');
+    const requested = await this.db.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: input.required }, status: 1, deleted: 0 },
+      select: { hotspot_ID: true, hotspot_name: true } });
+    if (requested.length !== input.required.length) throw new BadRequestException('Choose known active hotspot IDs for required visits.');
     const prefer = [...new Set([...input.required, ...intelligence.approved.filter(entry => entry.classification === 'essential').map(entry => entry.id)])];
     const stay = { days: new Set(indexes.map(index => index + 1)), trip };
     const days: DraftRoadContext[] = [];
@@ -77,7 +78,7 @@ export class DestinationStayService {
       let seed: DraftStop[] = [];
       for (const match of matches) {
         const exact = resolveTemplateOrder(roads, match.stops);
-        const requiredToday = input.required.filter(id => roads.eligible.some(stop => stop.id === id) &&
+        const requiredToday = input.required.filter(id => (input.singleDay || roads.eligible.some(stop => stop.id === id)) &&
           !roads.day.fixed.some(stop => stop.id === id));
         const includesRequired = requiredToday.every(id => exact?.placed.some(stop => stop.id === id));
         const profileFit = input.preference === 'general' || Boolean(exact?.placed.some(stop => {
@@ -120,6 +121,13 @@ export class DestinationStayService {
       preference: ratings.find(entry => entry.id === idea.id)?.preference ?? null })));
     const snapshot: Snapshot = { days, ratings, preference: input.preference, required: input.required };
     const plan = planDestinationStay({ ...snapshot, templateSeeds: [approvedOrders, modelSeeds] });
+    const omissions = plan.omissions.map(item => {
+      const knownVenue = requested.find(entry => entry.hotspot_ID === item.id);
+      const outside = facts.find((fact, index) => !indexes.includes(index) &&
+        fact.timeline.some(row => row.kind === 'hotspot visit' && row.hotspotId === item.id));
+      return { ...item, name: knownVenue?.hotspot_name ?? item.name,
+        reason: outside ? `Already scheduled on Day ${outside.day}, outside this preview. Select the full stay to consider reassignment.` : item.reason };
+    });
     const flexibility = days.flatMap((context, index) => {
       const day = context.day;
       if (day.day === 1 || day.route.from === day.route.to || day.departureKind || day.vehicle !== 'active' || day.blockers.length) return [];
@@ -141,7 +149,8 @@ export class DestinationStayService {
     });
     const result = { destination, timeZone: trip.context.timeZone, nights: indexes.filter(index => !facts[index].departureDay &&
       cityKey(facts[index].to) === destination).length, arrival: trip.context.arrival, departure: trip.context.departure,
-      scope: input.singleDay ? 'day-scenario' : 'destination-stay', preference: input.preference, ...plan, flexibility, availableTemplates,
+      scope: input.singleDay ? 'day-scenario' : 'destination-stay', preference: input.preference, ...plan, omissions, flexibility,
+      availableTemplates: plan.required.missing.length ? availableTemplates.map(item => ({ ...item, eligible: false })) : availableTemplates,
       intelligenceVersion: intelligence.current?.id ?? null, staleIntelligence: intelligence.stale, modelAuditId: provider?.runId ?? null,
       aiNotes: provider?.advice.notes ?? [], aiAlternatives: provider?.advice.alternatives ?? [],
       apiRequests: provider?.apiRequests ?? 0, usage: provider?.usage ?? null, validationMode: 'current-data' };
