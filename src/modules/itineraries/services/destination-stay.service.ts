@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
-import { requiresLunch } from '../engines/helpers/timeline-lunch-policy';
+import { LUNCH_START_SECONDS, requiresLunch } from '../engines/helpers/timeline-lunch-policy';
 import { approvedOpening, cityKey, DestinationIntelligenceService, destinationHash, destinationJson, type IntelligenceEntry } from './destination-intelligence.service';
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import { dailyRoadEligibility, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
@@ -124,9 +124,14 @@ export class DestinationStayService {
       const day = context.day;
       if (day.day === 1 || day.route.from === day.route.to || day.departureKind || day.vehicle !== 'active' || day.blockers.length) return [];
       const existing = plan.days[index].validation;
-      if (existing.proposed && existing.proposed.stops.some(stop => stop.kind === 'visit')) return [];
-      return [60, 120, 180].filter(delta => day.start - delta >= 360).map(delta => {
-        const trial = moveStart(context, day.start - delta);
+      if (!input.singleDay && existing.proposed?.stops.some(stop => stop.kind === 'visit')) return [];
+      const directMinutes = existing.direct?.bufferedDriveMinutes;
+      const beforeLunch = directMinutes !== undefined && day.lunch
+        ? Math.floor((LUNCH_START_SECONDS / 60 - directMinutes) / 30) * 30 : null;
+      const starts = [...new Set([day.start - 60, day.start - 120, day.start - 180,
+        ...(beforeLunch === null ? [] : [beforeLunch, beforeLunch - 60])])].filter(start => start >= 300 && start < day.start);
+      return starts.map(start => {
+        const trial = moveStart(context, start);
         const alternative = planDestinationStay({ days: [trial], ratings: ratings.filter(item => !plan.days.some((value, position) => position !== index &&
           value.validation.placed.some(stop => stop.id === item.id))), preference: input.preference,
         required: input.required.filter(id => trial.eligible.some(stop => stop.id === id)) });
