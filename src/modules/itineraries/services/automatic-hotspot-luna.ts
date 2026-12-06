@@ -6,14 +6,15 @@ type LunaWindow = {
   start: string; end: string; lastEntry: string | null; scope: 'general' | 'session';
   date: string | null; availableSeats: number | null; source: string;
 };
-type LunaEvidence = { id: number; venueMatched: boolean; summary: string; windows: LunaWindow[] };
+type LunaEvidence = { id: number; venueMatched: boolean; summary: string; windows: LunaWindow[]; sources?: string[] };
 
 const nullableString = { type: ['string', 'null'] };
 const schema = {
   type: 'object', additionalProperties: false, required: ['hotspots'], properties: {
     hotspots: { type: 'array', items: {
-      type: 'object', additionalProperties: false, required: ['id', 'venueMatched', 'summary', 'windows'], properties: {
+      type: 'object', additionalProperties: false, required: ['id', 'venueMatched', 'summary', 'sources', 'windows'], properties: {
         id: { type: 'integer' }, venueMatched: { type: 'boolean' }, summary: { type: 'string' },
+        sources: { type: 'array', items: { type: 'string' } },
         windows: { type: 'array', items: {
           type: 'object', additionalProperties: false,
           required: ['start', 'end', 'lastEntry', 'scope', 'date', 'availableSeats', 'source'],
@@ -36,8 +37,13 @@ export function previewMinutes(value: string | null | undefined): number | undef
 
 export function verifiedPreviewWindows(row: LunaEvidence | undefined, date: string, party: number) {
   const sessions: PreviewWindow[] = [];
+  const publishedSessions: PreviewWindow[] = [];
   const general = new Map<string, PreviewWindow[]>();
   const sources = new Set<string>();
+  for (const url of row?.sources ?? []) {
+    const source = officialHotspotSource(row!.id, url);
+    if (source) sources.add(source);
+  }
   for (const window of row?.venueMatched === true && Array.isArray(row.windows) ? row.windows : []) {
     const source = officialHotspotSource(row!.id, window.source);
     if (!source) continue;
@@ -53,13 +59,15 @@ export function verifiedPreviewWindows(row: LunaEvidence | undefined, date: stri
       sameSource.push({ start, end, lastEntry });
       general.set(source, sameSource);
     }
-    if (window.scope === 'session' && Number.isInteger(window.availableSeats) && Number(window.availableSeats) >= party) {
-      sessions.push({ start, end, lastEntry, fixed: true });
+    if (window.scope === 'session') {
+      const session = { start, end, lastEntry, fixed: true };
+      publishedSessions.push(session);
+      if (Number.isInteger(window.availableSeats) && Number(window.availableSeats) >= party) sessions.push(session);
     }
   }
   const [first = [], ...others] = general.values();
   const sharedHours = others.reduce(overlapOpeningWindows, first);
-  return { windows: [...sharedHours, ...sessions], sources: [...sources],
+  return { windows: [...sharedHours, ...sessions], publishedWindows: [...sharedHours, ...publishedSessions], sources: [...sources],
     note: String(row?.summary || 'Suitable official timing evidence is unavailable.').slice(0, 320) };
 }
 
@@ -78,7 +86,7 @@ export async function verifyAutomaticHotspots(candidates: EvidenceCandidate[], d
         'Return one result for every supplied ID. Keep activity and exact venue separate. Return no windows if the venue is ambiguous, the hours are unverified, or public admission is unclear.',
         'Use IST HH:MM. Return each official source’s published window separately, including disagreements. Set date to the requested date only if the schedule applies to that weekday/date. Leave unknown lastEntry null.',
         'Use scope=session for timed, limited-capacity activities. A published time or selectable slot is not seat inventory. Only provide an integer availableSeats when the operator exposes a remaining count for that exact date and session. Use null otherwise. Do not treat a general park schedule as availability for a ticketed activity.',
-        'Each returned window needs a primary source URL. For a fixed start include the required reporting deadline as lastEntry when known. Put useful findings, conflicts and unknowns in a short summary. Do not propose a route order.',
+        'Each returned window needs a primary source URL. For a fixed start include the required reporting deadline as lastEntry when known. Use the sources array for relevant official pages even when no windows can be verified. Keep the summary to facts, conflicts and unknowns without URLs. Do not propose a route order.',
       ].join('\n'),
       input: JSON.stringify({ date, partySize: party, candidates: candidates.map(candidate => ({ ...candidate,
         officialDomains: officialHotspotDomains(candidate.id), ...(candidate.id === 221 ? { officialPages: teaMuseumOfficialUrls } : {}),
@@ -102,7 +110,7 @@ export async function verifyAutomaticHotspots(candidates: EvidenceCandidate[], d
   }
   if (allowed.has(221)) {
     const windows = await readTeaMuseumOfficialHours().catch(() => []);
-    evidence.set(221, { windows, sources: windows.length ? [...teaMuseumOfficialUrls] : [],
+    evidence.set(221, { windows, publishedWindows: windows, sources: windows.length ? [...teaMuseumOfficialUrls] : [],
       note: windows.length ? 'Visit window shared by Kerala Tourism and Incredible India. Admission is unconfirmed.' :
         'The published opening windows could not be confirmed from both official Tea Museum pages.' });
   }

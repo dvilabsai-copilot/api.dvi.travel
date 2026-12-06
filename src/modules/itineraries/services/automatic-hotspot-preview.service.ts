@@ -5,6 +5,8 @@ import { parseHotelSelectionSnapshot } from '../utils/hotel-selection-identity.u
 import { buildHotelSelectionState } from '../utils/hotel-selection-view-state.util';
 import { verifyAutomaticHotspots, type EvidenceCandidate } from './automatic-hotspot-luna';
 import { optimizeAutomaticHotspotPreview, type VisitPreference } from './automatic-hotspot-preview.optimizer';
+import { reviewSavedHotspotVisit } from './automatic-hotspot-schedule-review';
+import { LUNCH_END_SECONDS, LUNCH_START_SECONDS, requiresLunch } from '../engines/helpers/timeline-lunch-policy';
 
 type Point = { lat: number; lon: number };
 type Candidate = EvidenceCandidate & { point: Point; phase: number; priority: number; rating: number; duration: number };
@@ -110,12 +112,12 @@ export class AutomaticHotspotPreviewService {
     return matchedPoint ? { name, point: matchedPoint } : null;
   }
 
-  private async timing(candidates: Candidate[], date: string, party: number, key?: string) {
+  private async timing(candidates: EvidenceCandidate[], date: string, party: number, key?: string) {
     const venues = candidates.map(({ id, name, location, address }) => ({ id, name, location, address }));
     const cacheKey = JSON.stringify({ date, party, venues });
     const cached = this.evidenceCache.get(cacheKey);
     if (cached && cached.expires > Date.now()) return cached.data;
-    if (!key) throw new ServiceUnavailableException('Luna timing verification is not configured. Enter a one-time API key to run this preview.');
+    if (!key) throw new ServiceUnavailableException('Luna timing verification is unavailable. Configure OPENAI_API_KEY in the staging environment.');
     for (const [entry, value] of this.evidenceCache) if (value.expires <= Date.now()) this.evidenceCache.delete(entry);
     if (this.evidenceCache.size >= 32) throw new ServiceUnavailableException('Too many timing previews are in progress.');
     const data = verifyAutomaticHotspots(venues, date, party, key);
@@ -169,14 +171,22 @@ export class AutomaticHotspotPreviewService {
     const startPoint = startHotel?.point || coordinates(stored?.source_location_lattitude, stored?.source_location_longitude);
     if (!startPoint) throw new BadRequestException('Pickup coordinates are unavailable.');
     if (!endHotel) throw new BadRequestException('Coordinates for the selected overnight hotel are unavailable.');
-    const routeRows = saved.filter(row => row.itinerary_route_ID === routeId);
+    const routeRows = saved.filter(row => row.itinerary_route_ID === routeId).sort((a, b) => a.hotspot_order - b.hotspot_order || a.route_hotspot_ID - b.route_hotspot_ID);
+    const savedAutomatic = routeRows.filter(row => row.item_type === 4 && row.hotspot_ID > 0 && row.hotspot_plan_own_way !== 1);
     const before = new Set(routes.slice(0, day - 1).map(item => item.itinerary_route_ID));
     const visited = new Set(saved.filter(row => row.item_type === 4 && before.has(row.itinerary_route_ID)).map(row => row.hotspot_ID));
     const excluded = new Set(Array.isArray(route.excluded_hotspot_ids) ? route.excluded_hotspot_ids.map(Number) : []);
     const start = Math.max(clock(route.route_start_time) ?? 0, ...routeRows.filter(row => row.item_type === 1).map(row => clock(row.hotspot_end_time) ?? 0));
     const deadline = clock(route.route_end_time);
     if (deadline == null || deadline <= start) throw new BadRequestException('This preview requires a same-day hotel deadline.');
+    const reserveLunch = requiresLunch({ isArrivalDay: day === 1, isDepartureDay: day === routes.length,
+      arrivalSeconds: (clock(plan.trip_start_date_and_time) ?? clock(plan.pick_up_date_and_time) ?? start) * 60,
+      routeStartSeconds: (clock(route.route_start_time) ?? start) * 60, routeEndSeconds: deadline * 60 });
     const catalogue = new Map(hotspots.map(row => [row.hotspot_ID, row]));
+    const isClosedOnTravelDay = (id: number) => {
+      const timing = hours.filter(row => row.hotspot_ID === id);
+      return timing.length > 0 && timing.every(row => row.hotspot_closed === 1);
+    };
     const pool = buildCandidateMap(route, routeRows, [], hotspots, stored, visited);
     const sameCity = route.location_name?.split('|')[0].trim().toLowerCase() === route.next_visiting_location?.split('|')[0].trim().toLowerCase();
     let geometry: number[][] = [];
@@ -202,13 +212,19 @@ export class AutomaticHotspotPreviewService {
     const matrix = await previewRoadMatrix(points);
     const held = new Map<number, string>();
     const eligible = candidates.filter((candidate, i) => {
-      const timing = hours.filter(row => row.hotspot_ID === candidate.id);
-      if (timing.length && timing.every(row => row.hotspot_closed === 1)) held.set(candidate.id, 'DVi marks this venue closed on the travel weekday.');
+      if (isClosedOnTravelDay(candidate.id)) held.set(candidate.id, 'DVi marks this venue closed on the travel weekday.');
       else if (candidate.phase === 1 && !matrix.corridorFits(i + 1)) held.set(candidate.id, 'The road detour exceeds the corridor allowance.');
       return !held.has(candidate.id);
     });
-    const evidence = eligible.length ? await this.timing(eligible, date, party, key) : new Map() as Evidence;
-    const schedule = optimizeAutomaticHotspotPreview({ roads: matrix.roads, start, deadline, origin: START, hotel: HOTEL,
+    const verification = new Map<number, EvidenceCandidate>(eligible.map(candidate => [candidate.id, candidate]));
+    for (const row of savedAutomatic) {
+      const id = row.hotspot_ID;
+      const venue = catalogue.get(id);
+      if (!venue || verification.has(id) || isClosedOnTravelDay(id)) continue;
+      verification.set(id, { id, name: venue.hotspot_name || `Hotspot ${id}`, location: venue.hotspot_location ?? '', address: venue.hotspot_address ?? '' });
+    }
+    const evidence = verification.size ? await this.timing([...verification.values()], date, party, key) : new Map() as Evidence;
+    const schedule = optimizeAutomaticHotspotPreview({ roads: matrix.roads, start, deadline, origin: START, hotel: HOTEL, reserveLunch,
       candidates: eligible.flatMap(candidate => {
         const result = evidence.get(candidate.id);
         if (!result?.windows.length) {
@@ -219,8 +235,18 @@ export class AutomaticHotspotPreviewService {
       }),
     });
     const selected = new Set(schedule?.stops.map(stop => stop.id));
+    const latestRouteRows = [...routeRows].reverse();
+    const savedSchedule = savedAutomatic.map(row => {
+      const id = row.hotspot_ID;
+      const inbound = latestRouteRows.find(item => item.item_type === 3 && item.hotspot_ID === id && item.hotspot_order < row.hotspot_order);
+      const visit = { start: clock(row.hotspot_start_time), end: clock(row.hotspot_end_time), arrival: clock(inbound?.hotspot_end_time), closed: isClosedOnTravelDay(id), reserveLunch };
+      return { id, rowId: row.route_hotspot_ID, name: catalogue.get(id)?.hotspot_name || `Hotspot ${id}`,
+        start: visit.start ?? null, end: visit.end ?? null, ...reviewSavedHotspotVisit(visit, evidence.get(id)) };
+    });
     return {
       quoteId, day, date, start, deadline, pickup: startHotel?.name || route.location_name, hotel: endHotel.name,
+      savedSchedule, savedHotelArrival: clock(routeRows.find(row => row.item_type === 6)?.hotspot_start_time) ?? null,
+      lunch: reserveLunch ? { start: LUNCH_START_SECONDS / 60, end: LUNCH_END_SECONDS / 60 } : null,
       hotelArrival: schedule?.hotelArrival ?? null,
       stops: (schedule?.stops ?? []).map(stop => ({ ...stop, sources: evidence.get(stop.id)?.sources ?? [] })),
       skipped: candidates.filter(candidate => !selected.has(candidate.id)).map(candidate => ({

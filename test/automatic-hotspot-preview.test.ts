@@ -4,6 +4,7 @@ import { verifiedPreviewWindows } from '../src/modules/itineraries/services/auto
 import { readTeaMuseumOfficialHours, teaMuseumOfficialUrls } from '../src/modules/itineraries/services/automatic-hotspot-official-sources';
 import { optimizeAutomaticHotspotPreview, type PreviewCandidate } from '../src/modules/itineraries/services/automatic-hotspot-preview.optimizer';
 import { previewRoadMatrix } from '../src/modules/itineraries/services/automatic-hotspot-preview.service';
+import { reviewSavedHotspotVisit } from '../src/modules/itineraries/services/automatic-hotspot-schedule-review';
 
 const roads = new Map([
   [0, new Map([[1, 25], [2, 190], [-1, 180]])],
@@ -81,4 +82,41 @@ test('uses a reachable road provider when the configured table fails', async () 
   const result = await previewRoadMatrix([{ id: 0, point: { lat: 10, lon: 77 } }, { id: -1, point: { lat: 9.6, lon: 77.2 } }], request);
   assert.equal(requests, 2);
   assert.equal(result.roads.get(0)?.get(-1), 96);
+});
+
+test('reviews the exact saved slot separately from a feasible proposed schedule', () => {
+  const source = 'https://www.periyartourism.org/show/kathakali';
+  const evidence = verifiedPreviewWindows({ id: 755, venueMatched: true, summary: 'Seat inventory is unavailable.',
+    sources: [source, 'https://example.org/catalogue'], windows: [{ start: '17:00', end: '18:00', lastEntry: '16:45',
+      scope: 'session', date: '2026-12-08', availableSeats: null, source }] }, '2026-12-08', 2);
+  assert.deepEqual(evidence.windows, []);
+  assert.deepEqual(evidence.sources, [source]);
+  assert.equal(reviewSavedHotspotVisit({ start: 1036, end: 1096, arrival: 1036, closed: false }, evidence).status, 'conflict');
+  const exact = reviewSavedHotspotVisit({ start: 1020, end: 1080, arrival: 1005, closed: false }, evidence);
+  assert.equal(exact.status, 'unverified');
+  assert.match(exact.reason, /seats for the party are unconfirmed/);
+  const missing = reviewSavedHotspotVisit({ start: 1020, end: 1080, closed: false }, evidence);
+  assert.equal(missing.status, 'unverified');
+  assert.match(missing.reason, /reporting deadline/);
+});
+
+test('keeps saved fit, closed and missing-evidence findings distinct', () => {
+  const window = { start: 600, end: 1020 };
+  const evidence = { note: 'Official hours', windows: [window], publishedWindows: [window], sources: [] };
+  const saved = { start: 600, end: 660, closed: false };
+  assert.equal(reviewSavedHotspotVisit(saved, evidence).status, 'fits');
+  assert.equal(reviewSavedHotspotVisit({ ...saved, closed: true }, evidence).status, 'conflict');
+  assert.equal(reviewSavedHotspotVisit(saved).status, 'unverified');
+});
+
+test('reserves DVi lunch for both visits and the final transfer', () => {
+  const day = { roads, start: 540, deadline: 1200, origin: 0, hotel: -1, reserveLunch: true };
+  const schedule = optimizeAutomaticHotspotPreview({ ...day, candidates: [tea] });
+  assert.equal(schedule?.stops[0].start, 600);
+  assert.equal(schedule?.hotelArrival, 1000);
+  const midday = { ...tea, windows: [{ start: 750, end: 1020 }] };
+  assert.equal(optimizeAutomaticHotspotPreview({ ...day, candidates: [midday] })?.stops[0].start, 825);
+  const finding = reviewSavedHotspotVisit({ start: 727, end: 967, closed: false, reserveLunch: true });
+  assert.equal(finding.status, 'conflict');
+  assert.match(finding.reason, /1:00 PM–1:45 PM lunch break/);
 });
