@@ -41,6 +41,19 @@ test('keeps approved order and places at most one stop per slot', () => {
   assert.equal(approvedStops([{ id: 1, alternateId: 2 }, { id: 2 }]), undefined);
 });
 
+test('preserves date-scoped IST times and extracts reusable hours from disambiguated fields', () => {
+  const source = 'https://dakshinachitra.net/visit/';
+  const exact = { start: '2026-12-21T10:00:00+05:30', end: '2026-12-21T18:00:00+05:30', lastEntry: null,
+    scope: 'general' as const, date: '2026-12-21', availableSeats: null, source };
+  const rule = { weekdays: [1, 3, 4, 5], exceptionDate: null, firstApplicableDate: null, lastApplicableDate: null,
+    closed: false, openingTimeIST: '10:00', closingTimeIST: '18:00', lastEntryTimeIST: null, source };
+  const row = { id: 454, venueMatched: true, summary: '', windows: [exact] };
+  assert.deepEqual(verifiedPreviewWindows(row, exact.date, 2).windows, [{ start: 600, end: 1080, lastEntry: undefined }]);
+  assert.deepEqual(verifiedPreviewWindows({ ...row, windows: [{ ...exact, start: '2026-12-20T10:00:00+05:30' }] }, exact.date, 2).windows, []);
+  const recurring = verifiedPreviewWindows({ ...row, windows: [], hoursRules: [rule] }, exact.date, 2);
+  assert.deepEqual(matchingHours(recurring.rules ?? [], '2026-12-23')?.windows, [{ start: 600, end: 1080, lastEntry: undefined }]);
+});
+
 test('orders feasible stops, uses the fixed session duration and reserves the hotel leg', () => {
   const outcome = optimizeAutomaticHotspotPreview({ candidates: [show, tea], roads, start: 540, deadline: 1200, origin: 0, hotel: -1 });
   assert.deepEqual(outcome?.stops.map(stop => [stop.id, stop.start, stop.end, stop.fallback]), [
