@@ -5,6 +5,7 @@ import { readTeaMuseumOfficialHours, teaMuseumOfficialUrls } from '../src/module
 import { optimizeAutomaticHotspotPreview, type PreviewCandidate } from '../src/modules/itineraries/services/automatic-hotspot-preview.optimizer';
 import { previewRoadMatrix } from '../src/modules/itineraries/services/automatic-hotspot-preview.service';
 import { reviewSavedHotspotVisit } from '../src/modules/itineraries/services/automatic-hotspot-schedule-review';
+import { approvedStops, isPreviewDate, matchingHours, validatedHoursRules, type HoursRule } from '../src/modules/itineraries/services/automatic-hotspot-reuse';
 
 const roads = new Map([
   [0, new Map([[1, 25], [2, 190], [-1, 180]])],
@@ -15,6 +16,30 @@ const tea: PreviewCandidate = { id: 1, name: 'Tea Museum', priority: 7, rating: 
   preference: 'morning', windows: [{ start: 600, end: 1020 }] };
 const show: PreviewCandidate = { id: 2, name: 'Kathakali', priority: 5, rating: 4, phase: 2, duration: 120,
   windows: [{ start: 1020, end: 1080, lastEntry: 1005, fixed: true }] };
+
+test('reuses verified recurring hours on a new date, honoring closures and seasonal bounds', () => {
+  const open: HoursRule = { weekdays: [0, 2, 3, 4, 5, 6], date: null, from: '2026-12-01', through: '2026-12-31',
+    closed: false, start: '09:00', end: '17:00', lastEntry: '16:30', source: 'https://madrascrocodilebank.org/visit_us' };
+  const recurringClosure = { ...open, weekdays: [1], closed: true, start: null, end: null, lastEntry: null };
+  const exception = { ...recurringClosure, weekdays: [], date: '2026-12-24', from: null, through: null };
+  const rules = validatedHoursRules(453, [open, recurringClosure, exception, { ...open, source: 'https://other.example/' }]);
+  assert.equal(rules.length, 3);
+  assert.deepEqual(matchingHours(rules, '2026-12-17')?.windows, [{ start: 540, end: 1020, lastEntry: 990 }]);
+  assert.equal(matchingHours(rules, '2026-12-21')?.closed, true);
+  assert.equal(matchingHours(rules, '2026-12-24')?.closed, true);
+  assert.equal(matchingHours(rules, '2027-01-07'), undefined);
+  assert.equal(isPreviewDate('2026-02-30'), false);
+});
+
+test('keeps approved order and places at most one stop per slot', () => {
+  const roads = new Map([0, 1, 2, 3, -1].map(id => [id, new Map([0, 1, 2, 3, -1].map(target => [target, 10]))]));
+  const options = [1, 2, 3].map(id => ({ ...tea, id, duration: 30, phase: 0, preference: undefined }));
+  const stops = [{ id: 3, alternateId: 2 }, { id: 1 }];
+  const plan = { roads, start: 600, deadline: 1200, origin: 0, hotel: -1, approvedStops: stops };
+  assert.deepEqual(optimizeAutomaticHotspotPreview({ ...plan, candidates: options })?.stops.map(stop => stop.id), [3, 1]);
+  assert.deepEqual(optimizeAutomaticHotspotPreview({ ...plan, candidates: options.filter(stop => stop.id !== 3) })?.stops.map(stop => stop.id), [2, 1]);
+  assert.equal(approvedStops([{ id: 1, alternateId: 2 }, { id: 2 }]), undefined);
+});
 
 test('orders feasible stops, uses the fixed session duration and reserves the hotel leg', () => {
   const outcome = optimizeAutomaticHotspotPreview({ candidates: [show, tea], roads, start: 540, deadline: 1200, origin: 0, hotel: -1 });

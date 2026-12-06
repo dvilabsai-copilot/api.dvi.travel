@@ -4,6 +4,9 @@ const tourismDomains = ['keralatourism.org', 'incredibleindia.gov.in', 'kfdc.ker
 const operatorDomains = new Map<number, string[]>([
   [207, ['periyartigerreserve.org']],
   [221, ['kdhptea.com', 'booking.kdhptea.com']],
+  [451, ['indiaseashellmuseum.in']],
+  [453, ['madrascrocodilebank.org']],
+  [454, ['dakshinachitra.net']],
   [488, ['elephantjunction.in']],
   [670, ['periyartourism.org']],
   [755, ['periyartourism.org']],
@@ -14,6 +17,13 @@ export const teaMuseumOfficialUrls = [
   'https://www.keralatourism.org/munnar/tata-tea-museum',
   'https://www.incredibleindia.gov.in/en/kerala/munnar/kannan-devan-tea-museum',
 ] as const;
+
+export const preferredHotspotPages = new Map<number, readonly string[]>([
+  [221, teaMuseumOfficialUrls],
+  [451, ['https://indiaseashellmuseum.in/visit/']],
+  [453, ['https://madrascrocodilebank.org/visit_us']],
+  [454, ['https://dakshinachitra.net/visit/']],
+]);
 
 export function officialHotspotDomains(id: number): string[] {
   return [...tourismDomains, ...(operatorDomains.get(id) ?? [])];

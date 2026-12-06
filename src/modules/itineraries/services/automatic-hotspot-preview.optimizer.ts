@@ -1,4 +1,5 @@
 import { LUNCH_END_SECONDS, overlapsLunch } from '../engines/helpers/timeline-lunch-policy';
+import type { ApprovedStop } from './automatic-hotspot-reuse';
 
 export type VisitPreference = 'morning' | 'evening';
 
@@ -25,7 +26,7 @@ type PreviewStop = {
   fallback: boolean;
 };
 
-type Schedule = { stops: PreviewStop[]; time: number; at: number; phase: number; score: number; drive: number };
+type Schedule = { stops: PreviewStop[]; time: number; at: number; phase: number; score: number; drive: number; approvedIndex: number; primaryCount: number };
 export type PreviewRoads = ReadonlyMap<number, ReadonlyMap<number, number>>;
 
 function preferredHours(preference?: VisitPreference): [number, number] | undefined {
@@ -59,14 +60,21 @@ export function optimizeAutomaticHotspotPreview(input: {
   origin: number;
   hotel: number;
   reserveLunch?: boolean;
+  approvedStops?: ApprovedStop[];
 }) {
-  const { candidates, roads, start, deadline, origin, hotel, reserveLunch = false } = input;
+  const { candidates, roads, start, deadline, origin, hotel, reserveLunch = false, approvedStops } = input;
+  const approvedOrder = new Map<number, { index: number; primary: boolean }>();
+  approvedStops?.forEach((stop, index) => {
+    approvedOrder.set(stop.id, { index, primary: true });
+    if (stop.alternateId) approvedOrder.set(stop.alternateId, { index, primary: false });
+  });
   const travel = (from: number, to: number) => roads.get(from)?.get(to) ?? Infinity;
   const arriveAfterTravel = (time: number, duration: number) =>
     (reserveLunch && overlapsLunch(time * 60, (time + duration) * 60) ? LUNCH_END_SECONDS / 60 : time) + duration;
-  const initial: Schedule = { stops: [], time: start, at: origin, phase: 0, score: 0, drive: 0 };
+  const initial: Schedule = { stops: [], time: start, at: origin, phase: 0, score: 0, drive: 0, approvedIndex: -1, primaryCount: 0 };
   const hotelArrival = (schedule: Schedule) => arriveAfterTravel(schedule.time, travel(schedule.at, hotel));
-  const compare = (a: Schedule, b: Schedule) => b.score - a.score || hotelArrival(a) - hotelArrival(b) ||
+  const compare = (a: Schedule, b: Schedule) => (approvedStops ? b.stops.length - a.stops.length || b.primaryCount - a.primaryCount : 0) ||
+    b.score - a.score || hotelArrival(a) - hotelArrival(b) ||
     a.stops.map(stop => stop.id).join(',').localeCompare(b.stops.map(stop => stop.id).join(','));
   let best = hotelArrival(initial) <= deadline ? initial : undefined;
   let frontier = [initial];
@@ -74,7 +82,9 @@ export function optimizeAutomaticHotspotPreview(input: {
     const next: Schedule[] = [];
     for (const state of frontier) {
       for (const candidate of candidates) {
-        if (candidate.phase < state.phase || state.stops.some(stop => stop.id === candidate.id) || !Number.isFinite(travel(state.at, hotel))) continue;
+        const approved = approvedOrder.get(candidate.id);
+        if ((approvedStops && (!approved || approved.index <= state.approvedIndex)) || candidate.phase < state.phase ||
+            state.stops.some(stop => stop.id === candidate.id) || !Number.isFinite(travel(state.at, hotel))) continue;
         const leg = travel(state.at, candidate.id);
         const arrive = arriveAfterTravel(state.time, leg);
         for (const visit of visitOptions(candidate, arrive, reserveLunch)) {
@@ -85,6 +95,7 @@ export function optimizeAutomaticHotspotPreview(input: {
             (leg + travel(candidate.id, hotel) - travel(state.at, hotel)) * 0.1;
           next.push({
             at: candidate.id, time: visit.end, phase: candidate.phase, score, drive,
+            approvedIndex: approved?.index ?? -1, primaryCount: state.primaryCount + Number(approved?.primary ?? false),
             stops: [...state.stops, { id: candidate.id, name: candidate.name, arrive, preference: candidate.preference, ...visit }],
           });
         }

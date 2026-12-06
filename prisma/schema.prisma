@@ -6657,6 +6657,21 @@ model staah_reservation {
   @@index([received_at], map: "idx_staah_reservation_received")
 }
 
+model dvi_hotspot_verified_hours {
+  hotspot_id   Int      @id
+  venue_key    String   @db.VarChar(64)
+  rules        Json
+  verified_at  DateTime @db.DateTime(3)
+  recheck_at   DateTime @db.DateTime(3)
+}
+
+model dvi_approved_hotspot_day_plans {
+  route_key    String   @id @db.VarChar(64)
+  stops        Json
+  approved_by  Int
+  approved_at  DateTime @db.DateTime(3)
+}
+
 model dvi_itinerary_reusable_templates {
   template_id          BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
   source_location      String   @db.VarChar(255)
