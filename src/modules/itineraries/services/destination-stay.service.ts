@@ -15,7 +15,10 @@ type Snapshot = { days: DraftRoadContext[]; ratings: StayRating[]; preference: S
 
 function useIntelligence(context: DraftRoadContext, entries: Map<number, IntelligenceEntry>) {
   const { day, roads } = context;
-  return dailyRoadEligibility({ ...day, candidates: day.candidates.map(candidate => {
+  const held = day.candidates.filter(candidate => entries.get(candidate.id)?.routingHold);
+  const heldIds = new Set(held.map(candidate => candidate.id));
+  const checked = dailyRoadEligibility({ ...day, blockers: [...day.blockers, ...day.fixed.filter(stop => heldIds.has(stop.id))
+    .map(stop => `Coordinates for saved commitment ${stop.name} need review.`)], candidates: day.candidates.filter(candidate => !heldIds.has(candidate.id)).map(candidate => {
     const entry = entries.get(candidate.id);
     if (!entry) return candidate;
     const review = approvedOpening(entry, day.date);
@@ -26,6 +29,8 @@ function useIntelligence(context: DraftRoadContext, entries: Map<number, Intelli
       hours: review.closed ? 'closed' as const : review.windows.length ? 'official' as const : 'unknown' as const,
       sources: review.sources } : candidate;
   }) }, roads);
+  return { ...checked, ineligible: [...checked.ineligible, ...held.map(candidate => ({ id: candidate.id, name: candidate.name,
+    reason: 'Venue entrance coordinates need review before routing.' }))] };
 }
 
 function moveStart(context: DraftRoadContext, start: number) {

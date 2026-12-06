@@ -20,7 +20,7 @@ const geoFields = { hotspot_ID: true, hotspot_name: true, hotspot_type: true, ho
   hotspot_location: true, hotspot_to_location: true, city_boundaries: true } as const;
 
 export type ReviewedHours = { source: string; weekdays: number[]; date: string | null; windows: PreviewWindow[]; checkedOn: string };
-export type IntelligenceEntry = StayRating & { masterFingerprint: string; evidence: ReviewedHours[] };
+export type IntelligenceEntry = StayRating & { masterFingerprint: string; evidence: ReviewedHours[]; routingHold?: boolean };
 const validNumber = (value: unknown, min: number, max: number) => typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
 const stringList = (max: number) => ({ type: 'array', items: { type: 'string' }, maxItems: max });
 const ratingProperties = {
@@ -167,10 +167,11 @@ export class DestinationIntelligenceService {
     const state = await this.current(destination);
     const catalogue = new Map(state.catalogue.map(item => [item.id, item]));
     const ratings = readStayRatings(suggestions, new Set(catalogue.keys()));
+    const heldLocations = new Set((suggestions as IntelligenceEntry[]).filter(entry => entry.routingHold === true).map(entry => entry.id));
     if (evidence.some(item => !catalogue.has(item.id) || !ratings.some(rating => rating.id === item.id))) {
       throw new BadRequestException('Link evidence to a hotspot in the reviewed draft.');
     }
-    const entries = ratings.map(item => ({ ...item, masterFingerprint: catalogue.get(item.id)!.fingerprint,
+    const entries = ratings.map(item => ({ ...item, masterFingerprint: catalogue.get(item.id)!.fingerprint, routingHold: heldLocations.has(item.id),
       evidence: readReviewedHours(item.id, evidence.find(row => row.id === item.id)?.rules ?? []) }));
     try {
       const saved = await this.db.dvi_destination_intelligence_versions.create({ data: { destination: state.destination,

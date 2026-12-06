@@ -231,7 +231,7 @@ export class SightseeingTemplatesService {
     const cities = new Set([cityKey(definition.profile.from.name), cityKey(definition.profile.to.name)]);
     return catalogue.intelligence.filter(row => cities.has(row.destination)).flatMap(row => (row.entries as unknown as IntelligenceEntry[])
       .filter(entry => ids.has(entry.id)).map(entry => [row.destination, entry.id, entry.rank, entry.importance, entry.classification, entry.preference,
-        entry.family, entry.pilgrimage, entry.heritage, entry.adventure, entry.cluster, entry.admission,
+        entry.family, entry.pilgrimage, entry.heritage, entry.adventure, entry.cluster, entry.admission, entry.routingHold ?? false,
         entry.evidence.filter(item => item.date ? new Date(item.date).getUTCDay() === definition.profile.weekday : item.weekdays.includes(definition.profile.weekday))
           .map(item => [item.date, item.weekdays, item.windows.map(window => [window.start, window.end, window.lastEntry ?? null])]),
         Boolean(row.approved_at && Date.now() - row.approved_at.getTime() < 30 * 86400_000)]));
