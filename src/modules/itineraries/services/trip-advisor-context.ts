@@ -252,6 +252,8 @@ export class TripAdvisorContextService {
     return { planId,
       endpointSources: routes.map((route, index) => ({
         routeId: route.itinerary_route_ID,
+        pickupHotelId: index > 0 ? selectedHotels.get(routes[index - 1].itinerary_route_ID)?.hotelId ?? null : null,
+        overnightHotelId: selectedHotels.get(route.itinerary_route_ID)?.hotelId ?? null,
         pickupHotelPoint: index > 0 ? hotelByRoute.get(routes[index - 1].itinerary_route_ID)?.point ?? null : null,
         overnightHotelPoint: hotelByRoute.get(route.itinerary_route_ID)?.point ?? null,
       })),

@@ -45,6 +45,26 @@ function savedDrive(rows: dvi_itinerary_route_hotspot_details[]) {
 export class DailyOptimizationContextService {
   constructor(private readonly db: PrismaService, private readonly advisor: TripAdvisorContextService) {}
 
+  private async matchingHotelPoint(hotelId: number | null) {
+    if (!hotelId) return null;
+    const selected = await this.db.dvi_hotel.findUnique({ where: { hotel_id: hotelId },
+      select: { hotel_name: true, hotel_address: true, hotel_latitude: true, hotel_longitude: true } });
+    const direct = tripPoint(selected?.hotel_latitude, selected?.hotel_longitude);
+    if (direct || !selected?.hotel_name?.trim() || !selected.hotel_address?.trim()) return direct;
+    // Local hotel masters can contain multiple supplier rows for the very same property.
+    // Use only a full address and name match, and require the matching rows to agree on the location.
+    const matches = await this.db.dvi_hotel.findMany({ where: {
+      hotel_name: selected.hotel_name, hotel_address: selected.hotel_address,
+      deleted: false, status: 1, hotel_latitude: { not: null }, hotel_longitude: { not: null },
+    }, orderBy: { hotel_id: 'asc' }, select: { hotel_latitude: true, hotel_longitude: true } });
+    const valid = matches.flatMap(row => {
+      const point = tripPoint(row.hotel_latitude, row.hotel_longitude);
+      return point ? [point] : [];
+    });
+    const locations = new Set(valid.map(point => `${point.lat.toFixed(4)},${point.lon.toFixed(4)}`));
+    return locations.size === 1 ? valid[0] : null;
+  }
+
   async load(quoteId: string, number: number, previewDate?: string): Promise<{ planId: number; day: SavedDay }> {
     const { planId, context, endpointSources } = await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
@@ -93,6 +113,13 @@ export class DailyOptimizationContextService {
     const warnings: string[] = [];
     const startPoint = { ref: START, name: facts.start.name ?? facts.from, point: facts.start.point };
     const endPoint = { ref: END, name: facts.end.name ?? facts.to, point: facts.end.point };
+    const [pickupHotelPoint, overnightHotelPoint] = await Promise.all([
+      facts.pickupHotel ? evidence.pickupHotelPoint ?? this.matchingHotelPoint(evidence.pickupHotelId) : null,
+      facts.selectedHotel && !facts.departureDay
+        ? evidence.overnightHotelPoint ?? this.matchingHotelPoint(evidence.overnightHotelId) : null,
+    ]);
+    if (facts.pickupHotel) startPoint.point = pickupHotelPoint;
+    if (facts.selectedHotel && !facts.departureDay) endPoint.point = overnightHotelPoint;
     const terminalStart = number === 1 && context.arrival.mode !== 'road' ? context.arrival.location : '';
     const terminalEnd = facts.departureDay && context.departure.mode !== 'road' ? context.departure.location : '';
     for (const [terminal, savedName, endpoint, side] of [
@@ -115,8 +142,8 @@ export class DailyOptimizationContextService {
         : tripPoint(location?.destination_location_lattitude, location?.destination_location_longitude);
     }
     if (!startPoint.point || !endPoint.point) blockers.push('The start or end coordinates are missing.');
-    if (facts.pickupHotel && !evidence.pickupHotelPoint) blockers.push('Coordinates for the selected pickup hotel are unavailable.');
-    if (facts.selectedHotel && !facts.departureDay && !evidence.overnightHotelPoint) blockers.push('Coordinates for the selected overnight hotel are unavailable.');
+    if (facts.pickupHotel && !pickupHotelPoint) blockers.push('Coordinates for the selected pickup hotel are unavailable.');
+    if (facts.selectedHotel && !facts.departureDay && !overnightHotelPoint) blockers.push('Coordinates for the selected overnight hotel are unavailable.');
     if (number > 1 && !facts.pickupHotel) warnings.push('Pickup uses the saved route location because a pickup hotel is not selected.');
     if (!facts.departureDay && !facts.selectedHotel) warnings.push('Arrival uses the saved route location because an overnight hotel is not selected.');
     for (const via of routeVias) if (!via.point) blockers.push(`Coordinates for required via stop ${via.name} are unavailable.`);

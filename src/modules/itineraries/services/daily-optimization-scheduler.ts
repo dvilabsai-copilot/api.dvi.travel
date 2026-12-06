@@ -85,6 +85,16 @@ type DraftVisit = { ref: string; name: string; kind: 'visit' | 'fixed' | 'via' |
   roadMinutes: number; bufferedDriveMinutes: number; km: number; fallback: boolean };
 type State = { ref: string; time: number; next: number; anchor: number; via: number; fallbacks: number; visits: DraftVisit[] };
 
+function timedLeg(leg: RoadLeg, at: number, final: boolean, lunch: boolean) {
+  const [roadMinutes, km] = leg;
+  // Match the buffered planning allowance and protected lunch used by DVi's hotspot preview.
+  const bufferedDriveMinutes = roadMinutes === 0 && km === 0 && !final
+    ? 0 : Math.ceil(roadMinutes * 1.35) + (final ? 15 : 5);
+  const departPrevious = lunch && overlapsLunch(at * 60, (at + bufferedDriveMinutes) * 60)
+    ? LUNCH_END_SECONDS / 60 : at;
+  return { departPrevious, arrive: departPrevious + bufferedDriveMinutes, roadMinutes, bufferedDriveMinutes, km };
+}
+
 function fixedGroups(fixed: FixedStop[]) {
   const groups: FixedStop[] = [];
   for (const item of fixed) {
@@ -109,14 +119,7 @@ function fitDay({ day, roads, eligible }: DraftRoadContext, chosen: DraftStop[])
   }))]]));
   function arrival(state: State, ref: string) {
     const leg = travel(state.ref, ref);
-    if (!leg) return null;
-    const [roadMinutes, km] = leg;
-    // Same preview allowances used by Automatic Hotspot for in-day and final legs.
-    const bufferedDriveMinutes = roadMinutes === 0 && km === 0 && ref !== END
-      ? 0 : Math.ceil(roadMinutes * 1.35) + (ref === END ? 15 : 5);
-    const departPrevious = day.lunch && overlapsLunch(state.time * 60, (state.time + bufferedDriveMinutes) * 60)
-      ? LUNCH_END_SECONDS / 60 : state.time;
-    return { departPrevious, arrive: departPrevious + bufferedDriveMinutes, roadMinutes, bufferedDriveMinutes, km };
+    return leg ? timedLeg(leg, state.time, ref === END, day.lunch) : null;
   }
   let frontier: State[] = [{ ref: START, time: day.start, next: 0, anchor: 0, via: 0, fallbacks: 0, visits: [] }];
   for (let level = 0; level < chosen.length + fixed.length + day.vias.length; level++) {
@@ -179,7 +182,10 @@ export function validateDailyDraft(context: DraftRoadContext, requested: DraftSt
   const savedVias = day.saved.stops.filter(stop => stop.kind === 'via').map(stop => stop.ref);
   const savedRoad = expectedVias.join(',') === savedVias.join(',')
     ? roadTotal(travel, [START, ...day.saved.stops.map(stop => stop.ref), END]) : null;
-  const direct = roadTotal(travel, [START, ...expectedVias, END]);
+  const directPath = [START, ...expectedVias, END];
+  const directRoad = roadTotal(travel, directPath);
+  const direct = directRoad ? { ...directRoad, arrival: directPath.slice(1).reduce((at, ref, index) =>
+    timedLeg(travel(directPath[index], ref)!, at, ref === END, day.lunch).arrive, day.start) } : null;
   const optional = new Map(context.eligible.map(candidate => [candidate.id, candidate]));
   const unavailable = new Map(context.ineligible.map(item => [item.id, item.reason]));
   const matched: DraftStop[] = [];

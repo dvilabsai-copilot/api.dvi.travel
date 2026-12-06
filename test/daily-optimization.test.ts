@@ -80,6 +80,7 @@ test('does not invent a route when running late, standby, or the road estimate i
   const fixtureDay = fixture([candidate(1)], { departureKind: 'flight', departure: 1140, deadline: 1020, start: 1000, lunch: false });
   const result = validateDailyDraft(dailyRoadEligibility(fixtureDay.day, fixtureDay.roads), [{ id: 1, preference: null }]);
   assert.equal(result.proposed, null);
+  assert.ok((result.direct?.arrival ?? 0) > fixtureDay.day.deadline);
   assert.equal(result.status, 'conflict');
   assert.match(result.blockers[0], /cutoff/);
   assert.equal(validateDailyDraft(dailyRoadEligibility(fixtureDay.day, null), []).proposed, null);
