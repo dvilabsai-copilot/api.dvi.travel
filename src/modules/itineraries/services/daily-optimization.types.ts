@@ -59,4 +59,5 @@ export type SavedDay = {
   warnings: string[];
 };
 export type DraftRoads = { refs: string[]; matrix: (RoadLeg | null)[][] } | null;
-export type DraftRoadContext = { day: SavedDay; roads: DraftRoads; eligible: EligibleStop[]; ineligible: { id: number; name: string; reason: string }[] };
+export type DraftRoadContext = { day: SavedDay; roads: DraftRoads; eligible: EligibleStop[];
+  ineligible: { id: number; name: string; reason: string; admissionUnconfirmed?: boolean }[] };

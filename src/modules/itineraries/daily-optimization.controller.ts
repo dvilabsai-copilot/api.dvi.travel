@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, NotFoundException, Param, ParseIntPipe, Post, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, NotFoundException, Param, ParseIntPipe, Post, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { isPreviewDate } from './services/automatic-hotspot-reuse';
 import { DailyOptimizationService } from './services/daily-optimization.service';
@@ -46,6 +46,24 @@ export class DailyOptimizationController {
       return { id: item.id, preference: item.preference };
     });
     return this.optimizer.revise(quoteId.toUpperCase(), day, id, stops, actor);
+  }
+
+  @Get()
+  @Header('Cache-Control', 'no-store')
+  saved(@Param('quoteId') quoteId: string, @Param('day', ParseIntPipe) day: number,
+    @Req() req: Request, @Query('previewDate') date?: string) {
+    this.authorize(req, quoteId, day);
+    if (date !== undefined && !isPreviewDate(date)) throw new BadRequestException('Enter a valid preview date (YYYY-MM-DD).');
+    return this.optimizer.saved(quoteId.toUpperCase(), day, date);
+  }
+
+  @Post('drafts/:id/recalculate')
+  @Header('Cache-Control', 'no-store')
+  recalculate(@Param('quoteId') quoteId: string, @Param('day', ParseIntPipe) day: number, @Param('id', ParseIntPipe) id: number,
+    @Req() req: Request) {
+    const actor = this.authorize(req, quoteId, day);
+    if (id < 1) throw new BadRequestException('Invalid draft ID.');
+    return this.optimizer.recalculate(quoteId.toUpperCase(), day, id, actor);
   }
 
   @Get('drafts/:id/audit')

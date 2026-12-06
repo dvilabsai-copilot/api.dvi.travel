@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { PrismaService } from '../src/prisma.service';
 import type { DailyOptimizationContextService } from '../src/modules/itineraries/services/daily-optimization-context';
 import { dailyOptimizationAdvice, dailyOptimizationRequest } from '../src/modules/itineraries/services/daily-optimization-luna';
-import { dailyRoadEligibility, validateDailyDraft } from '../src/modules/itineraries/services/daily-optimization-scheduler';
+import { dailyRoadEligibility, optimizeDailyDraft, validateDailyDraft } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import { DailyOptimizationService } from '../src/modules/itineraries/services/daily-optimization.service';
 import type { Candidate, DraftRoads, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 
@@ -37,7 +37,7 @@ test('keeps required vias and fixed commitments, and compares actual ordered jou
   ] });
   const context = dailyRoadEligibility(day, roads);
   const result = validateDailyDraft(context, [{ id: 1, preference: 'morning' }, { id: 2, preference: 'evening' }]);
-  assert.equal(result.status, 'fits');
+  assert.equal(result.status, 'provisional');
   assert.notEqual(result.saved.road?.minutes, result.direct?.minutes);
   assert.equal(result.saved.recordedDriveMinutes, 536);
   assert.equal(result.saved.scheduledDriveMinutes, 315);
@@ -84,9 +84,40 @@ test('does not invent a route when running late, standby, or the road estimate i
   assert.equal(result.status, 'conflict');
   assert.match(result.blockers[0], /cutoff/);
   assert.equal(validateDailyDraft(dailyRoadEligibility(fixtureDay.day, null), []).proposed, null);
+  assert.equal(validateDailyDraft(dailyRoadEligibility(fixtureDay.day, null), []).status, 'unavailable');
   fixtureDay.day.vehicle = 'standby';
   fixtureDay.day.blockers = ['The vehicle is on standby for this day.'];
   assert.equal(validateDailyDraft(dailyRoadEligibility(fixtureDay.day, fixtureDay.roads), []).status, 'conflict');
+});
+
+test('replaces a weaker seed stop and fills gaps from the catalogue with no Luna additions', () => {
+  const { day, roads } = fixture([candidate(1, { priority: 6, duration: 180 }),
+    candidate(2, { priority: 2, duration: 120 }), candidate(3, { priority: 7, duration: 30 })], { lunch: false, deadline: 840 });
+  const context = dailyRoadEligibility(day, roads);
+  const seed = [{ id: 1, preference: null }, { id: 2, preference: null }];
+  assert.deepEqual(validateDailyDraft(context, seed).placed.map(stop => stop.id), [1]);
+  const result = optimizeDailyDraft(context, seed, []);
+  assert.deepEqual([...result.validation.placed.map(stop => stop.id)].sort(), [2, 3]);
+  assert.deepEqual(result.autoAdded, [3]);
+  assert.match(result.rejectedSuggestions[0].reason, /stronger priority/);
+  assert.deepEqual(optimizeDailyDraft(context, seed, []), result);
+});
+
+test('protects terminal margins and distinguishes a required tight transfer from unavailable admission', () => {
+  const { day, roads } = fixture([candidate(1, { hours: 'official' }), candidate(2, { hours: 'admission-unverified' })],
+    { deadline: 670, departureKind: 'flight', lunch: false });
+  day.points.find(point => point.ref === 'end')!.name = 'Domestic airport';
+  const context = dailyRoadEligibility(day, roads);
+  const result = optimizeDailyDraft(context, [{ id: 1, preference: null }], []);
+  assert.deepEqual(result.validation.placed, []);
+  assert.equal(result.validation.status, 'verified');
+  assert.equal(result.validation.policy.minutes, 30);
+  assert.match(result.rejectedSuggestions[0].reason, /arrival margin/);
+  assert.equal(result.validation.admission[0].id, 2);
+  const manual = validateDailyDraft(context, [{ id: 1, preference: null }]);
+  assert.equal(manual.status, 'tight');
+  day.deadline = 610;
+  assert.equal(validateDailyDraft(context, []).status, 'tight');
 });
 
 test('validates structured Luna recommendations against the eligible catalogue', () => {
@@ -146,6 +177,13 @@ test('saves validated drafts, inserts a feasible addition, and recalculates revi
   const cached = await service.generate(day.quoteId, 2, undefined, false, 1);
   assert.equal(cached.id, edit.id);
   assert.equal(cached.reused, true);
+  assert.equal(paid, 1);
+  const recalculated = await service.recalculate(day.quoteId, 2, edit.id, 1);
+  assert.equal(recalculated.recalculated, true);
+  assert.equal(recalculated.apiRequests, 0);
+  assert.deepEqual(recalculated.validation.placed.map(stop => stop.id).toSorted(), [1, 2]);
+  assert.equal((await service.recalculate(day.quoteId, 2, edit.id, 1)).id, recalculated.id);
+  assert.equal((await service.saved(day.quoteId, 2)).id, recalculated.id);
   assert.equal(paid, 1);
   const weekday = await service.generate(day.quoteId, 2, '2026-12-17', false, 1);
   assert.equal(weekday.date, '2026-12-17');

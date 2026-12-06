@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { BadRequestException, ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma, type dvi_daily_optimization_drafts } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service';
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import { DAILY_OPTIMIZER_PROMPT, dailyOptimizationAdvice, dailyOptimizationRequest, emptyOptimizationAdvice, type OptimizationAdvice } from './daily-optimization-luna';
-import { dailyRoadEligibility, validateDailyDraft } from './daily-optimization-scheduler';
-import { MAX_DRAFT_STOPS, type DraftRoadContext, type DraftStop, type SavedDay } from './daily-optimization.types';
+import { dailyRoadEligibility, optimizeDailyDraft, validateDailyDraft } from './daily-optimization-scheduler';
+import { type DraftRoadContext, type DraftStop, type SavedDay } from './daily-optimization.types';
 import { itineraryAiModel, tripAdvisorUsage, type TripAdvisorProviderResponse } from './trip-advisor-luna';
 import { tripAdvisorRoadTable } from './trip-advisor-road';
 
@@ -13,7 +14,7 @@ const endpoint = 'https://api.openai.com/v1/responses';
 const lifetime = 24 * 60 * 60 * 1000;
 const validationVersion = 1;
 type DraftRow = dvi_daily_optimization_drafts;
-type Source = 'ai' | 'approved' | 'rules' | 'edit';
+type Source = 'ai' | 'approved' | 'rules' | 'edit' | 'optimize';
 type DraftValidation = ReturnType<typeof validateDailyDraft>;
 type Result = { recommendation: OptimizationAdvice; validation: DraftValidation; autoAdded: number[]; rejectedSuggestions: DraftValidation['skipped'] };
 
@@ -28,7 +29,10 @@ function freshApproval(context: DraftRoadContext): DraftStop[] | null {
   for (const step of context.day.approved) {
     const options = [step.id, step.alternateId].flatMap(id =>
       id !== undefined && eligible.has(id) ? [{ id, preference: step.preference ?? null }] : []);
-    const next = options.find(stop => validateDailyDraft(context, [...chosen, stop]).status !== 'conflict');
+    const next = options.find(stop => {
+      const result = validateDailyDraft(context, [...chosen, stop]);
+      return result.status === 'verified' || result.status === 'provisional';
+    });
     if (!next) return null;
     chosen.push(next);
   }
@@ -36,42 +40,14 @@ function freshApproval(context: DraftRoadContext): DraftStop[] | null {
 }
 
 function buildModelDraft(context: DraftRoadContext, recommendation: OptimizationAdvice): Result {
-  const eligible = new Map(context.eligible.map(stop => [stop.id, stop]));
-  const toDraft = ({ id, preference }: DraftStop) => ({ id, preference: eligible.get(id)?.preference ?? preference });
-  const first = validateDailyDraft(context, recommendation.sequence.map(toDraft));
-  let chosen = first.placed;
-  const rejectedSuggestions = [...first.skipped];
-  const attempted = new Set(recommendation.sequence.map(stop => stop.id));
-  for (const failure of first.skipped) {
-    const alt = recommendation.alternatives.find(item => item.insteadOf === failure.id && !attempted.has(item.id));
-    if (!alt || chosen.some(item => item.id === alt.id)) continue;
-    attempted.add(alt.id);
-    const wantedIndex = recommendation.sequence.findIndex(item => item.id === failure.id);
-    const nextId = recommendation.sequence.slice(wantedIndex + 1).find(item => chosen.some(stop => stop.id === item.id))?.id;
-    const nextIndex = nextId === undefined ? chosen.length : chosen.findIndex(item => item.id === nextId);
-    const adjusted = [...chosen.slice(0, nextIndex), toDraft({ id: alt.id, preference: null }), ...chosen.slice(nextIndex)];
-    if (validateDailyDraft(context, adjusted).status !== 'conflict') chosen = adjusted;
-  }
-  const autoAdded: number[] = [];
-  for (const addition of recommendation.additional) {
-    if (chosen.length >= MAX_DRAFT_STOPS || autoAdded.length === 2) break;
-    if (chosen.some(stop => stop.id === addition.id)) continue;
-    const insert = toDraft(addition);
-    const options = Array.from({ length: chosen.length + 1 }, (_, i) =>
-      validateDailyDraft(context, [...chosen.slice(0, i), insert, ...chosen.slice(i)]));
-    const best = options.filter(option => option.status !== 'conflict' && option.proposed)
-      .sort((a, b) => (a.proposed?.arrival ?? Infinity) - (b.proposed?.arrival ?? Infinity))[0];
-    if (best) {
-      chosen = best.placed;
-      autoAdded.push(addition.id);
-    } else rejectedSuggestions.push({ id: addition.id, reason: 'This suggested addition does not fit without moving another accepted stop.' });
-  }
-  return { recommendation, validation: validateDailyDraft(context, chosen), autoAdded, rejectedSuggestions };
+  return { recommendation, ...optimizeDailyDraft(context, recommendation.sequence,
+    [...recommendation.alternatives.map(stop => ({ id: stop.id, preference: null })), ...recommendation.additional]) };
 }
 
 function view(draft: DraftRow, root: DraftRow, reused: boolean, apiRequests: number) {
-  const { day, eligible, ineligible } = root.road_context as unknown as DraftRoadContext;
-  return { id: draft.id, rootId: root.id, source: root.source, revision: draft.source === 'edit', reused, apiRequests,
+  const { day, roads } = root.road_context as unknown as DraftRoadContext;
+  const { eligible, ineligible } = dailyRoadEligibility(day, roads);
+  return { id: draft.id, rootId: root.id, source: root.source, revision: draft.source === 'edit', recalculated: draft.source === 'optimize', reused, apiRequests,
     generatedAt: root.created_at, expiresAt: new Date(root.created_at.getTime() + lifetime),
     quoteId: day.quoteId, day: day.day, date: day.date, savedDate: day.savedDate, route: day.route,
     start: day.start, deadline: day.deadline, departureKind: day.departureKind, departure: day.departure,
@@ -132,8 +108,8 @@ export class DailyOptimizationService {
         sequence: approved.map(stop => ({ ...stop, reason: 'Reused from a previously approved order and validated against this day.' })) };
       return save('approved', { recommendation, validation: validateDailyDraft(context, approved), autoAdded: [], rejectedSuggestions: [] });
     }
-    if (!matrix || !context.eligible.length || validation.status === 'conflict') {
-      return save('rules', { recommendation: emptyOptimizationAdvice, validation, autoAdded: [], rejectedSuggestions: [] });
+    if (!matrix || !context.eligible.length || !validation.proposed || validation.status === 'tight') {
+      return save('rules', buildModelDraft(context, emptyOptimizationAdvice));
     }
     const key = process.env.OPENAI_API_KEY?.trim();
     if (!key) throw new ServiceUnavailableException('The server is missing the OpenAI credential for daily optimization.');
@@ -164,8 +140,35 @@ export class DailyOptimizationService {
     }
   }
 
-  async revise(quoteId: string, number: number, draftId: number, stops: DraftStop[], actorId: number) {
+  async saved(quoteId: string, number: number, date?: string) {
+    const { planId, day } = await this.contexts.load(quoteId, number, date);
+    const root = await this.db.dvi_daily_optimization_drafts.findFirst({ where: {
+      plan_id: planId, route_id: day.routeId, context_hash: hash(day, itineraryAiModel()), root_id: null, status: 'complete',
+    }, orderBy: { id: 'desc' } });
+    if (!root) throw new NotFoundException('There is no saved draft for this day and date.');
+    const latest = await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: root.id }, orderBy: { id: 'desc' } });
+    return view(latest ?? root, root, true, 0);
+  }
+
+  async recalculate(quoteId: string, number: number, draftId: number, actorId: number) {
     const { row, root, context } = await this.loadDraft(quoteId, number, draftId);
+    const latest = await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: root.id }, orderBy: { id: 'desc' } });
+    const previousResult = row.result as unknown as Result;
+    const checked = dailyRoadEligibility(context.day, context.roads);
+    const result = buildModelDraft(checked, previousResult.recommendation);
+    if (latest && latest.id !== row.id) {
+      if (latest.source === 'optimize' && latest.previous_id === row.id && isDeepStrictEqual(latest.result, result)) {
+        return view(latest, root, true, 0);
+      }
+      throw new ConflictException('A newer revision exists. Reopen this day to load it.');
+    }
+    if (isDeepStrictEqual(previousResult, result)) return view(row, root, true, 0);
+    return this.saveRevision(row, root, result, actorId, 'optimize');
+  }
+
+  async revise(quoteId: string, number: number, draftId: number, stops: DraftStop[], actorId: number) {
+    const { row, root, context: stored } = await this.loadDraft(quoteId, number, draftId);
+    const context = dailyRoadEligibility(stored.day, stored.roads);
     const { day, planId } = await this.contexts.load(quoteId, number, context.day.date);
     if (planId !== root.plan_id || day.routeId !== root.route_id || hash(day, itineraryAiModel()) !== root.context_hash ||
         Date.now() - root.created_at.getTime() >= lifetime) {
@@ -174,21 +177,23 @@ export class DailyOptimizationService {
     const allowed = new Set(context.eligible.map(stop => stop.id));
     if (stops.some(stop => !allowed.has(stop.id))) throw new BadRequestException('Choose only eligible hotspots from this draft.');
     const previousResult = row.result as unknown as Result;
-    if (JSON.stringify(previousResult.validation.requested) === JSON.stringify(stops)) return view(row, root, true, 0);
+    if (previousResult.validation.policy && isDeepStrictEqual(previousResult.validation.requested, stops)) return view(row, root, true, 0);
     const result: Result = { ...previousResult, autoAdded: previousResult.autoAdded.filter(id => stops.some(stop => stop.id === id)),
       validation: validateDailyDraft(context, stops) };
+    return this.saveRevision(row, root, result, actorId, 'edit');
+  }
+
+  private async saveRevision(row: DraftRow, root: DraftRow, result: Result, actorId: number, source: 'edit' | 'optimize') {
     try {
       const revision = await this.db.dvi_daily_optimization_drafts.create({ data: {
-        plan_id: planId, route_id: day.routeId, quote_id: quoteId, context_hash: root.context_hash, requested_by: actorId,
-        root_id: root.id, previous_id: row.id, source: 'edit', status: 'complete', result: json(result),
+        plan_id: root.plan_id, route_id: root.route_id, quote_id: root.quote_id, context_hash: root.context_hash, requested_by: actorId,
+        root_id: root.id, previous_id: row.id, source, status: 'complete', result: json(result),
       } });
       return view(revision, root, false, 0);
     } catch (error) {
       if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
       const newer = await this.db.dvi_daily_optimization_drafts.findUnique({ where: { previous_id: row.id } });
-      if (newer && JSON.stringify((newer.result as unknown as Result).validation.requested) === JSON.stringify(stops)) {
-        return view(newer, root, true, 0);
-      }
+      if (newer?.source === source && isDeepStrictEqual(newer.result, result)) return view(newer, root, true, 0);
       throw new ConflictException('A newer revision exists. Reopen this day to load it.');
     }
   }
