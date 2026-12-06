@@ -1,0 +1,50 @@
+export type TripPoint = { lat: number; lon: number };
+export type RoadLeg = [minutes: number, kilometres: number];
+
+export function tripPoint(latitude: unknown, longitude: unknown): TripPoint | null {
+  if (latitude == null || longitude == null || !String(latitude).trim() || !String(longitude).trim()) return null;
+  const lat = Number(latitude);
+  const lon = Number(longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) return null;
+  return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) };
+}
+
+export function distanceFromRoute(point: TripPoint, anchors: TripPoint[]) {
+  const xScale = 111 * Math.cos(point.lat * Math.PI / 180);
+  const vectors = anchors.map(anchor => ({ x: (anchor.lon - point.lon) * xScale, y: (anchor.lat - point.lat) * 111 }));
+  if (vectors.length === 1) return Math.hypot(vectors[0].x, vectors[0].y);
+  return Math.min(...vectors.slice(1).map((b, i) => {
+    const a = vectors[i];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const t = Math.max(0, Math.min(1, -(a.x * dx + a.y * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(a.x + t * dx, a.y + t * dy);
+  }));
+}
+
+export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof fetch = fetch): Promise<(RoadLeg | null)[][] | null> {
+  if (points.length < 2 || points.length > 60) return null;
+  const route = process.env.OSRM_BASE_URL?.trim().replace(/\/+$/, '').replace('/route/v1/', '/table/v1/');
+  const tables = [...new Set([process.env.ROUTE_OPT_OSRM_TABLE_URL?.trim().replace(/\/+$/, ''), route,
+    'https://routing.openstreetmap.de/routed-car/table/v1/driving', 'https://router.project-osrm.org/table/v1/driving'])];
+  const coordinates = points.map(({ lon, lat }) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join(';');
+  for (const table of tables) {
+    if (!table || !/^https?:\/\/[^/?#]+\/.*table\/v1\/[^/?#]+$/.test(table)) continue;
+    try {
+      const response = await request(`${table}/${coordinates}?annotations=duration,distance`, { signal: AbortSignal.timeout(4200), redirect: 'error' });
+      if (!response.ok) continue;
+      const { code, durations, distances } = await response.json() as { code: string; durations?: unknown[][]; distances?: unknown[][] };
+      const size = points.length;
+      const valid = (rows?: unknown[][]): rows is unknown[][] => Array.isArray(rows) && rows.length === size &&
+        rows.every(row => Array.isArray(row) && row.length === size);
+      if (code !== 'Ok' || !valid(durations) || !valid(distances)) continue;
+      return durations.map((row, i) => row.map((seconds, j) => {
+        const metres = distances[i][j];
+        return typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 &&
+          typeof metres === 'number' && Number.isFinite(metres) && metres >= 0
+          ? [Math.ceil(seconds / 60), Math.round(metres / 100) / 10] : null;
+      }));
+    } catch { /* Try the next routing provider. Stored travel rows remain available. */ }
+  }
+  return null;
+}
