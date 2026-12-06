@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { verifiedPreviewWindows } from '../src/modules/itineraries/services/automatic-hotspot-luna';
+import { readTeaMuseumOfficialHours, teaMuseumOfficialUrls } from '../src/modules/itineraries/services/automatic-hotspot-official-sources';
 import { optimizeAutomaticHotspotPreview, type PreviewCandidate } from '../src/modules/itineraries/services/automatic-hotspot-preview.optimizer';
 import { previewRoadMatrix } from '../src/modules/itineraries/services/automatic-hotspot-preview.service';
 
@@ -36,16 +37,41 @@ test('rejects an early show when arrival misses its earlier reporting time', () 
 
 test('checks source, exact date and number of remaining seats before using a fixed session', () => {
   const session = { start: '17:00', end: '18:00', lastEntry: '16:45', scope: 'session' as const,
-    date: '2026-12-08', availableSeats: 2, source: 'https://example.org/show' };
-  const row = { id: 2, venueMatched: true, summary: '', windows: [
+    date: '2026-12-08', availableSeats: 2, source: 'https://www.periyartourism.org/show/kathakali' };
+  const row = { id: 755, venueMatched: true, summary: '', windows: [
     { ...session, start: '09:00', availableSeats: null },
     { ...session, start: '10:00', availableSeats: 1 },
     { ...session, start: '11:00', date: '2026-12-09' },
     { ...session, start: '12:00', source: 'javascript:alert(1)' },
+    { ...session, start: '13:00', source: 'https://periyartourism.org.example.net/show' },
+    { ...session, start: '14:00', source: 'https://elephantjunction.in/show' },
     session,
   ] };
   assert.deepEqual(verifiedPreviewWindows(row, '2026-12-08', 2).windows,
     [{ start: 1020, end: 1080, lastEntry: 1005, fixed: true }]);
+});
+
+test('only official source hours can affect the shared museum visiting window', () => {
+  const general = { start: '09:00', end: '17:00', lastEntry: null, scope: 'general' as const,
+    date: '2026-12-08', availableSeats: null };
+  const row = { id: 221, venueMatched: true, summary: '', windows: [
+    { ...general, start: '08:00', end: '11:00', source: 'https://kdhpteatest.aabasoft.info/tea-museum/' },
+    { ...general, start: '10:00', source: teaMuseumOfficialUrls[0] },
+    { ...general, source: teaMuseumOfficialUrls[1] },
+  ] };
+  const evidence = verifiedPreviewWindows(row, '2026-12-08', 2);
+  assert.deepEqual(evidence.windows, [{ start: 600, end: 1020 }]);
+  assert.deepEqual(evidence.sources, [...teaMuseumOfficialUrls]);
+});
+
+test('reads both official government pages and uses their later opening time', async () => {
+  const request: typeof fetch = async url => String(url) === teaMuseumOfficialUrls[0]
+    ? new Response('<p>The museum is open from 10.00 a.m. to 5.00 p.m. on all days.</p>')
+    : new Response('<p>Opening time - 09:00 AM</p><p>Closing time - 05:00 PM</p>');
+  assert.deepEqual(await readTeaMuseumOfficialHours(request), [{ start: 600, end: 1020 }]);
+  const unavailable: typeof fetch = async (url, options) => String(url) === teaMuseumOfficialUrls[1]
+    ? new Response(null, { status: 503 }) : request(url, options);
+  await assert.rejects(readTeaMuseumOfficialHours(unavailable), /Official Tea Museum hours are unavailable/);
 });
 
 test('uses a reachable road provider when the configured table fails', async () => {
