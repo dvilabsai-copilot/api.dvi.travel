@@ -134,7 +134,9 @@ export class DestinationStayService {
       const existing = plan.days[index].validation;
       if (!input.singleDay && existing.proposed?.stops.some(stop => stop.kind === 'visit')) return [];
       const directMinutes = existing.direct?.bufferedDriveMinutes;
-      const beforeLunch = directMinutes !== undefined && day.lunch
+      const lunchWouldApply = requiresLunch({ isArrivalDay: false, isDepartureDay: false, arrivalSeconds: 0,
+        routeStartSeconds: 0, routeEndSeconds: day.deadline * 60 });
+      const beforeLunch = directMinutes !== undefined && lunchWouldApply
         ? Math.floor((LUNCH_START_SECONDS / 60 - directMinutes) / 30) * 30 : null;
       const starts = [...new Set([day.start - 60, day.start - 120, day.start - 180,
         ...(beforeLunch === null ? [] : [beforeLunch, beforeLunch - 60])])].filter(start => start >= 300 && start < day.start);
