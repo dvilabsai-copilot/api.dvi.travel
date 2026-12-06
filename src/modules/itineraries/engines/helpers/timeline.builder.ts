@@ -77,6 +77,7 @@ import {
   SameCityHotspotPolicyConfig,
   SameCityRoutePolicyContext,
 } from './same-city-hotspot-priority-policy';
+import { LUNCH_END_SECONDS, LUNCH_LABEL, requiresLunch, overlapsLunch, lunchSafeDeparture, outsideLunch } from './timeline-lunch-policy';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -138,6 +139,7 @@ interface CarryForwardHotspot extends SelectedHotspot {
 }
 
 interface CandidateFeasibilityInput {
+  reserveLunch?: boolean;
   tx: Tx;
   route: RouteRow;
   isLastRoute: boolean;
@@ -163,6 +165,7 @@ interface CandidateFeasibilityInput {
 }
 
 interface CandidateFeasibilityResult {
+  lunchTravelStartTime?: string;
   feasible: boolean;
   reason?: string;
   startSeconds?: number;
@@ -599,6 +602,7 @@ const reservedSameCityHotspotIdsByRoute =
 
     const hotspotRows: HotspotDetailRow[] = [];
     const parkingRows: ParkingChargeRow[] = [];
+    const lunchRouteIds = new Set<number>();
 
  // Track hotspots already added to THIS generated plan during this build.
  // IMPORTANT:
@@ -958,6 +962,15 @@ for (const route of scopedRoutes) {
  // These are set by user manual edits via PATCH /api/v1/itineraries/:planId/route/:routeId/times
  // Do NOT override with hardcoded times here.
  // Conditional overrides (e.g., early-arrival deferred flow) are applied later after arrival policy evaluation.
+      const reserveLunch = requiresLunch({
+        isArrivalDay: isFirstRoute,
+        isDepartureDay: isLastRoute,
+        arrivalSeconds: this.extractPlanTimeOfDaySeconds(plan.trip_start_date_and_time) ??
+          this.extractPlanTimeOfDaySeconds(plan.pick_up_date_and_time) ?? timeToSeconds(routeStartTime),
+        routeStartSeconds: timeToSeconds(routeStartTime),
+        routeEndSeconds: timeToSeconds(routeEndTime),
+      });
+      if (reserveLunch) lunchRouteIds.add(Number(route.itinerary_route_ID));
       if ((route as any).vehicle_usage === 'STANDBY') {
         const leisure = this.buildFreeTimeBreakRow({ planId, routeId: route.itinerary_route_ID, order, startTime: routeStartTime, endTime: routeEndTime, userId: createdByUserId });
         const ownTransfer = String(route.location_name ?? '').trim().toLowerCase() !== String(route.next_visiting_location ?? '').trim().toLowerCase();
@@ -1598,7 +1611,7 @@ const getTransportDay1CandidateEndSeconds = (
         });
       }
 
- // NO LUNCH BREAKS OR TIME CUTOFFS - User can schedule all hotspots and delete unwanted ones from UI
+ // Lunch reservation is evaluated separately from existing route cutoffs.
  // Day 1: Schedule ALL top priority hotspots without time constraints
  // User can reach hotel at any time
 
@@ -1971,6 +1984,7 @@ const prepareAutomaticApproach = async (queue: SelectedHotspot[], candidates: Se
         tx, currentLocationName, String(master.hotspot_location || ''), from, directionCoords(hs),
       ));
       const projected = await this.evaluateCandidateInsertion({
+        reserveLunch,
         tx, route, isLastRoute, routeStartSeconds, routeEndSeconds: getTransportDay1CandidateEndSeconds(false),
         currentTime: secondsToTime(startSeconds + Math.max(0, roadSeconds - estimated)),
         currentLocationName, currentCoords: from, destinationCoords: destCityCoords,
@@ -2221,6 +2235,18 @@ if (isHouseboatDay) {
             travelToDestSeconds,
           } = travelProjection;
 
+          let lunchDay1Departure: number | null = null;
+          if (reserveLunch) {
+            const shifted = lunchSafeDeparture(currentTimeSeconds, travelDurationSeconds, absoluteVisitStartSeconds, absoluteVisitEndSeconds);
+            if (shifted) {
+              lunchDay1Departure = shifted.departure;
+              absoluteVisitStartSeconds = shifted.evaluationDeparture + travelDurationSeconds;
+              absoluteVisitEndSeconds = absoluteVisitStartSeconds + hotspotDurationSeconds;
+              timeAfterTravel = secondsToTime(wrapToDay(absoluteVisitStartSeconds));
+              timeAfterSightseeing = secondsToTime(wrapToDay(absoluteVisitEndSeconds));
+              if ((travelToDestSeconds == null || absoluteVisitEndSeconds + travelToDestSeconds > routeEndSeconds)) continue;
+            }
+          }
  // Get day of week for operating hours check
           const jsDay = route.itinerary_route_date ? new Date(route.itinerary_route_date).getDay() : 0;
           const dayOfWeek = (jsDay + 6) % 7;
@@ -2260,6 +2286,7 @@ if (isHouseboatDay) {
               nextWindowStartSeconds += 86400;
             }
 
+            if (reserveLunch && overlapsLunch(nextWindowStartSeconds, nextWindowStartSeconds + hotspotDurationSeconds)) nextWindowStartSeconds = LUNCH_END_SECONDS;
             const waitedVisitEndSeconds = nextWindowStartSeconds + hotspotDurationSeconds;
             if (waitedVisitEndSeconds <= routeEndSeconds) {
               const waitedCheck = this.checkHotspotOperatingHoursFromMap(
@@ -2282,6 +2309,7 @@ if (isHouseboatDay) {
           }
 
 
+          if (reserveLunch && (overlapsLunch(absoluteVisitStartSeconds, absoluteVisitEndSeconds) || (travelToDestSeconds == null || absoluteVisitEndSeconds + travelToDestSeconds > routeEndSeconds))) continue;
           if (!operatingCheck.canVisitNow) {
  // No operating hours available - skip
             this.logHotspotCandidateEvaluation({
@@ -2406,8 +2434,8 @@ if (isHouseboatDay) {
             (isHotelPreferenceEarlyArrival || isVehicleHotelRestEarlyArrival) &&
             lastAddedHotspotId === null;
           const currentOrder = order;
-          let travelStartTime = shoppingSchedulingStartTime;
-          let travelStartSeconds = currentTimeSeconds;
+          let travelStartSeconds = lunchDay1Departure ?? currentTimeSeconds;
+          let travelStartTime = lunchDay1Departure === null ? shoppingSchedulingStartTime : secondsToTime(wrapToDay(travelStartSeconds));
           let alignedDepartureFromHotel = false;
 
           const currentTimeBeforeShoppingStart =
@@ -2450,7 +2478,8 @@ if (isHouseboatDay) {
             openingWindowStartSeconds !== null
           ) {
             const desiredDepartureSeconds = openingWindowStartSeconds - travelDurationSeconds;
-            if (desiredDepartureSeconds > currentTimeSeconds) {
+            if (desiredDepartureSeconds > travelStartSeconds &&
+                (!reserveLunch || !overlapsLunch(desiredDepartureSeconds, openingWindowStartSeconds))) {
               travelStartSeconds = desiredDepartureSeconds;
               travelStartTime = secondsToTime(wrapToDay(desiredDepartureSeconds));
               alignedDepartureFromHotel = true;
@@ -2636,7 +2665,7 @@ if (isHouseboatDay) {
 
  // Legacy Day-1 prepend gap-fill mutates existing row orders and is disabled by default.
  // Enable only for controlled rollback testing.
-        const enableDay1LegacyPrependGapFill = process.env.ENABLE_DAY1_LEGACY_PREPEND_GAP_FILL === '1';
+        const enableDay1LegacyPrependGapFill = !reserveLunch && process.env.ENABLE_DAY1_LEGACY_PREPEND_GAP_FILL === '1';
 
  // GAP-FILLING: Try to insert skipped hotspots into time gaps before first hotspot
         const skippedHotspots = selectedHotspots.filter(sh => !isHotspotAlreadyPlanned(sh.hotspot_ID) &&
@@ -4260,7 +4289,7 @@ const PASS_STRICT = 1;
 
           if (pass === PASS_STRICT) hotspotsToTry = await prepareAutomaticApproach(hotspotsToTry, strictPassHotspots);
 
- // Build travel + hotspot segments in order (NO LUNCH BREAKS OR CUTOFF CHECKS)
+ // Build travel + hotspot segments in order with the existing feasibility gates.
         for (let hsIdx = 0; hsIdx < hotspotsToTry.length; hsIdx++) {
         const sh = hotspotsToTry[hsIdx];
 
@@ -4882,6 +4911,7 @@ if (
         );
 
         const sharedFeasibility = await this.evaluateCandidateInsertion({
+          reserveLunch,
           tx,
           route,
           isLastRoute,
@@ -5248,7 +5278,7 @@ if (!sharedFeasibility.feasible) {
         const isEarlyArrivalHotelDeparture =
           (isHotelPreferenceEarlyArrival || isVehicleHotelRestEarlyArrival) &&
           lastAddedHotspotId === null;
-        let travelStartTime = shoppingSchedulingStartTime;
+        let travelStartTime = sharedFeasibility.lunchTravelStartTime || shoppingSchedulingStartTime;
         let alignedDepartureFromHotel = false;
 
         if (
@@ -5260,7 +5290,8 @@ if (!sharedFeasibility.feasible) {
           const currentAbsoluteSeconds = this.toAbsoluteSecondsForRoute(shoppingSchedulingStartTime, routeStartSeconds);
           const desiredDepartureSeconds = sharedFeasibility.startSeconds - travelDurationSeconds;
 
-          if (desiredDepartureSeconds > currentAbsoluteSeconds) {
+          if (desiredDepartureSeconds > currentAbsoluteSeconds &&
+              (!reserveLunch || !overlapsLunch(desiredDepartureSeconds, sharedFeasibility.startSeconds))) {
             travelStartTime = secondsToTime(wrapToDay(desiredDepartureSeconds));
             alignedDepartureFromHotel = true;
 
@@ -5481,7 +5512,7 @@ if (!sharedFeasibility.feasible) {
  // PHP parity: adjusted route hotspot end time is computed once per route.
  // Do not dynamically relax/recompute cutoff after each hotspot.
 
- // NO LUNCH BREAK LOGIC - removed per user request
+ // Lunch reservation is persisted after scheduling.
 
  // 2.d) PARKING CHARGE ROWS for this hotspot (one per vendor vehicle)
         const parkingRowsForHotspot = await this.parkingBuilder.buildForHotspot(tx, {
@@ -5580,9 +5611,11 @@ if (!sharedFeasibility.feasible) {
 
           const travelSeconds = timeToSeconds(travelTime);
           const currentAbsSeconds = this.toAbsoluteSecondsForRoute(currentTime, routeStartSeconds);
-          const arrivalSeconds = currentAbsSeconds + travelSeconds;
+          const lunchSafeTravelStart = reserveLunch && overlapsLunch(currentAbsSeconds, currentAbsSeconds + travelSeconds)
+            ? LUNCH_END_SECONDS : currentAbsSeconds;
+          const arrivalSeconds = lunchSafeTravelStart + travelSeconds;
 
-          if (arrivalSeconds > slot.startSeconds || slot.endSeconds > routeEndSeconds) {
+          if ((reserveLunch && overlapsLunch(slot.startSeconds, slot.endSeconds)) || arrivalSeconds > slot.startSeconds || slot.endSeconds > routeEndSeconds) {
             continue;
           }
 
@@ -5603,12 +5636,13 @@ if (!sharedFeasibility.feasible) {
           const isEarlyArrivalHotelDeparture =
             (isHotelPreferenceEarlyArrival || isVehicleHotelRestEarlyArrival) &&
             lastAddedHotspotId === null;
-          let travelStartTime = currentTime;
+          let travelStartTime = reserveLunch ? secondsToTime(wrapToDay(lunchSafeTravelStart)) : currentTime;
           let alignedDepartureFromHotel = false;
 
           if (isEarlyArrivalHotelDeparture) {
             const desiredDepartureSeconds = slot.startSeconds - travelSeconds;
-            if (desiredDepartureSeconds > currentAbsSeconds) {
+            if (desiredDepartureSeconds > lunchSafeTravelStart &&
+                (!reserveLunch || !overlapsLunch(desiredDepartureSeconds, slot.startSeconds))) {
               travelStartTime = secondsToTime(wrapToDay(desiredDepartureSeconds));
               alignedDepartureFromHotel = true;
 
@@ -5648,7 +5682,7 @@ if (!sharedFeasibility.feasible) {
 
           const alignStartTime = secondsToTime(slot.startSeconds);
           if (!alignedDepartureFromHotel && arrivalSeconds < slot.startSeconds) {
-            const travelEnd = secondsToTime(currentAbsSeconds + travelSeconds);
+            const travelEnd = secondsToTime(arrivalSeconds);
             const waitGapSeconds = slot.startSeconds - arrivalSeconds;
             if (waitGapSeconds >= FREE_TIME_THRESHOLD_SECONDS) {
               hotspotRows.push(
@@ -5940,6 +5974,7 @@ if (!sharedFeasibility.feasible) {
 
  const sharedCycle4Feasibility =
   await this.evaluateCandidateInsertion({
+    reserveLunch,
     tx,
     route,
     isLastRoute,
@@ -6155,7 +6190,7 @@ if (!sharedCycle4Feasibility.feasible) {
               order: currentOrder,
               item_type: 3,
               travelLocationType,
-              startTime: cycle4ShoppingSchedulingStartTime,
+              startTime: sharedCycle4Feasibility.lunchTravelStartTime || cycle4ShoppingSchedulingStartTime,
               userId: createdByUserId,
               sourceLocationName: currentLocationName,
               destinationLocationName: hotspotLocationName,
@@ -6592,8 +6627,9 @@ if (!sharedCycle4Feasibility.feasible) {
             ),
           };
 
-          const sharedManualFeasibility =
+          let sharedManualFeasibility =
             await this.evaluateCandidateInsertion({
+              reserveLunch,
               tx,
               route,
               isLastRoute,
@@ -6705,6 +6741,7 @@ if (!sharedCycle4Feasibility.feasible) {
 
  // Recalculate timing for manual hotspot after eviction
               const reevaluatedManualFeasibility = await this.evaluateCandidateInsertion({
+                reserveLunch,
                 tx,
                 route,
                 isLastRoute,
@@ -6732,6 +6769,7 @@ if (!sharedCycle4Feasibility.feasible) {
               });
 
               if (reevaluatedManualFeasibility.feasible) {
+                if (reserveLunch) sharedManualFeasibility = reevaluatedManualFeasibility;
                 canInsert = true;
                 break;
               }
@@ -6771,7 +6809,7 @@ if (!sharedCycle4Feasibility.feasible) {
                 order: currentOrder,
                 item_type: 3,
                 travelLocationType,
-                startTime: currentTime,
+                startTime: sharedManualFeasibility.lunchTravelStartTime || currentTime,
                 userId: createdByUserId,
                 sourceLocationName: currentLocationName,
                 destinationLocationName: hotspotLocationName,
@@ -8062,6 +8100,41 @@ if (
       }
     }
 
+    // Persist one fixed lunch row per eligible route. Do not hide conflicting visits
+    // or create a break on top of an actual drive. Existing flexible waits are split.
+    for (const routeId of lunchRouteIds) {
+      const rows = hotspotRows.filter(row => Number(row.itinerary_route_ID) === routeId);
+      if (!rows.length) continue;
+      const readSeconds = (value: any) => timeToSeconds(TimeConverter.toTimeString(value));
+      const flexible = (row: HotspotDetailRow) => Number(row.item_type) === 3 && Number(row.allow_break_hours) === 1 && Number(row.allow_via_route) !== 1;
+      const overlapping = rows.filter(row => overlapsLunch(readSeconds(row.hotspot_start_time), readSeconds(row.hotspot_end_time)));
+      const blocking = overlapping.find(row => !flexible(row));
+      if (blocking) {
+        throw new Error(`Lunch Break 01:00 PM–01:45 PM conflicts with fixed itinerary movement/visit on route ${routeId}. Adjust the route timing and rebuild.`);
+      }
+      const lunchOrder = overlapping[0]?.hotspot_order ?? rows.find(row => readSeconds(row.hotspot_start_time) >= LUNCH_END_SECONDS)?.hotspot_order ?? Math.max(...rows.map(row => Number(row.hotspot_order))) + 1;
+      for (const row of overlapping) {
+        const index = hotspotRows.indexOf(row);
+        const parts = outsideLunch(readSeconds(row.hotspot_start_time), readSeconds(row.hotspot_end_time));
+        const replacements = parts.map(([start, end]) => {
+          const part = this.buildFreeTimeBreakRow({ planId, routeId, order: row.hotspot_order,
+            startTime: secondsToTime(start), endTime: secondsToTime(end), userId: createdByUserId });
+          part.via_location_name = row.via_location_name;
+          return part as HotspotDetailRow;
+        });
+        hotspotRows.splice(index, 1, ...replacements);
+      }
+      const lunch = this.buildFreeTimeBreakRow({ planId, routeId, order: Number(lunchOrder),
+        startTime: '13:00:00', endTime: '13:45:00', userId: createdByUserId });
+      lunch.via_location_name = LUNCH_LABEL;
+      const insertAt = hotspotRows.findIndex(row => Number(row.itinerary_route_ID) === routeId && readSeconds(row.hotspot_start_time) >= LUNCH_END_SECONDS);
+      if (insertAt >= 0) hotspotRows.splice(insertAt, 0, lunch);
+      else {
+        const lastIndex = hotspotRows.reduce((last, row, index) => Number(row.itinerary_route_ID) === routeId ? index : last, -1);
+        hotspotRows.splice(lastIndex + 1, 0, lunch);
+      }
+    }
+
  // FINAL VALIDATION: Enforce route_end_time constraints before returning
  // Check each row to ensure it doesn't exceed its route's end time
     const routeEndTimesMap = new Map<number, number>();
@@ -8425,7 +8498,25 @@ if (
   private async evaluateCandidateInsertion(
     input: CandidateFeasibilityInput,
   ): Promise<CandidateFeasibilityResult> {
-    return this.candidateFeasibilityService.evaluateCandidateInsertion(input);
+    const initial = await this.candidateFeasibilityService.evaluateCandidateInsertion(input);
+    if (!input.reserveLunch || !initial.feasible || initial.startSeconds == null || initial.endSeconds == null || !initial.travelTimeToHotspot) return initial;
+    const current = this.toAbsoluteSecondsForRoute(input.currentTime, input.routeStartSeconds);
+    const travel = timeToSeconds(initial.travelTimeToHotspot);
+    const shifted = lunchSafeDeparture(current, travel, initial.startSeconds, initial.endSeconds);
+    if (!shifted) return initial;
+    const evaluated = await this.candidateFeasibilityService.evaluateCandidateInsertion({
+      ...input,
+      rejectIfOutsideOperatingWindow: true,
+      currentTime: secondsToTime(wrapToDay(shifted.evaluationDeparture)),
+    });
+    if (!evaluated.feasible || evaluated.startSeconds == null || evaluated.endSeconds == null ||
+        overlapsLunch(evaluated.startSeconds, evaluated.endSeconds)) {
+      return { feasible: false, reason: 'lunch_window_visit_does_not_fit' };
+    }
+    return {
+      ...evaluated,
+      lunchTravelStartTime: secondsToTime(wrapToDay(shifted.departure)),
+    };
   }
 
   private async evaluateAnchorGapInsertion(
