@@ -1,12 +1,12 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import type { dvi_hotspot_timing, dvi_itinerary_route_hotspot_details } from '@prisma/client';
+import type { dvi_hotspot_timing, dvi_itinerary_route_details, dvi_itinerary_route_hotspot_details } from '@prisma/client';
 import { buildCandidateMap } from '../../../../scripts/analyze-itinerary-hotspot-scenarios';
 import { PrismaService } from '../../../prisma.service';
 import { requiresLunch } from '../engines/helpers/timeline-lunch-policy';
 import { parseHotelSelectionSnapshot } from '../utils/hotel-selection-identity.util';
 import { buildHotelSelectionState } from '../utils/hotel-selection-view-state.util';
 import { hotspotVenueKey, matchingHours, validatedHoursRules } from './automatic-hotspot-reuse';
-import { distanceFromRoute, tripAdvisorRoadTable, tripPoint, type TripPoint } from './trip-advisor-road';
+import { distanceFromRoute, tripAdvisorRoadTable, tripPoint, type RoadTravel, type TripPoint } from './trip-advisor-road';
 
 const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 const active = { deleted: 0, status: 1 };
@@ -38,11 +38,24 @@ export function tripAdvisorMasterHours(rows: dvi_hotspot_timing[], weekday: numb
 
 function pointLabel(name: string | null, point: TripPoint | null) { return { name, point }; }
 
+function travelEvent(location: string | null, at: Date | null, transportType: number) {
+  const mode = transportType === 1 ? 'flight' : transportType === 2 ? 'train' : 'road';
+  return { location: label(location), date: localDate(at), time: clock(at), transportType, mode };
+}
+
+function fixedLunch(route: dvi_itinerary_route_details, arrival: Date | null, isArrivalDay: boolean, isDepartureDay: boolean) {
+  return requiresLunch({ isArrivalDay, isDepartureDay,
+    arrivalSeconds: (minutes(arrival) ?? minutes(route.route_start_time) ?? 0) * 60,
+    routeStartSeconds: (minutes(route.route_start_time) ?? 0) * 60,
+    routeEndSeconds: (minutes(route.route_end_time) ?? 0) * 60 })
+    ? { start: '13:00', end: '13:45' } : null;
+}
+
 @Injectable()
 export class TripAdvisorContextService {
   constructor(private readonly db: PrismaService) {}
 
-  async load(quoteId: string) {
+  private async loadPlan(quoteId: string) {
     const plan = await this.db.dvi_itinerary_plan_details.findFirst({ where: { itinerary_quote_ID: quoteId, deleted: 0 },
       orderBy: { itinerary_plan_ID: 'desc' }, select: {
         itinerary_plan_ID: true, arrival_location: true, departure_location: true, trip_start_date_and_time: true,
@@ -51,10 +64,70 @@ export class TripAdvisorContextService {
         selected_hotel_group_type: true, transport_overnight_location_name: true,
       } });
     if (!plan) throw new NotFoundException('Itinerary not found.');
+    return plan;
+  }
+
+  private async loadRoutes(planId: number) {
+    const routes = await this.db.dvi_itinerary_route_details.findMany({ where: { itinerary_plan_ID: planId, ...active },
+      orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_ID: 'asc' }] });
+    if (!routes.length) throw new NotFoundException('No saved itinerary days were found.');
+    return routes;
+  }
+
+  async loadCommitments(quoteId: string) {
+    const plan = await this.loadPlan(quoteId);
+    const planId = plan.itinerary_plan_ID;
+    const [routes, vias, activities, manualVisits] = await Promise.all([
+      this.loadRoutes(planId),
+      this.db.dvi_itinerary_via_route_details.findMany({ where: { itinerary_plan_ID: planId, ...active },
+        orderBy: { itinerary_via_route_ID: 'asc' }, select: { itinerary_route_ID: true, itinerary_via_location_name: true } }),
+      this.db.dvi_itinerary_route_activity_details.findMany({ where: { itinerary_plan_ID: planId, ...active },
+        orderBy: [{ activity_order: 'asc' }, { route_activity_ID: 'asc' }], select: {
+          itinerary_route_ID: true, activity_ID: true, activity_start_time: true, activity_end_time: true,
+        } }),
+      this.db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId, ...active, item_type: 4, hotspot_plan_own_way: 1 },
+        orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }], select: {
+          itinerary_route_ID: true, hotspot_ID: true, hotspot_start_time: true, hotspot_end_time: true,
+        } }),
+    ]);
+    const [activityNames, hotspotNames] = await Promise.all([
+      this.db.dvi_activity.findMany({ where: { activity_id: { in: activities.map(row => row.activity_ID) } },
+        select: { activity_id: true, activity_title: true } }),
+      this.db.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: manualVisits.map(row => row.hotspot_ID) } },
+        select: { hotspot_ID: true, hotspot_name: true } }),
+    ]);
+    const last = routes[routes.length - 1];
+    return {
+      arrival: travelEvent(plan.arrival_location, plan.trip_start_date_and_time, plan.arrival_type),
+      pickup: { date: localDate(plan.pick_up_date_and_time), time: clock(plan.pick_up_date_and_time) },
+      departure: travelEvent(plan.departure_location, plan.trip_end_date_and_time, plan.departure_type),
+      reportBy: { date: localDate(last.itinerary_route_date), time: clock(last.route_end_time) },
+      days: routes.map((route, index) => {
+        const id = route.itinerary_route_ID;
+        const isDepartureDay = index === routes.length - 1;
+        return { day: index + 1, date: localDate(route.itinerary_route_date),
+          overnightDestination: isDepartureDay ? null : label(route.next_visiting_location),
+          hotelCutoff: isDepartureDay ? null : clock(route.route_end_time),
+          lunch: fixedLunch(route, plan.trip_start_date_and_time, index === 0, isDepartureDay),
+          via: vias.filter(row => row.itinerary_route_ID === id).map(row => label(row.itinerary_via_location_name)).filter(Boolean),
+          activities: activities.filter(row => row.itinerary_route_ID === id).map(row => ({
+            name: label(activityNames.find(name => name.activity_id === row.activity_ID)?.activity_title) || 'Saved activity',
+            start: clock(row.activity_start_time), end: clock(row.activity_end_time),
+          })),
+          manualVisits: manualVisits.filter(row => row.itinerary_route_ID === id).map(row => ({
+            name: label(hotspotNames.find(name => name.hotspot_ID === row.hotspot_ID)?.hotspot_name) || 'Saved manual visit',
+            start: clock(row.hotspot_start_time), end: clock(row.hotspot_end_time),
+          })),
+        };
+      }),
+    };
+  }
+
+  async load(quoteId: string) {
+    const plan = await this.loadPlan(quoteId);
     const planId = plan.itinerary_plan_ID;
     const [routes, timeline, vias, bookedActivities, hotels, catalogue] = await Promise.all([
-      this.db.dvi_itinerary_route_details.findMany({ where: { itinerary_plan_ID: planId, ...active },
-        orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_ID: 'asc' }] }),
+      this.loadRoutes(planId),
       this.db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId, ...active },
         orderBy: [{ itinerary_route_ID: 'asc' }, { hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }] }),
       this.db.dvi_itinerary_via_route_details.findMany({ where: { itinerary_plan_ID: planId, ...active },
@@ -71,7 +144,6 @@ export class TripAdvisorContextService {
         hotspot_duration: true, hotspot_priority: true, hotspot_rating: true,
       } }),
     ]);
-    if (!routes.length) throw new NotFoundException('No saved itinerary days were found.');
 
     const group = hotels.some(row => row.group_type === plan.selected_hotel_group_type)
       ? plan.selected_hotel_group_type! : hotels[0]?.group_type ?? 1;
@@ -160,10 +232,7 @@ export class TripAdvisorContextService {
         vehicleUsage: route.vehicle_usage, ownTransportConfirmed: route.own_transport_confirmed,
         routeStart: clock(route.route_start_time), firstDriveStarts: clock(directDrive?.hotspot_start_time ?? null),
         routeDeadline: clock(route.route_end_time),
-        lunch: requiresLunch({ isArrivalDay: index === 0, isDepartureDay,
-          arrivalSeconds: (minutes(plan.trip_start_date_and_time) ?? minutes(route.route_start_time) ?? 0) * 60,
-          routeStartSeconds: (minutes(route.route_start_time) ?? 0) * 60, routeEndSeconds: (minutes(route.route_end_time) ?? 0) * 60 })
-          ? { start: '13:00', end: '13:45' } : null,
+        lunch: fixedLunch(route, plan.trip_start_date_and_time, index === 0, isDepartureDay),
         storedRoute: stored ? { kilometres: stored.distance, driveDuration: stored.duration } : null,
         timeline: rows.map(row => this.timelineRow(row, master.get(row.hotspot_ID)?.hotspot_name)),
         savedActivities: bookedActivities.filter(row => row.itinerary_route_ID === id).map(row => ({
@@ -182,8 +251,9 @@ export class TripAdvisorContextService {
     ]);
     return { planId, context: {
       quoteId, timeZone: 'Asia/Kolkata', nights: plan.no_of_nights,
-      arrival: { location: label(plan.arrival_location), date: localDate(plan.trip_start_date_and_time), time: clock(plan.trip_start_date_and_time), transportType: plan.arrival_type },
-      departure: { location: label(plan.departure_location), date: localDate(plan.trip_end_date_and_time), time: clock(plan.trip_end_date_and_time), transportType: plan.departure_type },
+      arrival: travelEvent(plan.arrival_location, plan.trip_start_date_and_time, plan.arrival_type),
+      departure: { ...travelEvent(plan.departure_location, plan.trip_end_date_and_time, plan.departure_type),
+        reportBy: clock(routes[routes.length - 1].route_end_time) },
       pickupTime: clock(plan.pick_up_date_and_time), transportOnlyOvernight: label(plan.transport_overnight_location_name) || null,
       party: { adults: plan.total_adult, children: plan.total_children, infants: plan.total_infants },
       itineraryPreference: plan.itinerary_preference, hotelRecommendationGroup: group,
@@ -211,7 +281,9 @@ export class TripAdvisorContextService {
   }
 
   async addRoadFacts(context: Awaited<ReturnType<TripAdvisorContextService['load']>>['context']) {
-    const travelDays: (typeof context.travelDays[number] & { roadTravel: unknown })[] = [];
+    const travelDays: (typeof context.travelDays[number] & {
+      roadTravel: (RoadTravel & { units: string[]; estimateSource: string }) | null;
+    })[] = [];
     // Keep concurrent road requests bounded on longer quotations.
     for (let i = 0; i < context.travelDays.length; i += 4) {
       travelDays.push(...await Promise.all(context.travelDays.slice(i, i + 4).map(async day => {

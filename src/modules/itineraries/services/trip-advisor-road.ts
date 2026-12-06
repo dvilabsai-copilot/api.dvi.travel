@@ -1,6 +1,23 @@
 export type TripPoint = { lat: number; lon: number };
 export type RoadLeg = [minutes: number, kilometres: number];
 
+export type RoadTravel = { refs: string[]; matrix: (RoadLeg | null)[][] };
+
+export function tripAdvisorRouteEstimate(roadTravel: RoadTravel | null | undefined, waypointCount: number) {
+  if (!roadTravel) return null;
+  const refs = ['start', ...Array.from({ length: waypointCount }, (_, i) => `via${i + 1}`), 'end'];
+  const indexes = refs.map(ref => roadTravel.refs.indexOf(ref));
+  let driveMinutes = 0;
+  let roadKm = 0;
+  for (let i = 1; i < indexes.length; i++) {
+    const leg = roadTravel.matrix[indexes[i - 1]]?.[indexes[i]];
+    if (!leg) return null;
+    driveMinutes += leg[0];
+    roadKm += leg[1];
+  }
+  return { driveMinutes, roadKm: Math.round(roadKm * 10) / 10 };
+}
+
 export function tripPoint(latitude: unknown, longitude: unknown): TripPoint | null {
   if (latitude == null || longitude == null || !String(latitude).trim() || !String(longitude).trim()) return null;
   const lat = Number(latitude);

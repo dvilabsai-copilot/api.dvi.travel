@@ -19,6 +19,13 @@ export class TripAdvisorController {
     return actorId;
   }
 
+  @Get('commitments')
+  @Header('Cache-Control', 'no-store')
+  commitments(@Param('quoteId') quoteId: string, @Req() req: AdvisorRequest) {
+    this.authorize(req, quoteId);
+    return this.advisor.commitments(quoteId.toUpperCase());
+  }
+
   @Post()
   @Header('Cache-Control', 'no-store')
   recommend(@Param('quoteId') quoteId: string, @Body() body: { regenerate?: unknown } | undefined, @Req() req: AdvisorRequest) {
