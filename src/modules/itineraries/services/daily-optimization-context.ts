@@ -80,8 +80,10 @@ export class DailyOptimizationContextService {
     return locations.size === 1 ? valid[0] : null;
   }
 
-  async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = []): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
-    const { planId, context, endpointSources } = await this.advisor.load(quoteId);
+  async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = [], stay?: {
+    days: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>;
+  }): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
+    const { planId, context, endpointSources } = stay?.trip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
     const evidence = endpointSources[number - 1];
     if (!facts?.date || !evidence) throw new NotFoundException('Itinerary day not found.');
@@ -201,7 +203,7 @@ export class DailyOptimizationContextService {
     fixed.sort((a, b) => a.start - b.start || a.end - b.end || a.id - b.id);
     const fixedIds = new Set(fixed.map(stop => stop.id));
     const others = new Set(context.travelDays.filter(day => day.day !== number)
-      .flatMap(day => day.timeline.filter(row => row.kind === 'hotspot visit' && row.hotspotId).map(row => row.hotspotId!)));
+      .flatMap(day => day.timeline.filter(row => row.kind === 'hotspot visit' && row.hotspotId && !stay?.days.has(day.day)).map(row => row.hotspotId!)));
     const pool = buildCandidateMap(route, rows, routeVias.map(via => via.name), catalogue, storedRoute, others);
     const requiredIds = [...new Set([...savedIds, ...fixedIds])];
     const anchors = [startPoint, ...routeVias, endPoint].flatMap(item => item.point ? [item.point] : []);
@@ -221,7 +223,7 @@ export class DailyOptimizationContextService {
         Number(b.matched) - Number(a.matched) ||
         (a.candidate.rawPriority || 9999) - (b.candidate.rawPriority || 9999) ||
         a.offset - b.offset || a.candidate.hotspotId - b.candidate.hotspotId)
-      .slice(0, Math.min(30, Math.max(0, 58 - requiredIds.length - routeVias.length)));
+      .slice(0, Math.min(stay ? 57 : 30, Math.max(0, 58 - requiredIds.length - routeVias.length)));
     const ids = [...new Set([...requiredIds, ...shortlist.map(item => item.candidate.hotspotId)])];
     const [timings, verified] = await Promise.all([
       this.db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active },

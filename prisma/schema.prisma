@@ -6758,6 +6758,38 @@ model dvi_hotspot_day_plan_uses {
   @@id([version_id, plan_id, route_id, visit_date])
 }
 
+model dvi_destination_intelligence_versions {
+  id             Int       @id @default(autoincrement())
+  destination    String    @db.VarChar(120)
+  version        Int
+  active_key     String?   @unique(map: "uq_destination_intel_active") @db.VarChar(120)
+  master_hash    String    @db.Char(64)
+  entries        Json
+  source_run_id  Int?
+  created_by     Int
+  created_at     DateTime  @default(now()) @db.DateTime(3)
+  approved_by    Int?
+  approved_at    DateTime? @db.DateTime(3)
+
+  @@unique([destination, version], map: "uq_destination_intel_version")
+}
+
+model dvi_destination_planning_runs {
+  id             Int      @id @default(autoincrement())
+  kind           String   @db.VarChar(16)
+  scope          String   @db.VarChar(120)
+  context_hash   String   @db.Char(64)
+  actor_id       Int
+  created_at     DateTime @default(now()) @db.DateTime(3)
+  request        Json?
+  response       Json?
+  usage          Json?
+  snapshot       Json?
+  result         Json?
+
+  @@index([kind, scope, context_hash, id], map: "idx_destination_planning_lookup")
+}
+
 model dvi_itinerary_reusable_templates {
   template_id          BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
   source_location      String   @db.VarChar(255)

@@ -54,6 +54,9 @@ import { DailyOptimizationContextService } from './services/daily-optimization-c
 import { DailyOptimizationService } from './services/daily-optimization.service';
 import { SightseeingTemplatesController } from './sightseeing-templates.controller';
 import { SightseeingTemplatesService } from './services/sightseeing-templates.service';
+import { DestinationPlanningController } from './destination-planning.controller';
+import { DestinationIntelligenceService } from './services/destination-intelligence.service';
+import { DestinationStayService } from './services/destination-stay.service';
 import { AutomaticHotspotPreviewService } from './services/automatic-hotspot-preview.service';
 import { ItineraryGuideAssignmentService } from './services/itinerary-guide-assignment.service';
 import { ItineraryGuideAssignmentWriteService } from './services/itinerary-guide-assignment-write.service';
@@ -146,13 +149,15 @@ import { TboVoucherRetryScheduler } from './services/tbo-voucher-retry.scheduler
     AccountsManagerModule,
     GlobalSettingsModule,
   ],
-  controllers: [ItinerariesController, ItineraryHotelApprovalController, HotelBlockingController, HotelBlockingPublicController, OfflineHotelBookingController, HotelVoucherConfirmationController, SupplierVoucherController, ResAvenueTestController, ItineraryScenarioSourceController, TripAdvisorController, DailyOptimizationController, SightseeingTemplatesController],
+  controllers: [ItinerariesController, ItineraryHotelApprovalController, HotelBlockingController, HotelBlockingPublicController, OfflineHotelBookingController, HotelVoucherConfirmationController, SupplierVoucherController, ResAvenueTestController, ItineraryScenarioSourceController, TripAdvisorController, DailyOptimizationController, SightseeingTemplatesController, DestinationPlanningController],
   providers: [
     TripAdvisorContextService,
     TripAdvisorService,
     DailyOptimizationContextService,
     DailyOptimizationService,
     SightseeingTemplatesService,
+    DestinationIntelligenceService,
+    DestinationStayService,
  // core services
     ItinerariesService,
     ItineraryDetailsService,

@@ -149,7 +149,8 @@ function prepareDay({ day, roads, eligible }: DraftRoadContext) {
   return { day, roads, travel, editable, fixed, timing, weekday, arrival };
 }
 
-function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: ReturnType<typeof prepareDay>, chosen: DraftStop[], cutoff: number) {
+function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: ReturnType<typeof prepareDay>, chosen: DraftStop[], cutoff: number,
+  reserve?: ReadonlySet<number>) {
   if (!roads || day.blockers.length) return null;
   let frontier: State[] = [{ ref: START, time: day.start, next: 0, anchor: 0, via: 0, fallbacks: 0, visits: [] }];
   for (let level = 0; level < chosen.length + fixed.length + day.vias.length; level++) {
@@ -185,7 +186,7 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
       for (const visit of options) {
         const lunchWait = day.lunch && visit.start === LUNCH_END_SECONDS / 60 &&
           overlapsLunch(leg.arrive * 60, (leg.arrive + candidate.duration) * 60);
-        if (visit.start !== leg.arrive && !slots.shouldAllowWaitUntilOpenForCandidate(candidate.priority, candidate.type) &&
+        if (visit.start !== leg.arrive && !reserve?.has(candidate.id) && !slots.shouldAllowWaitUntilOpenForCandidate(candidate.priority, candidate.type) &&
             !lunchWait && !(preference === 'evening' && visit.start === 960)) continue;
         if (!hours.checkHotspotOperatingHoursFromMap(timing, candidate.id, weekday, visit.start * 60, visit.end * 60).canVisitNow) continue;
         add(state, { ...leg, ...visit, ref, name: candidate.name, kind: 'visit', id: candidate.id }, state.next + 1, state.anchor, state.via);
@@ -230,7 +231,7 @@ function lunchComparison(context: DraftRoadContext, travel: ReturnType<typeof lo
     reason: 'An en-route break needs a confirmed lunch venue and separately routed legs. This illustration assumes the same total buffered drive.' };
 }
 
-export function validateDailyDraft(context: DraftRoadContext, requested: DraftStop[]) {
+export function validateDailyDraft(context: DraftRoadContext, requested: DraftStop[], reserve?: ReadonlySet<number>) {
   const { day, roads } = context;
   const policy = arrivalPolicy(day);
   const prepared = prepareDay(context);
@@ -278,20 +279,20 @@ export function validateDailyDraft(context: DraftRoadContext, requested: DraftSt
   let optionalTight = false;
   if (baseTight) warnings.push('The required route fits the cutoff but cannot preserve the operational arrival margin.');
   const full = requested.length && protectedFit && requested.every(stop => optional.has(stop.id))
-    ? fitDay(prepared, requested, policy.target) : null;
+    ? fitDay(prepared, requested, policy.target, reserve) : null;
   if (full) {
     solution = full;
     matched.push(...requested);
   }
   for (const stop of full ? [] : requested) {
     const next = [...matched, stop];
-    const proposed = protectedFit && optional.has(stop.id) ? fitDay(prepared, next, policy.target) : null;
+    const proposed = protectedFit && optional.has(stop.id) ? fitDay(prepared, next, policy.target, reserve) : null;
     if (proposed) {
       matched.push(stop);
       solution = proposed;
       continue;
     }
-    const failsMargin = baseTight || Boolean(solution && optional.has(stop.id) && fitDay(prepared, next, day.deadline));
+    const failsMargin = baseTight || Boolean(solution && optional.has(stop.id) && fitDay(prepared, next, day.deadline, reserve));
     if (!unavailable.has(stop.id)) optionalTight ||= failsMargin;
     skipped.push({ id: stop.id, reason: unavailable.get(stop.id) ??
       (!solution ? 'The required route and commitments cannot reach the cutoff.' : failsMargin ?
@@ -314,6 +315,21 @@ export function validateDailyDraft(context: DraftRoadContext, requested: DraftSt
       arrival: solution.arrive, stops: solution.visits, road: proposedRoad,
       ...scheduleMetrics(day, solution.visits, solution.arrive, policy.target),
     } : null };
+}
+
+/** Reuse one day’s feasibility state across the cross-day search. */
+export function createDailyScheduleEvaluator(context: DraftRoadContext, reserve: ReadonlySet<number>) {
+  const prepared = prepareDay(context);
+  const policy = arrivalPolicy(context.day);
+  const base = validateDailyDraft(context, []);
+  const fits = base.status === 'verified' || base.status === 'provisional';
+  return (stops: DraftStop[]) => {
+    const result = fits ? fitDay(prepared, stops, policy.target, reserve) : null;
+    if (!result) return null;
+    const road = roadTotal(prepared.travel, [START, ...result.visits.map(stop => stop.ref)]);
+    return { visits: result.visits, fallbacks: result.fallbacks,
+      road, arrival: result.arrive, ...scheduleMetrics(context.day, result.visits, result.arrive, policy.target) };
+  };
 }
 
 type EvaluatedSchedule = { stops: DraftStop[]; solution: NonNullable<ReturnType<typeof fitDay>>; score: number[] };

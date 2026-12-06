@@ -8,6 +8,7 @@ import { admissionUnconfirmed, loadDailyRoadContext, optimizeDailyDraft, validat
 import type { DraftRoadContext, DraftStop, ReuseProfile, SavedDay } from './daily-optimization.types';
 import { tripAdvisorMasterHours } from './trip-advisor-context';
 import { tripPoint } from './trip-advisor-road';
+import { cityKey, type IntelligenceEntry } from './destination-intelligence.service';
 
 export type TemplateVersion = dvi_hotspot_day_plan_versions;
 export type TemplateDefinition = { profile: ReuseProfile; start: number; end: number };
@@ -204,28 +205,42 @@ export class SightseeingTemplatesService {
     const order = resolveTemplateOrder(context, stops);
     const optimized = order ? null : adaptTemplate(context, stops);
     const result = order ?? optimized?.validation ?? validateDailyDraft(context, stops.map(stop => ({ id: stop.id, preference: stop.preference ?? null })));
-    const dependencyHash = this.dependencies(definition, stops, catalogue);
+    const dependencyHash = this.dependencies(definition, stops, catalogue, true);
     return { kind: 'current-data' as const, checkedAt: new Date(), orderFits: Boolean(order), quote: ref.quote, day: ref.day, date: ref.date,
       endpoints: day.points.filter(point => point.ref === 'start' || point.ref === 'end'), vias: day.vias,
-      validation: result, eligible: context.eligible.map(stop => ({ id: stop.id, name: stop.name })), dependencyHash };
+      validation: result, eligible: context.eligible.map(stop => ({ id: stop.id, name: stop.name })), dependencyHash, dependencyVersion: 2 };
   }
 
   private async catalogue(ids: number[]) {
-    const [venues, timings, verified] = await Promise.all([
+    const [venues, timings, verified, intelligence] = await Promise.all([
       this.db.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: ids }, ...active }, select: { hotspot_ID: true,
         hotspot_name: true, hotspot_location: true, hotspot_address: true, hotspot_type: true,
-        hotspot_latitude: true, hotspot_longitude: true, hotspot_duration: true } }),
+        hotspot_latitude: true, hotspot_longitude: true, hotspot_duration: true, hotspot_priority: true, hotspot_rating: true } }),
       this.db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active }, orderBy: [{ hotspot_start_time: 'asc' },
         { hotspot_end_time: 'asc' }, { hotspot_timing_ID: 'asc' }] }),
       this.db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } } }),
+      this.db.dvi_destination_intelligence_versions.findMany({ where: { active_key: { not: null } },
+        select: { id: true, destination: true, entries: true, approved_at: true }, orderBy: { destination: 'asc' } }),
     ]);
-    return { venues: new Map(venues.map(venue => [venue.hotspot_ID, venue])), timings,
+    return { venues: new Map(venues.map(venue => [venue.hotspot_ID, venue])), timings, intelligence,
       verified: new Map(verified.map(row => [row.hotspot_id, row])) };
   }
 
-  private dependencies(definition: TemplateDefinition, stops: ApprovedStop[], catalogue: Awaited<ReturnType<SightseeingTemplatesService['catalogue']>>) {
+  private qualityDependencies(definition: TemplateDefinition, stops: ApprovedStop[], catalogue: Awaited<ReturnType<SightseeingTemplatesService['catalogue']>>) {
+    const ids = new Set(reusableStopIds(stops));
+    const cities = new Set([cityKey(definition.profile.from.name), cityKey(definition.profile.to.name)]);
+    return catalogue.intelligence.filter(row => cities.has(row.destination)).flatMap(row => (row.entries as unknown as IntelligenceEntry[])
+      .filter(entry => ids.has(entry.id)).map(entry => [row.destination, entry.id, entry.rank, entry.importance, entry.classification, entry.preference,
+        entry.family, entry.pilgrimage, entry.heritage, entry.adventure, entry.cluster, entry.admission,
+        entry.evidence.filter(item => item.date ? new Date(item.date).getUTCDay() === definition.profile.weekday : item.weekdays.includes(definition.profile.weekday))
+          .map(item => [item.date, item.weekdays, item.windows.map(window => [window.start, window.end, window.lastEntry ?? null])]),
+        Boolean(row.approved_at && Date.now() - row.approved_at.getTime() < 30 * 86400_000)]));
+  }
+
+  private dependencies(definition: TemplateDefinition, stops: ApprovedStop[], catalogue: Awaited<ReturnType<SightseeingTemplatesService['catalogue']>>,
+    includeQuality = false) {
     const weekday = definition.profile.weekday;
-    return digest(reusableStopIds(stops).map(id => {
+    const legacy = reusableStopIds(stops).map(id => {
       const venue = catalogue.venues.get(id);
       if (!venue) return [id, null];
       const current = catalogue.verified.get(id);
@@ -235,7 +250,11 @@ export class SightseeingTemplatesService {
       const master = tripAdvisorMasterHours(catalogue.timings.filter(row => row.hotspot_ID === id), (weekday + 6) % 7).today;
       return [id, venueKey, tripPoint(venue.hotspot_latitude, venue.hotspot_longitude), venue.hotspot_duration,
         venue.hotspot_type, admissionUnconfirmed({ id, name: venue.hotspot_name ?? '', hours: 'master' } as SavedDay['candidates'][number]), master, rules];
-    }));
+    });
+    return digest(includeQuality ? [legacy, reusableStopIds(stops).map(id => {
+      const venue = catalogue.venues.get(id);
+      return [id, venue?.hotspot_priority, venue?.hotspot_rating];
+    }), this.qualityDependencies(definition, stops, catalogue)] : legacy);
   }
 
   private async describe(rows: TemplateVersion[]) {
@@ -249,7 +268,9 @@ export class SightseeingTemplatesService {
     return rows.map(row => {
       const definition = row.definition as unknown as TemplateDefinition;
       const stops = approvedStops(row.stops) ?? [];
-      const review = row.active_key && this.dependencies(definition, stops, catalogue) !== row.dependency_hash;
+      const quality = (row.verification as { dependencyVersion?: number } | null)?.dependencyVersion === 2;
+      const review = row.active_key && (this.dependencies(definition, stops, catalogue, quality) !== row.dependency_hash ||
+        (!quality && this.qualityDependencies(definition, stops, catalogue).length > 0));
       const usage = uses.find(item => item.version_id === row.id);
       return { id: row.id, templateKey: row.template_key, definition, version: row.version, active: Boolean(row.active_key),
         status: review ? 'needs-review' : row.active_key ? 'approved' : row.disabled_at ? 'disabled' : row.approved_at ? 'superseded' : 'draft',

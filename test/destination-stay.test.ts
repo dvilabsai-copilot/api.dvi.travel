@@ -1,0 +1,58 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
+import type { DraftRoads, SavedDay, Candidate } from '../src/modules/itineraries/services/daily-optimization.types';
+import { planDestinationStay, type StayRating } from '../src/modules/itineraries/services/destination-stay.optimizer';
+import { approvedOpening, readReviewedHours, readStayRatings } from '../src/modules/itineraries/services/destination-intelligence.service';
+import { destinationStayIndexes } from '../src/modules/itineraries/services/destination-stay.service';
+
+function candidate(id: number, patch: Partial<Candidate> = {}): Candidate {
+  return { id, name: `Venue ${id}`, type: 'temple', membership: ['destination'], priority: id, rating: 4,
+    duration: 60, windows: [{ start: 0, end: 1200 }], weeklyClosures: [], hours: 'official', sources: [], preference: null, ...patch };
+}
+function day(i: number, candidates: Candidate[], patch: Partial<SavedDay> = {}) {
+  const refs = ['start', ...candidates.map(c => `h${c.id}`), 'end'];
+  const source: SavedDay = { quoteId: 'DVI-MULTI-TEST', routeId: 70 + i, day: i, savedDate: `2026-12-1${i}`, date: `2026-12-1${i}`,
+    route: { from: 'Madurai', to: 'Madurai' }, start: 660, deadline: 1200, arrival: null,
+    departureKind: null, departure: null, lunch: true, vehicle: 'active', sightseeingAllowed: true, vias: [], fixed: [],
+    points: refs.map((ref, j) => ({ ref, name: ref, point: { lat: 9.9 + j * 0.01, lon: 78.1 } })),
+    candidates, saved: { stops: [], arrival: null, scheduledDriveMinutes: null, recordedDriveMinutes: null, recordedKm: null, discrepancies: [] },
+    approved: [], blockers: [], warnings: [], ...patch };
+  const roads: DraftRoads = { refs, matrix: refs.map((a, row) => refs.map((b, col) => a === b ? [0, 0] : [8 + Math.abs(row - col), 1 + Math.abs(row - col)])) };
+  return dailyRoadEligibility(source, roads);
+}
+const rated: StayRating = { id: 1, rank: 1, importance: 95, classification: 'essential', preference: 'morning',
+  family: 75, pilgrimage: 95, heritage: 90, adventure: 15, categories: ['heritage'], cluster: 'centre',
+  suggestedMinutes: 90, admission: 'unknown', confidence: 95, reason: 'Iconic visit', warnings: [] };
+
+test('protects a required split-window visit, fills its wait, and uses the later stay day after a closure', () => {
+  const split = candidate(1, { duration: 90, windows: [{ start: 300, end: 750 }, { start: 960, end: 1320 }] });
+  const result = planDestinationStay({ days: [day(1, [split, candidate(2), candidate(3)])], ratings: [rated], required: [1], preference: 'general' });
+  assert.equal(result.windowReservations[0].id, 1);
+  assert.ok(result.windowReservations[0].start >= 960);
+  assert.ok(result.days[0].validation.placed[0].id !== 1);
+  assert.ok(result.days[0].validation.proposed!.arrival <= result.days[0].validation.policy.target);
+  const two = planDestinationStay({ days: [day(1, [{ ...split, hours: 'closed', windows: [] }, candidate(2)]), day(2, [split, candidate(2)], { start: 480 })],
+    ratings: [rated], required: [1], preference: 'general' });
+  assert.equal(two.windowReservations[0].day, 2);
+  assert.deepEqual(two.duplicates, []);
+  assert.ok(two.windowReservations[0].end <= 750);
+});
+
+test('rejects invented provider data and accepts a scoped government correction without modifying master hours', () => {
+  assert.throws(() => readStayRatings([{ ...rated, id: 99 }], new Set([1])), /known hotspot/);
+  assert.throws(() => readReviewedHours(1, [{ source: 'https://example.com', weekdays: [1], date: null, checkedOn: '2026-12-01', windows: [] }]), /source/);
+  const checkedOn = new Date().toISOString().slice(0, 10);
+  const windows = [{ start: 300, end: 750 }, { start: 960, end: 1320 }];
+  const entry = { ...rated, masterFingerprint: 'prior', evidence: readReviewedHours(1, [{ source: 'https://maduraimeenakshi.hrce.tn.gov.in/',
+    weekdays: [1], date: null, checkedOn, windows }]) };
+  assert.equal(approvedOpening(entry, '2026-12-07')?.windows.length, 2);
+  assert.equal(approvedOpening(entry, '2026-12-08'), null);
+});
+
+test('includes destination arrival, local days and outgoing route exactly once', () => {
+  const routes = [{ from: 'Cochin Airport', to: 'Munnar' }, { from: 'Munnar', to: 'Munnar' },
+    { from: 'Munnar', to: 'Thekkady' }, { from: 'Thekkady', to: 'Alleppey' }];
+  assert.deepEqual(destinationStayIndexes(routes, 1), [0, 1, 2]);
+  assert.deepEqual(destinationStayIndexes(routes, 2), [2, 3]);
+});
