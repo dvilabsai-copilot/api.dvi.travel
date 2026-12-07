@@ -21,6 +21,7 @@ export async function chooseFeasibleViaSelectedOrder<
   complete: boolean;
   ordered: Candidate[];
   evaluations: number;
+  exhausted: boolean;
   rejectionReasons: string[];
 }> {
   const candidates = input.candidates.slice();
@@ -33,20 +34,24 @@ export async function chooseFeasibleViaSelectedOrder<
     requested.add(id);
   }
   if (candidates.length < 2) {
-    return { complete: true, ordered: candidates, evaluations: 0, rejectionReasons: [] };
+    return { complete: true, ordered: candidates, evaluations: 0, exhausted: false, rejectionReasons: [] };
   }
-  const limit = Math.max(1, Math.min(100, Math.trunc(input.maxEvaluations ?? 48)));
+  // Enough for at least one full greedy pass even with 25 candidates.
+  const greedyChecks = candidates.length * (candidates.length + 1) / 2;
+  const limit = Math.max(1, Math.min(400, Math.trunc(input.maxEvaluations ?? Math.max(48, greedyChecks + 56))));
   const errors = new Set<string>();
   let evaluations = 0;
   let completed: Candidate[] | null = null;
   const score = input.score ?? (() => 0);
 
   async function search(state: State, remaining: Candidate[], chosen: Candidate[]): Promise<void> {
-    if (completed || evaluations >= limit) return;
+    if (completed) return;
+    // A complete path that uses the last allowed evaluation is still valid.
     if (remaining.length === 0) {
       completed = chosen.slice();
       return;
     }
+    if (evaluations >= limit) return;
     const feasible: Array<{ candidate: Candidate; next: State; cost: number; index: number }> = [];
     for (let i = 0; i < remaining.length && evaluations < limit; i++) {
       const candidate = remaining[i];
@@ -71,10 +76,13 @@ export async function chooseFeasibleViaSelectedOrder<
     }
   }
   await search(input.initialState, candidates, []);
+  const exhausted = completed === null && evaluations >= limit;
+  if (exhausted) errors.add('Visit-order search budget exhausted; a feasible order has not been ruled out.');
   return {
     complete: completed !== null,
     ordered: completed ?? candidates,
     evaluations,
+    exhausted,
     rejectionReasons: [...errors],
   };
 }

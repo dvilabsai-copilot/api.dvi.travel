@@ -44,3 +44,21 @@ export function assertSelectedOnlyVisits(
       `${duplicateVisits ? 'duplicate visits were generated' : 'no duplicate visits'}. Adjust Via Route hotspots, times or operating hours.`);
   }
 }
+/** The database stores a per-day union, not the original per-Via checkbox groups.
+ * Restore each ID once, against its first matching saved Via Route. Preserve
+ * stale IDs under the first saved Via Route so they are never silently lost. */
+export function groupSavedViaSelectedHotspotIds(
+  selected: unknown,
+  vias: readonly { itinerary_via_location_ID: unknown; itinerary_via_location_name: unknown }[],
+  masters: readonly { hotspot_ID: unknown; hotspot_location?: unknown; hotspot_to_location?: unknown }[],
+): Record<string, number[]> {
+  const groups: Record<string, number[]> = {};
+  const validVias = vias.filter(v => Number.isSafeInteger(Number(v.itinerary_via_location_ID)) && Number(v.itinerary_via_location_ID) > 0);
+  for (const id of normaliseViaSelectedHotspotIds(selected)) {
+    const master = masters.find(m => Number(m.hotspot_ID) === id);
+    const match = validVias.find(v => master && hotspotBelongsToSelectedVia(master, [String(v.itinerary_via_location_name ?? '')])) ?? validVias[0];
+    if (!match) continue;
+    (groups[String(match.itinerary_via_location_ID)] ??= []).push(id);
+  }
+  return groups;
+}

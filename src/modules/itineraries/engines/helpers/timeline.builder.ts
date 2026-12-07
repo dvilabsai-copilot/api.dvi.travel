@@ -3646,7 +3646,7 @@ if (viaSelectedIds.length > 0) {
         coords: currentCoords,
       },
       score: state => state.currentSeconds,
-      maxEvaluations: candidateOrder.length <= 3 ? 32 : 56,
+      maxEvaluations: candidateOrder.length <= 3 ? 32 : Math.min(400, candidateOrder.length * (candidateOrder.length + 1) / 2 + 56),
       evaluate: async (candidate, visitState) => {
         const id = Number(candidate.hotspot_ID || 0);
         const master = hotspotMap.get(id) as any;
@@ -3711,13 +3711,16 @@ if (viaSelectedIds.length > 0) {
       planId,
       routeId: route.itinerary_route_ID,
       complete: ordered.complete,
+      searchExhausted: ordered.exhausted,
       candidateCount: candidateOrder.length,
       evaluations: ordered.evaluations,
       order: strictPassHotspots.map((candidate: any) => Number(candidate.hotspot_ID)),
       rejectionReasons: ordered.complete ? [] : ordered.rejectionReasons,
     });
     if (!ordered.complete && ordered.rejectionReasons.length > 0) {
-      viaSelectedPreflightFailures.set(Number(route.itinerary_route_ID || 0), ordered.rejectionReasons);
+      viaSelectedPreflightFailures.set(Number(route.itinerary_route_ID || 0), ordered.exhausted
+        ? ['Visit-order search budget exhausted; no complete feasible order found in the bounded search.', ...ordered.rejectionReasons]
+        : ordered.rejectionReasons);
     }
   } else {
     strictPassHotspots = candidateOrder;
@@ -8581,7 +8584,7 @@ if (
       const schedulingReasons = viaSelectedPreflightFailures.get(Number(inspectedRoute.itinerary_route_ID || 0));
       if (missing.length > 0 && schedulingReasons?.length) {
         throw new BadRequestException(
-          `Day ${Number(inspectedRoute.no_of_days || 1)}: ${missing.length} of ${requested.length} selected Via Route hotspots cannot fit the travel/operating-hours schedule. ` +
+          `Day ${Number(inspectedRoute.no_of_days || 1)}: ${missing.length} of ${requested.length} selected Via Route hotspots could not be scheduled within the available travel/operating-hours checks. ` +
           schedulingReasons.slice(0, 3).join('; ') + '. Choose an earlier arrival, a later permitted route end, or fewer hotspots.'
         );
       }

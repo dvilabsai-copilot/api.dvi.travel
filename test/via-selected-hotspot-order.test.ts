@@ -80,3 +80,25 @@ test('rejects duplicate IDs rather than choosing an invalid schedule', async () 
     }), /duplicate or invalid/i,
   );
 });
+test('accepts a feasible completion at the exact evaluation limit', async () => {
+  const found = await chooseFeasibleViaSelectedOrder({ candidates:[A,B], initialState:0, maxEvaluations:3,
+    evaluate: async (_candidate,state) => ({feasible:true,nextState:state+1}) });
+  assert.equal(found.complete,true);
+  assert.equal(found.exhausted,false);
+  assert.equal(found.evaluations,3);
+});
+test('supports all 25 permitted candidates without exhausting a feasible greedy path', async () => {
+  const candidates = Array.from({length:25},(_,i)=>({hotspot_ID:i+1}));
+  const found = await chooseFeasibleViaSelectedOrder({candidates,initialState:0,
+    evaluate: async (_candidate,state) => ({feasible:true,nextState:state+1})});
+  assert.equal(found.complete,true);
+  assert.equal(found.ordered.length,25);
+  assert.equal(found.evaluations,325);
+});
+test('reports search exhaustion distinctly from proven infeasibility', async () => {
+  const found = await chooseFeasibleViaSelectedOrder({candidates:[A,B],initialState:0,maxEvaluations:1,
+    evaluate: async (_candidate,state) => ({feasible:true,nextState:state+1})});
+  assert.equal(found.complete,false);
+  assert.equal(found.exhausted,true);
+  assert.ok(found.rejectionReasons.some(reason=>reason.includes('budget exhausted')));
+});
