@@ -909,6 +909,7 @@ const planForTiming = await this.prisma.dvi_itinerary_plan_details.findFirst({
 }
 
   if (itineraryAutomaticOptimizationEnabled() && resolvedAnchor.exactSelectedGap) {
+    response.canForceConflict = false;
     const saved = await readFitHereSchedule(this.prisma, Number(planId), Number(data.routeId));
     const parse = (range: string) => this.parsePreviewTimeRangeToUtcDates(range);
     const finalized = response.finalizedTimeline?.length ? response.finalizedTimeline : response.proposedTimeline;
@@ -948,6 +949,12 @@ const planForTiming = await this.prisma.dvi_itinerary_plan_details.findFirst({
         };
       }
 
+      if (Array.isArray(response.attemptLog)) {
+        const earlierChecks = new Set(['timeline_loaded', 'anchor_resolved', 'travel_checked']);
+        response.attemptLog = [...response.attemptLog.filter((step: { id: string }) => earlierChecks.has(step.id)), {
+          id: 'final_preview', label: 'Final schedule validation', status: 'failed', message: preflightMessage,
+        }];
+      }
       cacheEntry.canConfirm = false;
       cacheEntry.requiresTimingRiskConfirmation = false;
       cacheEntry.requiresPriorityRemovalConfirmation = false;

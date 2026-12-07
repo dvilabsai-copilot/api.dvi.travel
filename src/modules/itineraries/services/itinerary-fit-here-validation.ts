@@ -30,7 +30,7 @@ const timeLabel = (minutes: number) => {
   const minute = Math.floor(minutes) % dayMinutes;
   return `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
 };
-const rangeLabel = (period: ClockPair) => `${timeLabel(period.start)}â€“${timeLabel(period.end)}`;
+const rangeLabel = (period: ClockPair) => `${timeLabel(period.start)}–${timeLabel(period.end)}`;
 const labels: Record<number, string> = { 1: 'Start or rest', 2: 'Transfer or rest', 3: 'Travel', 4: 'Visit', 5: 'Hotel transfer', 6: 'Hotel check-in', 7: 'Departure transfer' };
 const rowTypes: Record<string, number> = { refreshment: 1, travel: 3, attraction: 4, checkin: 6, hotel: 6, break: 3, waiting: 3 };
 export const isFitHereMeal = (row: PreviewRow) =>

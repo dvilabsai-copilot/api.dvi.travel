@@ -36,8 +36,8 @@ test('rejects the Munnar schedule that misses lunch and pushes an existing visit
   const proposal = [...valid.filter(item => item !== lunch && item !== selected && item.id !== 742),
     slot(4, 787, 832, 483), slot(4, 942, 1032, 742)];
   assert.deepEqual(fitHereViolations(saved, proposal, options), [
-    'This position does not preserve Lunch Break (13:00â€“13:45).',
-    'Botanical Garden Munnar (15:42â€“17:12) is outside its permitted opening hours.',
+    'This position does not preserve Lunch Break (13:00–13:45).',
+    'Botanical Garden Munnar (15:42–17:12) is outside its permitted opening hours.',
   ]);
 });
 
