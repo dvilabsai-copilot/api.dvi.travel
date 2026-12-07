@@ -6,7 +6,7 @@ import { PrismaService } from '../../prisma.service';
 import { getRoleId, isLegacyTravelExpertUser, SystemRole } from '../auth/constants/system-role.constants';
 import { HotspotsService } from './hotspots.service';
 import { HotspotAiProvider } from './hotspot-ai-provider';
-import { coordinate, makeSources, mapVenues, normalizeCity, normalizeVenue } from './hotspot-ai-enrichment.mapper';
+import { coordinate, makeSources, mapGalleryVideo, mapVenues, normalizeCity, normalizeVenue } from './hotspot-ai-enrichment.mapper';
 import { HotspotAiPreview, HotspotAiPreviewDto, HotspotAiUsage } from './dto/hotspot-ai-preview.dto';
 
 const ttlMs = 15 * 60_000;
@@ -64,6 +64,7 @@ export class HotspotAiEnrichmentService {
   private readonly cache = new Map<string, { value: SearchResult; expires: number }>();
   private readonly inFlight = new Map<string, Promise<SearchResult>>();
   private readonly rate = new Map<number, { count: number; expires: number }>();
+  private activeVideoSearches = 0;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -114,7 +115,7 @@ export class HotspotAiEnrichmentService {
           base.cached = true;
           found = await pending;
         } else {
-          if (this.inFlight.size >= maxConcurrentSearches) {
+          if (this.inFlight.size + this.activeVideoSearches >= maxConcurrentSearches) {
             throw new HttpException('Hotspot search is busy. Try again shortly or continue manually.', HttpStatus.TOO_MANY_REQUESTS);
           }
           const search = this.lookup(input, key);
@@ -156,8 +157,31 @@ export class HotspotAiEnrichmentService {
     return {
       ...base, venue: choice.venue, suggestions: choice.suggestions, fieldEvidence: choice.fieldEvidence,
       warnings: choice.warnings,
+      ...(choice.accessNote ? { accessNote: choice.accessNote } : {}),
       status: choice.fieldEvidence.some(field => field.status === 'unknown' || field.status === 'conflicting') ? 'partial' : 'matched',
     };
+  }
+
+  async galleryVideo(user: PreviewUser | undefined, input: HotspotAiPreviewDto, editId?: number) {
+    const userId = await this.requireAccess(user, editId === undefined ? 'create' : 'edit');
+    this.countRequest(userId);
+    if (editId !== undefined && !await this.prisma.dvi_hotspot_place.findFirst({
+      where: { hotspot_ID: editId, deleted: 0 }, select: { hotspot_ID: true },
+    })) throw new NotFoundException('Hotspot not found');
+    if (this.inFlight.size + this.activeVideoSearches >= maxConcurrentSearches) {
+      throw new HttpException('Hotspot search is busy. Try again shortly.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    this.activeVideoSearches++;
+    try {
+      const result = await this.provider.searchVideo({ name: input.name, cityHint: input.cityHint });
+      if (!result.data) return { status: 'unavailable' as const, video: null };
+      const video = mapGalleryVideo(result.data, makeSources(result.sources, new Date().toISOString()));
+      return { status: video ? 'matched' as const : 'not_found' as const, video };
+    } catch {
+      return { status: 'unavailable' as const, video: null };
+    } finally {
+      this.activeVideoSearches--;
+    }
   }
 
   private async lookup(input: HotspotAiPreviewDto, key: string): Promise<SearchResult> {

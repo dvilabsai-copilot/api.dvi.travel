@@ -54,6 +54,7 @@ export type HotspotAiSuggestions = Partial<{
   openingHours: Partial<Record<HotspotWeekday, HotspotAiDay>>;
 }>;
 export type HotspotAiSource = { title: string; url: string; retrievedAt: string };
+export type HotspotAiVideo = { url: string; title: string; source: HotspotAiSource };
 export type HotspotAiField = Exclude<keyof HotspotAiSuggestions, 'openingHours'> | `openingHours.${HotspotWeekday}`;
 export type HotspotAiEvidence = {
   field: HotspotAiField;
@@ -81,6 +82,7 @@ export type HotspotAiPreview = {
   suggestions: HotspotAiSuggestions;
   fieldEvidence: HotspotAiEvidence[];
   warnings: string[];
+  accessNote?: { text: string; source: HotspotAiSource };
   usage: HotspotAiUsage | null;
   cached: boolean;
   requestId: string;

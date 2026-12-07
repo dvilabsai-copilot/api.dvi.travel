@@ -139,6 +139,30 @@ export class HotspotsController {
     return this.enrichment.preview(request.user, input, id);
   }
 
+  @Post('ai-enrichment/gallery-video')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Find a sourced public gallery video for a new hotspot' })
+  galleryVideo(
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() input: HotspotAiPreviewDto,
+  ) {
+    return this.enrichment.galleryVideo(request.user, input);
+  }
+
+  @Post(':id/ai-enrichment/gallery-video')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Find a sourced public gallery video for an existing hotspot' })
+  editGalleryVideo(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() input: HotspotAiPreviewDto,
+  ) {
+    if (id <= 0 || id > 2147483647) throw new BadRequestException('Invalid hotspot id');
+    return this.enrichment.galleryVideo(request.user, input, id);
+  }
+
   @Patch(':id/opening-hours')
   saveOpeningHoursOnly(@Param('id') id: string, @Body() body: any) {
     return this.svc.saveOpeningHoursOnly(Number(id), body?.openingHours);

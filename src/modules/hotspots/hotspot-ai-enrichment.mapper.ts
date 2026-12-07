@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   HotspotAiCandidate, HotspotAiDay, HotspotAiEvidence, HotspotAiField,
-  HotspotAiSource, HotspotAiSuggestions, hotspotWeekdays,
+  HotspotAiSource, HotspotAiSuggestions, HotspotAiVideo, hotspotWeekdays,
 } from './dto/hotspot-ai-preview.dto';
 
 export function normalizeVenue(value?: string | null): string {
@@ -55,6 +55,34 @@ export function makeSources(rows: { url?: string; title?: string }[], retrievedA
   return sources;
 }
 
+function videoUrl(value: unknown): string | undefined {
+  const normalized = publicUrl(value);
+  if (!normalized) return;
+  const url = new URL(normalized);
+  if (url.protocol !== 'https:' || url.port) return;
+  if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'].includes(url.hostname)) {
+    const id = url.hostname === 'youtu.be'
+      ? /^\/([\w-]{11})\/?$/.exec(url.pathname)?.[1]
+      : url.pathname === '/watch' ? url.searchParams.get('v')
+        : /^\/(?:shorts|embed)\/([\w-]{11})\/?$/.exec(url.pathname)?.[1];
+    if (id && /^[\w-]{11}$/.test(id)) return 'https://www.youtube.com/watch?v=' + id;
+    return;
+  }
+  if (['vimeo.com', 'www.vimeo.com'].includes(url.hostname) && /^\/\d+\/?$/.test(url.pathname)) return url.origin + url.pathname;
+  if (['dailymotion.com', 'www.dailymotion.com'].includes(url.hostname) && /^\/video\/[a-z0-9]+\/?$/i.test(url.pathname)) {
+    return url.origin + url.pathname;
+  }
+  if (/\.(mp4|webm)$/i.test(url.pathname)) return normalized;
+}
+
+export function mapGalleryVideo(data: unknown, sources: ReturnType<typeof makeSources>): HotspotAiVideo | null {
+  const candidate = record(data);
+  const url = videoUrl(candidate.url);
+  if (!url) return null;
+  const source = [...sources.values()].find(item => videoUrl(item.url) === url);
+  return source ? { url, title: plainText(candidate.title, 200) || source.title, source } : null;
+}
+
 const validTime = (value: unknown): value is string =>
   typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
 
@@ -86,6 +114,7 @@ type EnrichedVenue = {
   suggestions: HotspotAiSuggestions;
   fieldEvidence: HotspotAiEvidence[];
   warnings: string[];
+  accessNote?: { text: string; source: HotspotAiSource };
 };
 
 export function mapVenues(
@@ -178,12 +207,15 @@ export function mapVenues(
       warnings.push('Some weekdays lack confirmed hours. An empty day does not indicate closure.');
     }
     if (row.dateSpecificHours === true) warnings.push('Check published holiday, seasonal, or date-specific hours separately.');
+    const accessText = plainText(row.accessNote, 180);
+    const accessSource = sourceFor(row.accessNoteUrl);
 
     const id = createHash('sha256').update(JSON.stringify([normalizeVenue(name), normalizeCity(city),
       normalizeVenue(suggestions.address), identity.url])).digest('hex').slice(0, 24);
     venues.set(id, {
       venue: { id, name, city, address: suggestions.address, source: identity },
       suggestions, fieldEvidence, warnings,
+      ...(accessText && accessSource ? { accessNote: { text: accessText, source: accessSource } } : {}),
     });
   }
   return [...venues.values()];
