@@ -5,6 +5,9 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { randomUUID } from "crypto";
+import { readApprovedRebuildRows, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
+import { itineraryAutomaticOptimizationEnabled } from '../services/itinerary-approval-state';
+import { saveFitHereEvidence } from '../services/itinerary-fit-here-evidence';
 
 function resolveTrustedPreviewConfirmState(this: any, entry: any, options?: {
   sourceFingerprintChanged?: boolean;
@@ -1624,9 +1627,13 @@ const freshActiveRemovalEvidence = await this.getActiveRouteManualFitRemovalEvid
     beforeHotspotId: entry.beforeHotspotId,
   });
 
+  let learnBefore: RebuildRows | undefined;
   for (let attempt = 1; attempt <= maxConfirmAttempts; attempt += 1) {
     try {
       await this.prisma.$transaction(async (tx: any) => {
+        if (itineraryAutomaticOptimizationEnabled()) {
+          learnBefore = await readApprovedRebuildRows(tx, Number(planId), [Number(entry.routeId)]);
+        }
         applyResult = await this.applyManualFitAttemptWithinTransaction(tx, {
           planId: Number(planId),
           entry,
@@ -1917,9 +1924,9 @@ const freshActiveRemovalEvidence = await this.getActiveRouteManualFitRemovalEvid
       .map((id: any) => Number(id || 0))
       .filter((id: number) => Number.isFinite(id) && id > 0),
   ));
-  if (confirmedRemovedHotspotIds.length > 0) {
+  if (confirmedRemovedHotspotIds.length > 0 || (learnBefore && !applyAlreadyExists)) {
     await this.prisma.$transaction(async (tx: any) => {
-      await tx.dvi_itinerary_manual_hotspot_displacement.createMany({
+      if (confirmedRemovedHotspotIds.length) await tx.dvi_itinerary_manual_hotspot_displacement.createMany({
         data: confirmedRemovedHotspotIds.map((displacedHotspotId: number) => ({
           itinerary_plan_ID: Number(planId),
           itinerary_route_ID: Number(entry.routeId),
@@ -1932,6 +1939,10 @@ const freshActiveRemovalEvidence = await this.getActiveRouteManualFitRemovalEvid
           deleted: 0,
         })),
         skipDuplicates: true,
+      });
+      if (learnBefore && !applyAlreadyExists) await saveFitHereEvidence(tx, {
+        planId: Number(planId), routeId: Number(entry.routeId), attemptId: entry.attemptId, actor: Number(userId || 1),
+        requested: Number(entry.selectedHotspotId), displaced: confirmedRemovedHotspotIds as number[], before: learnBefore,
       });
     });
   }

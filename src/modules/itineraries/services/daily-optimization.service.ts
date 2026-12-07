@@ -10,16 +10,18 @@ import { type DraftRoadContext, type DraftStop, type SavedDay } from './daily-op
 import { itineraryAiModel, tripAdvisorUsage, type TripAdvisorProviderResponse } from './trip-advisor-luna';
 import { adaptTemplate, resolveTemplateOrder, reusableStopIds, SightseeingTemplatesService } from './sightseeing-templates.service';
 import { draftApprovalBaseline, quoteVenuePrices } from './itinerary-approval-state';
+import { findAutomaticSequence } from './itinerary-automatic-reuse';
 
 const endpoint = 'https://api.openai.com/v1/responses';
 const lifetime = 24 * 60 * 60 * 1000;
 const validationVersion = 1;
 type DraftRow = dvi_daily_optimization_drafts;
-type Source = 'ai' | 'approved' | 'template' | 'rules' | 'edit' | 'optimize';
+type Source = 'ai' | 'approved' | 'template' | 'rules' | 'edit' | 'optimize' | 'reuse';
 type TemplateMatch = Awaited<ReturnType<SightseeingTemplatesService['matches']>>[number];
 type BuildResult = { draft: DraftRow; reused: boolean };
 type DraftValidation = ReturnType<typeof validateDailyDraft>;
 type Result = { recommendation: OptimizationAdvice; validation: DraftValidation; autoAdded: number[]; rejectedSuggestions: DraftValidation['skipped'];
+  providerFallback?: boolean; attemptedRequests?: number;
   template?: { versionId: number; version: number; mode: 'approved-order' | 'adapted' } };
 
 const hash = (day: SavedDay, model: string) => createHash('sha256')
@@ -68,17 +70,17 @@ export class DailyOptimizationService {
   constructor(private readonly db: PrismaService, private readonly contexts: DailyOptimizationContextService,
     private readonly templates?: SightseeingTemplatesService) {}
 
-  async generate(quoteId: string, number: number, date: string | undefined, regenerate: boolean, actorId: number) {
+  async generate(quoteId: string, number: number, date: string | undefined, regenerate: boolean, actorId: number, automatic = false) {
     const { planId, day, profile } = await this.contexts.load(quoteId, number, date);
     const baseline = await draftApprovalBaseline(this.db, planId);
     const model = itineraryAiModel();
     const fingerprint = hash(day, model);
     const matches = !regenerate && profile && this.templates ? await this.templates.matches(profile, day) : [];
-    const cacheKey = `${planId}:${day.routeId}:${fingerprint}:${baseline ?? ''}:${matches.map(match => match.row.id).join(',')}`;
+    const cacheKey = `${planId}:${day.routeId}:${fingerprint}:${baseline ?? ''}:${matches.map(match => match.row.id).join(',')}:${automatic}`;
     if (!regenerate && !matches.length) {
       const prior = await this.cachedDraft(planId, day.routeId, fingerprint, baseline);
       if (prior) {
-        const latest = await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: prior.id }, orderBy: { id: 'desc' } });
+        const latest = automatic ? null : await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: prior.id }, orderBy: { id: 'desc' } });
         return view(latest ?? prior, prior, true, 0);
       }
     }
@@ -87,12 +89,13 @@ export class DailyOptimizationService {
       const { draft } = await running;
       return view(draft, draft, true, 0, draft.source === 'template');
     }
-    const promise = this.build(planId, day, fingerprint, model, regenerate, actorId, matches, baseline);
+    const promise = this.build(planId, day, fingerprint, model, regenerate, actorId, matches, baseline, automatic);
     this.running.set(cacheKey, promise);
     try {
       const { draft, reused } = await promise;
-      const latest = reused ? await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: draft.id }, orderBy: { id: 'desc' } }) : null;
-      return view(latest ?? draft, draft, reused, !reused && draft.source === 'ai' ? 1 : 0, draft.source === 'template' && !latest);
+      const latest = reused && !automatic ? await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: draft.id }, orderBy: { id: 'desc' } }) : null;
+      const fallback = (draft.result as unknown as Result).attemptedRequests ?? 0;
+      return view(latest ?? draft, draft, reused, reused ? 0 : draft.source === 'ai' ? 1 : fallback, draft.source === 'template' && !latest);
     } finally {
       this.running.delete(cacheKey);
     }
@@ -111,7 +114,7 @@ export class DailyOptimizationService {
   }
 
   private async build(planId: number, day: SavedDay, fingerprint: string, model: string, regenerate: boolean, actorId: number,
-    matches: TemplateMatch[], baseline?: string): Promise<BuildResult> {
+    matches: TemplateMatch[], baseline?: string, automatic = false): Promise<BuildResult> {
     const templateIds = [...new Set(matches.flatMap(match => reusableStopIds(match.stops)))];
     const draftDay = templateIds.some(id => !day.candidates.some(stop => stop.id === id))
       ? (await this.contexts.load(day.quoteId, day.day, day.date, templateIds)).day : day;
@@ -143,6 +146,13 @@ export class DailyOptimizationService {
         sequence: approved.map(stop => ({ ...stop, reason: 'Reused from a previously approved order and validated against this day.' })) };
       return save('approved', { recommendation, validation: validateDailyDraft(context, approved), autoAdded: [], rejectedSuggestions: [] });
     }
+    const reusedOrder = automatic ? (await findAutomaticSequence(this.db, 'daily', [context], []))?.[0] : undefined;
+    if (reusedOrder) {
+      const validOrder = validateDailyDraft(context, reusedOrder);
+      if (validOrder.proposed?.road && !validOrder.blockers.length && !validOrder.skipped.length) {
+        return save('reuse', { recommendation: emptyOptimizationAdvice, validation: validOrder, autoAdded: [], rejectedSuggestions: [] });
+      }
+    }
     if (!context.roads || !context.eligible.length || !validation.proposed || validation.status === 'tight') {
       return save('rules', buildModelDraft(context, emptyOptimizationAdvice));
     }
@@ -151,7 +161,10 @@ export class DailyOptimizationService {
       if (prior) return { draft: prior, reused: true };
     }
     const key = process.env.OPENAI_API_KEY?.trim();
-    if (!key) throw new ServiceUnavailableException('The server is missing the OpenAI credential for daily optimization.');
+    if (!key) {
+      if (automatic) return save('rules', { ...buildModelDraft(context, emptyOptimizationAdvice), providerFallback: true });
+      throw new ServiceUnavailableException('The server is missing the OpenAI credential for daily optimization.');
+    }
     const request = JSON.stringify(dailyOptimizationRequest(context, model));
     const run = await this.db.dvi_daily_optimization_drafts.create({
       data: { ...base, source: 'ai', status: 'requested', request_payload: request },
@@ -161,7 +174,7 @@ export class DailyOptimizationService {
     let usage: ReturnType<typeof tripAdvisorUsage> | undefined;
     try {
       const response = await fetch(endpoint, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-        body: request, signal: AbortSignal.timeout(75_000), redirect: 'error' });
+        body: request, signal: AbortSignal.timeout(automatic ? 25_000 : 75_000), redirect: 'error' });
       providerRequestId = response.headers.get('x-request-id');
       if (!response.ok) throw new Error(`Provider HTTP ${response.status}`);
       raw = await response.text();
@@ -175,6 +188,7 @@ export class DailyOptimizationService {
       await this.db.dvi_daily_optimization_drafts.update({ where: { id: run.id }, data: {
         status: 'failed', provider_request_id: providerRequestId, provider_response: raw, usage: usage ? json(usage) : undefined,
       } });
+      if (automatic) return save('rules', { ...buildModelDraft(context, emptyOptimizationAdvice), providerFallback: true, attemptedRequests: 1 });
       throw new ServiceUnavailableException('Luna did not return a usable daily recommendation. Try again.');
     }
   }

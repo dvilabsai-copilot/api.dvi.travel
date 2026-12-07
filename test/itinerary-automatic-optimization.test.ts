@@ -1,0 +1,58 @@
+import 'reflect-metadata';
+import { strict as assert } from 'node:assert';
+import test from 'node:test';
+import { ItineraryScenarioSourceController } from '../src/modules/itineraries/itinerary-scenario-source.controller';
+import { automaticStayScopes, ItineraryAutomaticOptimizationService } from '../src/modules/itineraries/services/itinerary-automatic-optimization.service';
+import { itineraryAutomaticOptimizationEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
+import { improvesSavedSightseeing } from '../src/modules/itineraries/services/itinerary-optimization-evidence';
+
+test('a consecutive Bangalore stay has one planning scope, and route edits select that same stay', () => {
+  const days = [
+    { from: 'Bangalore Airport', to: 'Bangalore' }, { from: 'Bangalore', to: 'Bangalore' },
+    { from: 'Bangalore', to: 'Mysore' }, { from: 'Mysore', to: 'Coorg' },
+  ];
+  assert.deepEqual(automaticStayScopes(days), [[1, 2, 3], [4]]);
+  assert.deepEqual(automaticStayScopes(days, 2), [[1, 2, 3]]);
+});
+
+test('the automatic flag requires an explicit true value and never derives from database name', async () => {
+  const value = process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
+  try {
+    delete process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
+    assert.equal(itineraryAutomaticOptimizationEnabled(), false);
+    const optimizer = new ItineraryAutomaticOptimizationService(null as any, null as any, null as any, null as any, null as any, null as any);
+    assert.equal(await optimizer.afterSave(1, {userId: 1}, 'save'), undefined);
+    process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = 'true';
+    assert.equal(itineraryAutomaticOptimizationEnabled(), true);
+  } finally {
+    if (value === undefined) delete process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
+    else process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = value;
+  }
+});
+
+test('rebuilding cannot trade an eligible DVi P1 visit for faster driving and a P2', () => {
+  const stay = {
+    day: { saved: { stops: [{ ref: 'h1', kind: 'visit' }] } },
+    roads: { eligible: [{ id: 1, priority: 1 }, { id: 2, priority: 2 }] },
+    validation: { saved: { road: { minutes: 40, km: 20 } } },
+    proposed: { stops: [{ id: 2, kind: 'visit' }], road: { minutes: 10, km: 5 } },
+  } as Parameters<typeof improvesSavedSightseeing>[0][number];
+  assert.equal(improvesSavedSightseeing([stay], [2]), false);
+  stay.proposed.stops[0].id = 1;
+  assert.equal(improvesSavedSightseeing([stay]), true);
+  stay.proposed.road!.minutes = 40;
+  stay.proposed.road!.km = 20;
+  assert.equal(improvesSavedSightseeing([stay]), false);
+});
+
+test('Learn requires authentication and quote access before reading any decision', async () => {
+  let reads = 0;
+  const controller = new ItineraryScenarioSourceController({ getScenarioMarkdown: async () => ++reads } as any, {} as any,
+    { getQuoteAccessDecision: async (_quote: string, user: any) => ({ exists: true, allowed: user.role === 1 }) } as any);
+  const request = { hostname: 'staging.dvi.travel', headers: {} };
+  assert.notEqual(Reflect.getMetadata('isPublic', controller.getScenarioMarkdown), true);
+  await assert.rejects(controller.getScenarioMarkdown('DVI-TEST', request), /Forbidden/);
+  await assert.rejects(controller.getScenarioMarkdown('DVI-TEST', { ...request, user: { role: 2 } }), /Not Found/);
+  assert.equal(reads, 0);
+  assert.equal(await controller.getScenarioMarkdown('DVI-TEST', { ...request, user: { role: 1 } }, '2'), 1);
+});

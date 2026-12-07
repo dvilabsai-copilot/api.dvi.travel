@@ -235,7 +235,7 @@ export class DestinationIntelligenceService {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
-  async ask(kind: 'intelligence' | 'context', scope: string, input: unknown, allowed: Set<number>, validDays: Set<number>, actor: number, reuse = false) {
+  async ask(kind: 'intelligence' | 'context', scope: string, input: unknown, allowed: Set<number>, validDays: Set<number>, actor: number, reuse = false, timeout = 90_000) {
     const model = itineraryAiModel();
     const properties = schemas[kind];
     const request = { model, store: false, reasoning: { effort: 'medium' }, max_output_tokens: 11000,
@@ -254,7 +254,7 @@ export class DestinationIntelligenceService {
     let raw: unknown, usage: ReturnType<typeof tripAdvisorUsage> | undefined;
     try {
       const response = await fetch('https://api.openai.com/v1/responses', { method: 'POST', body: JSON.stringify(request),
-        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(90_000), redirect: 'error' });
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(timeout), redirect: 'error' });
       raw = await response.json();
       if (!response.ok) throw new Error(`Provider HTTP ${response.status}`);
       const provider = raw as TripAdvisorProviderResponse;

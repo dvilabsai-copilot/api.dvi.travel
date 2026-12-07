@@ -1,20 +1,19 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, Logger, NotFoundException, Param, ParseIntPipe, Post, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, NotFoundException, Param, ParseIntPipe, Post, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiParam, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { Public } from '../../auth/public.decorator';
 import { ItineraryScenarioSourceService } from './itinerary-scenario-source.service';
+import { ItineraryAccessService, type ItineraryViewer } from './services/itinerary-access.service';
 import { AutomaticHotspotPreviewService } from './services/automatic-hotspot-preview.service';
 import type { VisitPreference } from './services/automatic-hotspot-preview.optimizer';
 import { isPreviewDate } from './services/automatic-hotspot-reuse';
 
-type PreviewRequest = { hostname: string; user?: { role?: number | string; roleID?: number | string; isImpersonating?: boolean; userId?: number | string }; headers: Record<string, string | undefined> };
+type PreviewRequest = { hostname: string; user?: ItineraryViewer & { isImpersonating?: boolean; userId?: number | string }; headers: Record<string, string | undefined> };
 
 @ApiTags('Itinerary Scenario Source')
 @ApiBearerAuth()
 @Controller('itineraries')
 export class ItineraryScenarioSourceController {
-  private readonly logger = new Logger(ItineraryScenarioSourceController.name);
-
-  constructor(private readonly sourceService: ItineraryScenarioSourceService, private readonly autoPreview: AutomaticHotspotPreviewService) {}
+  constructor(private readonly sourceService: ItineraryScenarioSourceService, private readonly autoPreview: AutomaticHotspotPreviewService,
+    private readonly access: ItineraryAccessService) {}
 
   private checkPreviewAccess(req: PreviewRequest, quoteId: string, day: number) {
     const stagingHosts = ['staging.dvi.travel', 'sb.dvi.travel'];
@@ -61,22 +60,23 @@ export class ItineraryScenarioSourceController {
   }
 
   @Get('hotspot-scenario-md/:quoteId')
-  @Public()
+  @Header('Cache-Control', 'no-store')
   @ApiOperation({
-    summary: 'Return live-generated markdown for a quote/day hotspot scenario',
-    description:
-      'Generates the hotspot scenario text from the current database state on every request.',
+    summary: 'Read saved sightseeing decisions or the legacy quote scenario',
   })
   @ApiParam({ name: 'quoteId', example: 'DVI20260798' })
   @ApiQuery({ name: 'day', required: false, example: 2, description: 'Optional day number' })
   async getScenarioMarkdown(
     @Param('quoteId') quoteId: string,
+    @Req() req: PreviewRequest,
     @Query('day') day?: string,
   ) {
+    if (!/^[a-z0-9-]{1,60}$/i.test(quoteId)) throw new BadRequestException('Invalid quotation.');
+    if (!req.user) throw new ForbiddenException();
+    const access = await this.access.getQuoteAccessDecision(quoteId, req.user);
+    if (!access.exists || !access.allowed) throw new NotFoundException();
     const dayNo = day == null || String(day).trim() === '' ? undefined : Number(day);
-    const normalizedDayNo = dayNo != null && Number.isFinite(dayNo) ? dayNo : undefined;
-    this.logger.log(`Loading hotspot scenario markdown for quote=${quoteId} day=${normalizedDayNo ?? 'all'}`);
-
-    return this.sourceService.getScenarioMarkdown(quoteId, normalizedDayNo);
+    if (dayNo !== undefined && (!Number.isInteger(dayNo) || dayNo < 1 || dayNo > 60)) throw new BadRequestException('Invalid itinerary day.');
+    return this.sourceService.getScenarioMarkdown(quoteId, dayNo);
   }
 }
