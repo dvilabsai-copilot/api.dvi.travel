@@ -446,7 +446,8 @@ export class ItineraryQuoteContextService {
       return sum + amount;
     }, 0);
 
-    return { balance };
+    const currencyBalance = Number(balance.toFixed(2));
+    return { balance: currencyBalance === 0 ? 0 : currencyBalance };
   }
 
 }
