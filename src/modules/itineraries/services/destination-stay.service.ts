@@ -144,6 +144,9 @@ export class DestinationStayService {
       ...(baseline && { approval: { baseline, anchorDay: input.day,
         prices: await quoteVenuePrices(this.db, [...new Set(days.flatMap(({ day }) => day.candidates.map(item => item.id)))]) } }) };
     const plan = planDestinationStay({ ...snapshot, templateSeeds: [approvedOrders, modelSeeds, ...(reuse ? [reuse] : [])] });
+    const rulesProposal = input.automatic && input.ai === 'refresh' && provider?.apiRequests
+      ? planDestinationStay({ ...snapshot, ratings: intelligence.approved, templateSeeds: [approvedOrders] }).days
+        .map(({ day, validation }) => ({ day, proposed: validation.proposed })) : undefined;
     if (input.automatic && input.required.length) {
       snapshot.requested = input.required;
       snapshot.required = input.required.filter(id => !plan.required.missing.includes(id));
@@ -182,6 +185,7 @@ export class DestinationStayService {
       scope: input.singleDay ? 'day-scenario' : 'destination-stay', preference: input.preference, ...plan, omissions, flexibility,
       availableTemplates: plan.required.missing.length || plan.essential.missing.length ? availableTemplates.map(item => ({ ...item, eligible: false })) : availableTemplates,
       intelligenceVersion: intelligence.current?.id ?? null, staleIntelligence: intelligence.stale, modelAuditId: provider?.runId ?? null,
+      ...(rulesProposal && { rulesProposal }),
       aiNotes: provider?.advice.notes ?? [], aiAlternatives: provider?.advice.alternatives ?? [],
       apiRequests: provider?.apiRequests ?? attemptedRequests, usage: provider?.usage ?? null, providerFallback, validationMode: 'current-data',
       source: provider ? (provider.apiRequests ? 'ai' : 'reuse') : reuse || availableTemplates.some(item => item.eligible) ? 'reuse' : 'rules' };

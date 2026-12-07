@@ -12,7 +12,7 @@ import type { DraftRoadContext } from './daily-optimization.types';
 import { approvedVenueRestrictions, cityKey, destinationJson, DestinationIntelligenceService } from './destination-intelligence.service';
 import { approvedMustVisits, destinationStayIndexes, useReviewedHours, type DestinationStaySnapshot } from './destination-stay.service';
 import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled, itineraryAutomaticOptimizationEnabled, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
-import { automaticDecisionDays, improvesSavedSightseeing, type AutomaticApplyEvidence } from './itinerary-optimization-evidence';
+import { automaticDecisionDays, compareSavedSightseeing, type AutomaticApplyEvidence } from './itinerary-optimization-evidence';
 import { saveAutomaticSequence } from './itinerary-automatic-reuse';
 import { isTerminalLocation, normalizeRouteCityKey } from './same-city-cross-day-optimizer.shared';
 import { TripAdvisorContextService } from './trip-advisor-context';
@@ -273,11 +273,17 @@ export class ItineraryApprovalService {
       if (loaded.fingerprint !== observed.fingerprint) throw stale('The quotation changed during fresh routing.');
       const rebuildScope = review ? `approved-rebuild:${review.id}` : `automatic-rebuild:${automatic!.runId}`;
       await this.restrictions.assertPersistedPlan(planId, rebuildScope, tx);
-      if (automatic && !improvesSavedSightseeing(days, automatic.requested)) {
+      const comparison = automatic && compareSavedSightseeing(days, automatic.requested);
+      const learnComparison = comparison && automatic?.source === 'ai' ? {
+        reason: comparison.reason,
+        days: days.map(({ day, validation, proposed }) => ({ day: day.day, proposed, savedRoad: validation.saved.road })),
+      } : undefined;
+      if (automatic && comparison && !comparison.improved) {
         const noChange = await tx.dvi_destination_planning_runs.create({ data: {
           kind: 'auto-noop', scope: quote, actor_id: actor, context_hash: approvalHash(draft),
           request: destinationJson({ draft, planId, automatic }),
-          result: destinationJson({ days: automaticDecisionDays(loaded.before, loaded.before, days, false, automatic.requested) }),
+          result: destinationJson({ days: automaticDecisionDays(loaded.before, loaded.before, days, false, automatic.requested),
+            ...(learnComparison && { comparison: learnComparison }) }),
         } });
         return { state: 'no-change', id: noChange.id, duplicate: false, apiRequests: 0, baseline: loaded.baseline };
       }
@@ -313,7 +319,7 @@ export class ItineraryApprovalService {
           opening: day.candidates.filter(candidate => candidate.hours === 'official' && proposed.stops.some(stop => stop.id === candidate.id))
             .map(({ id, windows }) => ({ id, windows })),
         })), ...(automatic && { learn: automaticDecisionDays(loaded.before, saved, days, true, automatic.requested) }),
-          apiRequests: automatic?.apiRequests ?? 0 }) } });
+          apiRequests: automatic?.apiRequests ?? 0, ...(learnComparison && { comparison: learnComparison }) }) } });
       if (automatic && !automatic.requested.length) {
         await saveAutomaticSequence(tx, draft.kind, days.map(day => day.roads), Array.from(loaded.reserve ?? []),
           days.map(day => day.validation.placed), automatic.source, automatic.runId, actor);

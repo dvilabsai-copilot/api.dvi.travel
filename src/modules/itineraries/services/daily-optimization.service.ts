@@ -21,7 +21,7 @@ type TemplateMatch = Awaited<ReturnType<SightseeingTemplatesService['matches']>>
 type BuildResult = { draft: DraftRow; reused: boolean };
 type DraftValidation = ReturnType<typeof validateDailyDraft>;
 type Result = { recommendation: OptimizationAdvice; validation: DraftValidation; autoAdded: number[]; rejectedSuggestions: DraftValidation['skipped'];
-  providerFallback?: boolean; attemptedRequests?: number;
+  providerFallback?: boolean; attemptedRequests?: number; rulesProposal?: DraftValidation['proposed'];
   template?: { versionId: number; version: number; mode: 'approved-order' | 'adapted' } };
 
 const hash = (day: SavedDay, model: string) => createHash('sha256')
@@ -182,6 +182,7 @@ export class DailyOptimizationService {
       usage = tripAdvisorUsage(reply, model);
       const recommendation = dailyOptimizationAdvice(reply, new Set(context.eligible.map(stop => stop.id)));
       const result = buildModelDraft(context, recommendation);
+      if (automatic && regenerate) result.rulesProposal = buildModelDraft(context, emptyOptimizationAdvice).validation.proposed;
       return { draft: await this.db.dvi_daily_optimization_drafts.update({ where: { id: run.id },
         data: { status: 'complete', provider_request_id: providerRequestId, provider_response: raw, usage: json(usage), result: json(result) } }), reused: false };
     } catch {

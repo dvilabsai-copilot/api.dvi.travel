@@ -29,7 +29,7 @@ export function sightseeingOrderChanged(before: { id: number | null; position: n
 }
 
 /** Compare feasible master priorities before comparing travel on the same matrix. */
-export function improvesSavedSightseeing(days: ValidatedDay[], requested: number[] = []) {
+export function compareSavedSightseeing(days: ValidatedDay[], requested: number[] = []) {
   const before = new Map<number, number>();
   const after = new Map<number, number>();
   const beforeIds = new Set<number>();
@@ -66,22 +66,42 @@ export function improvesSavedSightseeing(days: ValidatedDay[], requested: number
   const ranks = [...new Set([...beforeRanks, ...afterRanks])].sort((a, b) => a - b);
   for (const priority of ranks) {
     const difference = afterRanks.filter(rank => rank === priority).length - beforeRanks.filter(rank => rank === priority).length;
-    if (difference) return difference > 0;
+    if (difference) {
+      const group = Number.isFinite(priority) ? `DVi priority ${priority}` : 'unranked';
+      return { improved: difference > 0, reason: difference > 0
+        ? `The proposal fits more ${group} visits.` : `The proposal fits fewer ${group} visits.` };
+    }
   }
-  if (requested.some(id => afterIds.has(id) && !beforeIds.has(id))) return true;
-  if ([...beforeAliases].some(([venue, count]) => count > 1 && afterAliases.get(venue) === 1)) return true;
+  if (requested.some(id => afterIds.has(id) && !beforeIds.has(id))) {
+    return { improved: true, reason: 'The proposal fits a requested visit and keeps the same sightseeing priority coverage.' };
+  }
+  if ([...beforeAliases].some(([venue, count]) => count > 1 && afterAliases.get(venue) === 1)) {
+    return { improved: true, reason: 'The proposal removes a duplicate physical attraction and keeps the same sightseeing priority coverage.' };
+  }
   if (days.some(({ day, proposed, roads }) => {
     const eligibleRefs = new Set(roads.eligible.map(item => `h${item.id}`));
     return day.saved.stops.some(item => item.kind === 'visit' && !eligibleRefs.has(item.ref)) &&
       !proposed.stops.some(stop => stop.kind === 'visit' && !eligibleRefs.has(stop.ref));
-  })) return true;
+  })) return { improved: true, reason: 'The proposal removes an ineligible visit and keeps the same sightseeing priority coverage.' };
   let minutes = 0, km = 0;
   for (const { proposed, validation } of days) {
-    if (!proposed.road || !validation.saved.road) return false;
+    if (!proposed.road || !validation.saved.road) {
+      return { improved: false, reason: 'The road estimates for the two schedules could not be compared.' };
+    }
     minutes += proposed.road.minutes - validation.saved.road.minutes;
     km += proposed.road.km - validation.saved.road.km;
   }
-  return minutes < 0 || (minutes === 0 && km < 0);
+  const improved = minutes < 0 || (minutes === 0 && km < 0);
+  const reason = minutes < 0 ? 'The proposal keeps sightseeing priority coverage and reduces estimated driving time.' :
+    minutes > 0 ? 'The proposal takes longer to drive with the same sightseeing priority coverage.' :
+    km < 0 ? 'Estimated driving time ties and the proposal shortens the route.' :
+    km > 0 ? 'Estimated driving time ties and the proposal increases driving distance.' :
+    'The proposal ties the saved itinerary on sightseeing priority, driving time and distance.';
+  return { improved, reason };
+}
+
+export function improvesSavedSightseeing(days: ValidatedDay[], requested: number[] = []) {
+  return compareSavedSightseeing(days, requested).improved;
 }
 
 export function automaticDecisionDays(before: RebuildRows, after: RebuildRows, days: ValidatedDay[], applied: boolean, requested: number[]) {

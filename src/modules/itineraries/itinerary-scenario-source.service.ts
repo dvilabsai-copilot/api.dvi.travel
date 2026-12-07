@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service';
+import { readLearnComparison } from './services/learn-optimization-comparison';
 import * as scenarioBuilder from '../../../scripts/analyze-itinerary-hotspot-scenarios';
 import { sightseeingOrderChanged, type AutomaticApplyEvidence, type AutomaticDecisionDay } from './services/itinerary-optimization-evidence';
 
@@ -9,6 +10,7 @@ type ScenarioSourceResult = {
   markdown: string;
   sourceFile: string;
   heading: string;
+  comparison?: Awaited<ReturnType<typeof readLearnComparison>>;
 };
 
 const safe = (value: string) => value.replace(/[\r\n]/g, ' ').replace(/[\\|<>*_[\]`]/g, '\\$&');
@@ -20,6 +22,8 @@ const chronology = (a: AutomaticDecisionDay['before'][number], b: AutomaticDecis
   (a.start ?? Infinity) - (b.start ?? Infinity) || (a.end ?? Infinity) - (b.end ?? Infinity) || a.position - b.position;
 type RunView = { state?: string; reason?: string; planId?: number; applicationId?: number; automatic?: AutomaticApplyEvidence;
   learn?: AutomaticDecisionDay[]; days?: AutomaticDecisionDay[];
+  draft?: Parameters<typeof readLearnComparison>[3]['draft'];
+  comparison?: Parameters<typeof readLearnComparison>[3]['comparison'];
   outcomes?: { days: number[]; state: string; reason?: string; omissions?: { id: number; name?: string; reason: string }[] }[] };
 
 function dayMarkdown(day: AutomaticDecisionDay) {
@@ -68,7 +72,7 @@ export class ItineraryScenarioSourceService {
       : `Source Preview - ${normalizedQuoteId}`;
 
     const persisted = await this.savedDecisions(normalizedQuoteId, normalizedDayNo);
-    if (persisted) return { quoteId: normalizedQuoteId, dayNo: normalizedDayNo ?? null, markdown: persisted,
+    if (persisted) return { quoteId: normalizedQuoteId, dayNo: normalizedDayNo ?? null, ...persisted,
       sourceFile: 'saved-optimization-decisions', heading: scenarioLabel.replace('Source Preview', 'Learn') };
 
     let markdown: string;
@@ -136,6 +140,19 @@ export class ItineraryScenarioSourceService {
       if (applied && !rolledBack.has(row.id)) latestApplied = false;
       return [[`## ${state} · #${row.id}`, `${stamp} · ${sources[request.automatic.source]}`, ...days.map(dayMarkdown)].join('\n\n')];
     });
-    return sections.length ? sections.join('\n\n') : null;
+    if (!sections.length) return null;
+    const latestAi = rows.find(row => {
+      const request = row.request as RunView;
+      const result = row.result as RunView;
+      return (row.kind === 'apply' || row.kind === 'auto-noop') && request?.automatic?.source === 'ai' &&
+        (result?.learn ?? result?.days)?.some(day => dayNo === undefined || day.day === dayNo);
+    });
+    const request = latestAi?.request as RunView | undefined;
+    const result = latestAi?.result as RunView | undefined;
+    const comparison = latestAi && result ? await readLearnComparison(this.prisma, quoteId, plan.itinerary_plan_ID, {
+      id: latestAi.id, saved: latestAi.kind === 'apply', rolledBack: rolledBack.has(latestAi.id),
+      draft: request?.draft, days: result.learn ?? result.days ?? [], comparison: result.comparison,
+    }, dayNo) : null;
+    return { markdown: sections.join('\n\n'), ...(comparison && { comparison }) };
   }
 }
