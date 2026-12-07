@@ -25,7 +25,10 @@ const view = (row: { id: number; result: Prisma.JsonValue | null }) => {
   const { state, placed, missing, reason, outcomes } = row.result as State;
   const unresolved = outcomes?.flatMap(scope => scope.state === 'blocked' &&
     scope.reason && /unresolved schedule constraint|needs verified start and end coordinates|actual pickup and overnight locations are needed/i.test(scope.reason) ? [{ days: scope.days, reason: scope.reason }] : []);
-  return { id: row.id, state, placed, missing, reason, unresolved };
+  return { id: row.id, state, placed, missing, reason, unresolved,
+    applied: outcomes?.some(scope => scope.state === 'applied'),
+    usedAi: outcomes?.some(scope => scope.source === 'ai'),
+    issue: outcomes?.find(scope => scope.reason)?.reason };
 };
 
 export function automaticStayScopes(facts: { from: string; to: string }[], day?: number) {
@@ -82,6 +85,11 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
     return this.enqueue(planId, viewer, 'manual', routeId, requested);
   }
 
+  async improveWithAi(planId: number, viewer?: Viewer) {
+    if (!itineraryAutomaticOptimizationEnabled()) throw new NotFoundException();
+    return this.enqueue(planId, viewer, 'improve');
+  }
+
   private async enqueue(planId: number, viewer: Viewer | undefined, trigger: OptimizationTrigger, routeId?: number, requested: number[] = []) {
     const actor = Number(viewer?.userId);
     if (!Number.isSafeInteger(actor) || actor <= 0 || viewer?.isImpersonating) throw new ForbiddenException();
@@ -100,12 +108,16 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
         throw new NotFoundException('Itinerary day not found.');
       }
       const baseline = await itineraryApprovalBaseline(tx, planId);
-      const key = approvalHash([policyVersion, planId, baseline, routeId ?? null, requested]);
+      const fresh = trigger === 'improve';
+      const key = approvalHash([policyVersion, planId, baseline, routeId ?? null, requested, ...(fresh ? [trigger] : [])]);
       const recent = await tx.dvi_destination_planning_runs.findMany({ where: { kind, scope: quoteId },
         orderBy: { id: 'desc' }, take: 30, select: { context_hash: true, id: true, request: true, result: true } });
       const duplicate = recent.find(row => {
         const previous = row.request as Request;
         const state = row.result as State;
+        if (fresh) return previous.trigger === 'improve' && previous.planId === planId &&
+          (state.state === 'queued' || state.state === 'running');
+        if (previous.trigger === 'improve') return false;
         return row.context_hash === key || (previous.policyVersion === policyVersion && previous.planId === planId && previous.routeId === routeId &&
           previous.requested.join(',') === requested.join(',') && state.afterBaseline === baseline);
       });
@@ -201,10 +213,11 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
 
   private async optimizeScope(quote: string, runId: number, actor: number, baseline: string, request: Request, days: number[]) {
     const evidence: Outcome = { days, state: 'blocked', apiRequests: 0 };
+    const fresh = request.trigger === 'improve';
     let draft: ApprovalDraft;
     try {
       if (days.length === 1 && !request.requested.length) {
-        const result = await this.daily.generate(quote, days[0], undefined, false, actor, true);
+        const result = await this.daily.generate(quote, days[0], undefined, fresh, actor, true);
         draft = { kind: 'daily', day: days[0], id: result.id };
         evidence.source = result.reused || ['template', 'approved', 'reuse'].includes(result.source) ? 'reuse' :
           result.source === 'ai' ? 'ai' : 'rules';
@@ -212,7 +225,7 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
         if (result.providerFallback) evidence.reason = 'AI was unavailable. DVi rules evaluated the schedule.';
       } else {
         const result = await this.stay.preview(quote, { day: days[0], singleDay: days.length === 1, preference: 'general',
-          required: request.requested, ai: 'auto', automatic: true }, actor);
+          required: request.requested, ai: fresh ? 'refresh' : 'auto', automatic: true }, actor);
         draft = { kind: 'stay', id: result.id };
         evidence.source = result.source as OptimizationSource;
         evidence.apiRequests = result.apiRequests;

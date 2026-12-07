@@ -76,7 +76,7 @@ export class DailyOptimizationService {
     const model = itineraryAiModel();
     const fingerprint = hash(day, model);
     const matches = !regenerate && profile && this.templates ? await this.templates.matches(profile, day) : [];
-    const cacheKey = `${planId}:${day.routeId}:${fingerprint}:${baseline ?? ''}:${matches.map(match => match.row.id).join(',')}:${automatic}`;
+    const cacheKey = `${planId}:${day.routeId}:${fingerprint}:${baseline ?? ''}:${matches.map(match => match.row.id).join(',')}:${automatic}:${regenerate}`;
     if (!regenerate && !matches.length) {
       const prior = await this.cachedDraft(planId, day.routeId, fingerprint, baseline);
       if (prior) {
@@ -146,7 +146,7 @@ export class DailyOptimizationService {
         sequence: approved.map(stop => ({ ...stop, reason: 'Reused from a previously approved order and validated against this day.' })) };
       return save('approved', { recommendation, validation: validateDailyDraft(context, approved), autoAdded: [], rejectedSuggestions: [] });
     }
-    const reusedOrder = automatic ? (await findAutomaticSequence(this.db, 'daily', [context], []))?.[0] : undefined;
+    const reusedOrder = automatic && !regenerate ? (await findAutomaticSequence(this.db, 'daily', [context], []))?.[0] : undefined;
     if (reusedOrder) {
       const validOrder = validateDailyDraft(context, reusedOrder);
       if (validOrder.proposed?.road && !validOrder.blockers.length && !validOrder.skipped.length) {

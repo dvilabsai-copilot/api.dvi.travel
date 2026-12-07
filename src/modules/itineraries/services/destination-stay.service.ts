@@ -104,7 +104,7 @@ export class DestinationStayService {
     const known = new Set([...approved.keys(), ...templateCoverage]);
     const contextualGap = [...candidates.keys()].some(id => !known.has(id)) && (!intelligence.approved.length || intelligence.stale.length > 0 ||
       input.required.some(id => candidates.has(id) && !known.has(id)));
-    const reuse = input.automatic && !input.required.length ? await findAutomaticSequence(this.db, 'stay', days, mustVisit) : null;
+    const reuse = input.automatic && input.ai !== 'refresh' && !input.required.length ? await findAutomaticSequence(this.db, 'stay', days, mustVisit) : null;
     if (!reuse && candidates.size && (input.ai === 'refresh' || (input.ai === 'auto' && contextualGap)) &&
         (!input.automatic || days.some(context => context.roads && !context.day.blockers.length))) {
       const modelInput = { destination, preference: input.preference, customerRequired: input.required, dviMustVisit: mustVisit,

@@ -85,3 +85,52 @@ test('Details keeps a pending state when optimization commits while the timeline
     else process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = value;
   }
 });
+
+test('Improve with AI uses fresh generation for single days and stays while normal saves reuse', async () => {
+  const calls: unknown[][] = [];
+  const daily = { generate: async (...args: unknown[]) => {
+    calls.push(args);
+    return { id: 100, source: 'ai', apiRequests: 1 };
+  } };
+  const stay = { preview: async (...args: unknown[]) => {
+    calls.push(args);
+    return { id: 101, source: 'ai', apiRequests: 1 };
+  } };
+  const approval = { applyAutomatically: async () => ({ state: 'no-change', id: 102 }) };
+  const service = new ItineraryAutomaticOptimizationService({} as any, {} as any, {} as any,
+    daily as any, stay as any, approval as any) as any;
+  const request = { planId: 42, routeId: undefined, requested: [], baseline: 'base', policyVersion: 3 };
+  const improveDay = await service.optimizeScope('QA-IMPROVE', 1, 7, 'base', { ...request, trigger: 'improve' }, [1]);
+  const improveStay = await service.optimizeScope('QA-IMPROVE', 2, 7, 'base', { ...request, trigger: 'improve' }, [1, 2]);
+  await service.optimizeScope('QA-IMPROVE', 3, 7, 'base', { ...request, trigger: 'save' }, [1]);
+  await service.optimizeScope('QA-IMPROVE', 4, 7, 'base', { ...request, trigger: 'route' }, [1, 2]);
+  assert.deepEqual(calls, [
+    ['QA-IMPROVE', 1, undefined, true, 7, true],
+    ['QA-IMPROVE', { day: 1, singleDay: false, preference: 'general', required: [], ai: 'refresh', automatic: true }, 7],
+    ['QA-IMPROVE', 1, undefined, false, 7, true],
+    ['QA-IMPROVE', { day: 1, singleDay: false, preference: 'general', required: [], ai: 'auto', automatic: true }, 7],
+  ]);
+  assert.equal(improveDay.evidence.apiRequests, 1);
+  assert.equal(improveStay.evidence.state, 'no-change');
+});
+
+test('Improve with AI requires the flag and an authorized normal editor', async () => {
+  const original = process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
+  const refused = new Error('Quote is protected');
+  let accessChecks = 0;
+  const access = { assertCanEditPlan: async () => { accessChecks++; throw refused; } };
+  const service = new ItineraryAutomaticOptimizationService({} as any, access as any, {} as any, {} as any, {} as any, {} as any);
+  try {
+    process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = 'false';
+    await assert.rejects(service.improveWithAi(42, { userId: 7 }), /Not Found/);
+    process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = 'true';
+    await assert.rejects(service.improveWithAi(42, { userId: 7, isImpersonating: true }), /Forbidden/);
+    await assert.rejects(service.improveWithAi(42), /Forbidden/);
+    assert.equal(accessChecks, 0);
+    await assert.rejects(service.improveWithAi(42, { userId: 7 }), refused);
+    assert.equal(accessChecks, 1);
+  } finally {
+    if (original === undefined) delete process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
+    else process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = original;
+  }
+});

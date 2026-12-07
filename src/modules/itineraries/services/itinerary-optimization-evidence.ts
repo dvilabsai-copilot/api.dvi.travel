@@ -2,7 +2,7 @@ import { approvedWallClock, type ApprovedDay, type RebuildRows } from '../engine
 import type { validateDailyDraft } from './daily-optimization-scheduler';
 import type { DraftRoadContext } from './daily-optimization.types';
 
-export type OptimizationTrigger = 'save' | 'hotel' | 'route' | 'reset' | 'manual';
+export type OptimizationTrigger = 'save' | 'hotel' | 'route' | 'reset' | 'manual' | 'improve';
 export type OptimizationSource = 'ai' | 'reuse' | 'rules' | 'manual';
 export type AutomaticApplyEvidence = {
   runId: number;

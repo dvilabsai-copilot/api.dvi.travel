@@ -3105,6 +3105,12 @@ const clientIp = String(
     return result;
   }
 
+  @Post(':planId/automatic-sightseeing/improve')
+  @ApiOperation({ summary: 'Request a fresh AI sightseeing optimization for an editable quotation' })
+  improveSightseeing(@Param('planId', ParseIntPipe) planId: number, @Req() req: Request) {
+    return this.automaticOptimization.improveWithAi(planId, (req as any).user);
+  }
+
   @Post(':planId/automatic-sightseeing')
   @ApiOperation({ summary: 'Schedule selected hotspots together in the destination stay' })
   addAutomaticSightseeing(@Param('planId', ParseIntPipe) planId: number,
