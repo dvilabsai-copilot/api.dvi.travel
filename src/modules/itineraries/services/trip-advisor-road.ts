@@ -39,16 +39,17 @@ export function distanceFromRoute(point: TripPoint, anchors: TripPoint[]) {
   }));
 }
 
-export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof fetch = fetch): Promise<(RoadLeg | null)[][] | null> {
+export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof fetch = fetch, maxSnapMetres?: number): Promise<(RoadLeg | null)[][] | null> {
   if (points.length < 2 || points.length > 60) return null;
   const route = process.env.OSRM_BASE_URL?.trim().replace(/\/+$/, '').replace('/route/v1/', '/table/v1/');
   const tables = [...new Set([process.env.ROUTE_OPT_OSRM_TABLE_URL?.trim().replace(/\/+$/, ''), route,
     'https://routing.openstreetmap.de/routed-car/table/v1/driving', 'https://router.project-osrm.org/table/v1/driving'])];
   const coordinates = points.map(({ lon, lat }) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join(';');
+  const radiuses = maxSnapMetres === undefined ? '' : `&radiuses=${points.map(() => maxSnapMetres).join(';')}`;
   for (const table of tables) {
     if (!table || !/^https?:\/\/[^/?#]+\/.*table\/v1\/[^/?#]+$/.test(table)) continue;
     try {
-      const response = await request(`${table}/${coordinates}?annotations=duration,distance`, { signal: AbortSignal.timeout(4200), redirect: 'error' });
+      const response = await request(`${table}/${coordinates}?annotations=duration,distance${radiuses}`, { signal: AbortSignal.timeout(4200), redirect: 'error' });
       if (!response.ok) continue;
       const { code, durations, distances } = await response.json() as { code: string; durations?: unknown[][]; distances?: unknown[][] };
       const size = points.length;

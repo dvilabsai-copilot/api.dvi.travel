@@ -10,10 +10,32 @@ const slots = new TimelineSlotPolicyService();
 const hours = new TimelineOperatingHoursService();
 const lunchStart = LUNCH_START_SECONDS / 60;
 const lunchEnd = LUNCH_END_SECONDS / 60;
+const roadCache = new Map<string, { expires: number; matrix: (RoadLeg | null)[][] }>();
+const pendingRoads = new Map<string, ReturnType<typeof tripAdvisorRoadTable>>();
 
-export async function loadDailyRoadContext(day: SavedDay) {
-  const points = day.points.flatMap(item => item.point ? [{ ref: item.ref, point: item.point }] : []);
-  const matrix = await tripAdvisorRoadTable(points.map(item => item.point));
+export async function loadDailyRoadContext(day: SavedDay, fresh = false) {
+  const heldRefs = new Set(day.candidates.filter(candidate => candidate.routingHold).map(candidate => venueRef(candidate.id)));
+  const points = day.points.flatMap(item => item.point && !heldRefs.has(item.ref) ? [{ ref: item.ref, point: item.point }] : []);
+  const coordinates = points.map(item => item.point);
+  const key = JSON.stringify([process.env.ROUTE_OPT_OSRM_TABLE_URL, process.env.OSRM_BASE_URL, coordinates]);
+  const cached = roadCache.get(key);
+  let matrix: (RoadLeg | null)[][] | null = null;
+  if (!fresh && cached && cached.expires > Date.now()) matrix = cached.matrix;
+  if (!matrix) {
+    const pending = fresh ? undefined : pendingRoads.get(key);
+    const request = pending ?? tripAdvisorRoadTable(coordinates, undefined, 2_000);
+    if (!pending && !fresh) pendingRoads.set(key, request);
+    try {
+      matrix = await request;
+      if (!pending && matrix?.some((row, i) => row.some((leg, j) => i !== j && leg))) {
+        roadCache.delete(key);
+        roadCache.set(key, { matrix, expires: Date.now() + 120_000 });
+        if (roadCache.size > 64) roadCache.delete(roadCache.keys().next().value!);
+      }
+    } finally {
+      if (!pending && !fresh) pendingRoads.delete(key);
+    }
+  }
   return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null);
 }
 
@@ -64,7 +86,8 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads): DraftRoa
   for (const candidate of day.candidates) {
     if (fixed.has(candidate.id)) continue;
     const needsAdmission = candidate.hours !== 'closed' && admissionUnconfirmed(candidate);
-    const reason = candidate.hours === 'closed' ? 'Closed on this date.' :
+    const reason = candidate.routingHold ? 'Venue entrance coordinates need review before routing.' :
+      candidate.hours === 'closed' ? 'Closed on this date.' :
       needsAdmission ? 'The session or admission needs separate confirmation.' :
       candidate.hours === 'unknown' ? 'Opening hours are unknown.' :
       !candidate.duration ? 'Visit duration is missing.' :

@@ -16,19 +16,22 @@ export function stayScoringPolicy() {
     fallback: number('FALLBACK_WEIGHT', 10), recovery: number('RECOVERY_MIN', 15), profile: number('PROFILE_WEIGHT', 0.4) };
 }
 
-type Input = { days: DraftRoadContext[]; ratings: StayRating[]; preference: StayPreference; required: number[];
+type Input = { days: DraftRoadContext[]; ratings: StayRating[]; preference: StayPreference; required: number[]; mustVisit?: number[];
   templateSeeds?: DraftStop[][][] };
 type Schedule = ReturnType<ReturnType<typeof createDailyScheduleEvaluator>>;
 type Option = { orders: DraftStop[][]; schedules: Schedule[]; key: string; score: number[] };
 
-function optionsForStay({ days, ratings, preference, required, templateSeeds = [] }: Input) {
+const masterPriority = (priority: number) => priority > 0 ? priority : Infinity;
+
+function optionsForStay({ days, ratings, preference, required, mustVisit = [], templateSeeds = [] }: Input) {
   const weights = stayScoringPolicy();
   const rated = new Map(ratings.map(item => [item.id, item]));
-  const essential = new Set(ratings.filter(item => item.classification === 'essential' &&
-    (preference === 'general' || item[preference] >= 45)).map(item => item.id));
+  const essential = new Set(mustVisit);
   const protectedIds = new Set([...required, ...essential]);
   const fixedIds = new Set(days.flatMap(context => context.day.fixed.map(stop => stop.id)));
   const markets = days.map(context => new Map(context.eligible.map(stop => [stop.id, stop])));
+  const priorities = [...new Set(days.flatMap(context => context.eligible.map(stop => masterPriority(stop.priority))))]
+    .sort((a, b) => a - b);
   const fitters = days.map(day => createDailyScheduleEvaluator(day, protectedIds));
   const caches = days.map(() => new Map<string, Schedule>());
   const direct = days.map(day => validateDailyDraft(day, []).direct);
@@ -41,7 +44,8 @@ function optionsForStay({ days, ratings, preference, required, templateSeeds = [
   function evaluate(orders: DraftStop[][], supplied?: Schedule[]): Option | null {
     const schedules = supplied ?? orders.map((stops, index) => fit(index, stops));
     const selected = new Set(fixedIds);
-    let quality = 0;
+    const coverage = new Map<number, number>();
+    let fitToPreference = 0;
     let totalDrive = 0;
     let totalKm = 0;
     let totalWaiting = 0;
@@ -65,17 +69,15 @@ function optionsForStay({ days, ratings, preference, required, templateSeeds = [
         selected.add(stop.id);
         const candidate = markets[index].get(stop.id);
         if (!candidate) return null;
+        const priority = masterPriority(candidate.priority);
+        coverage.set(priority, (coverage.get(priority) ?? 0) + 1);
         const context = rated.get(stop.id);
-        const master = candidate.priority > 0 ? 38 / (1 + Math.log2(candidate.priority)) : 0;
-        const suitability = context && preference !== 'general' ? context[preference] : 0;
-        quality += 26 + master + Math.min(5, Math.max(0, candidate.rating)) * 2 + (context?.importance ?? 0) * 0.38 +
-          (context && context.rank > 0 ? 12 / (1 + Math.log2(context.rank)) : 0) + suitability * weights.profile +
-          Math.min(candidate.duration ?? 0, 120) * 0.04;
+        if (context && preference !== 'general') fitToPreference += context[preference] * weights.profile;
       }
     }
-    const utility = quality - totalDrive * weights.drive - totalKm * weights.distance - totalWaiting * weights.wait - totalFallbacks * weights.fallback;
-    return { orders, schedules, key: orders.map(keyOf).join('|'), score: [required.filter(id => selected.has(id)).length,
-      [...essential].filter(id => selected.has(id)).length, Math.round(utility * 100), -totalDrive, -Math.round(totalKm * 10), arrivalSlack] };
+    const utility = fitToPreference - totalDrive * weights.drive - totalKm * weights.distance - totalWaiting * weights.wait - totalFallbacks * weights.fallback;
+    return { orders, schedules, key: orders.map(keyOf).join('|'), score: [[...protectedIds].filter(id => selected.has(id)).length,
+      ...priorities.map(priority => coverage.get(priority) ?? 0), Math.round(utility * 100), -totalDrive, -Math.round(totalKm * 10), arrivalSlack] };
   }
   const compare = (a: Option, b: Option) => {
     for (let index = 0; index < a.score.length; index++) if (b.score[index] !== a.score[index]) return b.score[index] - a.score[index];
@@ -129,11 +131,9 @@ function optionsForStay({ days, ratings, preference, required, templateSeeds = [
 }
 
 export function planDestinationStay(input: Input, manualOrders?: DraftStop[][]) {
-  const { days, ratings, required } = input;
-  const manualEssential = ratings.filter(item => item.classification === 'essential' &&
-    (input.preference === 'general' || item[input.preference] >= 45)).map(item => item.id);
+  const { days, ratings, required, mustVisit = [] } = input;
   const search = manualOrders ? null : optionsForStay(input);
-  const reserved = search?.protectedIds ?? new Set([...required, ...manualEssential]);
+  const reserved = search?.protectedIds ?? new Set([...required, ...mustVisit]);
   const order = manualOrders ?? search!.winner.orders;
   const results = days.map((context, index) => {
     const validation = validateDailyDraft(context, order[index], reserved);
@@ -145,14 +145,16 @@ export function planDestinationStay(input: Input, manualOrders?: DraftStop[][]) 
   });
   const placed = results.flatMap(result => result.validation.proposed?.stops.flatMap(stop => stop.id === null ? [] : [stop.id]) ?? []);
   const selected = new Set(placed);
-  const essentials = [...(search?.essential ?? manualEssential)];
+  const essentials = [...(search?.essential ?? new Set(mustVisit))];
   const all = new Map(days.flatMap(context => context.day.candidates.map(candidate => [candidate.id, candidate] as const)));
-  const omissions = [...new Set([...reserved, ...all.keys()])].filter(id => !selected.has(id)).map(id => {
+  const scopeIds = [...new Set([...reserved, ...all.keys()])];
+  const omissions = scopeIds.filter(id => !selected.has(id)).map(id => {
     const feasibleAlone = search ? days.some((context, index) => Boolean(search.fit(index,
       [{ id, preference: ratings.find(item => item.id === id)?.preference ?? null }]))) : null;
     const reasons = [...new Set(days.flatMap(context => context.ineligible.filter(item => item.id === id).map(item => item.reason)))];
-    return { id, name: all.get(id)?.name ?? `Hotspot ${id}`, required: required.includes(id), essential: essentials.includes(id),
-      reason: feasibleAlone ? 'A standalone visit fits. The selected combination scored higher across the stay.' :
+    return { id, name: all.get(id)?.name ?? `Hotspot ${id}`, priority: all.get(id)?.priority ?? null,
+      required: required.includes(id), essential: essentials.includes(id),
+      reason: feasibleAlone ? 'A standalone visit fits. The selected combination protects mandatory visits and ranks higher on DVi priority or route fit.' :
         reasons.length ? reasons.join(' ') : 'No feasible full visit was found within the available route, opening windows and commitments.' };
   });
   const totals = results.reduce((sum, result) => {
@@ -171,5 +173,5 @@ export function planDestinationStay(input: Input, manualOrders?: DraftStop[][]) 
     essential: { covered: essentials.filter(id => selected.has(id)), missing: essentials.filter(id => !selected.has(id)) },
     duplicates: [...selected].filter(id => placed.filter(visit => visit === id).length > 1), omissions,
     search: search && { evaluated: search.evaluated, selectedScore: search.winner.score, alternativeScore: search.runner?.score ?? null,
-      policy: search.weights, scoreOrder: ['required coverage', 'essential coverage', 'weighted experience and route quality', 'less driving', 'less distance', 'arrival slack'] } };
+      policy: search.weights, scoreOrder: ['mandatory coverage', 'DVi master priority coverage', 'customer timing and route fit', 'less driving', 'less distance', 'arrival slack'] } };
 }

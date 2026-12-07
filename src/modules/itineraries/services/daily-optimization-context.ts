@@ -6,6 +6,7 @@ import { resolveHouseboatSightseeingDay } from '../engines/helpers/timeline-trav
 import { approvedStops, hotspotRouteKey, hotspotVenueKey, matchingHours, validatedHoursRules } from './automatic-hotspot-reuse';
 import { TripAdvisorContextService, tripAdvisorMasterHours } from './trip-advisor-context';
 import { distanceFromRoute, tripPoint } from './trip-advisor-road';
+import { approvedVenueRestrictions, type VenueRestrictions } from './destination-intelligence.service';
 import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
 const active = { status: 1, deleted: 0 };
@@ -15,6 +16,16 @@ const wallClock = (value: string | null | undefined) => value ? Number(value.sli
 const place = (name: string | null | undefined) => String(name ?? '').split('|')[0].trim();
 const key = (name: string | null | undefined) => place(name).toLowerCase().replace(/\s+/g, ' ');
 const needsAdmission = /\b(safari|boat(?:ing| ride| cruise)|show|performance|sound and light|kathakali|kalaripayattu|ropeway|trek)\b/i;
+
+export function withVenueRestrictions(day: SavedDay, restrictions: VenueRestrictions): SavedDay {
+  const blocked = day.fixed.filter(stop => restrictions.get(stop.id)?.routingHold);
+  return { ...day, blockers: [...new Set([...day.blockers, ...blocked.map(stop => `Coordinates for saved commitment ${stop.name} need review.`)])],
+    candidates: day.candidates.map(candidate => {
+      const rule = restrictions.get(candidate.id);
+      return rule ? { ...candidate, ...(rule.routingHold && { routingHold: true }),
+        hours: rule.reservation && candidate.hours !== 'closed' ? 'admission-unverified' : candidate.hours } : candidate;
+    }) };
+}
 
 function savedDrive(rows: dvi_itinerary_route_hotspot_details[]) {
   const driveRows = rows.filter(row => [3, 5, 7].includes(row.item_type) &&
@@ -81,7 +92,7 @@ export class DailyOptimizationContextService {
   }
 
   async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = [], stay?: {
-    days: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>;
+    days: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
   }): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
     const { planId, context, endpointSources } = stay?.trip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
@@ -225,10 +236,11 @@ export class DailyOptimizationContextService {
         a.offset - b.offset || a.candidate.hotspotId - b.candidate.hotspotId)
       .slice(0, Math.min(stay ? 57 : 30, Math.max(0, 58 - requiredIds.length - routeVias.length)));
     const ids = [...new Set([...requiredIds, ...shortlist.map(item => item.candidate.hotspotId)])];
-    const [timings, verified] = await Promise.all([
+    const [timings, verified, restrictions] = await Promise.all([
       this.db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active },
         orderBy: [{ hotspot_timing_day: 'asc' }, { hotspot_start_time: 'asc' }, { hotspot_timing_ID: 'asc' }] }),
       this.db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } } }),
+      stay?.restrictions ?? approvedVenueRestrictions(this.db),
     ]);
     const verifiedById = new Map(verified.map(row => [row.hotspot_id, row]));
     const candidates: Candidate[] = ids.flatMap(id => {
@@ -292,12 +304,12 @@ export class DailyOptimizationContextService {
       dayType: facts.departureDay ? 'departure' : number === 1 ? 'arrival' : key(facts.from) === key(facts.to) ? 'sightseeing' : 'transfer',
       exploreDestination: route.direct_to_next_visiting_place === 1, vehicle, sightseeingAllowed: !houseboat,
       departureKind, lunch: Boolean(facts.lunch) };
-    return { planId, profile, day: { quoteId, routeId: evidence.routeId, day: number, savedDate: facts.date, date,
+    return { planId, profile, day: withVenueRestrictions({ quoteId, routeId: evidence.routeId, day: number, savedDate: facts.date, date,
       route: { from: facts.from, to: facts.to }, start, deadline, departureKind,
       departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch), vehicle,
       arrival: number === 1 ? wallClock(context.arrival.time) : null, sightseeingAllowed: !houseboat,
       points, vias: routeVias, fixed, candidates, approved, blockers, warnings,
       saved: { stops: savedStops, ...savedDrive(rows), arrival: clock(rows.filter(row => row.item_type === (facts.departureDay ? 7 : 6)).at(-1)
-        ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } } };
+        ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } }, restrictions) };
   }
 }

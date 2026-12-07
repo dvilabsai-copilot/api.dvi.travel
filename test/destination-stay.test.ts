@@ -5,6 +5,8 @@ import type { DraftRoads, SavedDay, Candidate } from '../src/modules/itineraries
 import { planDestinationStay, type StayRating } from '../src/modules/itineraries/services/destination-stay.optimizer';
 import { approvedOpening, readReviewedHours, readStayRatings } from '../src/modules/itineraries/services/destination-intelligence.service';
 import { destinationStayIndexes } from '../src/modules/itineraries/services/destination-stay.service';
+import { withVenueRestrictions } from '../src/modules/itineraries/services/daily-optimization-context';
+import { resolveTemplateOrder } from '../src/modules/itineraries/services/sightseeing-templates.service';
 
 function candidate(id: number, patch: Partial<Candidate> = {}): Candidate {
   return { id, name: `Venue ${id}`, type: 'temple', membership: ['destination'], priority: id, rating: 4,
@@ -55,4 +57,28 @@ test('includes destination arrival, local days and outgoing route exactly once',
     { from: 'Munnar', to: 'Thekkady' }, { from: 'Thekkady', to: 'Alleppey' }];
   assert.deepEqual(destinationStayIndexes(routes, 1), [0, 1, 2]);
   assert.deepEqual(destinationStayIndexes(routes, 2), [2, 3]);
+});
+
+test('master rank wins over AI essential, popularity and a high profile score when only one visit fits', () => {
+  const context = day(1, [candidate(1, { rating: 1 }), candidate(2, { rating: 5 })], { deadline: 795, lunch: false });
+  const suggestions = [{ ...rated, id: 2, pilgrimage: 100 }];
+  const run = (mustVisit: number[] = []) => planDestinationStay({ days: [context], ratings: suggestions, required: [], mustVisit,
+    preference: 'pilgrimage', templateSeeds: [[[{ id: 2, preference: null }]]] });
+  assert.deepEqual(run().days[0].validation.placed.map(stop => stop.id), [1]);
+  assert.deepEqual(run().essential.covered, []);
+  assert.deepEqual(run([2]).days[0].validation.placed.map(stop => stop.id), [2]);
+  assert.deepEqual(run([2]).essential.covered, [2]);
+});
+
+test('review holds and unconfirmed reservations prevent both optimized and template selection', () => {
+  const source = day(1, [candidate(1), candidate(2), candidate(3)]);
+  const restrictions = new Map([[1, { routingHold: true, reservation: false }], [2, { routingHold: false, reservation: true }]]);
+  const restricted = dailyRoadEligibility(withVenueRestrictions(source.day, restrictions), source.roads);
+  assert.equal(resolveTemplateOrder(restricted, [{ id: 1 }]), null);
+  assert.equal(resolveTemplateOrder(restricted, [{ id: 2 }]), null);
+  assert.deepEqual(resolveTemplateOrder(restricted, [{ id: 1, alternateId: 3 }])?.placed.map(stop => stop.id), [3]);
+  assert.match(restricted.ineligible.find(stop => stop.id === 1)!.reason, /coordinates/);
+  assert.equal(restricted.ineligible.find(stop => stop.id === 2)?.admissionUnconfirmed, true);
+  const blocked = withVenueRestrictions({ ...source.day, fixed: [{ ref: 'h1', id: 1, name: 'Venue 1', start: 800, end: 860 }] }, restrictions);
+  assert.match(blocked.blockers[0], /Coordinates for saved commitment Venue 1/);
 });

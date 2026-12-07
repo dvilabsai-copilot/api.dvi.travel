@@ -201,7 +201,7 @@ export class SightseeingTemplatesService {
     const { day, profile } = await this.contexts.load(ref.quote, ref.day, ref.date, reusableStopIds(stops));
     if (reusableProfileKey(profile) !== row.profile_key) throw new ConflictException('The reference day does not match this template’s route, weekday or travel settings.');
     const input = reference ? day : { ...day, start: Math.max(day.start, definition.start), deadline: Math.min(day.deadline, definition.end) };
-    const [context, catalogue] = await Promise.all([loadDailyRoadContext(input), this.catalogue(reusableStopIds(stops))]);
+    const [context, catalogue] = await Promise.all([loadDailyRoadContext(input, true), this.catalogue(reusableStopIds(stops))]);
     const order = resolveTemplateOrder(context, stops);
     const optimized = order ? null : adaptTemplate(context, stops);
     const result = order ?? optimized?.validation ?? validateDailyDraft(context, stops.map(stop => ({ id: stop.id, preference: stop.preference ?? null })));

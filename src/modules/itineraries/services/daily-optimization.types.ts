@@ -23,6 +23,7 @@ export type Candidate = {
   hours: 'master' | 'official' | 'closed' | 'unknown' | 'admission-unverified';
   sources: string[];
   preference: VisitPreference | null;
+  routingHold?: boolean;
 };
 export type EligibleStop = Candidate & { legs: number[]; detourMinutes: number; detourKm: number };
 export type FixedStop = { ref: string; id: number; name: string; start: number; end: number };

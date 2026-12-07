@@ -216,6 +216,8 @@ export class DailyOptimizationService {
 
   async recalculate(quoteId: string, number: number, draftId: number, actorId: number) {
     const { row, root, context } = await this.loadDraft(quoteId, number, draftId);
+    const { day } = await this.contexts.load(quoteId, number, context.day.date);
+    if (hash(day, itineraryAiModel()) !== root.context_hash) throw new ConflictException('The saved day has changed. Generate a fresh draft before recalculating.');
     const latest = await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: root.id }, orderBy: { id: 'desc' } });
     const previousResult = row.result as unknown as Result;
     const checked = dailyRoadEligibility(context.day, context.roads);
