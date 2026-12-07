@@ -137,20 +137,37 @@ export class SightseeingTemplatesService {
     ] }, data: { active_key: null } });
   }
 
-  async list(query: string, before?: number) {
-    const search = query.trim().toLowerCase();
-    // Show the latest revision for each variant, while preserving its independently active approval.
-    const batches = await this.db.dvi_hotspot_day_plan_versions.groupBy({ by: ['template_key'],
-      where: search ? { OR: ['from', 'to'].map(side => ({ definition: { path: `$.profile.${side}.id`, string_contains: search } })) } : undefined,
-      _max: { id: true }, orderBy: { _max: { id: 'desc' } },
-      having: before ? { id: { _max: { lt: before } } } : undefined, take: 31 });
-    const keys = batches.slice(0, 30).map(batch => batch.template_key);
+  async list(query: string, before?: number, filters: { from?: string; to?: string; via?: string } = {}) {
+    const fromPath = '$.profile.from.id';
+    const toPath = '$.profile.to.id';
+    const search = query.trim();
+    const cityMatches = (city: string, path: string) => {
+      const pattern = `%${city.toLowerCase().replace(/\s+/g, ' ').replace(/[!%_]/g, '!$&')}%`;
+      return Prisma.sql`JSON_SEARCH(definition, 'one', ${pattern}, '!', ${path}) IS NOT NULL`;
+    };
+    const predicates = [
+      ...(search ? [Prisma.sql`(${cityMatches(search, fromPath)} OR ${cityMatches(search, toPath)})`] : []),
+      ...([[filters.from, fromPath], [filters.to, toPath], [filters.via, '$.profile.vias[*].id']] as const)
+        .flatMap(([value, path]) => value?.trim() ? [cityMatches(value.trim(), path)] : []),
+    ];
+    // Every revision shares the route profile. Filter it before applying the latest-version cursor.
+    const batches = await this.db.$queryRaw<{ template_key: string; latest_id: number | bigint }[]>(Prisma.sql`
+      SELECT template_key, MAX(id) AS latest_id
+      FROM dvi_hotspot_day_plan_versions
+      ${predicates.length ? Prisma.sql`WHERE ${Prisma.join(predicates, ' AND ')}` : Prisma.empty}
+      GROUP BY template_key
+      ${before ? Prisma.sql`HAVING MAX(id) < ${before}` : Prisma.empty}
+      ORDER BY latest_id DESC
+      LIMIT 31
+    `);
+    const page = batches.slice(0, 30);
+    const keys = page.map(batch => batch.template_key);
     const rows = await this.db.dvi_hotspot_day_plan_versions.findMany({ where: { template_key: { in: keys },
-      OR: [{ id: { in: batches.slice(0, 30).map(batch => batch._max.id!) } }, { active_key: { not: null } }] }, orderBy: { id: 'desc' } });
+      OR: [{ id: { in: page.map(batch => Number(batch.latest_id)) } }, { active_key: { not: null } }] }, orderBy: { id: 'desc' } });
     const items = await this.describe(rows);
     return { items: keys.map(key => ({ latest: items.find(item => item.templateKey === key)!,
       approved: items.find(item => item.templateKey === key && item.active) ?? null })),
-      next: batches.length > 30 ? batches[29]._max.id : null };
+      next: batches.length > 30 ? Number(page[29].latest_id) : null };
   }
 
   async history(id: number) {
