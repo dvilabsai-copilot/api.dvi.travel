@@ -24,7 +24,7 @@ type DB = Prisma.TransactionClient;
 const view = (row: { id: number; result: Prisma.JsonValue | null }) => {
   const { state, placed, missing, reason, outcomes } = row.result as State;
   const unresolved = outcomes?.flatMap(scope => scope.state === 'blocked' &&
-    scope.reason?.includes('unresolved schedule constraint') ? [{ days: scope.days, reason: scope.reason }] : []);
+    scope.reason && /unresolved schedule constraint|needs verified start and end coordinates|actual pickup and overnight locations are needed/i.test(scope.reason) ? [{ days: scope.days, reason: scope.reason }] : []);
   return { id: row.id, state, placed, missing, reason, unresolved };
 };
 

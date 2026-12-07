@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
+import { ItinerariesController } from '../src/modules/itineraries/itineraries.controller';
 import { ItineraryScenarioSourceController } from '../src/modules/itineraries/itinerary-scenario-source.controller';
 import { automaticStayScopes, ItineraryAutomaticOptimizationService } from '../src/modules/itineraries/services/itinerary-automatic-optimization.service';
 import { itineraryAutomaticOptimizationEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
@@ -61,4 +62,26 @@ test('Learn distinguishes a relative reorder from a new visit before a fixed sto
   const before = [{ id: 1, position: 3 }, { id: 2, position: 5 }];
   assert.equal(sightseeingOrderChanged(before, [{ id: 3, position: 3 }, { id: 1, position: 5 }, { id: 2, position: 7 }], 1), false);
   assert.equal(sightseeingOrderChanged(before, [{ id: 2, position: 3 }, { id: 1, position: 5 }], 1), true);
+});
+
+test('Details keeps a pending state when optimization commits while the timeline is being read', async () => {
+  const value = process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
+  process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = 'true';
+  try {
+    let jobState = 'running';
+    const controller = {
+      itineraryAccessService: { getQuoteAccessDecision: async () => ({ exists: true, allowed: true }) },
+      automaticOptimization: { status: async () => ({ id: 123, state: jobState }) },
+      detailsService: { getItineraryDetails: async () => {
+        jobState = 'finished';
+        return { planId: 42 };
+      } },
+    };
+    const result = await ItinerariesController.prototype.getItineraryDetails.call(controller as any, 'QA-REFRESH', {} as any);
+    assert.deepEqual(result.automaticOptimization, { enabled: true, run: { id: 123, state: 'running' } });
+    assert.equal(jobState, 'finished');
+  } finally {
+    if (value === undefined) delete process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
+    else process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = value;
+  }
 });

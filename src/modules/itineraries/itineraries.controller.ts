@@ -602,6 +602,11 @@ const result = await this.svc.createPlan(
 );
 if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.redirectTo || '/latest-itinerary');
 
+    // Pair the timeline with the job state observed before reading its rows. If a write
+    // commits during this read, the pending state tells Details to fetch the saved result.
+    const automaticOptimization = itineraryAutomaticOptimizationEnabled()
+      ? { enabled: true, run: await this.automaticOptimization.status(quoteId) }
+      : { enabled: false, run: null };
     const groupTypeNum = groupType !== undefined ? Number(groupType) : undefined;
     const details = await this.detailsService.getItineraryDetails(
       quoteId,
@@ -617,9 +622,6 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
       }));
       details.quoteRevision.entries = entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     }
-    const automaticOptimization = itineraryAutomaticOptimizationEnabled()
-      ? { enabled: true, run: await this.automaticOptimization.latest(quoteId, details.planId) }
-      : { enabled: false, run: null };
     return { ...details, automaticOptimization };
   }
 
