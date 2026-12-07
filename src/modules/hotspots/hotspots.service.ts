@@ -1,6 +1,6 @@
 // FILE: src/modules/hotspots/hotspots.service.ts
 
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, dvi_hotspot_place } from '@prisma/client';
 import { PrismaService } from '../../prisma.service';
 import { HotspotListQueryDto } from './dto/hotspot-list.query.dto';
@@ -1211,12 +1211,15 @@ const locations = Array.from(locMap.values()).sort(
   }
 
  // ---------------------- Create gallery row (upload helper) ----------------
-  async createGalleryRow(hotspotId: number, filename: string) {
+  async createGalleryRow(hotspotId: number, filename: string, requiredCreatorId?: number) {
     const hp = await this.prisma.dvi_hotspot_place.findUnique({
       where: { hotspot_ID: hotspotId },
-      select: { hotspot_ID: true },
+      select: { hotspot_ID: true, createdby: true },
     });
     if (!hp) throw new NotFoundException('Hotspot not found');
+    if (requiredCreatorId !== undefined && hp.createdby !== requiredCreatorId) {
+      throw new ForbiddenException('Hotspot editing permission is required to add photos to another creator’s hotspot.');
+    }
 
     return this.prisma.dvi_hotspot_gallery_details.create({
       data: {
