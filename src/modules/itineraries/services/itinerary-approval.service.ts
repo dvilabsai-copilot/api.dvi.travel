@@ -36,6 +36,12 @@ function selectRebuildRows(all: RebuildRows, routeIds: number[], include: boolea
   };
 }
 
+/** Stored drafts and fresh reads can differ by a binary rounding digit in this derived metric. */
+function comparableDay(day: DraftRoadContext['day']) {
+  const { recordedKm } = day.saved;
+  return { ...day, saved: { ...day.saved, recordedKm: recordedKm === null ? null : Number(recordedKm.toFixed(2)) } };
+}
+
 function assertEditable(state: Awaited<ReturnType<typeof protectedItineraryState>>) {
   if (!state.plan || state.plan.deleted || state.plan.status !== 1) throw new NotFoundException('Active quotation not found.');
   if (state.confirmed || state.plan.quotation_status !== 0 || (state.revision && (state.revision.superseded_at || state.revision.status !== 'READY'))) {
@@ -151,7 +157,9 @@ export class ItineraryApprovalService {
       const input = draft.kind === 'stay' ? stay : undefined;
       const { day } = await contexts.load(quote, old.day, undefined, approval.preferredIds, input);
       const fresh = draft.kind === 'stay' ? useReviewedHours(day, reviewed) : day;
-      if (approvalHash(old) !== approvalHash(fresh)) throw stale(`Day ${old.day} quotation, coordinates or opening windows changed. Generate a fresh draft.`);
+      if (approvalHash(comparableDay(old)) !== approvalHash(comparableDay(fresh))) {
+        throw stale(`Day ${old.day} quotation, coordinates or opening windows changed. Generate a fresh draft.`);
+      }
       const fact = facts[old.day - 1];
       if (fresh.warnings.some(warning => /hotel is not selected/.test(warning)) || (!fact.departureDay && !fact.selectedHotel)) {
         throw stale(`Set the actual pickup and overnight hotels for Day ${old.day} before applying.`);

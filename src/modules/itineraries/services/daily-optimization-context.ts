@@ -49,7 +49,9 @@ function savedDrive(rows: dvi_itinerary_route_hotspot_details[]) {
     const km = parseFloat(row.hotspot_travelling_distance ?? '');
     if (Number.isFinite(km)) recordedKm = (recordedKm ?? 0) + km;
   }
-  return { scheduledDriveMinutes, recordedDriveMinutes, recordedKm, discrepancies };
+  // Timeline distances are recorded to two decimals. Keep derived evidence stable through MySQL JSON.
+  return { scheduledDriveMinutes, recordedDriveMinutes,
+    recordedKm: recordedKm === null ? null : Number(recordedKm.toFixed(2)), discrepancies };
 }
 
 @Injectable()

@@ -12,9 +12,10 @@ import { TripAdvisorContextService } from './trip-advisor-context';
 import type { OptimizationSource, OptimizationTrigger } from './itinerary-optimization-evidence';
 
 const kind = 'auto-job';
+const policyVersion = 2;
 const leaseMs = 5 * 60_000;
 type Viewer = ItineraryViewer & { userId?: unknown; isImpersonating?: boolean };
-type Request = { planId: number; trigger: OptimizationTrigger; routeId?: number; requested: number[]; baseline: string };
+type Request = { planId: number; trigger: OptimizationTrigger; routeId?: number; requested: number[]; baseline: string; policyVersion: number };
 type Outcome = { days: number[]; state: string; source?: OptimizationSource; reason?: string; application?: number; apiRequests: number;
   omissions?: { id: number; name?: string; reason: string }[] };
 type State = { state: 'queued' | 'running' | 'finished' | 'blocked'; lease?: number; outcomes?: Outcome[]; reason?: string;
@@ -97,17 +98,17 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
         throw new NotFoundException('Itinerary day not found.');
       }
       const baseline = await itineraryApprovalBaseline(tx, planId);
-      const key = approvalHash([planId, baseline, routeId ?? null, requested]);
+      const key = approvalHash([policyVersion, planId, baseline, routeId ?? null, requested]);
       const recent = await tx.dvi_destination_planning_runs.findMany({ where: { kind, scope: quoteId },
         orderBy: { id: 'desc' }, take: 30, select: { context_hash: true, id: true, request: true, result: true } });
       const duplicate = recent.find(row => {
         const previous = row.request as Request;
         const state = row.result as State;
-        return row.context_hash === key || (previous.planId === planId && previous.routeId === routeId &&
+        return row.context_hash === key || (previous.policyVersion === policyVersion && previous.planId === planId && previous.routeId === routeId &&
           previous.requested.join(',') === requested.join(',') && state.afterBaseline === baseline);
       });
       if (duplicate) return duplicate;
-      const request: Request = { planId, routeId, trigger, requested, baseline };
+      const request: Request = { planId, routeId, trigger, requested, baseline, policyVersion };
       return tx.dvi_destination_planning_runs.create({ data: {
         kind, scope: quoteId, context_hash: key, actor_id: actor, request: destinationJson(request),
         result: destinationJson({ state: 'queued' } satisfies State),
