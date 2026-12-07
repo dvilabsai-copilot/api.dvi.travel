@@ -153,7 +153,22 @@ export class ItineraryRouteRoadMatrix {
       const maxSeparation = ranked.reduce((max, [, variant]) =>
         Math.max(max, coordinateSeparationMetres(representative, variant.point)), 0);
       if (maxSeparation > coordinateToleranceMetres) {
-        throw new Error(`Missing or ambiguous coordinates for ${name}: variants extend ${Math.round(maxSeparation)}m from the representative (limit ${coordinateToleranceMetres}m).`);
+        // Explicitly opt in only for a local data-quality experiment. Counts
+        // are evidence of consistency, not proof of a canonical location.
+        // Keep terminals strict, and never relax master-pair compatibility.
+        const totalOccurrences = ranked.reduce((sum, [, variant]) => sum + variant.count, 0);
+        const dominantOccurrences = ranked[0][1].count;
+        const outsideTolerance = ranked.reduce((sum, [, variant]) =>
+          sum + (coordinateSeparationMetres(representative, variant.point) > coordinateToleranceMetres ? variant.count : 0), 0);
+        const terminal = /(airport|air\s*port|railway|station|stn|junction|terminal|bus\s*stand|terminus)/i.test(name);
+        const allowConsensus = env.ROUTE_OPT_ALLOW_COORDINATE_CONSENSUS === 'true' &&
+          !terminal && dominantOccurrences >= 100 &&
+          dominantOccurrences / totalOccurrences >= 0.99 &&
+          outsideTolerance <= 2 && maxSeparation <= 2000;
+        if (!allowConsensus) {
+          throw new Error(`Missing or ambiguous coordinates for ${name}: variants extend ${Math.round(maxSeparation)}m from the representative (limit ${coordinateToleranceMetres}m).`);
+        }
+        console.warn(`[RouteOptimization] Coordinate consensus used for ${name}: ${dominantOccurrences}/${totalOccurrences} occurrences; ${outsideTolerance} outliers; maximum separation ${Math.round(maxSeparation)}m. Verify canonical coordinates before deployment.`);
       }
       points.set(identity(name), representative);
     }
