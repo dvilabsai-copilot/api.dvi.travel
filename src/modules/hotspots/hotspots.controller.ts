@@ -6,10 +6,13 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
+  HttpCode,
   Param,
   Patch,
   Post,
   Query,
+  Req,
   Res,
   UploadedFile,
   UseInterceptors,
@@ -17,6 +20,8 @@ import {
 import type { Response } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { HotspotsService } from './hotspots.service';
+import { HotspotAiEnrichmentService } from './hotspot-ai-enrichment.service';
+import { HotspotAiPreviewDto } from './dto/hotspot-ai-preview.dto';
 import { HotspotListQueryDto } from './dto/hotspot-list.query.dto';
 import { HotspotListResponseDto } from './dto/hotspot-list.response.dto';
 
@@ -99,7 +104,21 @@ function csvTempStorage() {
 @ApiBearerAuth()
 @Controller('hotspots')
 export class HotspotsController {
-  constructor(private readonly svc: HotspotsService) {}
+  constructor(
+    private readonly svc: HotspotsService,
+    private readonly enrichment: HotspotAiEnrichmentService,
+  ) {}
+
+  @Post('ai-enrichment/preview')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Preview sourced suggestions for a new hotspot master record' })
+  previewAiEnrichment(
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() input: HotspotAiPreviewDto,
+  ) {
+    return this.enrichment.preview(request.user, input);
+  }
 
   @Patch(':id/opening-hours')
   saveOpeningHoursOnly(@Param('id') id: string, @Body() body: any) {
@@ -127,8 +146,8 @@ export class HotspotsController {
 
  // Save form (create or update) accepts either DTO
   @Post('form')
-  saveForm(@Body() payload: HotspotCreateDto | HotspotUpdateDto) {
-    return this.svc.saveForm(payload as any);
+  saveForm(@Body() payload: HotspotCreateDto | HotspotUpdateDto, @Req() request: { user?: { userId?: unknown } }) {
+    return this.svc.saveForm(payload as any, Number(request.user?.userId));
   }
 
  // Inline priority update

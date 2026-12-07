@@ -935,7 +935,7 @@ const locations = Array.from(locMap.values()).sort(
   }
 
  // -------------------------- Form: Save (add/update) -----------------------
-  async saveForm(input: HotspotFormSaveDto) {
+  async saveForm(input: HotspotFormSaveDto, actorId?: number) {
     if (!input.hotspot_name?.trim()) {
       throw new BadRequestException('hotspot_name is required');
     }
@@ -976,8 +976,14 @@ const locations = Array.from(locMap.values()).sort(
           data: masterData as any,
         });
       } else {
+        const createdby = Number(actorId);
         hotspot = await tx.dvi_hotspot_place.create({
-          data: masterData as any,
+          data: {
+            ...masterData,
+            ...(Number.isInteger(createdby) && createdby > 0 && createdby <= 2147483647
+              ? { createdby, createdon: new Date() }
+              : {}),
+          },
         });
       }
 
