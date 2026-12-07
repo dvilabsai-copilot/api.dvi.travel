@@ -339,7 +339,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       return this.buildFallbackPreview(safeRoutes, plan,
         'Original road distance unavailable. Your route remains unchanged.');
     }
-    const originalDistanceKm = this.round(originalMetrics.reduce((sum, km) => sum + km, 0));
+    let originalDistanceKm = this.round(originalMetrics.reduce((sum, km) => sum + km, 0));
 
     let movableOrders: string[][];
 
@@ -413,6 +413,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
     }
 
     let selected = this.selectDisplayCandidates(evaluated);
+    const verifiedSegments = new Map<EvaluatedCandidate, number[]>();
     if (roadScope?.matrix) {
       // Do not replace equal-distance or longer journeys. Matrix distances are
       // compared at the same displayed precision as the existing scorer.
@@ -433,10 +434,27 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       const verified = await Promise.all(selected.map(({ candidate }) =>
         this.routeLocationsKey(candidate.routeLocations) === baselineKey
           ? Promise.resolve(verifiedOriginal) : matrix.verifyJourney(candidate.routeLocations)));
-      if (!verified[0] || verified[0].distanceKm >= verifiedOriginal.distanceKm) {
+      if (!verified[0]) {
         return this.buildFallbackPreview(safeRoutes, plan, 'Optimized road journey could not be verified. Your route remains unchanged.');
       }
-      selected = selected.filter((_, index) => verified[index]);
+      originalDistanceKm = this.round(verifiedOriginal.distanceKm);
+      selected = selected.filter(({ candidate }, index) => {
+        const journey = verified[index];
+        if (!journey) return false;
+        candidate.metrics.totalDistanceKm = this.round(journey.distanceKm);
+        verifiedSegments.set(candidate, journey.segmentDistancesKm);
+        return true;
+      });
+      const first = selected[0];
+      selected.sort((a, b) => a.candidate.metrics.totalDistanceKm - b.candidate.metrics.totalDistanceKm);
+      const bestVerified = selected[0];
+      if (bestVerified.candidate.metrics.totalDistanceKm >= originalDistanceKm) {
+        return {
+          ...await this.buildFallbackPreview(safeRoutes, plan, 'No shorter valid route was found. Your route remains unchanged.'),
+          originalDistanceKm, searchExhaustive: useExhaustiveSearch, distanceSource: 'osrm',
+        };
+      }
+      [first.label, bestVerified.label] = [bestVerified.label, first.label];
     }
 
     const bestCost =
@@ -457,7 +475,8 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
               log,
             );
 
-          const segmentDistancesKm = (await this.getChainSegmentDistances(selection.candidate.routeLocations)) ?? undefined;
+          const segmentDistancesKm = verifiedSegments.get(selection.candidate) ??
+            (await this.getChainSegmentDistances(selection.candidate.routeLocations)) ?? undefined;
           if (roadScope?.matrix && segmentDistancesKm) {
             optimizedRoutes.forEach((route, i) => {
               // Do not turn a local/stay-day billing allowance into zero km.

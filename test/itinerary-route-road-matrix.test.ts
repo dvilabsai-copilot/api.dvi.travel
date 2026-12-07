@@ -28,7 +28,7 @@ const routeRows = (chain: string[]) => chain.slice(1).map((destination, index) =
   no_of_km: '999', direct_to_next_visiting_place: 0, via_route: '', via_routes: [],
 }));
 
-function fakeProvider(options: { matrix?: Array<Array<number | null>>; mismatch?: boolean; fail?: boolean } = {}) {
+function fakeProvider(options: { matrix?: Array<Array<number | null>>; mismatch?: boolean; fail?: boolean; firstLegOffsetMetres?: number } = {}) {
   const calls: string[] = [];
   const matrix = options.matrix ?? distances;
   const fetcher: typeof fetch = async input => {
@@ -40,7 +40,10 @@ function fakeProvider(options: { matrix?: Array<Array<number | null>>; mismatch?
       return Response.json({ code: 'Ok', distances: indices.map(i => indices.map(j => matrix[i][j])),
         durations: indices.map(i => indices.map(j => durations[i][j])) });
     }
-    const legs = indices.slice(1).map((j, i) => ({ distance: matrix[indices[i]][j] ?? 0, duration: durations[indices[i]][j] }));
+    const legs = indices.slice(1).map((j, i) => ({
+      distance: (matrix[indices[i]][j] ?? 0) + (i === 0 ? options.firstLegOffsetMetres ?? 0 : 0),
+      duration: durations[indices[i]][j],
+    }));
     return Response.json({ code: 'Ok', routes: [{ legs,
       distance: legs.reduce((sum, leg) => sum + leg.distance, 0) + (options.mismatch ? 1000 : 0),
       duration: legs.reduce((sum, leg) => sum + leg.duration, 0),
@@ -83,6 +86,41 @@ test('ambiguous coordinates, blank coordinates, and provider errors fail closed'
 test('geometry-route distance disagreement fails verification', async () => {
   const matrix = await ItineraryRouteRoadMatrix.load(prisma(), labels, fakeProvider({ mismatch: true }).fetcher, env);
   assert.equal(await matrix.verifyJourney(['A', 'B', 'C', 'D']), null);
+});
+
+test('dedicated OSRM verifies a small distance drift and publishes Route distances', async () => {
+  const sharedProvider = fakeProvider({ firstLegOffsetMetres: 6.1 });
+  const shared = await ItineraryRouteRoadMatrix.load(prisma(), labels, sharedProvider.fetcher, env);
+  assert.equal(await shared.verifyJourney(labels), null);
+
+  const dedicatedEnv = {
+    ...env,
+    ROUTE_OPT_OSRM_ROUTE_URL: 'https://dedicated.invalid/route/v1/driving',
+    ROUTE_OPT_OSRM_TABLE_URL: 'https://different.invalid/table/v1/driving',
+  };
+  const rejectedProvider = fakeProvider({ firstLegOffsetMetres: 11 });
+  const rejected = await ItineraryRouteRoadMatrix.load(prisma(), labels, rejectedProvider.fetcher, dedicatedEnv);
+  assert.equal(await rejected.verifyJourney(labels), null);
+
+  const previousEnv = process.env;
+  const previousFetch = globalThis.fetch;
+  const provider = fakeProvider({ firstLegOffsetMetres: 6.1 });
+  process.env = { ...previousEnv, ...dedicatedEnv, DVI_ROUTE_OPT_ROAD_MATRIX_ENABLED: 'true' };
+  globalThis.fetch = provider.fetcher;
+  try {
+    const service = new ItineraryRouteOptimizationService(prisma(), new ItineraryRouteNormalizationService());
+    const preview = await service.previewRouteOptions(routeRows(labels), { no_of_days: 3 });
+    assert.equal(preview.distanceSource, 'osrm');
+    assert.equal(preview.originalDistanceKm, 500.01);
+    assert.equal(preview.candidates[0].metrics.totalDistanceKm, 450.01);
+    assert.deepEqual(preview.candidates[0].segmentDistancesKm, [150.0061, 100, 200]);
+    assert.deepEqual(preview.candidates[0].routes.map(row => row.no_of_km), ['150.0061', '100', '200']);
+    assert.match(provider.calls[0], /^https:\/\/dedicated\.invalid\/table\/v1\/driving\//);
+    assert.ok(provider.calls.slice(1).every(url => url.startsWith('https://dedicated.invalid/route/v1/driving/')));
+  } finally {
+    process.env = previousEnv;
+    globalThis.fetch = previousFetch;
+  }
 });
 
 test('enabled optimizer uses verified directional kilometres, preserves endpoints, dates and original data', async () => {
