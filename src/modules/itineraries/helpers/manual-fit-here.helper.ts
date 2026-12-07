@@ -8,6 +8,8 @@ import { randomUUID } from "crypto";
 import { readApprovedRebuildRows, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { itineraryAutomaticOptimizationEnabled } from '../services/itinerary-approval-state';
 import { saveFitHereEvidence } from '../services/itinerary-fit-here-evidence';
+import { assertFitHereSchedule, readFitHereSchedule, restoreFitHereMeals } from '../services/itinerary-fit-here-validation';
+import { lockItineraryForRebuild } from '../utils/rebuild-transaction.util';
 
 function resolveTrustedPreviewConfirmState(this: any, entry: any, options?: {
   sourceFingerprintChanged?: boolean;
@@ -678,36 +680,6 @@ if (
     expiresAt,
   };
 
-  if ((response as any).canConfirm === true) {
-    const preflight = await this.preflightManualFitAttemptConfirmation(cacheEntry, 1);
-    if (!preflight.canConfirm) {
-      const preflightMessage = String(preflight.message || 'This Fit Here preview cannot be confirmed safely.').trim();
-      (response as any).canConfirm = false;
-      (response as any).resultType = 'CANNOT_FIT';
-      (response as any).acceptedReason = null;
-      (response as any).rejectedReasons = [preflightMessage];
-      (response as any).confirmButtonVariant = 'default';
-      (response as any).requiresTimingRiskConfirmation = false;
-      (response as any).requiresPriorityRemovalConfirmation = false;
-      (response as any).preflightFailure = {
-        message: preflightMessage,
-        body: preflight.body || null,
-      };
-
-      if ((response as any).resolution && typeof (response as any).resolution === 'object') {
-        (response as any).resolution.requiresTimingRiskConfirmation = false;
-        (response as any).resolution.requiresPriorityRemovalConfirmation = false;
-        (response as any).resolution.preflightFailure = {
-          message: preflightMessage,
-          body: preflight.body || null,
-        };
-      }
-
-      cacheEntry.canConfirm = false;
-      cacheEntry.requiresTimingRiskConfirmation = false;
-      cacheEntry.requiresPriorityRemovalConfirmation = false;
-    }
-  }
 
   if (
     resolvedAnchor.exactSelectedGap === true &&
@@ -935,6 +907,52 @@ const planForTiming = await this.prisma.dvi_itinerary_plan_details.findFirst({
     }
   }
 }
+
+  if (itineraryAutomaticOptimizationEnabled() && resolvedAnchor.exactSelectedGap) {
+    const saved = await readFitHereSchedule(this.prisma, Number(planId), Number(data.routeId));
+    const parse = (range: string) => this.parsePreviewTimeRangeToUtcDates(range);
+    const finalized = response.finalizedTimeline?.length ? response.finalizedTimeline : response.proposedTimeline;
+    if (Array.isArray(finalized) && finalized.length) {
+      const schedule = restoreFitHereMeals(finalized, saved, parse);
+      response.finalizedTimeline = schedule;
+      response.proposedTimeline = schedule;
+      response.proposedTimelineFingerprint = this.buildManualFitTimelineFingerprint(schedule);
+      cacheEntry.proposedTimelineSnapshot = schedule;
+      cacheEntry.proposedTimelineFingerprint = response.proposedTimelineFingerprint;
+    }
+  }
+  cacheEntry.canConfirm = response.canConfirm === true;
+  cacheEntry.selectedAnchorPreserved = response.selectedAnchorPreserved === true;
+  if ((response as any).canConfirm === true) {
+    const preflight = await this.preflightManualFitAttemptConfirmation(cacheEntry, 1);
+    if (!preflight.canConfirm) {
+      const preflightMessage = String(preflight.message || 'This Fit Here preview cannot be confirmed safely.').trim();
+      (response as any).canConfirm = false;
+      (response as any).resultType = 'CANNOT_FIT';
+      (response as any).acceptedReason = null;
+      (response as any).rejectedReasons = [preflightMessage];
+      (response as any).confirmButtonVariant = 'default';
+      (response as any).requiresTimingRiskConfirmation = false;
+      (response as any).requiresPriorityRemovalConfirmation = false;
+      (response as any).preflightFailure = {
+        message: preflightMessage,
+        body: preflight.body || null,
+      };
+
+      if ((response as any).resolution && typeof (response as any).resolution === 'object') {
+        (response as any).resolution.requiresTimingRiskConfirmation = false;
+        (response as any).resolution.requiresPriorityRemovalConfirmation = false;
+        (response as any).resolution.preflightFailure = {
+          message: preflightMessage,
+          body: preflight.body || null,
+        };
+      }
+
+      cacheEntry.canConfirm = false;
+      cacheEntry.requiresTimingRiskConfirmation = false;
+      cacheEntry.requiresPriorityRemovalConfirmation = false;
+    }
+  }
 
 cacheEntry.canConfirm = (response as any).canConfirm === true;
 cacheEntry.requiresTimingRiskConfirmation = (response as any).requiresTimingRiskConfirmation === true;
@@ -1332,7 +1350,19 @@ export async function applyManualFitAttemptWithinTransactionImpl(
       })()
     : null;
 
-  return shouldUseCachedExactFit
+  const planId = Number(params.planId);
+  const routeId = Number(entry.routeId);
+  const selected = Number(entry.selectedHotspotId);
+  const strict = itineraryAutomaticOptimizationEnabled() && entry.exactSelectedGap === true;
+  const parse = (range: string) => this.parsePreviewTimeRangeToUtcDates(range);
+  if (strict) await lockItineraryForRebuild(tx, planId);
+  const baseline = strict ? await readFitHereSchedule(tx, planId, routeId) : undefined;
+  if (baseline) {
+    await assertFitHereSchedule(tx, { planId, routeId, selected, saved: baseline,
+      proposed: entry.proposedTimelineSnapshot ?? [], parse });
+  }
+
+  const result = shouldUseCachedExactFit
     ? await this.applyMatrixSafeManualHotspotInsertionInTx(tx, {
         planId: Number(params.planId),
         routeId: Number(entry.routeId),
@@ -1380,6 +1410,57 @@ export async function applyManualFitAttemptWithinTransactionImpl(
           forceConflictPreferredTimesByHotspotId: params.forceConflictPreferredTimesByHotspotId,
         },
       );
+  if (result?.success === true && result?.inserted === true) {
+    const persistedTimeline = result.routeTimeline ?? result.fullTimeline ?? [];
+    // Fit Here can move the hotel travel/check-in to after the selected
+    // attraction in its finalized timeline. Persist that check-in time as
+    // well; otherwise the generated route rows keep the old hotel-first
+    // check-in timestamp even though the confirmed timeline places the
+    // visit first.
+    const timelineCheckins = persistedTimeline.filter((row: any) => {
+      const type = String(row?.type || '').toLowerCase();
+      return type === 'checkin' || type === 'hotel' || Number(row?.item_type || 0) === 6;
+    });
+    const finalCheckin = timelineCheckins[timelineCheckins.length - 1];
+    const checkinRange = finalCheckin?.timeRange || finalCheckin?.time || '';
+    const checkinTimes = checkinRange
+      ? this.parsePreviewTimeRangeToUtcDates(checkinRange)
+      : { start: null, end: null };
+    if (checkinTimes.start && checkinTimes.end) {
+      const routeCheckinRows = await tx.dvi_itinerary_route_hotspot_details.findMany({
+        where: {
+          itinerary_plan_ID: Number(planId),
+          itinerary_route_ID: Number(entry.routeId),
+          item_type: 6,
+          deleted: 0,
+          status: 1,
+        },
+        select: { route_hotspot_ID: true },
+      });
+      const timelineRouteHotspotId = Number(
+        finalCheckin?.route_hotspot_ID || finalCheckin?.routeHotspotId || 0,
+      );
+      const matchingCheckin = timelineRouteHotspotId > 0
+        ? routeCheckinRows.find((row: any) => Number(row?.route_hotspot_ID || 0) === timelineRouteHotspotId)
+        : (routeCheckinRows.length === 1 ? routeCheckinRows[0] : null);
+      if (matchingCheckin) {
+        await tx.dvi_itinerary_route_hotspot_details.update({
+          where: { route_hotspot_ID: Number(matchingCheckin.route_hotspot_ID) },
+          data: {
+            hotspot_start_time: checkinTimes.start,
+            hotspot_end_time: checkinTimes.end,
+            updatedon: new Date(),
+          },
+        });
+      }
+    }
+    if (baseline) {
+      const proposed = await readFitHereSchedule(tx, planId, routeId);
+      await assertFitHereSchedule(tx, { planId, routeId, selected, saved: baseline, proposed });
+    }
+  }
+  return result;
+
 }
 
 export async function preflightManualFitAttemptConfirmationImpl(
@@ -1460,6 +1541,7 @@ export async function confirmManualHotspotFitHereImpl(
     entry.manualInsertionFitSnapshot?.selectedOpeningConflict ||
     null;
   const canForceClosedHotspotConflict =
+    !(itineraryAutomaticOptimizationEnabled() && entry.exactSelectedGap) &&
     entry.canConfirm !== true &&
     allowClosedHotspotConflict === true &&
     !!selectedOpeningConflict;
@@ -1690,48 +1772,7 @@ const freshActiveRemovalEvidence = await this.getActiveRouteManualFitRemovalEvid
           throw applyRollbackError;
         }
 
-        // Fit Here can move the hotel travel/check-in to after the selected
-        // attraction in its finalized timeline. Persist that check-in time as
-        // well; otherwise the generated route rows keep the old hotel-first
-        // check-in timestamp even though the confirmed timeline places the
-        // visit first.
-        const timelineCheckins = persistedTimeline.filter((row: any) => {
-          const type = String(row?.type || '').toLowerCase();
-          return type === 'checkin' || type === 'hotel' || Number(row?.item_type || 0) === 6;
-        });
-        const finalCheckin = timelineCheckins[timelineCheckins.length - 1];
-        const checkinRange = finalCheckin?.timeRange || finalCheckin?.time || '';
-        const checkinTimes = checkinRange
-          ? this.parsePreviewTimeRangeToUtcDates(checkinRange)
-          : { start: null, end: null };
-        if (checkinTimes.start && checkinTimes.end) {
-          const routeCheckinRows = await tx.dvi_itinerary_route_hotspot_details.findMany({
-            where: {
-              itinerary_plan_ID: Number(planId),
-              itinerary_route_ID: Number(entry.routeId),
-              item_type: 6,
-              deleted: 0,
-              status: 1,
-            },
-            select: { route_hotspot_ID: true },
-          });
-          const timelineRouteHotspotId = Number(
-            finalCheckin?.route_hotspot_ID || finalCheckin?.routeHotspotId || 0,
-          );
-          const matchingCheckin = timelineRouteHotspotId > 0
-            ? routeCheckinRows.find((row: any) => Number(row?.route_hotspot_ID || 0) === timelineRouteHotspotId)
-            : (routeCheckinRows.length === 1 ? routeCheckinRows[0] : null);
-          if (matchingCheckin) {
-            await tx.dvi_itinerary_route_hotspot_details.update({
-              where: { route_hotspot_ID: Number(matchingCheckin.route_hotspot_ID) },
-              data: {
-                hotspot_start_time: checkinTimes.start,
-                hotspot_end_time: checkinTimes.end,
-                updatedon: new Date(),
-              },
-            });
-          }
-        }
+
       }, { timeout: manualHotspotTxTimeoutMs });
       break;
     } catch (error: any) {

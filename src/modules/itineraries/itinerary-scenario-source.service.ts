@@ -15,6 +15,9 @@ const safe = (value: string) => value.replace(/[\r\n]/g, ' ').replace(/[\\|<>*_[
 const clock = (value: number | null) => value === null ? '—' :
   `${String(Math.floor(value / 60)).padStart(2, '0')}:${String(Math.floor(value % 60)).padStart(2, '0')}`;
 const sources = { ai: 'AI-assisted planning', reuse: 'Revalidated saved plan', rules: 'DVi rules', manual: 'Manual insertion' };
+const ist = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' });
+const chronology = (a: AutomaticDecisionDay['before'][number], b: AutomaticDecisionDay['before'][number]) =>
+  (a.start ?? Infinity) - (b.start ?? Infinity) || (a.end ?? Infinity) - (b.end ?? Infinity) || a.position - b.position;
 type RunView = { state?: string; reason?: string; planId?: number; applicationId?: number; automatic?: AutomaticApplyEvidence;
   learn?: AutomaticDecisionDay[]; days?: AutomaticDecisionDay[];
   outcomes?: { days: number[]; state: string; reason?: string; omissions?: { id: number; name?: string; reason: string }[] }[] };
@@ -22,7 +25,7 @@ type RunView = { state?: string; reason?: string; planId?: number; applicationId
 function dayMarkdown(day: AutomaticDecisionDay) {
   const outline = (title: string, stops: AutomaticDecisionDay['before']) => [
     `**${title}**`,
-    ...stops.map(stop => `- ${clock(stop.start)}–${clock(stop.end)} · ${safe(stop.name)}${stop.priority ? ` (DVi P${stop.priority})` : ''}${stop.fixed ? ' · Fixed' : ''}`),
+    ...[...stops].sort(chronology).map(stop => `- ${clock(stop.start)}–${clock(stop.end)} · ${safe(stop.name)}${stop.priority ? ` (DVi P${stop.priority})` : ''}${stop.fixed ? ' · Fixed' : ''}`),
     ...(!stops.length ? ['No saved stops.'] : []),
   ].join('\n');
   const timeAt = (stop: AutomaticDecisionDay['changes'][number]['previous']) =>
@@ -37,8 +40,13 @@ function dayMarkdown(day: AutomaticDecisionDay) {
     '| --- | --- | --- | --- | --- |',
     ...savedChanges.map(item => `| ${safe(item.name)} | ${item.type} | ${timeAt(item.previous)} | ${timeAt(item.current)} | ${safe(item.reason)} |`),
   ].join('\n') : 'The saved sightseeing stops and times stayed the same.';
-  const sections = [`### Day ${day.day} · ${day.date}`, changes, outline('Before', day.before), outline('After', day.after)];
+  const counts = (['added', 'omitted', 'replaced', 'moved', 'retimed', 'reordered'] as const).flatMap(type => {
+    const count = savedChanges.filter(change => change.type === type).length;
+    return count ? [`${count} ${type}`] : [];
+  });
+  const sections = [`### Day ${day.day} · ${day.date}`, ...(counts.length ? [counts.join(' · ')] : [])];
   if (day.travel) sections.push(`**Comparable road estimate**  \n${day.travel.before.km.toFixed(1)} km / ${day.travel.before.minutes} min before · ${day.travel.after.km.toFixed(1)} km / ${day.travel.after.minutes} min after. ${day.travel.basis}.`);
+  sections.push(changes, outline('Previous schedule', day.before), outline('Final schedule', day.after));
   if (day.excluded.length) sections.push(['**Excluded candidates**', ...day.excluded.map(item => `- ${safe(item.name)} · ${safe(item.reason)}`)].join('\n'));
   if (day.warnings.length) sections.push(day.warnings.map(item => `- ${safe(item)}`).join('\n'));
   return sections.join('\n\n');
@@ -103,15 +111,21 @@ export class ItineraryScenarioSourceService {
     const sections = rows.flatMap(row => {
       const request = row.request as RunView;
       const result = row.result as RunView;
-      const stamp = row.created_at.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+      const stamp = `${ist.format(row.created_at)} IST`;
       if (row.kind === 'auto-job') {
-        const notes = (result.outcomes ?? []).filter(scope => dayNo === undefined || scope.days.includes(dayNo)).flatMap(scope => [
-          ...(scope.reason ? [scope.reason] : []), ...(scope.omissions ?? []).map(item => `${item.name ?? `#${item.id}`} · ${item.reason}`),
+        const scopes = (result.outcomes ?? []).filter(scope => dayNo === undefined || scope.days.includes(dayNo));
+        const pending = result.state === 'queued' || result.state === 'running';
+        const blocked = result.state === 'blocked' || scopes.some(scope => scope.state === 'blocked');
+        const notes = scopes.flatMap(scope => [
+          ...(scope.reason && !scope.reason.startsWith('AI was unavailable') ? [scope.reason] : []),
+          ...(scope.omissions ?? []).map(item => `${item.name ?? `#${item.id}`} · ${item.reason}`),
         ]);
         if (result.reason) notes.unshift(result.reason);
-        if (!notes.length && result.state !== 'queued' && result.state !== 'running') return [];
-        return [`## Optimization run #${row.id} · ${stamp}\n\n${result.state === 'queued' || result.state === 'running' ?
-          'Optimization is pending. The last saved itinerary is available.' : notes.map(note => `- ${safe(note)}`).join('\n')}`];
+        if (!notes.length && !pending && !blocked) return [];
+        const status = pending ? 'Optimization in progress' : blocked ? 'Optimization could not be applied to every day' : 'Scheduling notes';
+        const summary = pending ? 'The last saved itinerary is available.' : blocked ?
+          'The affected days retain their saved schedule. Review the constraints below.' : '';
+        return [[`## ${status} · #${row.id}`, stamp, summary, notes.map(note => `- ${safe(note)}`).join('\n')].filter(Boolean).join('\n\n')];
       }
       const days = (result?.learn ?? (row.kind === 'auto-noop' || row.kind === 'auto-manual' ? result?.days : undefined))
         ?.filter(day => dayNo === undefined || day.day === dayNo);

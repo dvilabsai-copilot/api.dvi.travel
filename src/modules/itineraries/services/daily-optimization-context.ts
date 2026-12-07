@@ -3,10 +3,11 @@ import type { Prisma, dvi_itinerary_route_hotspot_details } from '@prisma/client
 import { buildCandidateMap } from '../../../../scripts/analyze-itinerary-hotspot-scenarios';
 import { PrismaService } from '../../../prisma.service';
 import { resolveHouseboatSightseeingDay } from '../engines/helpers/timeline-travel-data.service';
-import { approvedStops, hotspotRouteKey, hotspotVenueKey, matchingHours, validatedHoursRules } from './automatic-hotspot-reuse';
-import { TripAdvisorContextService, tripAdvisorMasterHours } from './trip-advisor-context';
+import { approvedStops, hotspotRouteKey } from './automatic-hotspot-reuse';
+import { TripAdvisorContextService } from './trip-advisor-context';
 import { distanceFromRoute, tripPoint } from './trip-advisor-road';
 import { approvedVenueRestrictions, type VenueRestrictions } from './destination-intelligence.service';
+import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
 import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
 const active = { status: 1, deleted: 0 };
@@ -106,7 +107,6 @@ export class DailyOptimizationContextService {
     if (!route) throw new NotFoundException('Itinerary day not found.');
 
     const date = previewDate ?? facts.date;
-    const weekday = (new Date(date).getUTCDay() + 6) % 7;
     const routeKey = hotspotRouteKey(route.location_name, route.next_visiting_location);
     const [rows, vias, catalogue, storedRoute, vehicles, prior] = await Promise.all([
       this.db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_route_ID: evidence.routeId, itinerary_plan_ID: planId, ...active },
@@ -248,20 +248,9 @@ export class DailyOptimizationContextService {
     const candidates: Candidate[] = ids.flatMap(id => {
       const row = master.get(id);
       if (!row) return [];
-      const masterHours = tripAdvisorMasterHours(timings.filter(item => item.hotspot_ID === id), weekday);
-      const previous = verifiedById.get(id);
-      const venue = { name: row.hotspot_name ?? '', location: row.hotspot_location ?? '', address: row.hotspot_address ?? '' };
-      const validated = previous?.venue_key === hotspotVenueKey(venue)
-        ? matchingHours(validatedHoursRules(id, previous.rules), date) : undefined;
-      const windows = validated ? validated.windows : masterHours.today.flatMap(item => {
-        if (item.closed) return [];
-        if (item.allDay) return [{ start: 0, end: 1440 }];
-        const start = wallClock(item.opens), end = wallClock(item.closes);
-        return start !== null && end !== null && start < end ? [{ start, end }] : [];
-      });
-      const closed = validated ? validated.closed === true :
-        masterHours.today.length > 0 && masterHours.today.every(row => row.closed);
-      const needsBooking = needsAdmission.test(`${venue.name} ${row.hotspot_type ?? ''}`);
+      const { windows, closed, validated, weeklyClosures } = sightseeingOperatingWindows(row,
+        timings.filter(item => item.hotspot_ID === id), date, verifiedById.get(id));
+      const needsBooking = needsAdmission.test(`${row.hotspot_name ?? ''} ${row.hotspot_type ?? ''}`);
       const bookings = facts.savedActivities.filter(activity => activity.hotspotId === id &&
         wallClock(activity.start) !== null && wallClock(activity.end) !== null);
       const bookedAdmission = date === facts.date && bookings.length > 0 && fixed.filter(stop => stop.id === id)
@@ -272,7 +261,7 @@ export class DailyOptimizationContextService {
           windows.length && windows.every(w => w.start >= 960) ? 'evening' : null);
       return [{ id, name: nameFor(id), type: row.hotspot_type ?? '', membership: option?.candidate.membership ?? [],
         duration: row.hotspot_duration ? ((clock(row.hotspot_duration) ?? 0) + Math.ceil(row.hotspot_duration.getUTCSeconds() / 60)) || null : null,
-        priority: row.hotspot_priority, rating: row.hotspot_rating, windows, weeklyClosures: masterHours.weeklyClosures,
+        priority: row.hotspot_priority, rating: row.hotspot_rating, windows, weeklyClosures,
         hours: closed ? 'closed' : needsBooking && !bookedAdmission ? 'admission-unverified' : !windows.length ? 'unknown' : validated ? 'official' : 'master',
         ...(bookedAdmission && { bookedAdmission: true as const }),
         sources: validated?.sources ?? [], preference }];

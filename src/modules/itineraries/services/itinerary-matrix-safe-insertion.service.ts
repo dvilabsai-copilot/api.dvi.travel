@@ -2,6 +2,8 @@
 
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
+import { itineraryAutomaticOptimizationEnabled } from './itinerary-approval-state';
+import { isFitHereMeal } from './itinerary-fit-here-validation';
 import { TimeConverter } from '../engines/helpers/time-converter';
 
 type ManualHotspotTimingPolicy = any;
@@ -965,7 +967,7 @@ export class ItineraryMatrixSafeInsertionService {
     }
 
  // Route-local travel persistence in timeline order (without global rebuild).
-    const travelRows = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
+    const routeTravelRows = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
       where: {
         itinerary_plan_ID: planId,
         itinerary_route_ID: routeId,
@@ -978,6 +980,10 @@ export class ItineraryMatrixSafeInsertionService {
         { route_hotspot_ID: 'asc' },
       ],
     });
+
+    // A saved meal is a fixed break, even though travel and breaks share item type 3.
+    const strictMeals = itineraryAutomaticOptimizationEnabled() && params.trustedPreviewConfirmation === true;
+    const travelRows = strictMeals ? routeTravelRows.filter((row: any) => !isFitHereMeal(row)) : routeTravelRows;
 
     const timelineRows = Array.isArray(adjustedTimeline) ? adjustedTimeline : [];
     const isAttractionRowForApply = (row: any): boolean => {
@@ -1069,7 +1075,7 @@ export class ItineraryMatrixSafeInsertionService {
     };
 
     const finalTravelSegments = (adjustedTimeline || [])
-      .filter((row: any) => String(row?.type || '').toLowerCase() === 'travel');
+      .filter((row: any) => String(row?.type || '').toLowerCase() === 'travel' && (!strictMeals || !isFitHereMeal(row)));
 
     for (let idx = 0; idx < finalTravelSegments.length; idx += 1) {
       const seg = finalTravelSegments[idx];

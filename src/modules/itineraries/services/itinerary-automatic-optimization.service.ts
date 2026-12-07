@@ -22,8 +22,10 @@ type State = { state: 'queued' | 'running' | 'finished' | 'blocked'; lease?: num
   afterBaseline?: string; placed?: number[]; missing?: number[] };
 type DB = Prisma.TransactionClient;
 const view = (row: { id: number; result: Prisma.JsonValue | null }) => {
-  const { state, placed, missing, reason } = row.result as State;
-  return { id: row.id, state, placed, missing, reason };
+  const { state, placed, missing, reason, outcomes } = row.result as State;
+  const unresolved = outcomes?.flatMap(scope => scope.state === 'blocked' &&
+    scope.reason?.includes('unresolved schedule constraint') ? [{ days: scope.days, reason: scope.reason }] : []);
+  return { id: row.id, state, placed, missing, reason, unresolved };
 };
 
 export function automaticStayScopes(facts: { from: string; to: string }[], day?: number) {
