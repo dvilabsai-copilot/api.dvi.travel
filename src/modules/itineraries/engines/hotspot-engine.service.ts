@@ -3,6 +3,8 @@
 
 import { Injectable, Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { normaliseViaSelectedHotspotIds, assertSelectedOnlyVisits } from "../utils/via-selected-hotspot-mode";
+import { BadRequestException } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
 import { TimelineBuilder } from "./helpers/timeline.builder";
 import type { TimelineOsrmRouteCache } from "./helpers/timeline-osrm-route-cache";
@@ -2512,6 +2514,28 @@ if (missingTravelLegRows.length > 0) {
           startTime: r.hotspot_start_time,
         })),
       });
+    }
+
+    // Final post-persistence assertion runs inside the SAME transaction.
+    // If scheduling dropped a chosen visit or added any automatic one, roll back.
+    const strictDays = await (tx as any).dvi_itinerary_route_details.findMany({
+      where: { itinerary_plan_ID: planId, status: 1, deleted: 0 },
+      select: { itinerary_route_ID: true, no_of_days: true, via_selected_hotspot_ids: true },
+    });
+    for (const strictDay of strictDays) {
+      const requested = normaliseViaSelectedHotspotIds(strictDay.via_selected_hotspot_ids);
+      if (!requested.length) continue;
+      const visits = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
+        where: { itinerary_plan_ID: planId, itinerary_route_ID: strictDay.itinerary_route_ID,
+          item_type: 4, status: 1, deleted: 0 },
+        select: { hotspot_ID: true },
+      });
+      try {
+        assertSelectedOnlyVisits(Number(strictDay.no_of_days || 0), requested,
+          visits.map((v: any) => Number(v.hotspot_ID)));
+      } catch (error: any) {
+        throw new BadRequestException(String(error?.message || error));
+      }
     }
 
     const attemptedHotspotRows = (hotspotRows as any[]).filter(

@@ -493,6 +493,15 @@ if (
   );
 }
 
+const hasSelectedViaHotspots = (dto?.routes || []).some((route: any) =>
+  Array.isArray(route.via_selected_hotspot_ids) && route.via_selected_hotspot_ids.length > 0);
+if (hasSelectedViaHotspots) {
+  const role = getSavedLegRole(editor);
+  if (role !== SavedLegRole.ADMIN && role !== SavedLegRole.TRAVEL_EXPERT && !isSavedLegLegacyTE(editor)) {
+    throw new ForbiddenException('Selected Via Route hotspots are available only to Super Admin and Travel Expert.');
+  }
+}
+
 const result = await this.svc.createPlan(
   dto,
   req,

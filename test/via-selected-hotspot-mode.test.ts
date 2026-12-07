@@ -1,0 +1,27 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { normaliseViaSelectedHotspotIds, hotspotBelongsToSelectedVia, assertSelectedOnlyVisits } from '../src/modules/itineraries/utils/via-selected-hotspot-mode';
+
+test('AUTO mode keeps automatic visits when no hotspots are selected', () => {
+  assert.deepEqual(normaliseViaSelectedHotspotIds([]), []);
+  assert.doesNotThrow(() => assertSelectedOnlyVisits(1, [], [20, 30]));
+});
+test('selected-only permits exactly the chosen visits, independent of scheduled order', () => {
+  assert.doesNotThrow(() => assertSelectedOnlyVisits(1, [20, 30], [30, 20]));
+  assert.throws(() => assertSelectedOnlyVisits(1, [20, 30], [20]), /cannot be saved/);
+  assert.throws(() => assertSelectedOnlyVisits(1, [20], [20, 30]), /unselected hotspot/);
+});
+test('normalises duplicates and rejects invalid master IDs', () => {
+  assert.deepEqual(normaliseViaSelectedHotspotIds([20, 20, 30]), [20, 30]);
+  assert.throws(() => normaliseViaSelectedHotspotIds([0]));
+  assert.throws(() => normaliseViaSelectedHotspotIds(['abc']));
+});
+test('exactly matches selected Via Route to master From and To associations', () => {
+  assert.equal(hotspotBelongsToSelectedVia({hotspot_location:'Other | Mahabalipuram'}, ['Mahabalipuram']),true);
+  assert.equal(hotspotBelongsToSelectedVia({hotspot_to_location:'Mahabalipuram'}, ['Mahabalipuram']),true);
+  assert.equal(hotspotBelongsToSelectedVia({hotspot_location:'Mamallapuram'}, ['Mahabalipuram']),false);
+});
+
+test('selected-only forbids duplicate visit rows', () => {
+  assert.throws(() => assertSelectedOnlyVisits(1, [20, 30], [20, 20, 30]), /duplicate visits/);
+});

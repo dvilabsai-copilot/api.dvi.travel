@@ -305,6 +305,13 @@ export class CreateRouteDto {
   @ValidateNested({ each: true })
   @Type(() => CreateViaRouteDto)
   via_routes?: CreateViaRouteDto[];
+
+  @ApiPropertyOptional({ type: [Number], description: 'Opt-in per-day sightseeing. Empty means existing automatic mode.' })
+  @IsOptional()
+  @IsArray()
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  via_selected_hotspot_ids?: number[];
 }
 
 export class CreateViaRouteDto {

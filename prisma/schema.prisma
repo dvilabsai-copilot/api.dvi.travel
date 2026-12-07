@@ -4697,6 +4697,7 @@ model dvi_itinerary_route_details {
   status                        Int       @default(0)
   deleted                       Int       @default(0)
   excluded_hotspot_ids          Json
+  via_selected_hotspot_ids      Json? // Non-empty = selected-only; null/empty = automatic
 
   @@index([createdby], map: "idx_dvi_itinerary_route_details_createdby")
   @@index([createdon], map: "idx_dvi_itinerary_route_details_createdon")

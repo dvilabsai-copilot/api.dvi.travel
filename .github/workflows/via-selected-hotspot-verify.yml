@@ -1,0 +1,26 @@
+name: Via selected-hotspot verification
+on:
+  pull_request:
+    branches: [staging]
+    paths:
+      - 'src/modules/itineraries/**'
+      - 'prisma/**'
+      - '.github/workflows/via-selected-hotspot-verify.yml'
+      - 'test/via-selected-hotspot*.test.ts'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node node_modules/prisma/build/index.js generate
+        env:
+          DATABASE_URL: mysql://dvi_ci:dvi_ci@127.0.0.1:1/dvi_ci
+      - run: node --import tsx --test test/via-selected-hotspot-mode.test.ts test/via-selected-hotspot-order.test.ts
+      - run: npm run build --ignore-scripts
