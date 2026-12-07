@@ -73,7 +73,7 @@ export class DestinationStayService {
       select: { hotspot_ID: true, hotspot_name: true } });
     if (requested.length !== input.required.length) throw new BadRequestException('Choose known active hotspot IDs for required visits.');
     const prefer = [...new Set([...input.required, ...mustVisit])];
-    const stay = { days: new Set(indexes.map(index => index + 1)), trip, restrictions };
+    const stay = { days: new Set(indexes.map(index => index + 1)), explicitVisits: new Set(input.required), trip, restrictions };
     const days: DraftRoadContext[] = [];
     const approvedOrders: DraftStop[][] = [];
     const availableTemplates: { day: number; id: number; version: number; eligible: boolean }[] = [];

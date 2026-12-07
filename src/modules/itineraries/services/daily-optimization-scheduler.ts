@@ -4,6 +4,7 @@ import { TimelineSlotPolicyService } from '../engines/helpers/timeline-slot-poli
 import { secondsToTime } from '../engines/helpers/time.helper';
 import { visitOptions } from './automatic-hotspot-preview.optimizer';
 import { END, MAX_DRAFT_STOPS, START, venueRef, type DraftRoadContext, type DraftRoads, type DraftStop, type EligibleStop, type FixedStop, type SavedDay } from './daily-optimization.types';
+import { visitsRepeatVenue } from './sightseeing-venue-identity';
 import { tripAdvisorRoadTable, type RoadLeg } from './trip-advisor-road';
 
 const slots = new TimelineSlotPolicyService();
@@ -86,7 +87,8 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads): DraftRoa
   for (const candidate of day.candidates) {
     if (fixed.has(candidate.id)) continue;
     const needsAdmission = candidate.hours !== 'closed' && admissionUnconfirmed(candidate);
-    const reason = candidate.routingHold ? 'Venue entrance coordinates need review before routing.' :
+    const reason = candidate.venueScheduledElsewhere && !candidate.explicitVenueRepeat ? 'This physical attraction is already on the itinerary.' :
+      candidate.routingHold ? 'Venue entrance coordinates need review before routing.' :
       candidate.hours === 'closed' ? 'Closed on this date.' :
       needsAdmission ? 'The session or admission needs separate confirmation.' :
       candidate.hours === 'unknown' ? 'Opening hours are unknown.' :
@@ -174,7 +176,7 @@ function prepareDay({ day, roads, eligible }: DraftRoadContext) {
 
 function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: ReturnType<typeof prepareDay>, chosen: DraftStop[], cutoff: number,
   reserve?: ReadonlySet<number>) {
-  if (!roads || day.blockers.length) return null;
+  if (!roads || day.blockers.length || visitsRepeatVenue(chosen.map(stop => stop.id), editable)) return null;
   let frontier: State[] = [{ ref: START, time: day.start, next: 0, anchor: 0, via: 0, fallbacks: 0, visits: [] }];
   for (let level = 0; level < chosen.length + fixed.length + day.vias.length; level++) {
     const best = new Map<string, State>();

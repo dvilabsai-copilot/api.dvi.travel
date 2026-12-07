@@ -24,6 +24,9 @@ export type Candidate = {
   sources: string[];
   preference: VisitPreference | null;
   routingHold?: boolean;
+  physicalVenueId?: number;
+  venueScheduledElsewhere?: boolean;
+  explicitVenueRepeat?: boolean;
   bookedAdmission?: true;
 };
 export type EligibleStop = Candidate & { legs: number[]; detourMinutes: number; detourKm: number };

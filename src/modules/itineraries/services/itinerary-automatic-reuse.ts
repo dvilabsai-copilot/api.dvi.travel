@@ -13,7 +13,8 @@ function fingerprint(contexts: DraftRoadContext[], required: number[]) {
     day.vehicle, day.sightseeingAllowed, day.points.map(({ ref, point }) => [ref, point]),
     day.vias, day.fixed.map(({ id, start, end }) => [id, start, end]),
     day.candidates.map(venue => [venue.id, venue.priority, venue.duration, venue.windows, venue.hours,
-      venue.preference, venue.routingHold, venue.bookedAdmission]), roads,
+      venue.preference, venue.routingHold, venue.bookedAdmission,
+      ...(venue.physicalVenueId === undefined ? [] : [venue.physicalVenueId, venue.venueScheduledElsewhere])]), roads,
   ])]);
 }
 

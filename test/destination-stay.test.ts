@@ -92,3 +92,29 @@ test('review holds and unconfirmed reservations prevent both optimized and templ
   const blocked = withVenueRestrictions({ ...source.day, fixed: [{ ref: 'h1', id: 1, name: 'Venue 1', start: 800, end: 860 }] }, restrictions);
   assert.match(blocked.blockers[0], /Coordinates for saved commitment Venue 1/);
 });
+
+test('uses one reviewed physical attraction across days and rejects a duplicate template seed', () => {
+  const main = candidate(26, { physicalVenueId: 26, priority: 1 });
+  const entrance = candidate(934, { physicalVenueId: 26, priority: 1 });
+  const museum = candidate(54, { priority: 2 });
+  const plan = planDestinationStay({ days: [day(1, [entrance, museum]), day(2, [main, museum])],
+    ratings: [], required: [], preference: 'general',
+    templateSeeds: [[[{ id: 934, preference: null }], [{ id: 26, preference: null }]]] });
+  const visits = plan.days.flatMap(item => item.validation.placed.map(stop => stop.id));
+  assert.equal(visits.filter(id => [26, 934].includes(id)).length, 1);
+  assert.ok(visits.includes(54));
+  assert.match(plan.omissions.find(omission => [26, 934].includes(omission.id))!.reason, /physical attraction/);
+});
+
+test('allows a deliberate repeat and protects a fixed time at a reviewed venue', () => {
+  const main = candidate(26, { physicalVenueId: 26, priority: 1 });
+  const entrance = candidate(934, { physicalVenueId: 26, priority: 1, explicitVenueRepeat: true });
+  const locked = day(1, [main], { fixed: [{ id: 26, ref: 'h26', name: 'Fixed', start: 780, end: 840 }], lunch: false });
+  const second = day(2, [{ ...entrance, venueScheduledElsewhere: true }]);
+  const repeat = planDestinationStay({ days: [locked, second], ratings: [], required: [934], preference: 'general' });
+  assert.deepEqual(repeat.required.covered, [934]);
+  assert.deepEqual(repeat.days[0].validation.proposed!.stops.filter(stop => stop.kind === 'fixed').map(stop => stop.start), [780]);
+  const other = day(2, [{ ...entrance, explicitVenueRepeat: false, venueScheduledElsewhere: true }]);
+  assert.equal(other.eligible.length, 0);
+  assert.match(other.ineligible[0].reason, /already on the itinerary/);
+});

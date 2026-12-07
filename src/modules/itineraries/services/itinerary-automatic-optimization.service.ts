@@ -12,7 +12,7 @@ import { TripAdvisorContextService } from './trip-advisor-context';
 import type { OptimizationSource, OptimizationTrigger } from './itinerary-optimization-evidence';
 
 const kind = 'auto-job';
-const policyVersion = 2;
+const policyVersion = 3;
 const leaseMs = 5 * 60_000;
 type Viewer = ItineraryViewer & { userId?: unknown; isImpersonating?: boolean };
 type Request = { planId: number; trigger: OptimizationTrigger; routeId?: number; requested: number[]; baseline: string; policyVersion: number };

@@ -30,33 +30,46 @@ export function sightseeingOrderChanged(before: { id: number | null; position: n
 
 /** Compare feasible master priorities before comparing travel on the same matrix. */
 export function improvesSavedSightseeing(days: ValidatedDay[], requested: number[] = []) {
-  const before = new Map<number, Set<number>>();
-  const after = new Map<number, Set<number>>();
-  const count = (map: Map<number, Set<number>>, id: number, priority: number) => {
+  const before = new Map<number, number>();
+  const after = new Map<number, number>();
+  const beforeIds = new Set<number>();
+  const afterIds = new Set<number>();
+  const beforeAliases = new Map<number, number>();
+  const afterAliases = new Map<number, number>();
+  const count = (map: Map<number, number>, id: number, priority: number) => {
     const rank = priority > 0 ? priority : Infinity;
-    const ids = map.get(rank) ?? new Set<number>();
-    ids.add(id);
-    map.set(rank, ids);
+    map.set(id, Math.min(rank, map.get(id) ?? Infinity));
   };
   for (const { day, proposed, roads } of days) {
     const eligible = new Map(roads.eligible.map(venue => [venue.id, venue]));
     const visitId = (ref: string) => /^h\d+$/.test(ref) ? Number(ref.slice(1)) : 0;
     for (const stop of day.saved.stops) {
       const venue = eligible.get(visitId(stop.ref));
-      if (stop.kind === 'visit' && venue) count(before, venue.id, venue.priority);
+      if (stop.kind !== 'visit' || !venue) continue;
+      beforeIds.add(venue.id);
+      count(before, venue.physicalVenueId ?? venue.id, venue.priority);
+      if (venue.physicalVenueId !== undefined) {
+        beforeAliases.set(venue.physicalVenueId, (beforeAliases.get(venue.physicalVenueId) ?? 0) + 1);
+      }
     }
     for (const stop of proposed.stops) {
       const venue = stop.id === null ? undefined : eligible.get(stop.id);
-      if (stop.kind === 'visit' && venue) count(after, venue.id, venue.priority);
+      if (stop.kind !== 'visit' || !venue) continue;
+      afterIds.add(venue.id);
+      count(after, venue.physicalVenueId ?? venue.id, venue.priority);
+      if (venue.physicalVenueId !== undefined) {
+        afterAliases.set(venue.physicalVenueId, (afterAliases.get(venue.physicalVenueId) ?? 0) + 1);
+      }
     }
   }
-  const ranks = [...new Set([...before.keys(), ...after.keys()])].sort((a, b) => a - b);
+  const beforeRanks = [...before.values()], afterRanks = [...after.values()];
+  const ranks = [...new Set([...beforeRanks, ...afterRanks])].sort((a, b) => a - b);
   for (const priority of ranks) {
-    const difference = (after.get(priority)?.size ?? 0) - (before.get(priority)?.size ?? 0);
+    const difference = afterRanks.filter(rank => rank === priority).length - beforeRanks.filter(rank => rank === priority).length;
     if (difference) return difference > 0;
   }
-  if (requested.some(id => [...after.values()].some(ids => ids.has(id)) &&
-      ![...before.values()].some(ids => ids.has(id)))) return true;
+  if (requested.some(id => afterIds.has(id) && !beforeIds.has(id))) return true;
+  if ([...beforeAliases].some(([venue, count]) => count > 1 && afterAliases.get(venue) === 1)) return true;
   if (days.some(({ day, proposed, roads }) => {
     const eligibleRefs = new Set(roads.eligible.map(item => `h${item.id}`));
     return day.saved.stops.some(item => item.kind === 'visit' && !eligibleRefs.has(item.ref)) &&
@@ -105,7 +118,11 @@ export function automaticDecisionDays(before: RebuildRows, after: RebuildRows, d
       if (old && current && old.day === current.day && !retimed && !sightseeingOrderChanged(saved.before, saved.after, id)) return [];
       const eligibility = roads.ineligible.find(item => item.id === id);
       const type = !old ? 'added' : !current ? 'omitted' : old.day !== current.day ? 'moved' : retimed ? 'retimed' : 'reordered';
-      const reason = type === 'omitted' ? eligibility?.reason ?? 'Outside the selected, validated DVi priority and timing schedule.' :
+      const physical = day.candidates.find(venue => venue.id === id)?.physicalVenueId;
+      const sameVenueKept = physical !== undefined && days.some(scope => scope.day.candidates.some(venue =>
+        venue.id !== id && venue.physicalVenueId === physical && selected.has(venue.id)));
+      const reason = type === 'omitted' ? eligibility?.reason ?? (sameVenueKept ? 'Another route record for this physical attraction was retained.' :
+        'Outside the selected, validated DVi priority and timing schedule.') :
         type === 'added' && requested.includes(id) ? 'Requested visit fits the validated schedule.' :
           type === 'added' ? 'Eligible DVi visit fits the priority and timing schedule.' :
             'Scheduled with the selected visits, opening windows and arrival cutoff.';

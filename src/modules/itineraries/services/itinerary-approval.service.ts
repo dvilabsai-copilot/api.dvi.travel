@@ -103,7 +103,7 @@ export class ItineraryApprovalService {
         throw stale('Generate a fresh daily draft to apply it to the quotation.');
       }
       return { days: [{ context, validation: (row.result as unknown as { validation: Validation }).validation }],
-        approval: { ...context.approval, anchorDay: draft.day }, required: [] as number[], mustVisit: [] as number[],
+        approval: { ...context.approval, anchorDay: draft.day }, required: [] as number[], requested: [] as number[], mustVisit: [] as number[],
         singleDay: true, destination: null, intelligenceVersion: null };
     }
 
@@ -118,7 +118,7 @@ export class ItineraryApprovalService {
       days: { day: number; validation: Validation }[] };
     return { days: stored.days.map(context => ({ context, validation: outcome.days.find(value => value.day === context.day.day)!.validation })),
       approval: { ...stored.approval, preferredIds: [...new Set([...(stored.requested ?? stored.required), ...(stored.mustVisit ?? [])])] },
-      required: stored.required, mustVisit: stored.mustVisit ?? [], singleDay: outcome.scope === 'day-scenario',
+      required: stored.required, requested: stored.requested ?? stored.required, mustVisit: stored.mustVisit ?? [], singleDay: outcome.scope === 'day-scenario',
       destination: outcome.destination, intelligenceVersion: outcome.intelligenceVersion };
   }
 
@@ -150,7 +150,7 @@ export class ItineraryApprovalService {
     if (prices !== approval.prices) throw stale('Hotspot ticket or parking rates changed. Generate a fresh draft.');
     const contexts = new DailyOptimizationContextService(db, advisor);
     const reviewed = new Map(intelligence.approved.map(entry => [entry.id, entry]));
-    const stay = { trip, days: new Set(dayNumbers), restrictions: venueRules };
+    const stay = { trip, days: new Set(dayNumbers), explicitVisits: new Set(saved.requested ?? required), restrictions: venueRules };
     const freshDays = [];
     for (const { context: { day: old }, validation } of days) {
       if (old.date !== old.savedDate) throw stale('Only drafts for the saved travel dates can be applied.');

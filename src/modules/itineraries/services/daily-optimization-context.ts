@@ -7,6 +7,7 @@ import { approvedStops, hotspotRouteKey } from './automatic-hotspot-reuse';
 import { TripAdvisorContextService } from './trip-advisor-context';
 import { distanceFromRoute, tripPoint } from './trip-advisor-road';
 import { approvedVenueRestrictions, type VenueRestrictions } from './destination-intelligence.service';
+import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
 import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
@@ -95,7 +96,7 @@ export class DailyOptimizationContextService {
   }
 
   async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = [], stay?: {
-    days: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
+    days: ReadonlySet<number>; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
   }): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
     const { planId, context, endpointSources } = stay?.trip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
@@ -217,6 +218,7 @@ export class DailyOptimizationContextService {
     const fixedIds = new Set(fixed.map(stop => stop.id));
     const others = new Set(context.travelDays.filter(day => day.day !== number)
       .flatMap(day => day.timeline.filter(row => row.kind === 'hotspot visit' && row.hotspotId && !stay?.days.has(day.day)).map(row => row.hotspotId!)));
+    const occupiedVenues = new Set([...others, ...fixedIds].flatMap(id => reviewedSightseeingVenue(id) ?? []));
     const pool = buildCandidateMap(route, rows, routeVias.map(via => via.name), catalogue, storedRoute, others);
     const requiredIds = [...new Set([...savedIds, ...fixedIds])];
     const anchors = [startPoint, ...routeVias, endPoint].flatMap(item => item.point ? [item.point] : []);
@@ -259,7 +261,11 @@ export class DailyOptimizationContextService {
       const preference = approvedPreferences.get(id) ??
         (windows.length && windows.every(w => w.end <= 720) ? 'morning' :
           windows.length && windows.every(w => w.start >= 960) ? 'evening' : null);
-      return [{ id, name: nameFor(id), type: row.hotspot_type ?? '', membership: option?.candidate.membership ?? [],
+      const physicalVenueId = reviewedSightseeingVenue(id);
+      const identity = physicalVenueId === undefined ? {} : { physicalVenueId,
+        ...(occupiedVenues.has(physicalVenueId) && { venueScheduledElsewhere: true }),
+        ...(stay?.explicitVisits?.has(id) && { explicitVenueRepeat: true }) };
+      return [{ id, ...identity, name: nameFor(id), type: row.hotspot_type ?? '', membership: option?.candidate.membership ?? [],
         duration: row.hotspot_duration ? ((clock(row.hotspot_duration) ?? 0) + Math.ceil(row.hotspot_duration.getUTCSeconds() / 60)) || null : null,
         priority: row.hotspot_priority, rating: row.hotspot_rating, windows, weeklyClosures,
         hours: closed ? 'closed' : needsBooking && !bookedAdmission ? 'admission-unverified' : !windows.length ? 'unknown' : validated ? 'official' : 'master',
