@@ -11,7 +11,7 @@ import { loadDailyRoadContext, validateDailyDraft } from './daily-optimization-s
 import type { DraftRoadContext } from './daily-optimization.types';
 import { approvedVenueRestrictions, cityKey, destinationJson, DestinationIntelligenceService } from './destination-intelligence.service';
 import { approvedMustVisits, destinationStayIndexes, useReviewedHours, type DestinationStaySnapshot } from './destination-stay.service';
-import { approvalHash, itineraryApprovalEnabled, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
+import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
 import { isTerminalLocation, normalizeRouteCityKey } from './same-city-cross-day-optimizer.shared';
 import { TripAdvisorContextService } from './trip-advisor-context';
 
@@ -26,6 +26,14 @@ const operation = { review: 'apply-review', applied: 'apply', rolledBack: 'apply
 const stale = (message: string) => new ConflictException(message);
 const valid = (result: Validation) => ['verified', 'provisional'].includes(result.status) &&
   !result.blockers.length && !result.skipped.length && result.proposed?.road && result.proposed.arrival <= result.policy.target;
+
+function selectRebuildRows(all: RebuildRows, routeIds: number[], include: boolean): RebuildRows {
+  return {
+    timeline: all.timeline.filter(row => routeIds.includes(row.itinerary_route_ID) === include),
+    parking: all.parking.filter(row => routeIds.includes(row.itinerary_route_ID) === include),
+    entries: all.entries.filter(row => routeIds.includes(row.itinerary_route_id) === include),
+  };
+}
 
 function assertEditable(state: Awaited<ReturnType<typeof protectedItineraryState>>) {
   if (!state.plan || state.plan.deleted || state.plan.status !== 1) throw new NotFoundException('Active quotation not found.');
@@ -152,6 +160,12 @@ export class ItineraryApprovalService {
         const reasons = [...validation.blockers, ...validation.skipped.map(stop => stop.reason), ...validation.warnings];
         throw stale(`Day ${old.day} has an unresolved schedule constraint. ${reasons.join(' ')}`.trim());
       }
+      for (const stop of fresh.fixed) {
+        const venue = fresh.candidates.find(item => item.id === stop.id);
+        if (!venue || (!venue.windows.length && !venue.bookedAdmission)) {
+          throw stale(`The saved commitment ${stop.name} has no confirmed visit window. Resolve it before applying.`);
+        }
+      }
       freshDays.push({ day: fresh, validation });
     }
     const requiredIds = [...new Set([...required, ...must])];
@@ -168,13 +182,10 @@ export class ItineraryApprovalService {
       throw stale(`Mandatory visits missing: ${missing.map(id => names.find(row => row.hotspot_ID === id)?.hotspot_name || `#${id}`).join(', ')}.`);
     }
     const routeIds = freshDays.map(({ day }) => day.routeId);
-    const before = {
-      timeline: all.timeline.filter(row => routeIds.includes(row.itinerary_route_ID)),
-      parking: all.parking.filter(row => routeIds.includes(row.itinerary_route_ID)),
-      entries: all.entries.filter(row => routeIds.includes(row.itinerary_route_id)),
-    };
+    const before = selectRebuildRows(all, routeIds, true);
     const fingerprint = approvalHash([baseline, prices, freshDays, requiredIds, intelligence.current?.id]);
     return { plan, stateHash: state.hash, quote, draft, before, routeIds, allIds, freshDays, fingerprint,
+      untouchedHash: approvalHash(selectRebuildRows(all, routeIds, false)),
       reserve: draft.kind === 'stay' ? new Set(requiredIds) : undefined };
   }
 
@@ -183,6 +194,9 @@ export class ItineraryApprovalService {
       const roads = await loadDailyRoadContext(day, true);
       const fresh = validateDailyDraft(roads, validation.placed, loaded.reserve);
       if (!valid(fresh)) throw stale(`Day ${day.day} failed fresh road validation. ${[...fresh.blockers, ...fresh.skipped.map(item => item.reason), ...fresh.warnings].join(' ')}`.trim());
+      if (day.departureKind && (day.departure === null || fresh.proposed!.arrival > day.departure - fresh.policy.minutes)) {
+        throw stale(`Day ${day.day} does not preserve the required margin before the saved departure.`);
+      }
       if (approvalHash([validation.policy, validation.proposed]) !== approvalHash([fresh.policy, fresh.proposed])) {
         throw stale(`Day ${day.day} fresh road validation changes the approved schedule. Generate a fresh draft and review the new times.`);
       }
@@ -249,11 +263,17 @@ export class ItineraryApprovalService {
       const state = await protectedItineraryState(tx, ticket.planId);
       if (state.hash !== loaded.stateHash) throw stale('Protected quote selections or pricing changed during the rebuild.');
       const afterAll = await readApprovedRebuildRows(tx, ticket.planId, loaded.allIds);
+      if (approvalHash(selectRebuildRows(afterAll, loaded.routeIds, false)) !== loaded.untouchedHash) {
+        throw stale('The rebuild changed a day outside the approved scope. The rebuild was rolled back.');
+      }
       const revision = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.applied, scope: quote, actor_id: actor,
         context_hash: approvalHash(ticket.draft), request: destinationJson({ draft: ticket.draft, reviewId, planId: ticket.planId }),
         snapshot: destinationJson({ before: loaded.before, after: saved, afterHash: approvalHash(afterAll), protectedHash: state.hash, routeIds: loaded.routeIds }),
         result: destinationJson({ days: days.map(({ day, policy, proposed }) => ({
-          day: day.day, routeId: day.routeId, date: day.date, policy, proposed,
+          day: day.day, routeId: day.routeId, date: day.date, policy, proposed, roadKm: proposed.road!.km,
+          timelineHash: approvedTimelineHash(saved.timeline.filter(row => row.itinerary_route_ID === day.routeId)),
+          opening: day.candidates.filter(candidate => candidate.hours === 'official' && proposed.stops.some(stop => stop.id === candidate.id))
+            .map(({ id, windows }) => ({ id, windows })),
         })), apiRequests: 0 }) } });
       return { state: 'applied', id: revision.id, duplicate: false, apiRequests: 0 };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000, maxWait: 10000 }));

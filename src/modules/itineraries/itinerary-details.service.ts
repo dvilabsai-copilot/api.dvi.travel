@@ -10,6 +10,7 @@ import {
 import { resolveItineraryPreference } from './utils/itinerary-preference.util';
 import { resolveIntercityDisplayDistanceKm } from './utils/itinerary-distance.util';
 import { resolveTimelineDistance } from './utils/itinerary-timeline-distance.util';
+import { approvedTimelineHash, loadAppliedItineraryDays } from './services/itinerary-approval-state';
 import { ItineraryPricingService, money } from './itinerary-pricing.service';
 import { PrismaService } from '../../prisma.service';
 import { LatestItineraryQueryDto } from './dto/latest-itinerary-query.dto';
@@ -62,6 +63,7 @@ import {
   resolveHouseboatSightseeingDay,
 } from './engines/helpers/timeline-travel-data.service';
 import { TimelineRoutePolicyService } from './engines/helpers/timeline-route-policy.service';
+import { TimeConverter } from './engines/helpers/time-converter';
 
 // ---------------------------------------------------------------------------
 // DTOs for Itinerary Details response (shared shape with frontend)
@@ -2361,6 +2363,7 @@ const siblingRouteOptions = await this.buildSiblingRouteOptions(
 });
 
 const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId);
+    const appliedDays = await loadAppliedItineraryDays(this.prisma, quoteId, planId);
     stepStartedAt = this.logItineraryApiTiming({
       api: 'itinerary_details',
       planId,
@@ -2718,6 +2721,10 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             AND status = 1
           ORDER BY hotspot_order ASC
         `) as any[];
+
+      const appliedDay = appliedDays.get(route.itinerary_route_ID);
+      const approvedDay = appliedDay && route.itinerary_route_date?.toISOString().slice(0, 10) === appliedDay.date &&
+        approvedTimelineHash(routeHotspots) === appliedDay.timelineHash ? appliedDay : null;
 
  // Build response segments in actual chronological order.
  // hotspot_order is a persistence grouping key, not a reliable presentation order,
@@ -3211,13 +3218,15 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
         let distanceNum = this.parseStoredDistanceKm((rh as any).hotspot_travelling_distance) ?? 0;
         let travelDistance = this.formatTravelDistance(distanceNum);
 
-        const travelDuration = (rh as any).hotspot_traveling_time ?? null;
         const startTimeText = this.formatTime(
           (rh as any).hotspot_start_time ?? null,
         );
         const endTimeText = this.formatTime(
           (rh as any).hotspot_end_time ?? null,
         );
+        const travelDuration = approvedDay && [3, 5, 7].includes(itemType) && Number(rh.allow_break_hours) !== 1 &&
+          startTimeText && endTimeText ? TimeConverter.secondsToDate(60 * (this.timeToMinutes(endTimeText) - this.timeToMinutes(startTimeText))) :
+          (rh as any).hotspot_traveling_time ?? null;
 
  // ---------------- ITEM TYPE HANDLING (match PHP) ----------------
         if (itemType === 1) {
@@ -3397,7 +3406,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
               normalizeTimelineName(precedingTravel.to) === normalizeTimelineName(toName),
             );
 
-            if (isTravelFromRouteHotel && breakRange) {
+            if (!approvedDay && isTravelFromRouteHotel && breakRange) {
               const travelRange = String(precedingTravel.timeRange || '').split(' - ');
               const travelStart = travelRange[0]?.trim() || null;
               const travelEnd = travelRange[1]?.trim() || null;
@@ -3936,12 +3945,13 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
  // Check if there's wait time due to opening hours
           const orderedVisitRange = this.orderedTimeRange(startTimeText, endTimeText);
           let visitTimeDisplay = orderedVisitRange;
+          const approvedOpening = approvedDay?.opening.find(entry => entry.id === rh.hotspot_ID);
 
           let timingValidationExecuted = false;
           let timingValidationPassed = false;
           let timingValidationSkippedReason: string | null = null;
 
-          if (visitTimeDisplay && rh.hotspot_ID && route.itinerary_route_date) {
+          if (!approvedOpening && visitTimeDisplay && rh.hotspot_ID && route.itinerary_route_date) {
             timingValidationExecuted = true;
             const timings = hotspotTimingMap.get(rh.hotspot_ID as number) || [];
  const dayOfWeek = (route.itinerary_route_date.getDay() + 6) % 7; // Mon=0 style
@@ -4026,7 +4036,10 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
           const dayTimings = timings.filter(t => Number(t.hotspot_timing_day) === dayOfWeek);
           const todayTimings = dayTimings.filter(t => t.hotspot_closed !== 1);
 
-          if (dayTimings.length > 0 && todayTimings.length === 0) {
+          if (approvedOpening) {
+            operatingHours = approvedOpening.windows.map(window =>
+              `${this.minutesToDisplayTime(window.start)} - ${this.minutesToDisplayTime(window.end)}`).join(', ');
+          } else if (dayTimings.length > 0 && todayTimings.length === 0) {
             operatingHours = 'Closed';
           } else if (todayTimings.length > 0) {
             if (todayTimings.some(t => t.hotspot_open_all_time === 1)) {
@@ -4893,7 +4906,7 @@ const dayDistance = this.formatKm(totalDistanceNum);
 
       // Sum the final visible travel rows, not the city master or vehicle tariff KM.
       // Never add the persisted sightseeing subtotal to this already-inclusive sum.
-      const timelineDistance = route.vehicle_usage === 'STANDBY' ? '0.00 KM' : resolveTimelineDistance(
+      const timelineDistance = approvedDay ? this.formatKm(approvedDay.roadKm) : route.vehicle_usage === 'STANDBY' ? '0.00 KM' : resolveTimelineDistance(
         segments,
         viaRoutesList.length > 0 ||
           !this.isSamePlaceLike(sourceName, destinationName) ||

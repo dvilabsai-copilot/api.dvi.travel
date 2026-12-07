@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
-import { readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
+import { approvedWallClock, readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 
 type Db = Prisma.TransactionClient;
 
@@ -19,6 +19,41 @@ export function approvalHash(value: unknown): string {
     return Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)));
   });
   return createHash('sha256').update(serialized).digest('hex');
+}
+
+type TimelineRow = {
+  route_hotspot_ID: number; hotspot_order: number; item_type: number; hotspot_ID: number;
+  hotspot_start_time: Date | string; hotspot_end_time: Date | string; hotspot_travelling_distance: string | null;
+  allow_break_hours: number; allow_via_route: number; via_location_name: string | null; status: number; deleted: number;
+};
+
+export function approvedTimelineHash(rows: TimelineRow[]) {
+  return approvalHash(rows.filter(row => row.status === 1 && row.deleted === 0)
+    .sort((a, b) => a.hotspot_order - b.hotspot_order || a.route_hotspot_ID - b.route_hotspot_ID)
+    .map(row => [row.route_hotspot_ID, row.hotspot_order, row.item_type, row.hotspot_ID,
+      approvedWallClock(row.hotspot_start_time), approvedWallClock(row.hotspot_end_time), row.hotspot_travelling_distance,
+      row.allow_break_hours, row.allow_via_route, row.via_location_name]));
+}
+
+type AppliedDayView = { routeId: number; date: string; timelineHash: string; roadKm: number;
+  opening: { id: number; windows: { start: number; end: number; lastEntry?: number }[] }[] };
+
+export async function loadAppliedItineraryDays(db: Db, quote: string, planId: number) {
+  const days = new Map<number, AppliedDayView>();
+  if (!itineraryApprovalEnabled()) return days;
+  const rows = await db.dvi_destination_planning_runs.findMany({ where: { scope: quote, kind: { in: ['apply', 'apply-rollback'] } },
+    orderBy: { id: 'desc' }, take: 40, select: { id: true, kind: true, result: true, request: true } });
+  const restored = new Set<number>();
+  for (const row of rows) {
+    const request = row.request as { planId?: number; applicationId?: number } | null;
+    if (request?.planId !== planId) continue;
+    if (row.kind === 'apply-rollback' && request.applicationId) restored.add(request.applicationId);
+    if (row.kind !== 'apply' || restored.has(row.id)) continue;
+    for (const day of (row.result as { days?: AppliedDayView[] } | null)?.days ?? []) {
+      if (day.timelineHash && !days.has(day.routeId)) days.set(day.routeId, day);
+    }
+  }
+  return days;
 }
 
 export async function protectedItineraryState(db: Db, planId: number) {

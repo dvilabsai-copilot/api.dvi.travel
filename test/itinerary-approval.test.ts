@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { Prisma, dvi_itinerary_plan_details } from '@prisma/client';
 import { approvedRowsEvidence, planApprovedHotspotRebuild, type ApprovedDay, type RebuildRows } from '../src/modules/itineraries/engines/helpers/approved-hotspot-rebuild';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
-import { approvalHash, itineraryApprovalEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
+import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
 import { ItineraryApprovalController } from '../src/modules/itineraries/itinerary-approval.controller';
 import type { ItineraryApprovalService } from '../src/modules/itineraries/services/itinerary-approval.service';
 
@@ -54,6 +54,18 @@ test('keeps the original row id and times for an attached activity and rejects a
   const planned = await planApprovedHotspotRebuild(fakeDb([{ route_hotspot_ID: 51 }]), plan, 2, [fixed], before);
   assert.equal(planned.timeline.find(row => row.item_type === 4)?.route_hotspot_ID, 51);
   await assert.rejects(planApprovedHotspotRebuild(fakeDb([{ route_hotspot_ID: 51 }]), plan, 2, [fixed], empty), /linked visit/);
+});
+
+test('approval display fingerprint expires on a visit-time or saved-leg change', () => {
+  const row = {
+    route_hotspot_ID: 17, hotspot_order: 2, item_type: 3, hotspot_ID: 66, status: 1, deleted: 0,
+    allow_break_hours: 0, allow_via_route: 0, via_location_name: null, hotspot_travelling_distance: '5.10',
+    hotspot_start_time: new Date('1970-01-01T08:00:00Z'), hotspot_end_time: new Date('1970-01-01T08:20:00Z'),
+  };
+  const saved = approvedTimelineHash([row]);
+  assert.equal(saved, approvedTimelineHash([JSON.parse(JSON.stringify(row))]));
+  assert.notEqual(saved, approvedTimelineHash([{ ...row, hotspot_end_time: new Date('1970-01-01T08:21:00Z') }]));
+  assert.notEqual(saved, approvedTimelineHash([{ ...row, hotspot_travelling_distance: '5.20' }]));
 });
 
 test('rejects approvals outside the staging database and requires a staging administrator and confirmation', () => {
