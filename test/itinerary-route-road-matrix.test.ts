@@ -178,3 +178,65 @@ test('nearby variants do not merge separately named terminals and cities', async
   assert.equal(matrix.get('City Airport', 'City')?.distanceKm, 0.5);
   assert.equal(matrix.canSavePair('City Airport', 'City'), false);
 });
+
+// Regression fixtures model the observed 903:1:1 city-coordinate conflict.
+// A fake routing provider keeps tests independent of live OSRM availability.
+const consensusEnv = { ...env, ROUTE_OPT_ALLOW_COORDINATE_CONSENSUS: 'true' };
+function consensusRows(name = 'Trivandrum', count = 903, distantLat = '8.533155753214823') {
+  const canonical = {
+    source_location: name, source_location_lattitude: '8.5241391',
+    source_location_longitude: '76.9366376', destination_location: 'Kanyakumari',
+    destination_location_lattitude: '8.0843512', destination_location_longitude: '77.549501',
+  };
+  return [
+    ...Array.from({ length: count }, () => ({ ...canonical })),
+    { ...canonical, source_location_lattitude: '8.529722220842487', source_location_longitude: '76.93566301755574', destination_location: 'Other city' },
+    { ...canonical, source_location_lattitude: distantLat, source_location_longitude: '76.92662440785436', destination_location: 'Other city' },
+  ];
+}
+function consensusProvider() {
+  const calls: string[] = [];
+  const fetcher: typeof fetch = async input => {
+    calls.push(String(input));
+    return Response.json({ code: 'Ok', distances: [[0, 90000], [91000, 0]], durations: [[0, 7200], [7300, 0]] });
+  };
+  return { calls, fetcher };
+}
+
+test('strict default still rejects the observed Trivandrum conflict', async () => {
+  const provider = consensusProvider();
+  await assert.rejects(() => ItineraryRouteRoadMatrix.load(prisma(consensusRows()), ['Trivandrum', 'Kanyakumari'], provider.fetcher, env), /ambiguous coordinates for Trivandrum/);
+  assert.equal(provider.calls.length, 0);
+});
+
+test('opt-in city consensus resolves 903:1:1 variants without changing stored rows', async () => {
+  const data = consensusRows();
+  const snapshot = structuredClone(data);
+  const provider = consensusProvider();
+  const matrix = await ItineraryRouteRoadMatrix.load(prisma(data), ['Trivandrum', 'Kanyakumari'], provider.fetcher, consensusEnv);
+  assert.match(provider.calls[0], /76\.936638,8\.524139;/);
+  assert.equal(matrix.get('Trivandrum', 'Kanyakumari')?.distanceKm, 90);
+  assert.equal(matrix.get('Kanyakumari', 'Trivandrum')?.distanceKm, 91);
+  assert.equal(matrix.canSavePair('Trivandrum', 'Kanyakumari'), true);
+  assert.deepEqual(data, snapshot);
+});
+
+test('consensus does not relax endpoint validation for a conflicting master pair', async () => {
+  const data = consensusRows().map((row, i) => i < 903 ? { ...row, destination_location: 'Other city' } : { ...row, destination_location: 'Kanyakumari' });
+  const matrix = await ItineraryRouteRoadMatrix.load(prisma(data), ['Trivandrum', 'Kanyakumari'], consensusProvider().fetcher, consensusEnv);
+  assert.equal(matrix.canSavePair('Trivandrum', 'Kanyakumari'), false);
+});
+
+test('consensus rejects weak majorities, distant outliers, excess outliers and terminal conflicts', async () => {
+  const scenarios = [
+    { name: 'Trivandrum', data: consensusRows('Trivandrum', 100) },
+    { name: 'Trivandrum', data: consensusRows('Trivandrum', 903, '8.60') },
+    { name: 'Trivandrum', data: [...consensusRows(), consensusRows().at(-1)!] },
+    { name: 'Trivandrum Airport', data: consensusRows('Trivandrum Airport') },
+  ];
+  for (const scenario of scenarios) {
+    const provider = consensusProvider();
+    await assert.rejects(() => ItineraryRouteRoadMatrix.load(prisma(scenario.data), [scenario.name, 'Kanyakumari'], provider.fetcher, consensusEnv), /ambiguous coordinates/);
+    assert.equal(provider.calls.length, 0);
+  }
+});

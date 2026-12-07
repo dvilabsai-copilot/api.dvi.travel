@@ -28,6 +28,12 @@ export class ItineraryViaRoutesController {
     return this.itineraryViaRoutesService.getForm(query);
   }
 
+  @Post('optimize-preview')
+  @HttpCode(HttpStatus.OK)
+  async previewViaOrder(@Body() dto: CheckDistanceLimitDto) {
+    return this.itineraryViaRoutesService.previewViaOrder(dto);
+  }
+
   @Post('check-distance-limit')
   @HttpCode(HttpStatus.OK)
   async checkDistanceLimit(@Body() dto: CheckDistanceLimitDto) {

@@ -4,6 +4,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service';
 import { CheckDistanceLimitDto } from './dto/check-distance-limit.dto';
 import { AddViaRouteDto } from './dto/add-via-route.dto';
+import { previewViaRoadOrder, viaNameKey, viaPoint } from './via-road-order';
 
 type DistanceCheckResponse =
   | {
@@ -119,6 +120,53 @@ private toCoords(latValue: any, lonValue: any) {
  // -------------------------------------------------------------------------
  // 1) check_distance_limit
  // -------------------------------------------------------------------------
+
+  /** Read-only optimization of selected stops for this exact master corridor. */
+  async previewViaOrder(dto: CheckDistanceLimitDto) {
+    try {
+      const source = String(dto.source ?? '').trim();
+      const destination = String(dto.destination ?? '').trim();
+      const ids = this.parseRequestedViaIds(dto.via_routes);
+      if (!source || !destination || !ids?.length || ids.length > 25 ||
+          ids.some(id => id.value <= 0n || id.value > 2147483647n) ||
+          new Set(ids.map(id => id.value.toString())).size !== ids.length) {
+        throw new Error('Select unique, valid Via Routes (maximum 25).');
+      }
+      const parent = await this.prisma.dvi_stored_locations.findFirst({
+        where: { source_location: source, destination_location: destination, status: 1, deleted: 0 },
+        orderBy: { location_ID: 'asc' },
+        select: { location_ID: true, source_location_lattitude: true, source_location_longitude: true,
+          destination_location_lattitude: true, destination_location_longitude: true },
+      });
+      if (!parent) throw new Error('The stored Source → Destination route is unavailable.');
+      const records = await this.prisma.dvi_stored_location_via_routes.findMany({
+        where: { location_id: parent.location_ID, via_route_location_ID: { in: ids.map(id => id.value) }, status: 1, deleted: 0 },
+        select: { via_route_location_ID: true, via_route_location: true,
+          via_route_location_lattitude: true, via_route_location_longitude: true },
+      });
+      const ordered = ids.map(id => records.find(row => row.via_route_location_ID === id.value));
+      if (ordered.some(row => !row?.via_route_location?.trim())) throw new Error('A selected Via Route does not belong to this route.');
+      const names = ordered.map(row => viaNameKey(row!.via_route_location));
+      if (new Set(names).size !== names.length) throw new Error('Duplicate Via Routes are not allowed.');
+      const result = await previewViaRoadOrder([
+        viaPoint(parent.source_location_lattitude, parent.source_location_longitude),
+        ...ordered.map(row => viaPoint(row!.via_route_location_lattitude, row!.via_route_location_longitude)),
+        viaPoint(parent.destination_location_lattitude, parent.destination_location_longitude),
+      ]);
+      const configured = await this.getItineraryDistanceLimit();
+      const limit = configured != null && Number.isFinite(configured) && configured > 0 ? Math.min(450, configured) : 450;
+      if (result.totalKm > limit) return { success: false, errors: { result_error: `Selected Via Routes total ${result.totalKm.toFixed(1)} km, exceeding the ${limit} km daily limit.` } };
+      return { success: true, data: {
+        via_route_ids: result.order.map(i => ids[i - 1].value.toString()),
+        total_km: result.totalKm, original_km: result.originalKm,
+        exact_matrix: result.exactMatrix, distance_source: 'osrm',
+      } };
+    } catch (error) {
+      // Avoid leaking database/provider internals into the popup.
+      console.warn('[ViaRouteOrder] preview unavailable', error instanceof Error ? error.message : 'Unknown error');
+      return { success: false, errors: { result_error: 'Verified road distance or Via Route selection is unavailable. Review the selected locations and retry.' } };
+    }
+  }
 
   async checkDistanceLimit(
     dto: CheckDistanceLimitDto,
