@@ -49,17 +49,20 @@ function fixture(venues: unknown[] = [venue], existing: object[] = []) {
   // Preview has no database mutation methods available in the fixture.
   const prisma = {
     dvi_hotspot_place: {
-      findMany: async ({ where }: { where: { status: number; deleted: number } }) => {
+      findFirst: async ({ where }: { where: { hotspot_ID: number; deleted: number } }) =>
+        (existing as Array<{ hotspot_ID: number; deleted?: number }>).find(row =>
+          row.hotspot_ID === where.hotspot_ID && (row.deleted ?? 0) === where.deleted),
+      findMany: async ({ where }: { where: { status: number; deleted: number; hotspot_ID?: { not: number } } }) => {
         assert.equal(where.status, 1);
         assert.equal(where.deleted, 0);
         calls.reads++;
-        return existing;
+        return (existing as Array<{ hotspot_ID: number }>).filter(row => row.hotspot_ID !== where.hotspot_ID?.not);
       },
     },
     dvi_role_access: {
       findMany: async ({ where }: { where: { role_ID: number; OR: object[] } }) => {
-        assert.deepEqual(where.OR, [{ write_access: 1 }, { full_access: 1 }]);
-        return where.role_ID === 30 ? [{ page_menu_id: 13 }] : [];
+        return (where.role_ID === 30 && 'write_access' in where.OR[0]) ||
+          (where.role_ID === 32 && 'modify_access' in where.OR[0]) ? [{ page_menu_id: 13 }] : [];
       },
     },
     dvi_pagemenu: {
@@ -98,6 +101,32 @@ test('detects an existing normalized name and city before any provider call', as
   assert.equal(result.duplicates[0].id, 101);
   assert.equal(result.usage, null);
   assert.equal(calls.searches, 0);
+});
+
+test('edit preview excludes only its own row even when create and edit share the provider cache', async () => {
+  const existing = [{ hotspot_ID: 101, hotspot_name: input.name, hotspot_location: 'Mysore' }];
+  const { service, calls } = fixture([venue], existing);
+  const edit = await service.preview(admin, input, 101);
+  assert.equal(edit.venue?.name, input.name);
+  assert.equal(edit.duplicates.length, 0);
+  assert.equal(calls.searches, 1);
+  assert.equal((await service.preview(admin, input)).status, 'duplicate');
+  existing.push({ ...existing[0], hotspot_ID: 102 });
+  const duplicate = await service.preview(admin, input, 101);
+  assert.deepEqual(duplicate.duplicates, [{ id: 102, name: input.name }]);
+  assert.equal(calls.searches, 1);
+});
+
+test('edit checks the target and requires modify access for configurable Staff roles', async () => {
+  const { service, calls } = fixture([venue], [
+    { hotspot_ID: 101, hotspot_name: input.name, hotspot_location: 'Mysore' },
+    { hotspot_ID: 102, deleted: 1 },
+  ]);
+  const staff = { userId: 11, roleID: 3, staffId: 11, permissionRoleId: 30 };
+  await assert.rejects(service.preview(staff, input, 101), { status: 403 });
+  await assert.rejects(service.preview(admin, input, 102), { status: 404 });
+  assert.equal(calls.searches, 0);
+  assert.equal((await service.preview({ ...staff, permissionRoleId: 32 }, input, 101)).venue?.name, input.name);
 });
 
 test('rejects same-name venues in a different city and only accepts a returned candidate ID', async () => {

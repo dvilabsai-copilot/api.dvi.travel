@@ -7,7 +7,7 @@ import { HotspotListQueryDto } from './dto/hotspot-list.query.dto';
 import { HotspotListResponseDto, HotspotListRow } from './dto/hotspot-list.response.dto';
 
 import { HotspotCreateDto } from './dto/hotspot-create.dto';
-import { HotspotUpdateDto } from './dto/hotspot-update.dto';
+import { HotspotFormPatchDto, HotspotUpdateDto } from './dto/hotspot-update.dto';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -283,6 +283,38 @@ export type HotspotGalleryItemDto = { id?: number | bigint; name: string; delete
 // accept either create or update payload
 export type HotspotFormSaveDto = HotspotCreateDto | HotspotUpdateDto;
 
+function hotspotMasterData(input: Partial<HotspotCreateDto>) {
+  return {
+    hotspot_name: input.hotspot_name?.trim() ?? null,
+    hotspot_type: input.hotspot_type ?? null,
+    hotspot_rating: toNumber(input.hotspot_rating),
+    hotspot_priority: toNumber(input.hotspot_priority),
+    hotspot_latitude: input.hotspot_latitude ?? null,
+    hotspot_longitude: input.hotspot_longitude ?? null,
+    hotspot_address: input.hotspot_address ?? null,
+    hotspot_landmark: input.hotspot_landmark ?? null,
+    hotspot_description: input.hotspot_description ?? null,
+    hotspot_video_url: input.hotspot_video_url ?? null,
+    hotspot_duration: hhmmToUTCDate(input.hotspot_duration),
+    hotspot_location: normalizeLocationArrayToPipe(input.hotspot_location_list),
+    hotspot_to_location: normalizeLocationArrayToPipe(input.hotspot_to_location_list),
+    hotspot_adult_entry_cost: toNumber(input.hotspot_adult_entry_cost),
+    hotspot_child_entry_cost: toNumber(input.hotspot_child_entry_cost),
+    hotspot_infant_entry_cost: toNumber(input.hotspot_infant_entry_cost),
+    hotspot_foreign_adult_entry_cost: input.hotspot_foreign_adult_entry_cost ?? 0,
+    hotspot_foreign_child_entry_cost: input.hotspot_foreign_child_entry_cost ?? 0,
+    hotspot_foreign_infant_entry_cost: input.hotspot_foreign_infant_entry_cost ?? 0,
+    status: input.status ?? 1,
+    deleted: input.deleted ?? 0,
+  } satisfies Prisma.dvi_hotspot_placeUncheckedCreateInput;
+}
+
+type OpeningHoursByDay = Record<string, {
+  is24Hours: boolean;
+  closed24Hours: boolean;
+  timeSlots: { start: string; end: string }[];
+}>;
+
 // ------------------------------- service --------------------------------
 
 function positionHotspots(
@@ -375,6 +407,15 @@ export class HotspotsService {
     if (!Number.isSafeInteger(id) || id <= 0) {
       throw new BadRequestException('Invalid hotspot id');
     }
+    const normalized = this.normalizeOpeningHours(input);
+    await this.prisma.$transaction(async tx => {
+      await this.lockHotspotForEdit(tx, id);
+      await this.replaceOpeningHours(tx, id, normalized);
+    }, { maxWait: 10000, timeout: 30000 });
+    return { ok: true, openingHours: normalized };
+  }
+
+  private normalizeOpeningHours(input: unknown, allowClearedDay = false): OpeningHoursByDay {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new BadRequestException('openingHours must be a day map');
     }
@@ -418,11 +459,7 @@ export class HotspotsService {
         String(minute).padStart(2, '0');
     };
 
-    const normalized: Record<string, {
-      is24Hours: boolean;
-      closed24Hours: boolean;
-      timeSlots: { start: string; end: string }[];
-    }> = {};
+    const normalized: OpeningHoursByDay = {};
 
     for (const [day, raw] of entries) {
       if (!allowed.includes(day) ||
@@ -447,7 +484,7 @@ export class HotspotsService {
             end: parseTime(slot?.end),
           }));
 
-      if (!def.is24Hours && !def.closed24Hours && !slots.length) {
+      if (!allowClearedDay && !def.is24Hours && !def.closed24Hours && !slots.length) {
         throw new BadRequestException(
           'Enter time slots or select open/closed all day for ' + day
         );
@@ -460,53 +497,85 @@ export class HotspotsService {
       };
     }
 
-    await this.prisma.$transaction(async tx => {
-      const locked = await tx.$queryRaw<{ hotspot_ID: number }[]>(
-        Prisma.sql([
-          "SELECT hotspot_ID FROM dvi_hotspot_place WHERE hotspot_ID = ",
-          " AND deleted = 0 FOR UPDATE"
-        ], id)
-      );
-      if (!locked.length) throw new NotFoundException('Hotspot not found');
+    return normalized;
+  }
 
-      for (const [day, def] of Object.entries(normalized)) {
-        const dayInt = DAY_NAME_TO_INT[day];
-        if (!Number.isInteger(dayInt)) {
-          throw new BadRequestException('Invalid day mapping');
-        }
+  private async lockHotspotForEdit(tx: Prisma.TransactionClient, id: number) {
+    const locked = await tx.$queryRaw<{ hotspot_ID: number }[]>(
+      Prisma.sql`SELECT hotspot_ID FROM dvi_hotspot_place WHERE hotspot_ID = ${id} AND deleted = 0 FOR UPDATE`
+    );
+    if (!locked.length) throw new NotFoundException('Hotspot not found');
+  }
 
-        await tx.dvi_hotspot_timing.deleteMany({
-          where: { hotspot_ID: id, hotspot_timing_day: dayInt },
+  private async replaceOpeningHours(tx: Prisma.TransactionClient, id: number, days: OpeningHoursByDay) {
+    for (const [day, def] of Object.entries(days)) {
+      const dayInt = DAY_NAME_TO_INT[day];
+      await tx.dvi_hotspot_timing.deleteMany({
+        where: { hotspot_ID: id, hotspot_timing_day: dayInt },
+      });
+      const slots = def.is24Hours || def.closed24Hours
+        ? [{ start: '00:00', end: '23:59' }]
+        : def.timeSlots;
+      for (const slot of slots) {
+        const start = hhmmToUTCDate(slot.start);
+        const end = hhmmToUTCDate(slot.end);
+        if (!start || !end) throw new BadRequestException('Invalid opening or closing time');
+        await tx.dvi_hotspot_timing.create({
+          data: {
+            hotspot_ID: id,
+            hotspot_timing_day: dayInt,
+            hotspot_start_time: start,
+            hotspot_end_time: end,
+            hotspot_open_all_time: def.is24Hours ? 1 : 0,
+            hotspot_closed: def.closed24Hours ? 1 : 0,
+            status: 1,
+            deleted: 0,
+          },
         });
+      }
+    }
+  }
 
-        const slots = def.is24Hours || def.closed24Hours
-          ? [{ start: '00:00', end: '23:59' }]
-          : def.timeSlots;
+  async patchForm(id: number, input: HotspotFormPatchDto) {
+    if (!Number.isInteger(id) || id <= 0 || id > 2147483647) {
+      throw new BadRequestException('Invalid hotspot id');
+    }
+    if (input.hotspot_name !== undefined && !input.hotspot_name?.trim()) {
+      throw new BadRequestException('hotspot_name is required');
+    }
+    const days = input.openingHours === undefined ? {} : this.normalizeOpeningHours(input.openingHours, true);
+    const { status, deleted, ...mapped } = hotspotMasterData(input);
+    const data: Prisma.dvi_hotspot_placeUncheckedUpdateInput = Object.fromEntries(
+      Object.entries(mapped).filter(([column]) => {
+        const field = column === 'hotspot_location' || column === 'hotspot_to_location'
+          ? column + '_list' : column;
+        return input[field as keyof HotspotFormPatchDto] !== undefined;
+      }),
+    );
+    if (data.hotspot_location === '') throw new BadRequestException('Hotspot Location is required');
 
-        for (const slot of slots) {
-          const start = hhmmToUTCDate(slot.start);
-          const end = hhmmToUTCDate(slot.end);
-          if (!start || !end) {
-            throw new BadRequestException('Invalid opening or closing time');
-          }
-
-          await tx.dvi_hotspot_timing.create({
-            data: {
-              hotspot_ID: id,
-              hotspot_timing_day: dayInt,
-              hotspot_start_time: start,
-              hotspot_end_time: end,
-              hotspot_open_all_time: def.is24Hours ? 1 : 0,
-              hotspot_closed: def.closed24Hours ? 1 : 0,
-              status: 1,
-              deleted: 0,
-            },
+    await this.prisma.$transaction(async tx => {
+      await this.lockHotspotForEdit(tx, id);
+      if (Object.keys(data).length) {
+        await tx.dvi_hotspot_place.update({ where: { hotspot_ID: id }, data });
+      }
+      const durationMinutes = timeValueToMinutes(data.hotspot_duration);
+      if (durationMinutes) await this.synchronizeEditableItineraryHotspotDuration(tx, id, durationMinutes);
+      await this.replaceOpeningHours(tx, id, days);
+      for (const row of input.parkingCharges ?? []) {
+        const key = { hotspot_id: toBig(id), vehicle_type_id: row.vehicleTypeId };
+        const updated = await tx.dvi_hotspot_vehicle_parking_charges.updateMany({
+          where: { ...key, status: 1, deleted: 0 },
+          data: { parking_charge: row.charge },
+        });
+        if (!updated.count) {
+          await tx.dvi_hotspot_vehicle_parking_charges.create({
+            data: { ...key, parking_charge: row.charge, status: 1, deleted: 0 },
           });
         }
       }
     }, { maxWait: 10000, timeout: 30000 });
-
-    return { ok: true, openingHours: normalized };
+    return { id };
   }
 
 
@@ -940,32 +1009,7 @@ const locations = Array.from(locMap.values()).sort(
       throw new BadRequestException('hotspot_name is required');
     }
 
-    const masterData: Prisma.dvi_hotspot_placeUncheckedCreateInput = {
-      hotspot_name: input.hotspot_name.trim(),
-      hotspot_type: input.hotspot_type ?? null,
-      hotspot_rating: toNumber((input as any).hotspot_rating),
-      hotspot_priority: toNumber((input as any).hotspot_priority),
-      hotspot_latitude: (input as any).hotspot_latitude ?? null,
-      hotspot_longitude: (input as any).hotspot_longitude ?? null,
-      hotspot_address: (input as any).hotspot_address ?? null,
-      hotspot_landmark: (input as any).hotspot_landmark ?? null,
-      hotspot_description: (input as any).hotspot_description ?? null,
-      hotspot_video_url: (input as any).hotspot_video_url ?? null,
-      hotspot_duration: hhmmToUTCDate((input as any).hotspot_duration) as any,
-
-      hotspot_location: normalizeLocationArrayToPipe((input as any).hotspot_location_list),
-      hotspot_to_location: normalizeLocationArrayToPipe((input as any).hotspot_to_location_list),
-
-      hotspot_adult_entry_cost: toNumber((input as any).hotspot_adult_entry_cost),
-      hotspot_child_entry_cost: toNumber((input as any).hotspot_child_entry_cost),
-      hotspot_infant_entry_cost: toNumber((input as any).hotspot_infant_entry_cost),
-      hotspot_foreign_adult_entry_cost: (input as any).hotspot_foreign_adult_entry_cost ?? 0,
-      hotspot_foreign_child_entry_cost: (input as any).hotspot_foreign_child_entry_cost ?? 0,
-      hotspot_foreign_infant_entry_cost: (input as any).hotspot_foreign_infant_entry_cost ?? 0,
-
-      status: (input as any).status ?? 1,
-      deleted: (input as any).deleted ?? 0,
-    } as any;
+    const masterData = hotspotMasterData(input);
 
     const createdOrUpdated = await this.prisma.$transaction(async (tx) => {
       let hotspot: dvi_hotspot_place;

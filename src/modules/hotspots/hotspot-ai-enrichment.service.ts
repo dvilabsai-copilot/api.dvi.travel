@@ -1,5 +1,5 @@
 import {
-  ForbiddenException, HttpException, HttpStatus, Injectable, Logger,
+  ForbiddenException, HttpException, HttpStatus, Injectable, Logger, NotFoundException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../prisma.service';
@@ -14,7 +14,7 @@ const rateWindowMs = 10 * 60_000;
 const maxRequestsPerUser = 12;
 const maxConcurrentSearches = 12;
 const maxCachedSearches = 150;
-const hotspotCreateKeys = new Set(['newhotspot', 'hotspots', 'hotspot']);
+const hotspotMenuKeys = new Set(['newhotspot', 'hotspots', 'hotspot']);
 
 type PreviewUser = {
   userId?: unknown;
@@ -71,16 +71,27 @@ export class HotspotAiEnrichmentService {
     private readonly provider: HotspotAiProvider,
   ) {}
 
-  async preview(user: PreviewUser | undefined, input: HotspotAiPreviewDto): Promise<HotspotAiPreview> {
-    const userId = await this.requireCreationAccess(user);
+  async preview(user: PreviewUser | undefined, input: HotspotAiPreviewDto, editId?: number): Promise<HotspotAiPreview> {
+    const userId = await this.requireAccess(user, editId === undefined ? 'create' : 'edit');
     this.countRequest(userId);
     const base: HotspotAiPreview = {
       requestId: randomUUID(), status: 'not_found', candidates: [], duplicates: [],
       suggestions: {}, fieldEvidence: [], warnings: [], usage: null, cached: false,
     };
 
+    if (editId !== undefined) {
+      const target = await this.prisma.dvi_hotspot_place.findFirst({
+        where: { hotspot_ID: editId, deleted: 0 },
+        select: { hotspot_ID: true },
+      });
+      if (!target) throw new NotFoundException('Hotspot not found');
+    }
+
     const existing = await this.prisma.dvi_hotspot_place.findMany({
-      where: { deleted: 0, status: 1, hotspot_name: { not: null } },
+      where: {
+        deleted: 0, status: 1, hotspot_name: { not: null },
+        ...(editId === undefined ? {} : { hotspot_ID: { not: editId } }),
+      },
       select: {
         hotspot_ID: true, hotspot_name: true, hotspot_location: true, hotspot_address: true,
         hotspot_latitude: true, hotspot_longitude: true,
@@ -168,17 +179,17 @@ export class HotspotAiEnrichmentService {
     return value;
   }
 
-  private async requireCreationAccess(user?: PreviewUser): Promise<number> {
+  async requireAccess(user: PreviewUser | undefined, action: 'create' | 'edit'): Promise<number> {
     const id = Number(user?.userId ?? 0);
     const role = getRoleId(user);
     if (Number.isSafeInteger(id) && id > 0) {
-      if (role === SystemRole.ADMIN || role === SystemRole.ACCOUNTS ||
-        role === SystemRole.TRAVEL_EXPERT || isLegacyTravelExpertUser(user)) return id;
+      if (role === SystemRole.ADMIN || role === SystemRole.ACCOUNTS || role === SystemRole.TRAVEL_EXPERT ||
+        (action === 'create' && isLegacyTravelExpertUser(user))) return id;
 
       if (role === SystemRole.STAFF && Number(user?.permissionRoleId) > 0 && Number(user?.staffId) > 0) {
         const permissions = await this.prisma.dvi_role_access.findMany({
           where: { role_ID: Number(user?.permissionRoleId), status: 1, deleted: 0,
-            OR: [{ write_access: 1 }, { full_access: 1 }] },
+            OR: [action === 'create' ? { write_access: 1 } : { modify_access: 1 }, { full_access: 1 }] },
           select: { page_menu_id: true },
         });
         const pages = await this.prisma.dvi_pagemenu.findMany({
@@ -186,10 +197,11 @@ export class HotspotAiEnrichmentService {
           select: { page_name: true, page_title: true },
         });
         if (pages.some(page => [page.page_name, page.page_title].some(text =>
-          hotspotCreateKeys.has(normalizeVenue(text?.replace(/\.php$/i, '')).replace(/ /g, ''))))) return id;
+          hotspotMenuKeys.has(normalizeVenue(text?.replace(/\.php$/i, '')).replace(/ /g, ''))))) return id;
       }
     }
-    throw new ForbiddenException('Hotspot creation permission is required.');
+    throw new ForbiddenException(action === 'create'
+      ? 'Hotspot creation permission is required.' : 'Hotspot editing permission is required.');
   }
 
   private countRequest(id: number) {

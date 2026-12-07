@@ -9,6 +9,7 @@ import {
   Header,
   HttpCode,
   Param,
+  ParseIntPipe,
   Patch,
   Post,
   Query,
@@ -27,7 +28,7 @@ import { HotspotListResponseDto } from './dto/hotspot-list.response.dto';
 
 // Create/Update DTOs
 import { HotspotCreateDto } from './dto/hotspot-create.dto';
-import { HotspotUpdateDto } from './dto/hotspot-update.dto';
+import { HotspotFormPatchDto, HotspotUpdateDto } from './dto/hotspot-update.dto';
 
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
@@ -120,6 +121,19 @@ export class HotspotsController {
     return this.enrichment.preview(request.user, input);
   }
 
+  @Post(':id/ai-enrichment/preview')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Preview sourced suggestions for an existing hotspot master record' })
+  previewEditAiEnrichment(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() input: HotspotAiPreviewDto,
+  ) {
+    if (id <= 0 || id > 2147483647) throw new BadRequestException('Invalid hotspot id');
+    return this.enrichment.preview(request.user, input, id);
+  }
+
   @Patch(':id/opening-hours')
   saveOpeningHoursOnly(@Param('id') id: string, @Body() body: any) {
     return this.svc.saveOpeningHoursOnly(Number(id), body?.openingHours);
@@ -142,6 +156,16 @@ export class HotspotsController {
   @Get(':id/form')
   getForm(@Param('id') id: string) {
     return this.svc.getForm(Number(id));
+  }
+
+  @Patch(':id/form')
+  async patchForm(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() payload: HotspotFormPatchDto,
+  ) {
+    await this.enrichment.requireAccess(request.user, 'edit');
+    return this.svc.patchForm(id, payload);
   }
 
  // Save form (create or update) accepts either DTO
