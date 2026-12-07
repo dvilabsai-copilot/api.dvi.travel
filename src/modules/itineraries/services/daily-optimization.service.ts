@@ -9,6 +9,7 @@ import { dailyRoadEligibility, loadDailyRoadContext, optimizeDailyDraft, validat
 import { type DraftRoadContext, type DraftStop, type SavedDay } from './daily-optimization.types';
 import { itineraryAiModel, tripAdvisorUsage, type TripAdvisorProviderResponse } from './trip-advisor-luna';
 import { adaptTemplate, resolveTemplateOrder, reusableStopIds, SightseeingTemplatesService } from './sightseeing-templates.service';
+import { draftApprovalBaseline, quoteVenuePrices } from './itinerary-approval-state';
 
 const endpoint = 'https://api.openai.com/v1/responses';
 const lifetime = 24 * 60 * 60 * 1000;
@@ -69,12 +70,13 @@ export class DailyOptimizationService {
 
   async generate(quoteId: string, number: number, date: string | undefined, regenerate: boolean, actorId: number) {
     const { planId, day, profile } = await this.contexts.load(quoteId, number, date);
+    const baseline = await draftApprovalBaseline(this.db, planId);
     const model = itineraryAiModel();
     const fingerprint = hash(day, model);
     const matches = !regenerate && profile && this.templates ? await this.templates.matches(profile, day) : [];
-    const cacheKey = `${planId}:${day.routeId}:${fingerprint}:${matches.map(match => match.row.id).join(',')}`;
+    const cacheKey = `${planId}:${day.routeId}:${fingerprint}:${baseline ?? ''}:${matches.map(match => match.row.id).join(',')}`;
     if (!regenerate && !matches.length) {
-      const prior = await this.cachedDraft(planId, day.routeId, fingerprint);
+      const prior = await this.cachedDraft(planId, day.routeId, fingerprint, baseline);
       if (prior) {
         const latest = await this.db.dvi_daily_optimization_drafts.findFirst({ where: { root_id: prior.id }, orderBy: { id: 'desc' } });
         return view(latest ?? prior, prior, true, 0);
@@ -85,7 +87,7 @@ export class DailyOptimizationService {
       const { draft } = await running;
       return view(draft, draft, true, 0, draft.source === 'template');
     }
-    const promise = this.build(planId, day, fingerprint, model, regenerate, actorId, matches);
+    const promise = this.build(planId, day, fingerprint, model, regenerate, actorId, matches, baseline);
     this.running.set(cacheKey, promise);
     try {
       const { draft, reused } = await promise;
@@ -96,20 +98,26 @@ export class DailyOptimizationService {
     }
   }
 
-  private cachedDraft(planId: number, routeId: number, fingerprint: string) {
-    return this.db.dvi_daily_optimization_drafts.findFirst({ where: {
+  private async cachedDraft(planId: number, routeId: number, fingerprint: string, baseline?: string) {
+    const row = await this.db.dvi_daily_optimization_drafts.findFirst({ where: {
       plan_id: planId, route_id: routeId, context_hash: fingerprint, root_id: null, status: 'complete',
       ...(this.templates && { source: { not: 'template' } }),
       cacheable: true, created_at: { gt: new Date(Date.now() - lifetime) },
     }, orderBy: { id: 'desc' } });
+    if (!row || !baseline) return row;
+    const context = row.road_context as unknown as DraftRoadContext;
+    return context?.approval?.baseline === baseline &&
+      context.approval.prices === await quoteVenuePrices(this.db, context.day.candidates.map(stop => stop.id)) ? row : null;
   }
 
   private async build(planId: number, day: SavedDay, fingerprint: string, model: string, regenerate: boolean, actorId: number,
-    matches: TemplateMatch[]): Promise<BuildResult> {
+    matches: TemplateMatch[], baseline?: string): Promise<BuildResult> {
     const templateIds = [...new Set(matches.flatMap(match => reusableStopIds(match.stops)))];
     const draftDay = templateIds.some(id => !day.candidates.some(stop => stop.id === id))
       ? (await this.contexts.load(day.quoteId, day.day, day.date, templateIds)).day : day;
     const context = await loadDailyRoadContext(draftDay);
+    if (baseline) context.approval = { baseline, preferredIds: draftDay === day ? [] : templateIds,
+      prices: await quoteVenuePrices(this.db, draftDay.candidates.map(stop => stop.id)) };
     for (const match of matches) {
       const order = resolveTemplateOrder(context, match.stops);
       if (!order) continue;
@@ -139,7 +147,7 @@ export class DailyOptimizationService {
       return save('rules', buildModelDraft(context, emptyOptimizationAdvice));
     }
     if (matches.length) {
-      const prior = await this.cachedDraft(planId, day.routeId, fingerprint);
+      const prior = await this.cachedDraft(planId, day.routeId, fingerprint, baseline);
       if (prior) return { draft: prior, reused: true };
     }
     const key = process.env.OPENAI_API_KEY?.trim();

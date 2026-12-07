@@ -1,5 +1,5 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import type { dvi_itinerary_route_hotspot_details } from '@prisma/client';
+import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma, dvi_itinerary_route_hotspot_details } from '@prisma/client';
 import { buildCandidateMap } from '../../../../scripts/analyze-itinerary-hotspot-scenarios';
 import { PrismaService } from '../../../prisma.service';
 import { resolveHouseboatSightseeingDay } from '../engines/helpers/timeline-travel-data.service';
@@ -23,7 +23,7 @@ export function withVenueRestrictions(day: SavedDay, restrictions: VenueRestrict
     candidates: day.candidates.map(candidate => {
       const rule = restrictions.get(candidate.id);
       return rule ? { ...candidate, ...(rule.routingHold && { routingHold: true }),
-        hours: rule.reservation && candidate.hours !== 'closed' ? 'admission-unverified' : candidate.hours } : candidate;
+        hours: rule.reservation && !candidate.bookedAdmission && candidate.hours !== 'closed' ? 'admission-unverified' : candidate.hours } : candidate;
     }) };
 }
 
@@ -54,7 +54,7 @@ function savedDrive(rows: dvi_itinerary_route_hotspot_details[]) {
 
 @Injectable()
 export class DailyOptimizationContextService {
-  constructor(private readonly db: PrismaService, private readonly advisor: TripAdvisorContextService) {}
+  constructor(@Inject(PrismaService) private readonly db: Prisma.TransactionClient, private readonly advisor: TripAdvisorContextService) {}
 
   private async matchingHotelPoint(hotelId: number | null, routeCity: string) {
     if (!hotelId) return null;
@@ -260,6 +260,10 @@ export class DailyOptimizationContextService {
       const closed = validated ? validated.closed === true :
         masterHours.today.length > 0 && masterHours.today.every(row => row.closed);
       const needsBooking = needsAdmission.test(`${venue.name} ${row.hotspot_type ?? ''}`);
+      const bookings = facts.savedActivities.filter(activity => activity.hotspotId === id &&
+        wallClock(activity.start) !== null && wallClock(activity.end) !== null);
+      const bookedAdmission = date === facts.date && bookings.length > 0 && fixed.filter(stop => stop.id === id)
+        .every(stop => bookings.some(activity => wallClock(activity.start)! <= stop.start && wallClock(activity.end)! >= stop.end));
       const option = shortlist.find(item => item.candidate.hotspotId === id);
       const preference = approvedPreferences.get(id) ??
         (windows.length && windows.every(w => w.end <= 720) ? 'morning' :
@@ -267,7 +271,8 @@ export class DailyOptimizationContextService {
       return [{ id, name: nameFor(id), type: row.hotspot_type ?? '', membership: option?.candidate.membership ?? [],
         duration: row.hotspot_duration ? ((clock(row.hotspot_duration) ?? 0) + Math.ceil(row.hotspot_duration.getUTCSeconds() / 60)) || null : null,
         priority: row.hotspot_priority, rating: row.hotspot_rating, windows, weeklyClosures: masterHours.weeklyClosures,
-        hours: closed ? 'closed' : needsBooking ? 'admission-unverified' : !windows.length ? 'unknown' : validated ? 'official' : 'master',
+        hours: closed ? 'closed' : needsBooking && !bookedAdmission ? 'admission-unverified' : !windows.length ? 'unknown' : validated ? 'official' : 'master',
+        ...(bookedAdmission && { bookedAdmission: true as const }),
         sources: validated?.sources ?? [], preference }];
     });
     const points = [startPoint, ...routeVias, ...ids.map(id => {

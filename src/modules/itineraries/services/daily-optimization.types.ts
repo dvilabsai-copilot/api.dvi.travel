@@ -24,6 +24,7 @@ export type Candidate = {
   sources: string[];
   preference: VisitPreference | null;
   routingHold?: boolean;
+  bookedAdmission?: true;
 };
 export type EligibleStop = Candidate & { legs: number[]; detourMinutes: number; detourKm: number };
 export type FixedStop = { ref: string; id: number; name: string; start: number; end: number };
@@ -75,4 +76,5 @@ export type ReuseProfile = {
 };
 export type DraftRoads = { refs: string[]; matrix: (RoadLeg | null)[][] } | null;
 export type DraftRoadContext = { day: SavedDay; roads: DraftRoads; eligible: EligibleStop[];
+  approval?: { baseline: string; prices: string; preferredIds: number[] };
   ineligible: { id: number; name: string; reason: string; admissionUnconfirmed?: boolean }[] };

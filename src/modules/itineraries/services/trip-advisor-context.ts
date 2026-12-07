@@ -1,5 +1,5 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import type { dvi_hotspot_timing, dvi_itinerary_route_details, dvi_itinerary_route_hotspot_details } from '@prisma/client';
+import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma, dvi_hotspot_timing, dvi_itinerary_route_details, dvi_itinerary_route_hotspot_details } from '@prisma/client';
 import { buildCandidateMap } from '../../../../scripts/analyze-itinerary-hotspot-scenarios';
 import { PrismaService } from '../../../prisma.service';
 import { requiresLunch } from '../engines/helpers/timeline-lunch-policy';
@@ -53,7 +53,7 @@ function fixedLunch(route: dvi_itinerary_route_details, arrival: Date | null, is
 
 @Injectable()
 export class TripAdvisorContextService {
-  constructor(private readonly db: PrismaService) {}
+  constructor(@Inject(PrismaService) private readonly db: Prisma.TransactionClient) {}
 
   private async loadPlan(quoteId: string) {
     const plan = await this.db.dvi_itinerary_plan_details.findFirst({ where: { itinerary_quote_ID: quoteId, deleted: 0 },

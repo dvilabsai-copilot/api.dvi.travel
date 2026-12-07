@@ -23,7 +23,7 @@ export type ReviewedHours = { source: string; weekdays: number[]; date: string |
 export type IntelligenceEntry = StayRating & { masterFingerprint: string; evidence: ReviewedHours[]; routingHold?: boolean; mustVisit?: boolean };
 export type VenueRestrictions = Map<number, { routingHold: boolean; reservation: boolean }>;
 
-export async function approvedVenueRestrictions(db: PrismaService): Promise<VenueRestrictions> {
+export async function approvedVenueRestrictions(db: Prisma.TransactionClient): Promise<VenueRestrictions> {
   const versions = await db.dvi_destination_intelligence_versions.findMany({ where: { active_key: { not: null } }, select: { entries: true } });
   const rules: VenueRestrictions = new Map();
   for (const { entries } of versions) {
@@ -120,20 +120,20 @@ export function approvedOpening(entry: IntelligenceEntry | undefined, date: stri
 export class DestinationIntelligenceService {
   constructor(private readonly db: PrismaService) {}
 
-  async catalogue(destination: string) {
+  async catalogue(destination: string, db: Prisma.TransactionClient = this.db) {
     const key = cityKey(destination);
     if (!key) throw new BadRequestException('Choose a destination.');
-    const rows = await this.db.dvi_hotspot_place.findMany({ where: active, select: geoFields, orderBy: { hotspot_ID: 'asc' } });
+    const rows = await db.dvi_hotspot_place.findMany({ where: active, select: geoFields, orderBy: { hotspot_ID: 'asc' } });
     const contains = (value: string | null) => String(value ?? '').split('|').some(part => cityKey(part) === key || cityKey(part.split(',')[0]) === key);
     const candidates = rows.filter(row => [row.hotspot_location, row.hotspot_to_location, row.city_boundaries].some(contains));
     const ids = candidates.map(row => row.hotspot_ID);
     const [hours, activities, known] = await Promise.all([
-      this.db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active }, select: { hotspot_ID: true, hotspot_timing_day: true,
+      db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active }, select: { hotspot_ID: true, hotspot_timing_day: true,
         hotspot_start_time: true, hotspot_end_time: true, hotspot_closed: true, hotspot_open_all_time: true },
       orderBy: [{ hotspot_timing_day: 'asc' }, { hotspot_start_time: 'asc' }, { hotspot_end_time: 'asc' }] }),
-      this.db.dvi_activity.findMany({ where: { hotspot_id: { in: ids }, ...active }, select: { hotspot_id: true, activity_id: true, activity_title: true,
+      db.dvi_activity.findMany({ where: { hotspot_id: { in: ids }, ...active }, select: { hotspot_id: true, activity_id: true, activity_title: true,
         activity_duration: true }, orderBy: { activity_id: 'asc' } }),
-      this.db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } },
+      db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } },
         select: { hotspot_id: true, rules: true, verified_at: true } }),
     ]);
     return candidates.map(row => {
@@ -157,9 +157,9 @@ export class DestinationIntelligenceService {
     });
   }
 
-  async current(destination: string) {
+  async current(destination: string, db: Prisma.TransactionClient = this.db) {
     const key = cityKey(destination);
-    const [catalogue, versions] = await Promise.all([this.catalogue(key), this.db.dvi_destination_intelligence_versions.findMany({ where: { destination: key },
+    const [catalogue, versions] = await Promise.all([this.catalogue(key, db), db.dvi_destination_intelligence_versions.findMany({ where: { destination: key },
       orderBy: { version: 'desc' }, take: 30 })]);
     const current = versions.find(row => row.active_key);
     const fingerprint = new Map(catalogue.map(item => [item.id, item.fingerprint]));

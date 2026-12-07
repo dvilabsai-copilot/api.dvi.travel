@@ -1,0 +1,297 @@
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../../../prisma.service';
+import { RouteVehicleRestrictionService } from '../../route-vehicle-restrictions/route-vehicle-restriction.service';
+import { HotspotEngineService } from '../engines/hotspot-engine.service';
+import { approvedRowsEvidence, approvedWallClock, planApprovedHotspotRebuild, readApprovedRebuildRows,
+  type ApprovedDay, type PlannedRebuild, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
+import { lockItineraryForRebuild, withRebuildTransactionRetry } from '../utils/rebuild-transaction.util';
+import { DailyOptimizationContextService } from './daily-optimization-context';
+import { loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
+import type { DraftRoadContext } from './daily-optimization.types';
+import { approvedVenueRestrictions, cityKey, destinationJson, DestinationIntelligenceService } from './destination-intelligence.service';
+import { approvedMustVisits, destinationStayIndexes, useReviewedHours, type DestinationStaySnapshot } from './destination-stay.service';
+import { approvalHash, itineraryApprovalEnabled, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
+import { isTerminalLocation, normalizeRouteCityKey } from './same-city-cross-day-optimizer.shared';
+import { TripAdvisorContextService } from './trip-advisor-context';
+
+type Tx = Prisma.TransactionClient;
+type Validation = ReturnType<typeof validateDailyDraft>;
+export type ApprovalDraft = { kind: 'daily'; id: number; day: number } | { kind: 'stay'; id: number };
+type StoredDay = { context: DraftRoadContext; validation: Validation };
+type ReviewTicket = { draft: ApprovalDraft; planId: number; fingerprint: string };
+type ApplicationSnapshot = { before: RebuildRows; after: RebuildRows; afterHash: string; protectedHash: string; routeIds: number[] };
+const REVIEW_MINUTES = 15;
+const operation = { review: 'apply-review', applied: 'apply', rolledBack: 'apply-rollback' };
+const stale = (message: string) => new ConflictException(message);
+const valid = (result: Validation) => ['verified', 'provisional'].includes(result.status) &&
+  !result.blockers.length && !result.skipped.length && result.proposed?.road && result.proposed.arrival <= result.policy.target;
+
+function assertEditable(state: Awaited<ReturnType<typeof protectedItineraryState>>) {
+  if (!state.plan || state.plan.deleted || state.plan.status !== 1) throw new NotFoundException('Active quotation not found.');
+  if (state.confirmed || state.plan.quotation_status !== 0 || (state.revision && (state.revision.superseded_at || state.revision.status !== 'READY'))) {
+    throw stale('This quotation is read-only or has moved to booking. Open an editable quotation.');
+  }
+  return state.plan;
+}
+
+function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<number, string>) {
+  return days.map(({ day, policy, proposed, warnings }) => {
+    const timeline = rows.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
+      .sort((a, b) => a.hotspot_order! - b.hotspot_order!);
+    const departure = day.departureKind !== null;
+    const arrival = timeline.filter(row => row.item_type === (departure ? 7 : 6)).at(-1);
+    return {
+      day: day.day, date: day.date, route: day.route, deadline: day.deadline, target: policy.target, margin: policy.minutes,
+      destination: day.points.at(-1)?.name, pickup: day.points[0]?.name, warnings,
+      arrival: arrival ? approvedWallClock(arrival.hotspot_end_time!) : null, plannedArrival: proposed.arrival,
+      timeline: timeline.map(row => {
+        const isTravel = [3, 5, 7].includes(row.item_type!) && row.allow_break_hours !== 1;
+        const name = row.via_location_name || names.get(row.hotspot_ID ?? 0) ||
+          (row.item_type === 4 ? `Hotspot #${row.hotspot_ID}` : row.item_type === 6 ? 'Hotel arrival' :
+            row.item_type === 7 ? 'Departure transfer' : row.item_type === 5 ? 'Hotel transfer' :
+              isTravel ? 'Travel' : row.item_type === 1 ? 'Arrival / rest' : row.allow_break_hours === 1 ? 'Waiting' : 'Transfer');
+        return { kind: row.item_type === 4 ? 'Visit' : row.allow_via_route ? 'Required via' : isTravel ? 'Drive' :
+          row.item_type === 6 ? 'Arrival' : 'Break', name,
+        start: approvedWallClock(row.hotspot_start_time!), end: approvedWallClock(row.hotspot_end_time!),
+        km: isTravel ? Number.parseFloat(row.hotspot_travelling_distance ?? '') || 0 : null,
+        road: isTravel && row.hotspot_traveling_time ? approvedWallClock(row.hotspot_traveling_time) : null };
+      }),
+      entry: timeline.reduce((total, row) => total + (row.hotspot_amout ?? 0), 0),
+      parking: rows.parking.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
+        .reduce((total, row) => total + (row.parking_charges_amt ?? 0), 0),
+    };
+  });
+}
+
+@Injectable()
+export class ItineraryApprovalService {
+  constructor(private readonly db: PrismaService, private readonly engine: HotspotEngineService,
+    private readonly intelligence: DestinationIntelligenceService, private readonly restrictions: RouteVehicleRestrictionService) {}
+
+  private guard() {
+    if (!itineraryApprovalEnabled()) throw new NotFoundException();
+  }
+
+  private async savedDraft(db: Tx, quote: string, draft: ApprovalDraft, planId: number) {
+    if (draft.kind === 'daily') {
+      const row = await db.dvi_daily_optimization_drafts.findFirst({ where: {
+        id: draft.id, quote_id: quote, plan_id: planId, status: 'complete',
+      } });
+      if (!row) throw new NotFoundException('Daily draft not found.');
+      const root = row.root_id ? await db.dvi_daily_optimization_drafts.findUnique({ where: { id: row.root_id } }) : row;
+      const context = root?.road_context as unknown as DraftRoadContext | null;
+      if (!root || context?.day?.day !== draft.day) throw new NotFoundException('Daily draft not found.');
+      const newer = await db.dvi_daily_optimization_drafts.count({ where: { previous_id: row.id } });
+      if (newer) throw stale('Open the latest revision of this daily draft.');
+      if (!context.approval || Date.now() - root.created_at.getTime() >= 86400000) {
+        throw stale('Generate a fresh daily draft to apply it to the quotation.');
+      }
+      return { days: [{ context, validation: (row.result as unknown as { validation: Validation }).validation }],
+        approval: { ...context.approval, anchorDay: draft.day }, required: [] as number[], mustVisit: [] as number[],
+        singleDay: true, destination: null, intelligenceVersion: null };
+    }
+
+    const row = await db.dvi_destination_planning_runs.findFirst({ where: { id: draft.id, kind: 'stay', scope: quote } });
+    if (!row?.snapshot) throw new NotFoundException('Destination stay draft not found.');
+    const newer = await db.dvi_destination_planning_runs.count({ where: { kind: 'stay', scope: quote, context_hash: row.context_hash,
+      result: { path: '$.previousDraftId', equals: row.id } } });
+    if (newer) throw stale('Open the latest revision of this stay draft.');
+    const stored = row.snapshot as unknown as DestinationStaySnapshot;
+    if (!stored.approval) throw stale('Generate a fresh destination stay draft to apply it to the quotation.');
+    const outcome = row.result as unknown as { destination: string; scope: string; intelligenceVersion: number | null;
+      days: { day: number; validation: Validation }[] };
+    return { days: stored.days.map(context => ({ context, validation: outcome.days.find(value => value.day === context.day.day)!.validation })),
+      approval: { ...stored.approval, preferredIds: [...new Set([...stored.required, ...(stored.mustVisit ?? [])])] },
+      required: stored.required, mustVisit: stored.mustVisit ?? [], singleDay: outcome.scope === 'day-scenario',
+      destination: outcome.destination, intelligenceVersion: outcome.intelligenceVersion };
+  }
+
+  private async load(db: Tx, quote: string, draft: ApprovalDraft, expectedPlanId?: number) {
+    const advisor = new TripAdvisorContextService(db);
+    const trip = await advisor.load(quote);
+    if (expectedPlanId !== undefined && expectedPlanId !== trip.planId) throw stale('The current quotation revision changed.');
+    const state = await protectedItineraryState(db, trip.planId);
+    const plan = assertEditable(state);
+    const allIds = state.routes.map(route => route.itinerary_route_ID);
+    const all = await readApprovedRebuildRows(db, trip.planId, allIds);
+    const baseline = approvalHash([state.hash, all]);
+    const saved = await this.savedDraft(db, quote, draft, trip.planId);
+    if (saved.approval.baseline !== baseline) throw stale('The saved quotation or its bookings and prices changed. Generate a fresh draft.');
+    const { days, singleDay, required, approval, intelligenceVersion } = saved;
+    const facts = trip.context.travelDays;
+    const anchor = facts[approval.anchorDay - 1];
+    if (!anchor) throw stale('The draft travel day is no longer in the quotation.');
+    const dayNumbers = singleDay ? [approval.anchorDay] : destinationStayIndexes(facts, approval.anchorDay - 1).map(index => index + 1);
+    if (dayNumbers.join(',') !== days.map(({ context }) => context.day.day).join(',')) throw stale('The day allocation changed. Generate a fresh draft.');
+    const destination = singleDay ? normalizeRouteCityKey(anchor.from, anchor.to) : cityKey(isTerminalLocation(anchor.to) ? anchor.from : anchor.to);
+    const [intelligence, venueRules] = await Promise.all([
+      this.intelligence.current(destination, db), approvedVenueRestrictions(db),
+    ]);
+    const must = approvedMustVisits(intelligence);
+    if (draft.kind === 'stay' && (saved.destination !== destination || intelligenceVersion !== (intelligence.current?.id ?? null) ||
+        saved.mustVisit.join(',') !== must.join(','))) throw stale('DVi’s approved destination settings changed. Generate a fresh draft.');
+    const prices = await quoteVenuePrices(db, [...new Set(days.flatMap(({ context }) => context.day.candidates.map(stop => stop.id)))]);
+    if (prices !== approval.prices) throw stale('Hotspot ticket or parking rates changed. Generate a fresh draft.');
+    const contexts = new DailyOptimizationContextService(db, advisor);
+    const reviewed = new Map(intelligence.approved.map(entry => [entry.id, entry]));
+    const stay = { trip, days: new Set(dayNumbers), restrictions: venueRules };
+    const freshDays = [];
+    for (const { context: { day: old }, validation } of days) {
+      if (old.date !== old.savedDate) throw stale('Only drafts for the saved travel dates can be applied.');
+      const input = draft.kind === 'stay' ? stay : undefined;
+      const { day } = await contexts.load(quote, old.day, undefined, approval.preferredIds, input);
+      const fresh = draft.kind === 'stay' ? useReviewedHours(day, reviewed) : day;
+      if (approvalHash(old) !== approvalHash(fresh)) throw stale(`Day ${old.day} quotation, coordinates or opening windows changed. Generate a fresh draft.`);
+      const fact = facts[old.day - 1];
+      if (fresh.warnings.some(warning => /hotel is not selected/.test(warning)) || (!fact.departureDay && !fact.selectedHotel)) {
+        throw stale(`Set the actual pickup and overnight hotels for Day ${old.day} before applying.`);
+      }
+      if (!fresh.points[0]?.point || !fresh.points.at(-1)?.point) throw stale(`Day ${old.day} needs verified start and end coordinates.`);
+      if (!valid(validation)) {
+        const reasons = [...validation.blockers, ...validation.skipped.map(stop => stop.reason), ...validation.warnings];
+        throw stale(`Day ${old.day} has an unresolved schedule constraint. ${reasons.join(' ')}`.trim());
+      }
+      freshDays.push({ day: fresh, validation });
+    }
+    const requiredIds = [...new Set([...required, ...must])];
+    const covered = new Set(freshDays.flatMap(item => item.validation.proposed?.stops.flatMap(stop => stop.id ?? []) ?? []));
+    // Daily optimization updates one route. A DVi requirement already covered within
+    // the unchanged part of this stay remains covered.
+    if (draft.kind === 'daily') for (const index of destinationStayIndexes(facts, draft.day - 1)) {
+      if (index + 1 === draft.day) continue;
+      for (const row of facts[index].timeline) if (row.kind === 'hotspot visit' && row.hotspotId) covered.add(row.hotspotId);
+    }
+    const missing = requiredIds.filter(id => !covered.has(id));
+    if (missing.length) {
+      const names = await db.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: missing } }, select: { hotspot_name: true, hotspot_ID: true } });
+      throw stale(`Mandatory visits missing: ${missing.map(id => names.find(row => row.hotspot_ID === id)?.hotspot_name || `#${id}`).join(', ')}.`);
+    }
+    const routeIds = freshDays.map(({ day }) => day.routeId);
+    const before = {
+      timeline: all.timeline.filter(row => routeIds.includes(row.itinerary_route_ID)),
+      parking: all.parking.filter(row => routeIds.includes(row.itinerary_route_ID)),
+      entries: all.entries.filter(row => routeIds.includes(row.itinerary_route_id)),
+    };
+    const fingerprint = approvalHash([baseline, prices, freshDays, requiredIds, intelligence.current?.id]);
+    return { plan, stateHash: state.hash, quote, draft, before, routeIds, allIds, freshDays, fingerprint,
+      reserve: draft.kind === 'stay' ? new Set(requiredIds) : undefined };
+  }
+
+  private async refresh(loaded: Awaited<ReturnType<ItineraryApprovalService['load']>>): Promise<ApprovedDay[]> {
+    return Promise.all(loaded.freshDays.map(async ({ day, validation }) => {
+      const roads = await loadDailyRoadContext(day, true);
+      const fresh = validateDailyDraft(roads, validation.placed, loaded.reserve);
+      if (!valid(fresh)) throw stale(`Day ${day.day} failed fresh road validation. ${[...fresh.blockers, ...fresh.skipped.map(item => item.reason), ...fresh.warnings].join(' ')}`.trim());
+      if (approvalHash([validation.policy, validation.proposed]) !== approvalHash([fresh.policy, fresh.proposed])) {
+        throw stale(`Day ${day.day} fresh road validation changes the approved schedule. Generate a fresh draft and review the new times.`);
+      }
+      return { day, proposed: fresh.proposed!, policy: fresh.policy, warnings: fresh.warnings };
+    }));
+  }
+
+  private applied(db: Tx, quote: string, draft: ApprovalDraft) {
+    return db.dvi_destination_planning_runs.findFirst({ where: { kind: operation.applied, scope: quote,
+      context_hash: approvalHash(draft) }, orderBy: { id: 'desc' } });
+  }
+
+  async review(quote: string, draft: ApprovalDraft, actor: number) {
+    this.guard();
+    const prior = await this.applied(this.db, quote, draft);
+    if (prior) return { state: 'applied', id: prior.id, apiRequests: 0 };
+    const loaded = await this.load(this.db, quote, draft);
+    const days = await this.refresh(loaded);
+    const planned = await planApprovedHotspotRebuild(this.db, loaded.plan, actor, days, loaded.before);
+    const names = new Map(days.flatMap(({ day }) => day.candidates.map(stop => [stop.id, stop.name] as const)));
+    const fingerprint = approvalHash([loaded.fingerprint, approvedRowsEvidence(planned)]);
+    const review = await this.db.dvi_destination_planning_runs.create({ data: { kind: operation.review, scope: quote, actor_id: actor,
+      context_hash: fingerprint, request: destinationJson({ draft, planId: loaded.plan.itinerary_plan_ID, fingerprint }) } });
+    return { state: 'review', id: review.id, expiresAt: new Date(review.created_at.getTime() + REVIEW_MINUTES * 60000),
+      before: previewRows(loaded.before, days, names), after: previewRows(planned, days, names), apiRequests: 0 };
+  }
+
+  async apply(quote: string, reviewId: number, actor: number) {
+    this.guard();
+    const review = await this.db.dvi_destination_planning_runs.findFirst({ where: {
+      id: reviewId, scope: quote, actor_id: actor, kind: operation.review,
+    } });
+    if (!review?.request) throw new NotFoundException('Approval review not found.');
+    const ticket = review.request as unknown as ReviewTicket;
+    const previous = await this.applied(this.db, quote, ticket.draft);
+    if (previous) return { state: 'applied', id: previous.id, duplicate: true, apiRequests: 0 };
+    if (Date.now() - review.created_at.getTime() >= REVIEW_MINUTES * 60000) throw stale('The approval review expired. Review the draft again.');
+    const observed = await this.load(this.db, quote, ticket.draft, ticket.planId).catch(async error => {
+      if (await this.applied(this.db, quote, ticket.draft)) return null;
+      throw error;
+    });
+    if (!observed) {
+      const concurrent = await this.applied(this.db, quote, ticket.draft);
+      if (!concurrent) throw stale('Reload the current quotation before trying again.');
+      return { state: 'applied', id: concurrent.id, duplicate: true, apiRequests: 0 };
+    }
+    const days = await this.refresh(observed);
+    return withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
+      await lockItineraryForRebuild(tx, ticket.planId);
+      const prior = await this.applied(tx, quote, ticket.draft);
+      if (prior) return { state: 'applied', id: prior.id, duplicate: true, apiRequests: 0 };
+      const loaded = await this.load(tx, quote, ticket.draft, ticket.planId);
+      if (loaded.fingerprint !== observed.fingerprint) throw stale('The quotation changed during fresh routing. Review the draft again.');
+      await this.restrictions.assertPersistedPlan(ticket.planId, `approved-rebuild:${reviewId}`, tx);
+      const planned = await planApprovedHotspotRebuild(tx, loaded.plan, actor, days, loaded.before);
+      if (approvalHash([loaded.fingerprint, approvedRowsEvidence(planned)]) !== ticket.fingerprint) {
+        throw stale('The quotation or rebuilt pricing changed after review. Review the draft again.');
+      }
+      const { saved, expectedEntries } = await this.engine.rebuildApprovedHotspots(tx, ticket.planId, loaded.routeIds, planned);
+      if (approvalHash(approvedRowsEvidence(saved)) !== approvalHash(approvedRowsEvidence({ ...planned, entries: expectedEntries }))) {
+        throw stale('The saved itinerary differs from the approved schedule. The complete rebuild was rolled back.');
+      }
+      await this.restrictions.assertPersistedPlan(ticket.planId, `approved-rebuild:${reviewId}`, tx);
+      const state = await protectedItineraryState(tx, ticket.planId);
+      if (state.hash !== loaded.stateHash) throw stale('Protected quote selections or pricing changed during the rebuild.');
+      const afterAll = await readApprovedRebuildRows(tx, ticket.planId, loaded.allIds);
+      const revision = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.applied, scope: quote, actor_id: actor,
+        context_hash: approvalHash(ticket.draft), request: destinationJson({ draft: ticket.draft, reviewId, planId: ticket.planId }),
+        snapshot: destinationJson({ before: loaded.before, after: saved, afterHash: approvalHash(afterAll), protectedHash: state.hash, routeIds: loaded.routeIds }),
+        result: destinationJson({ days: days.map(({ day, policy, proposed }) => ({
+          day: day.day, routeId: day.routeId, date: day.date, policy, proposed,
+        })), apiRequests: 0 }) } });
+      return { state: 'applied', id: revision.id, duplicate: false, apiRequests: 0 };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000, maxWait: 10000 }));
+  }
+
+  async history(quote: string) {
+    this.guard();
+    const rows = await this.db.dvi_destination_planning_runs.findMany({ where: { scope: quote,
+      kind: { in: [operation.applied, operation.rolledBack] } }, orderBy: { id: 'desc' }, take: 30,
+      select: { id: true, kind: true, actor_id: true, created_at: true, request: true, result: true } });
+    return rows;
+  }
+
+  async rollback(quote: string, id: number, actor: number) {
+    this.guard();
+    const row = await this.db.dvi_destination_planning_runs.findFirst({ where: { id, scope: quote, kind: operation.applied } });
+    if (!row?.snapshot || !row.request) throw new NotFoundException('Applied revision not found.');
+    const { planId } = row.request as unknown as ReviewTicket;
+    return withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
+      await lockItineraryForRebuild(tx, planId);
+      const latest = await tx.dvi_destination_planning_runs.findFirst({ where: { scope: quote,
+        kind: { in: [operation.applied, operation.rolledBack] } }, orderBy: { id: 'desc' } });
+      if (latest?.kind === operation.rolledBack && latest.context_hash === approvalHash(id)) return { state: 'rolled-back', id: latest.id, apiRequests: 0 };
+      if (latest?.id !== id) throw stale('Only the most recent apply can be rolled back.');
+      const state = await protectedItineraryState(tx, planId);
+      const plan = assertEditable(state);
+      if (plan.itinerary_quote_ID !== quote) throw stale('The current quotation revision changed.');
+      const snapshot = row.snapshot as unknown as ApplicationSnapshot;
+      const current = await readApprovedRebuildRows(tx, planId, state.routes.map(route => route.itinerary_route_ID));
+      if (state.hash !== snapshot.protectedHash || approvalHash(current) !== snapshot.afterHash) {
+        throw stale('This quotation has changed since application. Rollback would overwrite newer work.');
+      }
+      const { saved } = await this.engine.rebuildApprovedHotspots(tx, planId, snapshot.routeIds, snapshot.before);
+      if (approvalHash(saved) !== approvalHash(snapshot.before)) throw stale('The original rows could not be restored. The transaction was rolled back.');
+      const undo = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.rolledBack, scope: quote,
+        actor_id: actor, context_hash: approvalHash(id), request: destinationJson({ applicationId: id, planId }),
+        snapshot: destinationJson({ before: snapshot.after, after: saved }), result: destinationJson({ apiRequests: 0 }) } });
+      return { state: 'rolled-back', id: undo.id, apiRequests: 0 };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000, maxWait: 10000 }));
+  }
+}

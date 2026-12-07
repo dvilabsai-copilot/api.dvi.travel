@@ -27,7 +27,7 @@ export async function loadDailyRoadContext(day: SavedDay, fresh = false) {
     if (!pending && !fresh) pendingRoads.set(key, request);
     try {
       matrix = await request;
-      if (!pending && matrix?.some((row, i) => row.some((leg, j) => i !== j && leg))) {
+      if (!fresh && !pending && matrix?.some((row, i) => row.some((leg, j) => i !== j && leg))) {
         roadCache.delete(key);
         roadCache.set(key, { matrix, expires: Date.now() + 120_000 });
         if (roadCache.size > 64) roadCache.delete(roadCache.keys().next().value!);
@@ -50,9 +50,9 @@ export function arrivalPolicy(day: SavedDay) {
 }
 
 export function admissionUnconfirmed(candidate: DraftRoadContext['day']['candidates'][number]) {
-  return candidate.hours === 'admission-unverified' ||
+  return !candidate.bookedAdmission && (candidate.hours === 'admission-unverified' ||
     /\b(jeep ride|zipline|elephant ride)\b/i.test(candidate.name) ||
-    (process.env.DVI_DAILY_ADMISSION_REQUIRED_IDS ?? '').split(',').some(id => id.trim() === String(candidate.id));
+    (process.env.DVI_DAILY_ADMISSION_REQUIRED_IDS ?? '').split(',').some(id => id.trim() === String(candidate.id)));
 }
 
 function lookup(roads: DraftRoads) {

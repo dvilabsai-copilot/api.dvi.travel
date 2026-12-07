@@ -9,11 +9,13 @@ import { planDestinationStay, type StayPreference, type StayRating } from './des
 import { isTerminalLocation, normalizeRouteCityKey } from './same-city-cross-day-optimizer.shared';
 import { resolveTemplateOrder, SightseeingTemplatesService } from './sightseeing-templates.service';
 import { TripAdvisorContextService } from './trip-advisor-context';
+import { draftApprovalBaseline, quoteVenuePrices } from './itinerary-approval-state';
 
 export type StayInput = { day: number; singleDay: boolean; preference: StayPreference; required: number[]; ai: 'auto' | 'rules' | 'refresh' };
-type Snapshot = { days: DraftRoadContext[]; ratings: StayRating[]; preference: StayPreference; required: number[]; mustVisit?: number[] };
+export type DestinationStaySnapshot = { days: DraftRoadContext[]; ratings: StayRating[]; preference: StayPreference;
+  required: number[]; mustVisit?: number[]; approval?: { baseline: string; prices: string; anchorDay: number } };
 
-function useReviewedHours(day: DraftRoadContext['day'], entries: Map<number, IntelligenceEntry>) {
+export function useReviewedHours(day: DraftRoadContext['day'], entries: Map<number, IntelligenceEntry>) {
   return { ...day, candidates: day.candidates.map(candidate => {
     const entry = entries.get(candidate.id);
     if (!entry || candidate.hours === 'admission-unverified') return candidate;
@@ -24,7 +26,7 @@ function useReviewedHours(day: DraftRoadContext['day'], entries: Map<number, Int
   }) };
 }
 
-const approvedMustVisits = (state: Awaited<ReturnType<DestinationIntelligenceService['current']>>) => {
+export const approvedMustVisits = (state: Awaited<ReturnType<DestinationIntelligenceService['current']>>) => {
   const active = new Set(state.catalogue.map(item => item.id));
   return ((state.current?.entries ?? []) as unknown as IntelligenceEntry[]).filter(entry => entry.mustVisit === true && active.has(entry.id))
     .map(entry => entry.id).sort((a, b) => a - b);
@@ -56,6 +58,7 @@ export class DestinationStayService {
 
   async preview(quoteId: string, input: StayInput, actor: number) {
     const trip = await this.advisor.load(quoteId);
+    const baseline = await draftApprovalBaseline(this.db, trip.planId);
     const facts = trip.context.travelDays;
     const indexes = input.singleDay ? [input.day - 1] : destinationStayIndexes(facts, input.day - 1);
     if (!indexes.length || !facts[input.day - 1]) throw new NotFoundException('Itinerary day not found.');
@@ -118,7 +121,9 @@ export class DestinationStayService {
     const modelSeeds = days.map(context => (provider?.advice.assignments ?? []).filter(idea => idea.day === context.day.day &&
       context.eligible.some(stop => stop.id === idea.id)).slice(0, MAX_DRAFT_STOPS).map(idea => ({ id: idea.id,
       preference: ratings.find(entry => entry.id === idea.id)?.preference ?? null })));
-    const snapshot: Snapshot = { days, ratings, preference: input.preference, required: input.required, mustVisit };
+    const snapshot: DestinationStaySnapshot = { days, ratings, preference: input.preference, required: input.required, mustVisit,
+      ...(baseline && { approval: { baseline, anchorDay: input.day,
+        prices: await quoteVenuePrices(this.db, [...new Set(days.flatMap(({ day }) => day.candidates.map(item => item.id)))]) } }) };
     const plan = planDestinationStay({ ...snapshot, templateSeeds: [approvedOrders, modelSeeds] });
     const omissions = plan.omissions.map(item => {
       const knownVenue = requested.find(entry => entry.hotspot_ID === item.id);
@@ -165,7 +170,7 @@ export class DestinationStayService {
   async revise(quoteId: string, id: number, orders: { day: number; stops: DraftStop[] }[], actor: number) {
     const row = await this.db.dvi_destination_planning_runs.findFirst({ where: { id, kind: 'stay', scope: quoteId } });
     if (!row?.snapshot) throw new NotFoundException('Destination stay draft not found.');
-    const snapshot = row.snapshot as unknown as Snapshot;
+    const snapshot = row.snapshot as unknown as DestinationStaySnapshot;
     const { destination } = row.result as unknown as { destination: string };
     const [state, restrictions] = await Promise.all([this.intelligence.current(destination), approvedVenueRestrictions(this.db)]);
     if (approvedMustVisits(state).join(',') !== (snapshot.mustVisit ?? []).join(',')) {

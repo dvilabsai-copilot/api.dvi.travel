@@ -22,6 +22,7 @@ import { HotelTravelBuilder } from './helpers/hotel-travel.builder';
 import { TimelineTravelDataService } from './helpers/timeline-travel-data.service';
 import type { SameCityAllocationPlan } from "../services/same-city-cross-day-optimizer.service";
 import { deleteExistingRebuildRows, lockItineraryForRebuild, withRebuildTransactionRetry } from '../utils/rebuild-transaction.util';
+import { persistApprovedHotspotRebuild, type PlannedRebuild } from './helpers/approved-hotspot-rebuild';
 
 type Tx = Prisma.TransactionClient;
 
@@ -34,6 +35,11 @@ export class HotspotEngineService {
   private readonly operatingHoursChecker = new OperatingHoursChecker();
 
   constructor(private readonly prisma: PrismaService) {}
+
+  /** Apply an already validated allocation under the caller's plan transaction. */
+  rebuildApprovedHotspots(tx: Tx, planId: number, routeIds: number[], rows: PlannedRebuild) {
+    return persistApprovedHotspotRebuild(tx, planId, routeIds, rows);
+  }
 
  /**
    * Main entry called from ItinerariesService inside a prisma.$transaction.
