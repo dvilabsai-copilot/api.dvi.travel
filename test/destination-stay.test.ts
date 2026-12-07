@@ -70,6 +70,16 @@ test('master rank wins over AI essential, popularity and a high profile score wh
   assert.deepEqual(run([2]).essential.covered, [2]);
 });
 
+test('a recovery preference does not force omission of a higher-priority fit within the hard arrival margin', () => {
+  const pool = [candidate(1), candidate(2), candidate(3), candidate(4)];
+  const run = (deadline: number) => planDestinationStay({ days: [day(1, pool, { deadline, lunch: false })], ratings: [], required: [],
+    preference: 'general' }).days[0].validation;
+  const fullyRouted = run(1022);
+  assert.deepEqual(fullyRouted.placed.map(item => item.id).sort(), [1, 2, 3, 4]);
+  assert.ok(fullyRouted.proposed!.arrival <= fullyRouted.policy.target);
+  assert.deepEqual(run(1019).placed.map(item => item.id).sort(), [1, 2, 3]);
+});
+
 test('review holds and unconfirmed reservations prevent both optimized and template selection', () => {
   const source = day(1, [candidate(1), candidate(2), candidate(3)]);
   const restrictions = new Map([[1, { routingHold: true, reservation: false }], [2, { routingHold: false, reservation: true }]]);

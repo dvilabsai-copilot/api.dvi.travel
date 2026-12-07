@@ -50,6 +50,7 @@ function optionsForStay({ days, ratings, preference, required, mustVisit = [], t
     let totalKm = 0;
     let totalWaiting = 0;
     let totalFallbacks = 0;
+    let recoveryShortfall = 0;
     let arrivalSlack = 0;
     for (const [index, order] of orders.entries()) {
       const schedule = schedules[index];
@@ -58,7 +59,8 @@ function optionsForStay({ days, ratings, preference, required, mustVisit = [], t
         continue;
       }
       const optionalCount = order.filter(stop => !protectedIds.has(stop.id)).length;
-      if (schedule.freeMinutes < Math.max(0, optionalCount - 3) * weights.recovery) return null;
+      // The daily feasibility check already preserves the hotel or terminal margin.
+      recoveryShortfall += Math.max(0, Math.max(0, optionalCount - 3) * weights.recovery - schedule.freeMinutes);
       totalDrive += Math.max(0, schedule.bufferedDriveMinutes - (direct[index]?.bufferedDriveMinutes ?? 0));
       totalKm += Math.max(0, (schedule.road?.km ?? 0) - (direct[index]?.km ?? 0));
       totalWaiting += schedule.waitingMinutes;
@@ -75,7 +77,7 @@ function optionsForStay({ days, ratings, preference, required, mustVisit = [], t
         if (context && preference !== 'general') fitToPreference += context[preference] * weights.profile;
       }
     }
-    const utility = fitToPreference - totalDrive * weights.drive - totalKm * weights.distance - totalWaiting * weights.wait - totalFallbacks * weights.fallback;
+    const utility = fitToPreference - totalDrive * weights.drive - totalKm * weights.distance - (totalWaiting + recoveryShortfall) * weights.wait - totalFallbacks * weights.fallback;
     return { orders, schedules, key: orders.map(keyOf).join('|'), score: [[...protectedIds].filter(id => selected.has(id)).length,
       ...priorities.map(priority => coverage.get(priority) ?? 0), Math.round(utility * 100), -totalDrive, -Math.round(totalKm * 10), arrivalSlack] };
   }
@@ -126,6 +128,7 @@ function optionsForStay({ days, ratings, preference, required, mustVisit = [], t
     for (const option of frontier.slice(0, 2)) alternate.set(option.key, option);
     if (frontier[0] && compare(frontier[0], winner) < 0) winner = frontier[0];
   }
+
   const runner = [...alternate.values(), ...feasibleSeeds].filter(option => option.key !== winner.key).sort(compare)[0];
   return { winner, runner, evaluated, essential, protectedIds, fixedIds, fit, weights };
 }
