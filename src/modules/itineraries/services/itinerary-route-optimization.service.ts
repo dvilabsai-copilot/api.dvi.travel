@@ -3122,6 +3122,11 @@ const metrics =
     coolingRate: number,
     log: (msg: string) => void
   ): Promise<string[]> {
+    let seed = Number.parseInt(approvalHash(initialRoute).slice(0, 8), 16);
+    const random = this.roadMatrixScope.getStore()?.matrix ? () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 2 ** 32;
+    } : Math.random;
     let currentRoute = [...initialRoute];
     let currentDistance = await this.calculateChainDistance_PHP(currentRoute, log);
     let bestRoute = [...currentRoute];
@@ -3142,8 +3147,8 @@ const metrics =
 
  if (middleEnd <= middleStart) break; // Not enough locations to swap
 
-      const i = middleStart + Math.floor(Math.random() * (middleEnd - middleStart + 1));
-      const j = middleStart + Math.floor(Math.random() * (middleEnd - middleStart + 1));
+      const i = middleStart + Math.floor(random() * (middleEnd - middleStart + 1));
+      const j = middleStart + Math.floor(random() * (middleEnd - middleStart + 1));
 
       if (i === j) {
         temperature *= (1 - coolingRate);
@@ -3158,7 +3163,7 @@ const metrics =
       const delta = newDistance - currentDistance;
 
  // Acceptance rule: accept if better OR accept with probability based on temperature
-      if (delta < 0 || Math.random() < Math.exp(-delta / temperature)) {
+      if (delta < 0 || random() < Math.exp(-delta / temperature)) {
         currentRoute = newRoute;
         currentDistance = newDistance;
 
