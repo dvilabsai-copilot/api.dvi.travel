@@ -5,7 +5,8 @@ import type { DailyOptimizationContextService } from '../src/modules/itineraries
 import { dailyOptimizationAdvice, dailyOptimizationRequest } from '../src/modules/itineraries/services/daily-optimization-luna';
 import { dailyRoadEligibility, optimizeDailyDraft, validateDailyDraft } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import { DailyOptimizationService } from '../src/modules/itineraries/services/daily-optimization.service';
-import { adaptTemplate, resolveTemplateOrder, reusableProfileKey } from '../src/modules/itineraries/services/sightseeing-templates.service';
+import { adaptTemplate, resolveTemplateOrder, reusableProfileKey, SightseeingTemplatesService } from '../src/modules/itineraries/services/sightseeing-templates.service';
+import { findAutomaticSequence, invalidateAutomaticSequence, saveAutomaticSequence } from '../src/modules/itineraries/services/itinerary-automatic-reuse';
 import type { Candidate, DraftRoads, ReuseProfile, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 
 const candidate = (id: number, extra: Partial<Candidate> = {}): Candidate => ({
@@ -217,4 +218,70 @@ test('saves validated drafts, inserts a feasible addition, and recalculates revi
   const approved = await service.generate(day.quoteId, 2, undefined, false, 1);
   assert.equal(approved.source, 'approved');
   assert.equal(paid, 2);
+});
+
+test('publishes an approved AI day as a weekday template and rechecks opening hours on reuse', async () => {
+  const { day, roads } = fixture();
+  const context = dailyRoadEligibility(day, roads);
+  const validation = validateDailyDraft(context, [{ id: 1, preference: null }]);
+  const profile: ReuseProfile = {
+    routeKey: 'test-route', storedLocationId: '1', from: { id: 'madurai', name: 'Madurai' }, to: { id: 'rameswaram', name: 'Rameswaram' },
+    vias: [{ id: 'via1', name: 'via1' }], weekday: 1, dayType: 'transfer', exploreDestination: true,
+    vehicle: 'active', sightseeingAllowed: true, departureKind: null, lunch: true,
+  };
+  const versions: any[] = [];
+  const templatesDb = {
+    $queryRaw: async () => [],
+    dvi_hotspot_place: { findMany: async () => [] },
+    dvi_hotspot_timing: { findMany: async () => [] },
+    dvi_hotspot_verified_hours: { findMany: async () => [] },
+    dvi_destination_intelligence_versions: { findMany: async () => [] },
+    dvi_approved_hotspot_day_plans: { upsert: async () => {} },
+    dvi_hotspot_day_plan_versions: {
+      findFirst: async ({ where }: any) => versions.findLast(row => row.template_key === where.template_key),
+      findMany: async ({ where }: any) => versions.filter(row => row.profile_key === where.profile_key && row.active_key),
+      updateMany: async () => {},
+      create: async ({ data }: any) => { const saved = { id: versions.length + 1, ...data }; versions.push(saved); return saved; },
+    },
+  };
+  const templates = new SightseeingTemplatesService(templatesDb as unknown as PrismaService, {} as DailyOptimizationContextService);
+  const input = { applicationId: 87, actor: 9, draft: { kind: 'stay' as const, id: 34 }, days: [{ profile, roads: context, validation }] };
+  assert.deepEqual(await templates.saveApprovedAi(templatesDb as any, input), [1]);
+  assert.deepEqual(await templates.saveApprovedAi(templatesDb as any, input), [1]);
+  assert.equal(versions.length, 1);
+  assert.equal(versions[0].definition.profile.weekday, 1);
+  assert.equal(versions[0].verification.applicationId, 87);
+
+  const nextMonday = { ...day, date: '2026-12-21' };
+  assert.equal((await templates.matches(profile, nextMonday)).length, 1);
+  assert.deepEqual(await templates.matches({ ...profile, weekday: 0 }, { ...day, date: '2026-12-20' }), []);
+  const closedMonday = { ...nextMonday, candidates: [candidate(1, { hours: 'closed', windows: [] }), candidate(2)] };
+  const [matched] = await templates.matches(profile, closedMonday);
+  assert.equal(resolveTemplateOrder(dailyRoadEligibility(closedMonday, roads), matched.stops), null);
+
+  versions[0].disabled_at = new Date();
+  versions[0].active_key = null;
+  assert.deepEqual(await templates.saveApprovedAi(templatesDb as any, input), []);
+  assert.equal(versions.length, 1);
+});
+
+test('the automatic cache separates weekdays even when the opening windows are identical', async () => {
+  const { day, roads } = fixture();
+  let row: any;
+  const db = { dvi_destination_planning_runs: {
+    create: async ({ data }: any) => { row = data; return row; },
+    findFirst: async ({ where }: any) => row?.context_hash === where.context_hash && !row?.snapshot ? row : null,
+    updateMany: async ({ where, data }: any) => {
+      if (where.request.equals === row.request.runId) row.snapshot = data.snapshot;
+    },
+  } } as any;
+  const monday = dailyRoadEligibility(day, roads);
+  const nextMonday = dailyRoadEligibility({ ...day, date: '2026-12-21' }, roads);
+  const sunday = dailyRoadEligibility({ ...day, date: '2026-12-20' }, roads);
+  const order = [[{ id: 1, preference: null }]];
+  await saveAutomaticSequence(db, 'stay', [monday], [], order, 'ai', 25, 9);
+  assert.deepEqual(await findAutomaticSequence(db, 'stay', [nextMonday], []), order);
+  assert.equal(await findAutomaticSequence(db, 'stay', [sunday], []), null);
+  await invalidateAutomaticSequence(db, 25, 87);
+  assert.equal(await findAutomaticSequence(db, 'stay', [nextMonday], []), null);
 });

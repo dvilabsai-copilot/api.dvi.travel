@@ -8,12 +8,13 @@ import { approvedRowsEvidence, approvedWallClock, planApprovedHotspotRebuild, re
 import { lockItineraryForRebuild, withRebuildTransactionRetry } from '../utils/rebuild-transaction.util';
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import { loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
-import type { DraftRoadContext } from './daily-optimization.types';
+import type { DraftRoadContext, ReuseProfile } from './daily-optimization.types';
 import { approvedVenueRestrictions, cityKey, destinationJson, DestinationIntelligenceService } from './destination-intelligence.service';
 import { approvedMustVisits, destinationStayIndexes, useReviewedHours, type DestinationStaySnapshot } from './destination-stay.service';
 import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled, itineraryAutomaticOptimizationEnabled, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
 import { automaticDecisionDays, compareSavedSightseeing, type AutomaticApplyEvidence } from './itinerary-optimization-evidence';
-import { saveAutomaticSequence } from './itinerary-automatic-reuse';
+import { invalidateAutomaticSequence, saveAutomaticSequence } from './itinerary-automatic-reuse';
+import { SightseeingTemplatesService } from './sightseeing-templates.service';
 import { isTerminalLocation, normalizeRouteCityKey } from './same-city-cross-day-optimizer.shared';
 import { TripAdvisorContextService } from './trip-advisor-context';
 
@@ -82,7 +83,8 @@ function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<numbe
 @Injectable()
 export class ItineraryApprovalService {
   constructor(private readonly db: PrismaService, private readonly engine: HotspotEngineService,
-    private readonly intelligence: DestinationIntelligenceService, private readonly restrictions: RouteVehicleRestrictionService) {}
+    private readonly intelligence: DestinationIntelligenceService, private readonly restrictions: RouteVehicleRestrictionService,
+    private readonly templates: SightseeingTemplatesService) {}
 
   private guard() {
     if (!itineraryApprovalEnabled()) throw new NotFoundException();
@@ -104,7 +106,7 @@ export class ItineraryApprovalService {
       }
       return { days: [{ context, validation: (row.result as unknown as { validation: Validation }).validation }],
         approval: { ...context.approval, anchorDay: draft.day }, required: [] as number[], requested: [] as number[], mustVisit: [] as number[],
-        singleDay: true, destination: null, intelligenceVersion: null };
+        singleDay: true, destination: null, intelligenceVersion: null, ai: root.source === 'ai' };
     }
 
     const row = await db.dvi_destination_planning_runs.findFirst({ where: { id: draft.id, kind: 'stay', scope: quote } });
@@ -114,12 +116,12 @@ export class ItineraryApprovalService {
     if (newer) throw stale('Open the latest revision of this stay draft.');
     const stored = row.snapshot as unknown as DestinationStaySnapshot;
     if (!stored.approval) throw stale('Generate a fresh destination stay draft to apply it to the quotation.');
-    const outcome = row.result as unknown as { destination: string; scope: string; intelligenceVersion: number | null;
+    const outcome = row.result as unknown as { destination: string; scope: string; intelligenceVersion: number | null; source?: string;
       days: { day: number; validation: Validation }[] };
     return { days: stored.days.map(context => ({ context, validation: outcome.days.find(value => value.day === context.day.day)!.validation })),
       approval: { ...stored.approval, preferredIds: [...new Set([...(stored.requested ?? stored.required), ...(stored.mustVisit ?? [])])] },
       required: stored.required, requested: stored.requested ?? stored.required, mustVisit: stored.mustVisit ?? [], singleDay: outcome.scope === 'day-scenario',
-      destination: outcome.destination, intelligenceVersion: outcome.intelligenceVersion };
+      destination: outcome.destination, intelligenceVersion: outcome.intelligenceVersion, ai: outcome.source === 'ai' };
   }
 
   private async load(db: Tx, quote: string, draft: ApprovalDraft, expectedPlanId?: number) {
@@ -155,7 +157,7 @@ export class ItineraryApprovalService {
     for (const { context: { day: old }, validation } of days) {
       if (old.date !== old.savedDate) throw stale('Only drafts for the saved travel dates can be applied.');
       const input = draft.kind === 'stay' ? stay : undefined;
-      const { day } = await contexts.load(quote, old.day, undefined, approval.preferredIds, input);
+      const { day, profile } = await contexts.load(quote, old.day, undefined, approval.preferredIds, input);
       const fresh = draft.kind === 'stay' ? useReviewedHours(day, reviewed) : day;
       if (approvalHash(comparableDay(old)) !== approvalHash(comparableDay(fresh))) {
         throw stale(`Day ${old.day} quotation, coordinates or opening windows changed. Generate a fresh draft.`);
@@ -175,7 +177,7 @@ export class ItineraryApprovalService {
           throw stale(`The saved commitment ${stop.name} has no confirmed visit window. Resolve it before applying.`);
         }
       }
-      freshDays.push({ day: fresh, validation });
+      freshDays.push({ day: fresh, profile, validation });
     }
     const requiredIds = [...new Set([...required, ...must])];
     const covered = new Set(freshDays.flatMap(item => item.validation.proposed?.stops.flatMap(stop => stop.id ?? []) ?? []));
@@ -192,15 +194,16 @@ export class ItineraryApprovalService {
     }
     const routeIds = freshDays.map(({ day }) => day.routeId);
     const before = selectRebuildRows(all, routeIds, true);
-    const fingerprint = approvalHash([baseline, prices, freshDays, requiredIds, intelligence.current?.id]);
+    const fingerprint = approvalHash([baseline, prices, freshDays.map(({ day, validation }) => ({ day, validation })), requiredIds, intelligence.current?.id]);
     return { plan, stateHash: state.hash, quote, draft, before, routeIds, allIds, freshDays, fingerprint, baseline,
       untouchedHash: approvalHash(selectRebuildRows(all, routeIds, false)),
-      reserve: draft.kind === 'stay' ? new Set(requiredIds) : undefined };
+      reserve: draft.kind === 'stay' ? new Set(requiredIds) : undefined,
+      reusableAi: saved.ai && !(saved.requested ?? required).length };
   }
 
   private async refresh(loaded: Awaited<ReturnType<ItineraryApprovalService['load']>>, automatic = false):
-    Promise<(ApprovedDay & { validation: Validation; roads: DraftRoadContext })[]> {
-    return Promise.all(loaded.freshDays.map(async ({ day, validation }) => {
+    Promise<(ApprovedDay & { validation: Validation; roads: DraftRoadContext; profile: ReuseProfile })[]> {
+    return Promise.all(loaded.freshDays.map(async ({ day, profile, validation }) => {
       const roads = await loadDailyRoadContext(day, true);
       const fresh = validateDailyDraft(roads, validation.placed, loaded.reserve);
       if (!valid(fresh)) throw stale(`Day ${day.day} failed fresh road validation. ${[...fresh.blockers, ...fresh.skipped.map(item => item.reason), ...fresh.warnings].join(' ')}`.trim());
@@ -210,7 +213,7 @@ export class ItineraryApprovalService {
       if (!automatic && approvalHash([validation.policy, validation.proposed]) !== approvalHash([fresh.policy, fresh.proposed])) {
         throw stale(`Day ${day.day} fresh road validation changes the approved schedule. Generate a fresh draft and review the new times.`);
       }
-      return { day, proposed: fresh.proposed!, policy: fresh.policy, warnings: fresh.warnings, validation: fresh, roads };
+      return { day, proposed: fresh.proposed!, policy: fresh.policy, warnings: fresh.warnings, validation: fresh, roads, profile };
     }));
   }
 
@@ -324,7 +327,11 @@ export class ItineraryApprovalService {
         await saveAutomaticSequence(tx, draft.kind, days.map(day => day.roads), Array.from(loaded.reserve ?? []),
           days.map(day => day.validation.placed), automatic.source, automatic.runId, actor);
       }
+      const templateIds = itineraryApprovalEnabled() && loaded.reusableAi &&
+        (automatic ? automatic.source === 'ai' && !automatic.requested.length : compareSavedSightseeing(days).improved)
+        ? await this.templates.saveApprovedAi(tx, { applicationId: revision.id, draft, actor, days }) : [];
       return { state: 'applied', id: revision.id, duplicate: false, apiRequests: 0,
+        ...(templateIds.length && { templateIds }),
         ...(automatic && { baseline: approvalHash([state.hash, afterAll]) }) };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000, maxWait: 10000 }));
   }
@@ -341,7 +348,7 @@ export class ItineraryApprovalService {
     this.guard();
     const row = await this.db.dvi_destination_planning_runs.findFirst({ where: { id, scope: quote, kind: operation.applied } });
     if (!row?.snapshot || !row.request) throw new NotFoundException('Applied revision not found.');
-    const { planId } = row.request as unknown as ReviewTicket;
+    const { planId, automatic } = row.request as unknown as ReviewTicket & { automatic?: AutomaticApplyEvidence };
     return withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
       await lockItineraryForRebuild(tx, planId);
       const latest = await tx.dvi_destination_planning_runs.findFirst({ where: { scope: quote,
@@ -361,6 +368,8 @@ export class ItineraryApprovalService {
       const undo = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.rolledBack, scope: quote,
         actor_id: actor, context_hash: approvalHash(id), request: destinationJson({ applicationId: id, planId }),
         snapshot: destinationJson({ before: snapshot.after, after: saved }), result: destinationJson({ apiRequests: 0 }) } });
+      await this.templates.retireRolledBackAi(tx, id);
+      if (automatic) await invalidateAutomaticSequence(tx, automatic.runId, id);
       return { state: 'rolled-back', id: undo.id, apiRequests: 0 };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000, maxWait: 10000 }));
   }
