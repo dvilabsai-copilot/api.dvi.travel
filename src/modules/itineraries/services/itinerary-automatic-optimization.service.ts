@@ -222,14 +222,14 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
         evidence.source = result.reused || ['template', 'approved', 'reuse'].includes(result.source) ? 'reuse' :
           result.source === 'ai' ? 'ai' : 'rules';
         evidence.apiRequests = result.apiRequests;
-        if (result.providerFallback) evidence.reason = 'AI was unavailable. DVi rules evaluated the schedule.';
+        if (result.providerFallback) evidence.reason = 'AI did not return a usable recommendation. DVi rules evaluated the schedule.';
       } else {
         const result = await this.stay.preview(quote, { day: days[0], singleDay: days.length === 1, preference: 'general',
           required: request.requested, ai: fresh ? 'refresh' : 'auto', automatic: true }, actor);
         draft = { kind: 'stay', id: result.id };
         evidence.source = result.source as OptimizationSource;
         evidence.apiRequests = result.apiRequests;
-        if (result.providerFallback) evidence.reason = 'AI was unavailable. DVi rules evaluated the schedule.';
+        if (result.providerFallback) evidence.reason = 'AI did not return a usable recommendation. DVi rules evaluated the schedule.';
         evidence.omissions = result.omissions;
         if (request.requested.length && request.requested.every(id => result.required.missing.includes(id))) {
           return { evidence: { ...evidence, reason: 'None of the requested visits fit this stay.' } };

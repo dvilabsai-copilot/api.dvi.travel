@@ -109,17 +109,23 @@ export class DestinationStayService {
         (!input.automatic || days.some(context => context.roads && !context.day.blockers.length))) {
       const modelInput = { destination, preference: input.preference, customerRequired: input.required, dviMustVisit: mustVisit,
         ...(!input.automatic && { party: trip.context.party }),
-        days: days.map(({ day, eligible, roads }) => ({ day: day.day, date: day.date, route: day.route, start: day.start,
-          cutoff: day.deadline, lunch: day.lunch, vehicle: day.vehicle, fixed: day.fixed, requiredVia: day.vias.map(via => via.name),
-          eligible: eligible.map(stop => {
-            const from = roads?.refs.indexOf(venueRef(stop.id)) ?? -1;
-            const near = eligible.filter(item => item.id !== stop.id).flatMap(item => {
-              const leg = roads?.matrix[from]?.[roads.refs.indexOf(venueRef(item.id))];
-              return leg ? [{ id: item.id, minutes: leg[0], km: leg[1] }] : [];
-            }).sort((a, b) => a.minutes - b.minutes).slice(0, 3);
-            return { id: stop.id, name: stop.name, duration: stop.duration, priority: stop.priority, rating: stop.rating,
-              hours: stop.windows, estimatedDetourMinutes: stop.detourMinutes, near };
-          }) })), approved: intelligence.approved.map(entry => ({ id: entry.id, classification: entry.classification, reason: entry.reason })) };
+        days: days.map(({ day, eligible, roads }) => {
+          const optional = eligible.filter(stop => candidates.has(stop.id));
+          return {
+            day: day.day, date: day.date, route: day.route, start: day.start,
+            cutoff: day.deadline, lunch: day.lunch, vehicle: day.vehicle, fixed: day.fixed, requiredVia: day.vias.map(via => via.name),
+            eligible: optional.map(stop => {
+              const from = roads?.refs.indexOf(venueRef(stop.id)) ?? -1;
+              const near = optional.filter(item => item.id !== stop.id).flatMap(item => {
+                const leg = roads?.matrix[from]?.[roads.refs.indexOf(venueRef(item.id))];
+                return leg ? [{ id: item.id, minutes: leg[0], km: leg[1] }] : [];
+              }).sort((a, b) => a.minutes - b.minutes).slice(0, 3);
+              return { id: stop.id, name: stop.name, duration: stop.duration, priority: stop.priority, rating: stop.rating,
+                hours: stop.windows, estimatedDetourMinutes: stop.detourMinutes, near };
+            }),
+          };
+        }), approved: intelligence.approved.filter(entry => candidates.has(entry.id))
+          .map(entry => ({ id: entry.id, classification: entry.classification, reason: entry.reason })) };
       try {
         provider = await this.intelligence.ask('context', destination, modelInput, new Set(candidates.keys()), stay.days, actor,
           input.ai !== 'refresh', input.automatic && input.ai !== 'refresh' ? 25_000 : undefined);
