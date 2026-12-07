@@ -312,7 +312,8 @@ export class ItineraryApprovalService {
           timelineHash: approvedTimelineHash(saved.timeline.filter(row => row.itinerary_route_ID === day.routeId)),
           opening: day.candidates.filter(candidate => candidate.hours === 'official' && proposed.stops.some(stop => stop.id === candidate.id))
             .map(({ id, windows }) => ({ id, windows })),
-        })), ...(automatic && { learn: automaticDecisionDays(loaded.before, saved, days, true, automatic.requested) }), apiRequests: 0 }) } });
+        })), ...(automatic && { learn: automaticDecisionDays(loaded.before, saved, days, true, automatic.requested) }),
+          apiRequests: automatic?.apiRequests ?? 0 }) } });
       if (automatic && !automatic.requested.length) {
         await saveAutomaticSequence(tx, draft.kind, days.map(day => day.roads), Array.from(loaded.reserve ?? []),
           days.map(day => day.validation.placed), automatic.source, automatic.runId, actor);

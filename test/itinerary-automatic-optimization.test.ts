@@ -4,7 +4,7 @@ import test from 'node:test';
 import { ItineraryScenarioSourceController } from '../src/modules/itineraries/itinerary-scenario-source.controller';
 import { automaticStayScopes, ItineraryAutomaticOptimizationService } from '../src/modules/itineraries/services/itinerary-automatic-optimization.service';
 import { itineraryAutomaticOptimizationEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
-import { improvesSavedSightseeing } from '../src/modules/itineraries/services/itinerary-optimization-evidence';
+import { improvesSavedSightseeing, sightseeingOrderChanged } from '../src/modules/itineraries/services/itinerary-optimization-evidence';
 
 test('a consecutive Bangalore stay has one planning scope, and route edits select that same stay', () => {
   const days = [
@@ -55,4 +55,10 @@ test('Learn requires authentication and quote access before reading any decision
   await assert.rejects(controller.getScenarioMarkdown('DVI-TEST', { ...request, user: { role: 2 } }), /Not Found/);
   assert.equal(reads, 0);
   assert.equal(await controller.getScenarioMarkdown('DVI-TEST', { ...request, user: { role: 1 } }, '2'), 1);
+});
+
+test('Learn distinguishes a relative reorder from a new visit before a fixed stop', () => {
+  const before = [{ id: 1, position: 3 }, { id: 2, position: 5 }];
+  assert.equal(sightseeingOrderChanged(before, [{ id: 3, position: 3 }, { id: 1, position: 5 }, { id: 2, position: 7 }], 1), false);
+  assert.equal(sightseeingOrderChanged(before, [{ id: 2, position: 3 }, { id: 1, position: 5 }], 1), true);
 });

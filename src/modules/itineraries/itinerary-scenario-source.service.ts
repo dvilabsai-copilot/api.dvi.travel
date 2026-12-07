@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service';
 import * as scenarioBuilder from '../../../scripts/analyze-itinerary-hotspot-scenarios';
-import type { AutomaticApplyEvidence, AutomaticDecisionDay } from './services/itinerary-optimization-evidence';
+import { sightseeingOrderChanged, type AutomaticApplyEvidence, type AutomaticDecisionDay } from './services/itinerary-optimization-evidence';
 
 type ScenarioSourceResult = {
   quoteId: string;
@@ -27,10 +27,15 @@ function dayMarkdown(day: AutomaticDecisionDay) {
   ].join('\n');
   const timeAt = (stop: AutomaticDecisionDay['changes'][number]['previous']) =>
     stop ? `Day ${stop.day}, ${clock(stop.start)}–${clock(stop.end)}` : '—';
-  const changes = day.changes.length ? [
+  const savedChanges = day.changes.flatMap(item => {
+    if (item.type !== 'retimed' || !item.previous || !item.current ||
+        item.previous.start !== item.current.start || item.previous.end !== item.current.end) return [item];
+    return sightseeingOrderChanged(day.before, day.after, item.id) ? [{ ...item, type: 'reordered' }] : [];
+  });
+  const changes = savedChanges.length ? [
     '| Hotspot | Change | Before | After | Reason |',
     '| --- | --- | --- | --- | --- |',
-    ...day.changes.map(item => `| ${safe(item.name)} | ${item.type} | ${timeAt(item.previous)} | ${timeAt(item.current)} | ${safe(item.reason)} |`),
+    ...savedChanges.map(item => `| ${safe(item.name)} | ${item.type} | ${timeAt(item.previous)} | ${timeAt(item.current)} | ${safe(item.reason)} |`),
   ].join('\n') : 'The saved sightseeing stops and times stayed the same.';
   const sections = [`### Day ${day.day} · ${day.date}`, changes, outline('Before', day.before), outline('After', day.after)];
   if (day.travel) sections.push(`**Comparable road estimate**  \n${day.travel.before.km.toFixed(1)} km / ${day.travel.before.minutes} min before · ${day.travel.after.km.toFixed(1)} km / ${day.travel.after.minutes} min after. ${day.travel.basis}.`);

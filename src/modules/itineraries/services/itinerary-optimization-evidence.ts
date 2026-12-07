@@ -15,6 +15,19 @@ export type AutomaticApplyEvidence = {
 
 type ValidatedDay = ApprovedDay & { validation: ReturnType<typeof validateDailyDraft>; roads: DraftRoadContext };
 
+export function sightseeingOrderChanged(before: { id: number | null; position: number }[],
+  after: { id: number | null; position: number }[], id: number) {
+  const previous = before.find(stop => stop.id === id);
+  const current = after.find(stop => stop.id === id);
+  if (!previous || !current) return false;
+  const positions = new Map(after.filter(stop => stop.id !== null).map(stop => [stop.id, stop.position]));
+  return before.some(stop => {
+    const position = positions.get(stop.id);
+    return stop.id !== null && stop.id !== id && position !== undefined &&
+      (stop.position < previous.position) !== (position < current.position);
+  });
+}
+
 /** Compare feasible master priorities before comparing travel on the same matrix. */
 export function improvesSavedSightseeing(days: ValidatedDay[], requested: number[] = []) {
   const before = new Map<number, Set<number>>();
@@ -88,10 +101,10 @@ export function automaticDecisionDays(before: RebuildRows, after: RebuildRows, d
       const next = occurrences(id, 'after');
       const old = previous.find(item => item.day === day.day) ?? (previous.length === 1 ? previous[0] : undefined);
       const current = next.find(item => item.day === day.day) ?? (next.length === 1 ? next[0] : undefined);
-      if (old && current && old.day === current.day && old.start === current.start && old.end === current.end &&
-          old.position === current.position) return [];
+      const retimed = old && current && (old.start !== current.start || old.end !== current.end);
+      if (old && current && old.day === current.day && !retimed && !sightseeingOrderChanged(saved.before, saved.after, id)) return [];
       const eligibility = roads.ineligible.find(item => item.id === id);
-      const type = !old ? 'added' : !current ? 'omitted' : old.day !== current.day ? 'moved' : 'retimed';
+      const type = !old ? 'added' : !current ? 'omitted' : old.day !== current.day ? 'moved' : retimed ? 'retimed' : 'reordered';
       const reason = type === 'omitted' ? eligibility?.reason ?? 'Outside the selected, validated DVi priority and timing schedule.' :
         type === 'added' && requested.includes(id) ? 'Requested visit fits the validated schedule.' :
           type === 'added' ? 'Eligible DVi visit fits the priority and timing schedule.' :
