@@ -122,7 +122,7 @@ export class DestinationStayService {
           }) })), approved: intelligence.approved.map(entry => ({ id: entry.id, classification: entry.classification, reason: entry.reason })) };
       try {
         provider = await this.intelligence.ask('context', destination, modelInput, new Set(candidates.keys()), stay.days, actor,
-          input.ai !== 'refresh', input.automatic ? 25_000 : undefined);
+          input.ai !== 'refresh', input.automatic && input.ai !== 'refresh' ? 25_000 : undefined);
         const byId = new Map(ratings.map(entry => [entry.id, entry]));
         ratings = [...new Map([...byId, ...provider.advice.entries.map(entry => [entry.id, entry] as const)]).values()];
       } catch (error) {

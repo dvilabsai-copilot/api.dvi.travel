@@ -174,7 +174,7 @@ export class DailyOptimizationService {
     let usage: ReturnType<typeof tripAdvisorUsage> | undefined;
     try {
       const response = await fetch(endpoint, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-        body: request, signal: AbortSignal.timeout(automatic ? 25_000 : 75_000), redirect: 'error' });
+        body: request, signal: AbortSignal.timeout(automatic && !regenerate ? 25_000 : 75_000), redirect: 'error' });
       providerRequestId = response.headers.get('x-request-id');
       if (!response.ok) throw new Error(`Provider HTTP ${response.status}`);
       raw = await response.text();
