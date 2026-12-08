@@ -151,6 +151,7 @@ import { ItineraryInvoiceReadService } from './services/itinerary-invoice-read.s
 import { ItinerarySmartActivityService } from './services/itinerary-smart-activity.service';
 import { ItineraryHotspotWorkflowService } from './services/itinerary-hotspot-workflow.service';
 import { ItineraryHotspotDeletionService } from './services/itinerary-hotspot-deletion.service';
+import { normaliseViaSelectedHotspotIds, removeSelectedVisitFromGroups } from './utils/via-selected-hotspot-mode';
 import { ItinerarySelectionWorkflowService, type AxisRoomsMealRoom } from './services/itinerary-selection-workflow.service';
 import { ItineraryQuoteContextService } from './services/itinerary-quote-context.service';
 import { ItineraryConfirmationService } from './services/itinerary-confirmation.service';
@@ -8540,6 +8541,23 @@ async processConfirmationWithTboBookings(
         }
       });
 
+      for (const routeId of affectedRouteIds) {
+        const selectedDay = await tx.dvi_itinerary_route_details.findFirst({
+          where: { itinerary_plan_ID: normalizedPlanId, itinerary_route_ID: routeId, deleted: 0 },
+          select: { itinerary_route_ID: true, via_selected_hotspot_ids: true, via_selected_hotspot_groups: true, excluded_hotspot_ids: true },
+        });
+        if (!selectedDay || !normaliseViaSelectedHotspotIds(selectedDay.via_selected_hotspot_ids).includes(normalizedHotspotId)) continue;
+        const vias = await tx.dvi_itinerary_via_route_details.findMany({
+          where: { itinerary_plan_ID: normalizedPlanId, itinerary_route_ID: routeId, deleted: 0, status: 1 },
+          select: { itinerary_via_location_ID: true, itinerary_via_location_name: true },
+        });
+        const next = removeSelectedVisitFromGroups(selectedDay.via_selected_hotspot_ids, selectedDay.via_selected_hotspot_groups, normalizedHotspotId, vias);
+        await tx.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: routeId },
+          data: { via_selected_hotspot_ids: next.ids,
+            ...(next.groups ? { via_selected_hotspot_groups: next.groups } : {}),
+            excluded_hotspot_ids: [...new Set([...(Array.isArray(selectedDay.excluded_hotspot_ids) ? selectedDay.excluded_hotspot_ids.map(Number) : []), normalizedHotspotId])],
+            updatedon: new Date() } });
+      }
       const rebuildResult = await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId);
 
       return {
@@ -8550,7 +8568,14 @@ async processConfirmationWithTboBookings(
       };
        }, { timeout: 120000 });
 
-    await this.applySameCityCrossDayOptimizerAfterSave(normalizedPlanId);
+    // The generic cross-day optimizer must not move/delete an explicit Via choice.
+    const protectedChoiceDays = await this.prisma.dvi_itinerary_route_details.findMany({
+      where: { itinerary_plan_ID: normalizedPlanId, deleted: 0, status: 1 },
+      select: { via_selected_hotspot_ids: true },
+    });
+    if (!protectedChoiceDays.some(day => normaliseViaSelectedHotspotIds(day.via_selected_hotspot_ids).length > 0)) {
+      await this.applySameCityCrossDayOptimizerAfterSave(normalizedPlanId);
+    }
     await this.hotspotEngine.rebuildParkingCharges(normalizedPlanId, Number(userId || 1));
 
    await this.forceRebuildVehiclePricingAfterHotspotChange(

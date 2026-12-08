@@ -16,7 +16,7 @@
 import { Prisma } from "@prisma/client";
 import { BadRequestException } from "@nestjs/common";
 import { chooseFeasibleViaSelectedOrder } from "./selected-via-schedule-order.helper";
-import { normaliseViaSelectedHotspotIds } from "../../utils/via-selected-hotspot-mode";
+import { normaliseViaSelectedHotspotIds, reserveExplicitViaVisits, mayAutoScheduleViaHotspot } from "../../utils/via-selected-hotspot-mode";
 import { HotspotDetailRow, RouteRejectionSummary } from "./types";
 import { RefreshmentBuilder } from "./refreshment.builder";
 import { TravelSegmentBuilder } from "./travel-segment.builder";
@@ -483,6 +483,13 @@ const isScopedProtectedHotspot = (value: any): boolean => {
   );
 };
 
+// The first automatic day cannot consume a later explicitly chosen visit.
+let reservedExplicitViaIdToRoute: Map<number, number>;
+try {
+  reservedExplicitViaIdToRoute = reserveExplicitViaVisits(routes as any[]);
+} catch (error: any) {
+  throw new BadRequestException(String(error?.message || error));
+}
 const reservedSameCityHotspotIdsByRoute =
   this.buildReservedSameCityHotspotIdsByRoute(
     routes,
@@ -1517,7 +1524,9 @@ const getTransportDay1CandidateEndSeconds = (
         arrivalPoint,
         departurePoint,
         currentLocationName,
-        filteredHotspots,
+        filteredHotspots: filteredHotspots.filter((hotspot: any) => {
+          return mayAutoScheduleViaHotspot(reservedExplicitViaIdToRoute, Number(route.itinerary_route_ID || 0), Number(hotspot.hotspot_ID || 0));
+        }),
         hotspotRows,
         carryForwardHotspots,
         isFirstRoute,
@@ -1527,7 +1536,9 @@ const getTransportDay1CandidateEndSeconds = (
         forceDirectDestinationSightseeing: isEarlyArrivalPrevDayConfirmed,
         verboseTimelineProofLogs: this.verboseTimelineProofLogs,
       });
-      let selectedHotspots = routeHotspotPlanning.selectedHotspots as SelectedHotspot[];
+      let selectedHotspots = (routeHotspotPlanning.selectedHotspots as SelectedHotspot[]).filter(hotspot => {
+        return mayAutoScheduleViaHotspot(reservedExplicitViaIdToRoute, Number(route.itinerary_route_ID || 0), Number(hotspot.hotspot_ID || 0));
+      });
       carryForwardHotspots = routeHotspotPlanning.carryForwardHotspots;
       const {
         day1SourceCompare,
@@ -2128,6 +2139,8 @@ if (isHouseboatDay) {
 
         selectedHotspots = await prepareAutomaticApproach(selectedHotspots, selectedHotspots);
         for (const sh of selectedHotspots) {
+          if (reservedExplicitViaIdToRoute.has(Number(sh.hotspot_ID)) &&
+              reservedExplicitViaIdToRoute.get(Number(sh.hotspot_ID)) !== Number(route.itinerary_route_ID)) continue;
           const returnDecision = await checkAutomaticCorridorReturn(sh);
           if (!returnDecision.allowed) continue;
           const bucket = this.resolveTimelineBucket(sh);
@@ -4497,7 +4510,9 @@ const PASS_STRICT = 1;
 
  // Build travel + hotspot segments in order with the existing feasibility gates.
         for (let hsIdx = 0; hsIdx < hotspotsToTry.length; hsIdx++) {
-        const sh = hotspotsToTry[hsIdx];
+         const sh = hotspotsToTry[hsIdx];
+         const reservedOwner = reservedExplicitViaIdToRoute.get(Number((sh as any).hotspot_ID || 0));
+         if (reservedOwner !== undefined && reservedOwner !== Number(route.itinerary_route_ID)) continue;
 
         const hotspotPriority = Number((sh as any).hotspot_priority ?? 0);
         const isStageAPriority = (hotspotPriority >= 1 && hotspotPriority <= 3) ||

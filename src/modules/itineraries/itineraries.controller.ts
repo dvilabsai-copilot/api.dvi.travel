@@ -498,7 +498,7 @@ if (
 }
 
 const hasSelectedViaHotspots = (dto?.routes || []).some((route: any) =>
-  Array.isArray(route.via_selected_hotspot_ids) && route.via_selected_hotspot_ids.length > 0);
+  route.via_selected_hotspot_ids !== undefined || route.via_hotspot_selections !== undefined);
 if (hasSelectedViaHotspots) {
   const role = getSavedLegRole(editor);
   if (role !== SavedLegRole.ADMIN && role !== SavedLegRole.TRAVEL_EXPERT && !isSavedLegLegacyTE(editor)) {

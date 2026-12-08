@@ -1,4 +1,4 @@
-import { groupSavedViaSelectedHotspotIds, normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mode';
+import { restoreExactViaHotspotGroups } from '../utils/via-selected-hotspot-mode';
 // FILE: src/modules/itineraries/services/itinerary-quote-context.service.ts
 
 import { Injectable, BadRequestException } from '@nestjs/common';
@@ -90,11 +90,6 @@ export class ItineraryQuoteContextService {
     });
 
  // Fetch via routes for each route
-    const selectedViaIds = [...new Set(routes.flatMap(route => normaliseViaSelectedHotspotIds(route.via_selected_hotspot_ids)))];
-    const selectedViaMasters = selectedViaIds.length ? await this.prisma.dvi_hotspot_place.findMany({
-      where: { hotspot_ID: { in: selectedViaIds } },
-      select: { hotspot_ID: true, hotspot_location: true, hotspot_to_location: true },
-    }) : [];
     const routesWithVia = await Promise.all(
       routes.map(async (route) => {
         const viaRoutes = await this.prisma.dvi_itinerary_via_route_details.findMany({
@@ -108,7 +103,11 @@ export class ItineraryQuoteContextService {
 
         return {
           ...route,
-          via_hotspot_selections: groupSavedViaSelectedHotspotIds(route.via_selected_hotspot_ids, viaRoutes, selectedViaMasters),
+          via_hotspot_selections: (() => {
+            try { return restoreExactViaHotspotGroups(route.via_selected_hotspot_ids, route.via_selected_hotspot_groups, viaRoutes); }
+            catch (error: any) { throw new BadRequestException(
+              'This older itinerary has ambiguous Via Route hotspot choices. Please reselect those hotspots using the updated editor.'); }
+          })(),
           via_routes: viaRoutes.map(v => ({
             itinerary_via_location_ID: v.itinerary_via_location_ID,
             itinerary_via_location_name: v.itinerary_via_location_name,

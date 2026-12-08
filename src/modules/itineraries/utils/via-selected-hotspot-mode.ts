@@ -44,21 +44,98 @@ export function assertSelectedOnlyVisits(
       `${duplicateVisits ? 'duplicate visits were generated' : 'no duplicate visits'}. Adjust Via Route hotspots, times or operating hours.`);
   }
 }
-/** The database stores a per-day union, not the original per-Via checkbox groups.
- * Restore each ID once, against its first matching saved Via Route. Preserve
- * stale IDs under the first saved Via Route so they are never silently lost. */
-export function groupSavedViaSelectedHotspotIds(
-  selected: unknown,
-  vias: readonly { itinerary_via_location_ID: unknown; itinerary_via_location_name: unknown }[],
-  masters: readonly { hotspot_ID: unknown; hotspot_location?: unknown; hotspot_to_location?: unknown }[],
-): Record<string, number[]> {
-  const groups: Record<string, number[]> = {};
-  const validVias = vias.filter(v => Number.isSafeInteger(Number(v.itinerary_via_location_ID)) && Number(v.itinerary_via_location_ID) > 0);
-  for (const id of normaliseViaSelectedHotspotIds(selected)) {
-    const master = masters.find(m => Number(m.hotspot_ID) === id);
-    const match = validVias.find(v => master && hotspotBelongsToSelectedVia(master, [String(v.itinerary_via_location_name ?? '')])) ?? validVias[0];
-    if (!match) continue;
-    (groups[String(match.itinerary_via_location_ID)] ??= []).push(id);
+/** Stable checkbox groups. The group key is the exact stored Via Route ID. */
+export type ViaHotspotGroups = Record<string, number[]>;
+export function normaliseViaHotspotGroups(
+  value: unknown,
+  vias: readonly { itinerary_via_location_ID: unknown; itinerary_via_location_name?: unknown }[],
+  selected: readonly number[],
+): ViaHotspotGroups {
+  const ids = normaliseViaSelectedHotspotIds([...selected]);
+  const viaIds = new Set(vias.map(v => Number(v.itinerary_via_location_ID))
+    .filter(id => Number.isSafeInteger(id) && id > 0));
+  if (value === undefined || value === null) {
+    if (ids.length === 0) return {};
+    if (viaIds.size === 1) return { [String([...viaIds][0])]: ids };
+    throw new Error('Exact checkbox groups are required when multiple Via Routes share selected hotspots. Reopen the updated editor.');
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('Via Route hotspot groups must be an object.');
+  const groups: ViaHotspotGroups = {};
+  const union = new Set<number>();
+  for (const [key, values] of Object.entries(value)) {
+    const viaId = Number(key);
+    if (!/^\d+$/.test(key) || !viaIds.has(viaId) || !Array.isArray(values) || values.length > 25) {
+      throw new Error('Via Route checkbox group contains an invalid Via Route ID or list.');
+    }
+    const selectedForVia = normaliseViaSelectedHotspotIds(values);
+    if (selectedForVia.length !== values.length) throw new Error('Duplicate hotspot IDs in a Via Route checkbox group.');
+    if (selectedForVia.length) groups[String(viaId)] = selectedForVia;
+    for (const id of selectedForVia) union.add(id);
+  }
+  if (union.size !== ids.length || ids.some(id => !union.has(id))) {
+    throw new Error('Saved Via Route checkbox groups do not match the selected hotspot IDs.');
   }
   return groups;
+}
+/** Detect real checkbox-only updates independently from unchanged route geometry. */
+export function didViaSelectionChange(
+  oldIds: unknown, oldGroups: unknown, nextIds: readonly number[], nextGroups: ViaHotspotGroups,
+): boolean {
+  const old = normaliseViaSelectedHotspotIds(oldIds);
+  const next = normaliseViaSelectedHotspotIds([...nextIds]);
+  if (old.length !== next.length || old.some((id, i) => id !== next[i])) return true;
+  const canonical = (value: unknown) => {
+    if (value === null || value === undefined) return '[]';
+    if (typeof value !== 'object' || Array.isArray(value)) return JSON.stringify(value);
+    return JSON.stringify(Object.entries(value).sort(([a], [b]) => Number(a) - Number(b))
+      .map(([key, ids]) => [key, Array.isArray(ids) ? [...ids].map(Number).sort((a,b) => a-b) : ids]));
+  };
+  return canonical(oldGroups) !== canonical(nextGroups);
+}
+/** Read an exact saved mapping; never guess the first Via Route on a multi-Via day. */
+export function restoreExactViaHotspotGroups(
+  selected: unknown,
+  storedGroups: unknown,
+  vias: readonly { itinerary_via_location_ID: unknown; itinerary_via_location_name?: unknown }[],
+): ViaHotspotGroups {
+  return normaliseViaHotspotGroups(storedGroups, vias, normaliseViaSelectedHotspotIds(selected));
+}
+/** Reserve every explicit visit before automatic scheduling begins on Day 1. */
+export function reserveExplicitViaVisits(
+  routes: readonly { itinerary_route_ID: unknown; via_selected_hotspot_ids: unknown }[],
+): Map<number, number> {
+  const ownedBy = new Map<number, number>();
+  for (const route of routes) {
+    const routeId = Number(route.itinerary_route_ID);
+    for (const id of normaliseViaSelectedHotspotIds(route.via_selected_hotspot_ids)) {
+      if (ownedBy.has(id) && ownedBy.get(id) !== routeId) {
+        throw new Error(`Hotspot ${id} is explicitly selected on multiple days. Select one day.`);
+      }
+      ownedBy.set(id, routeId);
+    }
+  }
+  return ownedBy;
+}
+export function mayAutoScheduleViaHotspot(ownedBy: ReadonlyMap<number, number>, routeId: number, hotspotId: number): boolean {
+  const owner = ownedBy.get(hotspotId);
+  return owner === undefined || owner === routeId;
+}
+export function removeSelectedVisitFromGroups(
+  selected: unknown,
+  groups: unknown,
+  hotspotId: number,
+  vias: readonly { itinerary_via_location_ID: unknown; itinerary_via_location_name?: unknown }[],
+): { ids: number[]; groups: ViaHotspotGroups | null } {
+  const ids = normaliseViaSelectedHotspotIds(selected).filter(id => id !== hotspotId);
+  // Older multi-Via records lack the original mapping. The deletion must still
+  // succeed without inventing a false checkbox location for remaining IDs.
+  if (groups == null && vias.length > 1) return { ids, groups: null };
+  const before = normaliseViaHotspotGroups(groups, vias, normaliseViaSelectedHotspotIds(selected));
+  const after: ViaHotspotGroups = {};
+  for (const [via, values] of Object.entries(before)) {
+    const remaining = values.filter(id => id !== hotspotId);
+    if (remaining.length) after[via] = remaining;
+  }
+  normaliseViaHotspotGroups(after, vias, ids);
+  return { ids, groups: after };
 }

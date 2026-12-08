@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsArray,
+  IsObject,
   IsBoolean,
   IsInt,
   IsOptional,
@@ -312,6 +313,11 @@ export class CreateRouteDto {
   @IsInt({ each: true })
   @Min(1, { each: true })
   via_selected_hotspot_ids?: number[];
+
+  @ApiPropertyOptional({ description: "Original checkbox selections keyed by Via Route ID." })
+  @IsOptional()
+  @IsObject()
+  via_hotspot_selections?: Record<string, number[]>;
 }
 
 export class CreateViaRouteDto {
