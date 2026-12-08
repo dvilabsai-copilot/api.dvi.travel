@@ -138,21 +138,20 @@ export class SightseeingTemplatesService {
   }
 
   async cities() {
-    const rows = await this.db.$queryRaw<{ field: 'from' | 'to' | 'via'; name: string | null }[]>`
-      SELECT 'from' AS field, JSON_UNQUOTE(JSON_EXTRACT(definition, '$.profile.from.name')) AS name
+    const routes = await this.db.$queryRaw<{ from: string; to: string; via: string | null }[]>`
+      SELECT DISTINCT route.from_city AS \`from\`, route.to_city AS \`to\`, route.via_city AS via
       FROM dvi_hotspot_day_plan_versions
-      UNION DISTINCT
-      SELECT 'to' AS field, JSON_UNQUOTE(JSON_EXTRACT(definition, '$.profile.to.name')) AS name
-      FROM dvi_hotspot_day_plan_versions
-      UNION DISTINCT
-      SELECT 'via' AS field, vias.name
-      FROM dvi_hotspot_day_plan_versions
-      CROSS JOIN JSON_TABLE(definition, '$.profile.vias[*]' COLUMNS (name VARCHAR(500) PATH '$.name')) AS vias
-      ORDER BY name
+      CROSS JOIN JSON_TABLE(definition, '$.profile' COLUMNS (
+        from_city VARCHAR(500) PATH '$.from.name',
+        to_city VARCHAR(500) PATH '$.to.name',
+        NESTED PATH '$.vias[*]' COLUMNS (via_city VARCHAR(500) PATH '$.name')
+      )) AS route
+      WHERE route.from_city <> '' AND route.to_city <> ''
     `;
-    const cities = { from: [] as string[], to: [] as string[], via: [] as string[] };
-    for (const { field, name } of rows) if (name?.trim()) cities[field].push(name);
-    return cities;
+    const names = (field: 'from' | 'to' | 'via') =>
+      [...new Set(routes.map(route => route[field]).filter((name): name is string => Boolean(name?.trim())))]
+        .sort((a, b) => a.localeCompare(b, 'en-IN'));
+    return { from: names('from'), to: names('to'), via: names('via'), routes };
   }
 
   async list(query: string, before?: number, filters: { from?: string; to?: string; via?: string; exact?: boolean } = {}) {
