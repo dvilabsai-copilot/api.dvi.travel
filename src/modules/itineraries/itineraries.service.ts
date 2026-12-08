@@ -8522,7 +8522,7 @@ async processConfirmationWithTboBookings(
       });
 
       const affectedRouteIds = Array.from(
-        new Set(
+        new Set<number>(
           (affectedRows || [])
             .map((row: any) => Number(row?.itinerary_route_ID || 0))
             .filter((id: number) => Number.isFinite(id) && id > 0),
