@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { Prisma } from '@prisma/client';
 import {
+  finalizeRebuiltHotspotVisits,
   getHotelAvailabilityResetReason,
   hasItineraryHotelCategoryChanged,
   hasItineraryMealPlanChanged,
@@ -40,6 +42,52 @@ test('reusable template lookup preserves required location and day validation', 
     () => createService().getReusableTemplateMatch('', 'Chennai', 0),
     /sourceLocation, destinationLocation, and dayCount are required/,
   );
+});
+
+test('full route rebuild keeps selected visits while removing stale manual visits before validation', async () => {
+  const days = [
+    { itinerary_route_ID: 30, no_of_days: 1, via_selected_hotspot_ids: [15, 16] },
+    { itinerary_route_ID: 32, no_of_days: 2, via_selected_hotspot_ids: [24] },
+    { itinerary_route_ID: 34, no_of_days: 3, via_selected_hotspot_ids: null },
+  ];
+  const visits = [
+    { itinerary_route_ID: 30, hotspot_ID: 15, deleted: 0, status: 1 },
+    { itinerary_route_ID: 30, hotspot_ID: 16, deleted: 0, status: 1 },
+    { itinerary_route_ID: 30, hotspot_ID: 17, deleted: 0, status: 1 },
+    { itinerary_route_ID: 32, hotspot_ID: 24, deleted: 0, status: 1 },
+    { itinerary_route_ID: 34, hotspot_ID: 15, deleted: 0, status: 1 },
+  ];
+  type ProtectedVisit = { itinerary_route_ID: number; hotspot_ID: { in: number[] } };
+  const tx = {
+    dvi_itinerary_route_details: { findMany: async () => days },
+    dvi_itinerary_route_hotspot_details: {
+      async updateMany({ where, data }: {
+        where: { NOT: { OR: ProtectedVisit[] } };
+        data: { deleted: number; status: number };
+      }) {
+        let count = 0;
+        for (const visit of visits) {
+          const protectedVisit = where.NOT.OR.some(pair =>
+            pair.itinerary_route_ID === visit.itinerary_route_ID && pair.hotspot_ID.in.includes(visit.hotspot_ID));
+          if (visit.deleted || protectedVisit) continue;
+          visit.deleted = data.deleted;
+          visit.status = data.status;
+          count++;
+        }
+        return { count };
+      },
+      findMany: async ({ where }: { where: { itinerary_route_ID: number; deleted: number; status: number } }) =>
+        visits.filter(visit => visit.itinerary_route_ID === where.itinerary_route_ID &&
+          visit.deleted === where.deleted && visit.status === where.status),
+    },
+  } as unknown as Prisma.TransactionClient;
+
+  assert.equal(await finalizeRebuiltHotspotVisits(tx, 81, true), 2);
+  assert.deepEqual(visits.filter(visit => visit.status === 1).map(visit => [visit.itinerary_route_ID, visit.hotspot_ID]),
+    [[30, 15], [30, 16], [32, 24]]);
+  assert.equal(await finalizeRebuiltHotspotVisits(tx, 81, true), 0);
+  visits[0].status = 0;
+  await assert.rejects(() => finalizeRebuiltHotspotVisits(tx, 81, false), /Day 1: selected-only sightseeing cannot be saved/);
 });
 
 test('route reset detection ignores regenerated route IDs when the stay shape is unchanged', () => {

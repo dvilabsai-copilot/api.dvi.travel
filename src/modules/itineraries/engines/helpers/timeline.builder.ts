@@ -15,6 +15,8 @@
 
 import { Prisma } from "@prisma/client";
 import { BadRequestException } from "@nestjs/common";
+import { chooseFeasibleViaSelectedOrder } from "./selected-via-schedule-order.helper";
+import { normaliseViaSelectedHotspotIds, reserveExplicitViaVisits, mayAutoScheduleViaHotspot } from "../../utils/via-selected-hotspot-mode";
 import { HotspotDetailRow, RouteRejectionSummary } from "./types";
 import { RefreshmentBuilder } from "./refreshment.builder";
 import { TravelSegmentBuilder } from "./travel-segment.builder";
@@ -481,6 +483,13 @@ const isScopedProtectedHotspot = (value: any): boolean => {
   );
 };
 
+// The first automatic day cannot consume a later explicitly chosen visit.
+let reservedExplicitViaIdToRoute: Map<number, number>;
+try {
+  reservedExplicitViaIdToRoute = reserveExplicitViaVisits(routes as any[]);
+} catch (error: any) {
+  throw new BadRequestException(String(error?.message || error));
+}
 const reservedSameCityHotspotIdsByRoute =
   this.buildReservedSameCityHotspotIdsByRoute(
     routes,
@@ -604,6 +613,7 @@ const reservedSameCityHotspotIdsByRoute =
 
     const hotspotRows: HotspotDetailRow[] = [];
     const parkingRows: ParkingChargeRow[] = [];
+    const viaSelectedPreflightFailures = new Map<number, string[]>();
     const lunchRouteIds = new Set<number>();
 
  // Track hotspots already added to THIS generated plan during this build.
@@ -1514,7 +1524,9 @@ const getTransportDay1CandidateEndSeconds = (
         arrivalPoint,
         departurePoint,
         currentLocationName,
-        filteredHotspots,
+        filteredHotspots: filteredHotspots.filter((hotspot: any) => {
+          return mayAutoScheduleViaHotspot(reservedExplicitViaIdToRoute, Number(route.itinerary_route_ID || 0), Number(hotspot.hotspot_ID || 0));
+        }),
         hotspotRows,
         carryForwardHotspots,
         isFirstRoute,
@@ -1524,7 +1536,9 @@ const getTransportDay1CandidateEndSeconds = (
         forceDirectDestinationSightseeing: isEarlyArrivalPrevDayConfirmed,
         verboseTimelineProofLogs: this.verboseTimelineProofLogs,
       });
-      let selectedHotspots = routeHotspotPlanning.selectedHotspots as SelectedHotspot[];
+      let selectedHotspots = (routeHotspotPlanning.selectedHotspots as SelectedHotspot[]).filter(hotspot => {
+        return mayAutoScheduleViaHotspot(reservedExplicitViaIdToRoute, Number(route.itinerary_route_ID || 0), Number(hotspot.hotspot_ID || 0));
+      });
       carryForwardHotspots = routeHotspotPlanning.carryForwardHotspots;
       const {
         day1SourceCompare,
@@ -1965,6 +1979,42 @@ if (skipAutomaticHillStationSightseeing && !isHouseboatDay) {
   );
 }
 
+// DVI_VIA_SELECTED_ONLY: use user-chosen Via Route hotspots BEFORE scheduling.
+// No selected IDs = the existing automatic planning path remains unchanged.
+const viaSelectedIds = normaliseViaSelectedHotspotIds((route as any).via_selected_hotspot_ids);
+if (viaSelectedIds.length > 0) {
+  if (Boolean((route as any).prefer_houseboats) ||
+      String((route as any).vehicle_usage || '') === 'STANDBY' ||
+      existingForceNoSightseeingOnThisRoute || isHouseboatDay) {
+    throw new BadRequestException(`Day ${(route as any).no_of_days || routeIndex + 1}: selected sightseeing is not available for this route.`);
+  }
+  const unavailable = viaSelectedIds.filter(id => !hotspotMap.has(id));
+  if (unavailable.length > 0) {
+    throw new BadRequestException(`Day ${(route as any).no_of_days || routeIndex + 1}: selected hotspot master records are unavailable.`);
+  }
+  selectedHotspots = viaSelectedIds.map((id, index) => {
+    const master = hotspotMap.get(id) as any;
+    return {
+      ...master,
+      hotspot_ID: id,
+      hotspot_name: String(master.hotspot_name || ''),
+      hotspot_location: String(master.hotspot_location || ''),
+      hotspot_to_location: String(master.hotspot_to_location || master.hotspot_location || ''),
+      matched_bucket: 'via',
+      display_order: index + 1,
+      isManualSelection: true,
+      __explicit_via_stop: true,
+    } as SelectedHotspot;
+  });
+  // Do not carry previously deferred automatic candidates into this day.
+  carryForwardHotspots = [];
+  this.logBookingRule({
+    rule: 'VIA_SELECTED_ONLY', planId,
+    routeId: route.itinerary_route_ID,
+    selectedHotspotIds: viaSelectedIds,
+  });
+}
+
 // Both the Day-1 priority walk and the multi-pass scheduler use these policies.
 const directionRoads = new TimelineRouteDirectionService(undefined, options?.osrmRouteCache);
 const directionRejectedIds = new Set<number>();
@@ -2089,6 +2139,8 @@ if (isHouseboatDay) {
 
         selectedHotspots = await prepareAutomaticApproach(selectedHotspots, selectedHotspots);
         for (const sh of selectedHotspots) {
+          if (reservedExplicitViaIdToRoute.has(Number(sh.hotspot_ID)) &&
+              reservedExplicitViaIdToRoute.get(Number(sh.hotspot_ID)) !== Number(route.itinerary_route_ID)) continue;
           const returnDecision = await checkAutomaticCorridorReturn(sh);
           if (!returnDecision.allowed) continue;
           const bucket = this.resolveTimelineBucket(sh);
@@ -2096,7 +2148,7 @@ if (isHouseboatDay) {
           const preserveScopedHotspot =
   isScopedProtectedHotspot(
     (sh as any).hotspot_ID,
-  );
+  ) || viaSelectedIds.includes(Number((sh as any).hotspot_ID || 0));
           const isManualSelection = Boolean((sh as any).isManualSelection);
           const isRouteMovementBucket = this.isRouteMovementBucket(bucket);
           const isSourceBucket = this.isSourceBucket(bucket);
@@ -2455,7 +2507,7 @@ if (isHouseboatDay) {
           }
 
          if (
-  !preserveScopedHotspot &&
+  (!preserveScopedHotspot || viaSelectedIds.includes(Number(sh.hotspot_ID))) &&
   rejectDuplicatePlanHotspot(sh.hotspot_ID, {
     routeId: Number(route.itinerary_route_ID || 0),
     routeDay: Number(
@@ -2752,7 +2804,7 @@ for (const sh of skippedHotspots) {
   const preserveScopedHotspot =
     isScopedProtectedHotspot(
       (sh as any).hotspot_ID,
-    );
+    ) || viaSelectedIds.includes(Number((sh as any).hotspot_ID || 0));
 
   const hotspotData = await tx.dvi_hotspot_place.findUnique({
                 where: { hotspot_ID: sh.hotspot_ID },
@@ -2811,7 +2863,7 @@ for (const sh of skippedHotspots) {
 
                 if (projectedArrivalSeconds <= routeEndSeconds) {
                 if (
-  !preserveScopedHotspot &&
+  (!preserveScopedHotspot || viaSelectedIds.includes(Number(sh.hotspot_ID))) &&
   rejectDuplicatePlanHotspot(sh.hotspot_ID, {
     routeId: Number(
       route.itinerary_route_ID || 0,
@@ -3136,7 +3188,7 @@ selectedHotspots = (
    * if today's normal direct-route candidate classification would not
    * select it again.
    */
-  if (isScopedProtectedHotspot(hotspotId) ||
+  if (isScopedProtectedHotspot(hotspotId) || viaSelectedIds.includes(hotspotId) ||
       (skipAutomaticHillStationSightseeing && hs?.isManualSelection === true)) {
     return true;
   }
@@ -3221,7 +3273,7 @@ selectedHotspots = (
     hs?.hotspot_ID || 0,
   );
 
-  if (isScopedProtectedHotspot(hotspotId) ||
+  if (isScopedProtectedHotspot(hotspotId) || viaSelectedIds.includes(hotspotId) ||
       (skipAutomaticHillStationSightseeing && hs?.isManualSelection === true)) {
     return true;
   }
@@ -3270,7 +3322,7 @@ const strictHotspots = (
    * Its master priority must not decide whether it survives deletion
    * of another hotspot.
    */
-  if (isScopedProtectedHotspot(hotspotId)) {
+  if (isScopedProtectedHotspot(hotspotId) || viaSelectedIds.includes(hotspotId)) {
     return true;
   }
 
@@ -3304,6 +3356,17 @@ const strictHotspots = (
           return false;
         });
 
+        if (viaSelectedIds.length > 0) {
+          const strictIds = new Set(strictHotspots.map((hs: any) => Number(hs?.hotspot_ID || 0)));
+          const missingStrict = viaSelectedIds.filter(id => !strictIds.has(id));
+          if (missingStrict.length) {
+            throw new BadRequestException(`Selected Via Route hotspots excluded before scheduling: ${missingStrict.join(', ')}.`);
+          }
+          this.logBookingRule({
+            rule: 'VIA_SELECTED_ONLY_STRICT_READY', planId, routeId: route.itinerary_route_ID,
+            selectedHotspotIds: viaSelectedIds, strictHotspotIds: [...strictIds],
+          });
+        }
         const strictCandidateKeys = new Set(
           strictHotspots.map((hs: any) => candidateKey(hs)),
         );
@@ -3565,6 +3628,118 @@ if (
   });
 }
 
+// DVI_VIA_SELECTED_ORDER_V2: visit-order preflight using the same travel,
+// operating-hours and return checks as the real scheduler. A user's checkbox
+// order is NOT a valid substitute for route optimisation.
+if (viaSelectedIds.length > 0) {
+  const candidatesById = new Map(
+    (strictPassHotspots as SelectedHotspot[]).map((candidate: any) =>
+      [Number(candidate.hotspot_ID || 0), candidate] as const),
+  );
+  const orderedCandidates = viaSelectedIds.map((id) => candidatesById.get(id));
+  if (orderedCandidates.some((candidate) => !candidate)) {
+    throw new BadRequestException(`Day ${(route as any).no_of_days || routeIndex + 1}: a selected hotspot is missing from the mandatory queue.`);
+  }
+  const candidateOrder = orderedCandidates as SelectedHotspot[];
+  if (candidateOrder.length > 1) {
+    type VisitState = {
+      currentSeconds: number;
+      locationName: string;
+      coords: { lat: number; lon: number } | undefined;
+    };
+    const visitDay = route.itinerary_route_date
+      ? new Date(route.itinerary_route_date).getDay()
+      : 0;
+    const dayOfWeek = (visitDay + 6) % 7;
+    const ordered = await chooseFeasibleViaSelectedOrder<SelectedHotspot, VisitState>({
+      candidates: candidateOrder,
+      initialState: {
+        currentSeconds: this.toAbsoluteSecondsForRoute(currentTime, routeStartSeconds),
+        locationName: String(currentLocationName || ''),
+        coords: currentCoords,
+      },
+      score: state => state.currentSeconds,
+      maxEvaluations: candidateOrder.length <= 3 ? 32 : Math.min(400, candidateOrder.length * (candidateOrder.length + 1) / 2 + 56),
+      evaluate: async (candidate, visitState) => {
+        const id = Number(candidate.hotspot_ID || 0);
+        const master = hotspotMap.get(id) as any;
+        if (!master) return { feasible: false, reason: 'hotspot master missing' };
+        const latitude = Number(master.hotspot_latitude);
+        const longitude = Number(master.hotspot_longitude);
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+            latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180 ||
+            (latitude === 0 && longitude === 0)) {
+          return { feasible: false, reason: 'missing or invalid hotspot coordinates' };
+        }
+        const hotspotLocationName = String(master.hotspot_location || '').trim();
+        if (!hotspotLocationName) {
+          return { feasible: false, reason: 'missing hotspot travel location' };
+        }
+        const coords = { lat: latitude, lon: longitude };
+        const checked = await this.evaluateCandidateInsertion({
+          reserveLunch,
+          canFinishLunchHotelTransfer,
+          tx,
+          route,
+          isLastRoute,
+          routeStartSeconds,
+          routeEndSeconds,
+          currentTime: secondsToTime(wrapToDay(visitState.currentSeconds)),
+          currentLocationName: visitState.locationName,
+          currentCoords: visitState.coords,
+          destinationCoords: destCityCoords,
+          dayOfWeek,
+          hotspotId: id,
+          hotspotLocationName,
+          hotspotDuration: master.hotspot_duration || '01:00:00',
+          hotspotCoords: coords,
+          hotspotPriority: Number((candidate as any).hotspot_priority || 0),
+          timingMap,
+          plan,
+          destinationCity,
+          lastRouteArrivalDeadlineSeconds,
+          allowWaitUntilOpen: true,
+          rejectIfOutsideOperatingWindow: true,
+          hotspotType: String(master.hotspot_type || ''),
+        });
+        if (!checked.feasible || !Number.isFinite(checked.endSeconds)) {
+          return { feasible: false, reason: checked.reason || 'travel or operating-hours restriction' };
+        }
+        return {
+          feasible: true,
+          nextState: {
+            currentSeconds: checked.endSeconds as number,
+            locationName: hotspotLocationName,
+            coords,
+          },
+        };
+      },
+    });
+    // The preflight is advisory if it finds no complete feasible ordering.
+    // Normal scheduling and exact-set validation still enforce all constraints;
+    // there is NEVER an automatic fallback on selected-only days.
+    strictPassHotspots = ordered.ordered;
+    this.logBookingRule({
+      rule: 'VIA_SELECTED_ORDER_PREFLIGHT',
+      planId,
+      routeId: route.itinerary_route_ID,
+      complete: ordered.complete,
+      searchExhausted: ordered.exhausted,
+      candidateCount: candidateOrder.length,
+      evaluations: ordered.evaluations,
+      order: strictPassHotspots.map((candidate: any) => Number(candidate.hotspot_ID)),
+      rejectionReasons: ordered.complete ? [] : ordered.rejectionReasons,
+    });
+    if (!ordered.complete && ordered.rejectionReasons.length > 0) {
+      viaSelectedPreflightFailures.set(Number(route.itinerary_route_ID || 0), ordered.exhausted
+        ? ['Visit-order search budget exhausted; no complete feasible order found in the bounded search.', ...ordered.rejectionReasons]
+        : ordered.rejectionReasons);
+    }
+  } else {
+    strictPassHotspots = candidateOrder;
+  }
+}
+
 const PASS_STRICT = 1;
         
         const PASS_FILLER_PRIMARY = 2;
@@ -3666,7 +3841,7 @@ const PASS_STRICT = 1;
    * Do not let normal source/en-route phase classification remove a
    * sightseeing hotspot that already existed before this scoped rebuild.
    */
-  if (isScopedProtectedHotspot(hotspotId)) {
+  if (isScopedProtectedHotspot(hotspotId) || viaSelectedIds.includes(hotspotId)) {
     return true;
   }
 
@@ -4335,10 +4510,13 @@ const PASS_STRICT = 1;
 
  // Build travel + hotspot segments in order with the existing feasibility gates.
         for (let hsIdx = 0; hsIdx < hotspotsToTry.length; hsIdx++) {
-        const sh = hotspotsToTry[hsIdx];
+         const sh = hotspotsToTry[hsIdx];
+         const reservedOwner = reservedExplicitViaIdToRoute.get(Number((sh as any).hotspot_ID || 0));
+         if (reservedOwner !== undefined && reservedOwner !== Number(route.itinerary_route_ID)) continue;
 
         const hotspotPriority = Number((sh as any).hotspot_priority ?? 0);
-        const isStageAPriority = hotspotPriority >= 1 && hotspotPriority <= 3;
+        const isStageAPriority = (hotspotPriority >= 1 && hotspotPriority <= 3) ||
+          viaSelectedIds.includes(Number((sh as any).hotspot_ID || 0));
       const bucket =
   (sh as any).matched_bucket as
     | string
@@ -4348,8 +4526,9 @@ const hotspotId = Number(
   (sh as any).hotspot_ID || 0,
 );
 
+const isExplicitUserViaHotspot = viaSelectedIds.includes(hotspotId);
 const preserveScopedHotspot =
-  isScopedProtectedHotspot(hotspotId);
+  isScopedProtectedHotspot(hotspotId) || isExplicitUserViaHotspot;
 
         const returnDecision = await checkAutomaticCorridorReturn(sh);
         if (!returnDecision.allowed) {
@@ -4431,7 +4610,7 @@ const normalizedBucket = String(
  // PHP CHECK: Skip if hotspot already added to THIS PLAN (any previous route in this rebuild)
  // Line 15159 in sql_functions.php: check_hotspot_already_added_the_itineary_plan
      if (
-  !preserveScopedHotspot &&
+  (!preserveScopedHotspot || isExplicitUserViaHotspot) &&
   isHotspotAlreadyPlanned(sh.hotspot_ID)
 ) {
           logHotspotBucketTrace({
@@ -5294,7 +5473,7 @@ if (!sharedFeasibility.feasible) {
         }
 
      if (
-  !preserveScopedHotspot &&
+  (!preserveScopedHotspot || isExplicitUserViaHotspot) &&
   rejectDuplicatePlanHotspot(hotspotId, {
     routeId: Number(
       route.itinerary_route_ID || 0,
@@ -5813,7 +5992,7 @@ if (!sharedFeasibility.feasible) {
         .map((h) => Number((h as any).hotspot_ID || 0))
         .filter((id) => id > 0 && !isHotspotAlreadyPlanned(id));
 
-      if (isCycle4GapFillRoute && optimizationCycle === MAX_SCHEDULER_OPTIMIZATION_CYCLES) {
+      if (viaSelectedIds.length === 0 && isCycle4GapFillRoute && optimizationCycle === MAX_SCHEDULER_OPTIMIZATION_CYCLES) {
         const jsDayForGapFill = route.itinerary_route_date
           ? new Date(route.itinerary_route_date).getDay()
           : 0;
@@ -6612,7 +6791,8 @@ if (!sharedCycle4Feasibility.feasible) {
  // CYCLE 5: MANUAL_HOTSPOT_FORCE_INSERT
  // ================================================================
  // Force-insert any remaining manual hotspots by removing lower-priority auto hotspots if needed
-      {
+ // Explicit Via Route selections must never enter this destructive fallback.
+      if (viaSelectedIds.length === 0) {
         if (this.verboseTimelineProofLogs) {
           this.logBookingRule({
             rule: 'CYCLE5_MANUAL_HOTSPOT_FORCE_INSERT_START',
@@ -6740,7 +6920,7 @@ if (!sharedCycle4Feasibility.feasible) {
  Number((row as any).item_type || 0) === 4 // Only hotspot segments
               ) {
                 const rowHotspotId = Number((row as any).hotspot_ID || 0);
-                if (rowHotspotId > 0 && rowHotspotId !== manualHotspotId) {
+                if (rowHotspotId > 0 && rowHotspotId !== manualHotspotId && !viaSelectedIds.includes(rowHotspotId)) {
                   const rowHotspotData = hotspotMap.get(rowHotspotId);
                   const priority = Number((rowHotspotData as any)?.hotspot_priority ?? 0);
                   autoHotspotsOnRoute.push({
@@ -8072,6 +8252,19 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
             break;
           }
 
+          // A selected-only visit is an explicit booking choice. Do not silently
+          // trim it to make a return trip fit; show a correct day-specific 400.
+          const selectedVisitsToTrim = hotspotRows.slice(removalStartIndex)
+            .filter((row: any) =>
+              Number(row?.itinerary_route_ID || 0) === Number(route.itinerary_route_ID || 0) &&
+              Number(row?.item_type || 0) === 4 &&
+              viaSelectedIds.includes(Number(row?.hotspot_ID || 0))
+            ).map((row: any) => Number(row.hotspot_ID));
+          if (selectedVisitsToTrim.length > 0) {
+            throw new BadRequestException(
+              `Day ${(route as any).no_of_days || routeIndex + 1}: selected Via Route hotspot(s) ${selectedVisitsToTrim.join(', ')} cannot fit the required return journey to ${departureCityName} by ${secondsToTime(wrapToDay(lastRouteArrivalDeadlineSeconds))}. Choose an earlier trip start or a later permitted end time.`
+            );
+          }
           const removedRows = hotspotRows.splice(removalStartIndex);
           for (const removedRow of removedRows) {
             if (Number(removedRow.item_type ?? 0) === 4 && Number(removedRow.hotspot_ID ?? 0) > 0) {
@@ -8367,7 +8560,10 @@ if (
 
     if (sameCityHotspotPolicyConfig.enabled) {
       const sameCityPolicyViolations = findSameCityPolicyViolations({
-        rows: hotspotRows as any,
+        rows: hotspotRows.filter(row => {
+          const day = scopedRoutes.find(r => Number(r.itinerary_route_ID) === Number(row.itinerary_route_ID));
+          return !day || !normaliseViaSelectedHotspotIds((day as any).via_selected_hotspot_ids).includes(Number(row.hotspot_ID));
+        }) as any,
         allHotspots: allHotspots as any,
         contexts: sameCityRoutePolicyContexts,
         config: sameCityHotspotPolicyConfig,
@@ -8393,6 +8589,21 @@ if (
       }
     }
 
+    for (const inspectedRoute of scopedRoutes as any[]) {
+      const requested = normaliseViaSelectedHotspotIds(inspectedRoute.via_selected_hotspot_ids);
+      if (!requested.length) continue;
+      const built = (hotspotRows as any[])
+        .filter(row => Number(row?.itinerary_route_ID) === Number(inspectedRoute.itinerary_route_ID) && Number(row?.item_type) === 4)
+        .map(row => Number(row.hotspot_ID));
+      const missing = requested.filter(id => !built.includes(id));
+      const schedulingReasons = viaSelectedPreflightFailures.get(Number(inspectedRoute.itinerary_route_ID || 0));
+      if (missing.length > 0 && schedulingReasons?.length) {
+        throw new BadRequestException(
+          `Day ${Number(inspectedRoute.no_of_days || 1)}: ${missing.length} of ${requested.length} selected Via Route hotspots could not be scheduled within the available travel/operating-hours checks. ` +
+          schedulingReasons.slice(0, 3).join('; ') + '. Choose an earlier arrival, a later permitted route end, or fewer hotspots.'
+        );
+      }
+    }
     return { hotspotRows, parkingRows, routeRejectionSummaryByRoute };
   }
 

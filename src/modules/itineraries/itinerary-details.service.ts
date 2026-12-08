@@ -550,6 +550,7 @@ days: {
   startTime: string;
   endTime: string;
   viaRoutes: { id: number; name: string }[];
+  viaSelectedHotspotIds?: number[];
   segments: any[];
 }[]; // already shaped for FE (Start/Travel/Attraction/Return)
 
@@ -4954,6 +4955,8 @@ sightseeingDistance, // local sightseeing separately
   endTime: dayEndTimeText,
   departureTime: this.formatTime(plan.trip_end_date_and_time as any),
   viaRoutes: viaRoutesList,
+  viaSelectedHotspotIds: Array.isArray((route as any).via_selected_hotspot_ids)
+    ? (route as any).via_selected_hotspot_ids : [],
  needsRebuild: false,
   excludedHotspotIds: Array.from(excludedIds.values()),
   segments,
