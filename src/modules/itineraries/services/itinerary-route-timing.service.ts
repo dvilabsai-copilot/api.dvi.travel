@@ -567,7 +567,9 @@ planUpdateData.transport_early_arrival_location_name =
       });
 
  // 4) Rebuild itinerary timeline rows (same core build as createPlan hotspot stage)
-      const rebuildResult = await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId);
+      const rebuildResult = isDay1RouteUpdated
+        ? await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId)
+        : await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId, undefined, { scopeToRouteId: normalizedRouteId });
       await this.routeVehicleRestrictions.assertPersistedPlan(
         normalizedPlanId,
         `route-time:${normalizedPlanId}:${normalizedRouteId}`,

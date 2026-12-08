@@ -1,4 +1,5 @@
 import { createDailyScheduleEvaluator, validateDailyDraft } from './daily-optimization-scheduler';
+import { visitsRepeatVenue } from './sightseeing-venue-identity';
 import { MAX_DRAFT_STOPS, type DraftRoadContext, type DraftStop } from './daily-optimization.types';
 
 export type StayPreference = 'general' | 'family' | 'pilgrimage' | 'heritage' | 'adventure';
@@ -29,6 +30,8 @@ function optionsForStay({ days, ratings, preference, required, mustVisit = [], t
   const essential = new Set(mustVisit);
   const protectedIds = new Set([...required, ...essential]);
   const fixedIds = new Set(days.flatMap(context => context.day.fixed.map(stop => stop.id)));
+  const catalogue = new Map(days.flatMap(context => context.day.candidates.map(venue => [venue.id, venue] as const)));
+  const occupiedVenues = [...fixedIds, ...required].flatMap(id => catalogue.get(id)?.physicalVenueId ?? []);
   const markets = days.map(context => new Map(context.eligible.map(stop => [stop.id, stop])));
   const priorities = [...new Set(days.flatMap(context => context.eligible.map(stop => masterPriority(stop.priority))))]
     .sort((a, b) => a - b);
@@ -42,6 +45,7 @@ function optionsForStay({ days, ratings, preference, required, mustVisit = [], t
     return caches[index].get(key) ?? null;
   };
   function evaluate(orders: DraftStop[][], supplied?: Schedule[]): Option | null {
+    if (visitsRepeatVenue(orders.flatMap(order => order.map(stop => stop.id)), catalogue, occupiedVenues)) return null;
     const schedules = supplied ?? orders.map((stops, index) => fit(index, stops));
     const selected = new Set(fixedIds);
     const coverage = new Map<number, number>();
@@ -157,7 +161,9 @@ export function planDestinationStay(input: Input, manualOrders?: DraftStop[][]) 
     const reasons = [...new Set(days.flatMap(context => context.ineligible.filter(item => item.id === id).map(item => item.reason)))];
     return { id, name: all.get(id)?.name ?? `Hotspot ${id}`, priority: all.get(id)?.priority ?? null,
       required: required.includes(id), essential: essentials.includes(id),
-      reason: feasibleAlone ? 'A standalone visit fits. The selected combination protects mandatory visits and ranks higher on DVi priority or route fit.' :
+      reason: all.get(id)?.physicalVenueId !== undefined && [...selected].some(other =>
+        all.get(other)?.physicalVenueId === all.get(id)?.physicalVenueId) ? 'Another route record for this physical attraction is already scheduled.' :
+        feasibleAlone ? 'A standalone visit fits. The selected combination protects mandatory visits and ranks higher on DVi priority or route fit.' :
         reasons.length ? reasons.join(' ') : 'No feasible full visit was found within the available route, opening windows and commitments.' };
   });
   const totals = results.reduce((sum, result) => {

@@ -4,6 +4,14 @@ import { approvedWallClock, readApprovedRebuildRows } from '../engines/helpers/a
 
 type Db = Prisma.TransactionClient;
 
+export function itineraryAutomaticOptimizationEnabled() {
+  return process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED === 'true';
+}
+
+export function itineraryAiTemplatePublishingEnabled() {
+  return process.env.ITINERARY_AI_TEMPLATE_PUBLISHING_ENABLED === 'true';
+}
+
 export function itineraryApprovalEnabled() {
   try {
     return new URL(process.env.DATABASE_URL ?? '').pathname === '/dvi_staging_preview';
@@ -40,7 +48,7 @@ type AppliedDayView = { routeId: number; date: string; timelineHash: string; roa
 
 export async function loadAppliedItineraryDays(db: Db, quote: string, planId: number) {
   const days = new Map<number, AppliedDayView>();
-  if (!itineraryApprovalEnabled()) return days;
+  if (!itineraryApprovalEnabled() && !itineraryAutomaticOptimizationEnabled()) return days;
   const rows = await db.dvi_destination_planning_runs.findMany({ where: { scope: quote, kind: { in: ['apply', 'apply-rollback'] } },
     orderBy: { id: 'desc' }, take: 40, select: { id: true, kind: true, result: true, request: true } });
   const restored = new Set<number>();
@@ -91,7 +99,7 @@ export async function itineraryApprovalBaseline(db: Db, planId: number) {
 }
 
 export async function draftApprovalBaseline(db: Db, planId: number) {
-  return itineraryApprovalEnabled() ? itineraryApprovalBaseline(db, planId) : undefined;
+  return itineraryApprovalEnabled() || itineraryAutomaticOptimizationEnabled() ? itineraryApprovalBaseline(db, planId) : undefined;
 }
 
 export async function quoteVenuePrices(db: Db, ids: number[]) {

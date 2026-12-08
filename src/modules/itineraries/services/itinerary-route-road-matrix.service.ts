@@ -5,6 +5,10 @@ export type DirectionalRoadMetric = Readonly<{
   durationMinutes: number;
 }>;
 
+type VerifiedRoadJourney = DirectionalRoadMetric & {
+  segmentDistancesKm: number[];
+};
+
 type RoadPoint = Readonly<{ lat: number; lon: number }>;
 type CoordinateVariant = Readonly<{ point: RoadPoint; count: number }>;
 type Fetcher = typeof fetch;
@@ -69,6 +73,7 @@ export class ItineraryRouteRoadMatrix {
     private readonly metrics: ReadonlyMap<string, DirectionalRoadMetric>,
     private readonly masterPairs: ReadonlySet<string>,
     private readonly routeBase: string,
+    private readonly distanceToleranceMetres: number,
     private readonly timeoutMs: number,
     private readonly request: Fetcher,
   ) {}
@@ -84,12 +89,15 @@ export class ItineraryRouteRoadMatrix {
     if (names.length < 2 || names.some(name => !name) || names.length > maxLocations) {
       throw new Error('Unsupported road-matrix location count.');
     }
-    // Use the existing backend OSRM configuration; never send coordinates to an
-    // implicit public service. The optional table override supports custom gateways.
-    const routeBase = String(env.OSRM_BASE_URL ?? '').trim().replace(/\/+$/, '');
-    if (!/\/route\/v1\/[^/?#]+$/.test(routeBase)) throw new Error('OSRM_BASE_URL must be a route endpoint.');
-    const tableBase = String(env.ROUTE_OPT_OSRM_TABLE_URL ?? '').trim().replace(/\/+$/, '') ||
-      routeBase.replace(/\/route\/v1\//, '/table/v1/');
+    // A dedicated optimizer endpoint pins both requests to one OSRM graph. Other
+    // features can keep using the shared OSRM settings and any custom table gateway.
+    const optimizerRouteBase = env.ROUTE_OPT_OSRM_ROUTE_URL?.trim();
+    const routeBase = (optimizerRouteBase || env.OSRM_BASE_URL?.trim() || '').replace(/\/+$/, '');
+    if (!/\/route\/v1\/[^/?#]+$/.test(routeBase)) {
+      throw new Error('The OSRM route URL must end with /route/v1/<profile>.');
+    }
+    const tableOverride = optimizerRouteBase ? undefined : env.ROUTE_OPT_OSRM_TABLE_URL?.trim().replace(/\/+$/, '');
+    const tableBase = tableOverride || routeBase.replace(/\/route\/v1\//, '/table/v1/');
     for (const endpoint of [routeBase, tableBase]) {
       const url = new URL(endpoint);
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -212,7 +220,10 @@ export class ItineraryRouteRoadMatrix {
         metrics.set(pairKey(names[i], names[j]), { distanceKm: metres / 1000, durationMinutes: seconds / 60 });
       }
     }
-    return new ItineraryRouteRoadMatrix(points, metrics, masterPairs, routeBase, timeoutMs, request);
+    // The same OSRM graph can return slightly different distances from Table and
+    // Route for the same leg. Keep the stricter check for shared or mixed providers.
+    const distanceToleranceMetres = optimizerRouteBase ? 10 : 1;
+    return new ItineraryRouteRoadMatrix(points, metrics, masterPairs, routeBase, distanceToleranceMetres, timeoutMs, request);
   }
 
   get(source: string, destination: string): DirectionalRoadMetric | null {
@@ -229,7 +240,7 @@ export class ItineraryRouteRoadMatrix {
    * Consecutive literal stays are not road transfers. If the provider selects
    * a different road path at a waypoint, fail closed instead of mixing totals.
    */
-  async verifyJourney(chain: readonly string[]): Promise<DirectionalRoadMetric | null> {
+  async verifyJourney(chain: readonly string[]): Promise<VerifiedRoadJourney | null> {
     const stops = chain.filter((name, index) => index === 0 || identity(name) !== identity(chain[index - 1]));
     if (stops.length < 2) return null;
     const points = stops.map(name => this.points.get(identity(name)));
@@ -245,14 +256,24 @@ export class ItineraryRouteRoadMatrix {
       const result = await response.json() as { code?: unknown; routes?: Array<{ distance?: unknown; duration?: unknown; legs?: Array<{ distance?: unknown; duration?: unknown }> }> };
       const route = result?.code === 'Ok' && Array.isArray(result.routes) ? result.routes[0] : undefined;
       if (!route || !positiveMetric(route.distance) || !positiveMetric(route.duration) || !Array.isArray(route.legs) || route.legs.length !== expected.length) return null;
-      // 1 metre / 1 second is provider serialization tolerance, not an allowed
-      // change in route order or a configurable distance-saving threshold.
-      const totals = expected.reduce((sum, metric) => ({ metres: sum.metres + metric!.distanceKm * 1000, seconds: sum.seconds + metric!.durationMinutes * 60 }), { metres: 0, seconds: 0 });
-      const consistent = Math.abs(route.distance - totals.metres) <= 1 && Math.abs(route.duration - totals.seconds) <= 1 &&
+      const expectedTotals = expected.reduce((sum, metric) => ({ metres: sum.metres + metric!.distanceKm * 1000, seconds: sum.seconds + metric!.durationMinutes * 60 }), { metres: 0, seconds: 0 });
+      const consistent = Math.abs(route.distance - expectedTotals.metres) <= this.distanceToleranceMetres &&
+        Math.abs(route.duration - expectedTotals.seconds) <= 1 &&
         route.legs.every((leg, i) => positiveMetric(leg?.distance) && positiveMetric(leg?.duration) &&
-          Math.abs(leg.distance - expected[i]!.distanceKm * 1000) <= 1 &&
+          Math.abs(leg.distance - expected[i]!.distanceKm * 1000) <= this.distanceToleranceMetres &&
           Math.abs(leg.duration - expected[i]!.durationMinutes * 60) <= 1);
-      return consistent ? { distanceKm: route.distance / 1000, durationMinutes: route.duration / 60 } : null;
+      if (!consistent) return null;
+
+      const routedLegs = route.legs as Array<{ distance: number; duration: number }>;
+      const routedTotals = routedLegs.reduce((sum, leg) => ({ metres: sum.metres + leg.distance, seconds: sum.seconds + leg.duration }), { metres: 0, seconds: 0 });
+      const roundingTolerance = Math.max(1, (routedLegs.length + 1) * 0.05);
+      if (Math.abs(route.distance - routedTotals.metres) > roundingTolerance ||
+          Math.abs(route.duration - routedTotals.seconds) > roundingTolerance) return null;
+
+      let legIndex = 0;
+      const segmentDistancesKm = chain.slice(1).map((name, index) =>
+        identity(name) === identity(chain[index]) ? 0 : routedLegs[legIndex++].distance / 1000);
+      return { distanceKm: route.distance / 1000, durationMinutes: route.duration / 60, segmentDistancesKm };
     } catch {
       return null;
     }

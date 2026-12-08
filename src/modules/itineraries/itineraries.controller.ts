@@ -18,6 +18,7 @@ import {
   ParseIntPipe,
 Logger,
   BadRequestException,
+  Header,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
@@ -84,6 +85,8 @@ import { HotelStayBlockValidationService } from './services/hotel-stay-block-val
 import { SameCityCrossDayOptimizerService } from './services/same-city-cross-day-optimizer.service';
 import { SupplierVoucherService } from './services/supplier-voucher.service';
 import { ItineraryAccessService } from './services/itinerary-access.service';
+import { ItineraryAutomaticOptimizationService } from './services/itinerary-automatic-optimization.service';
+import { itineraryAutomaticOptimizationEnabled } from './services/itinerary-approval-state';
 import { SystemRole as SavedLegRole, getRoleId as getSavedLegRole, isLegacyTravelExpertUser as isSavedLegLegacyTE } from '../auth/constants/system-role.constants';
 import { isAgentRole } from './utils/itinerary-cost-visibility.util';
 import { HotelBlockingService } from './services/hotel-blocking.service';
@@ -135,6 +138,7 @@ private readonly sameCityCrossDayOptimizerService: SameCityCrossDayOptimizerServ
 private readonly itineraryAccessService: ItineraryAccessService,
     private readonly supplierVoucherService: SupplierVoucherService,
 private readonly hotelBlockingService: HotelBlockingService,
+private readonly automaticOptimization: ItineraryAutomaticOptimizationService,
   ) {}
 
   private parseClipboardGroupTypes(query: Record<string, any>): number[] {
@@ -508,6 +512,7 @@ const result = await this.svc.createPlan(
   shouldOptimizeRoute,
   type,
 );
+  await this.automaticOptimization.afterSave(Number(result?.planId), editor, 'save');
 
   this.logger.log(`[ITINERARY_CREATE_TIMING] response ${JSON.stringify({
         planId: (result as any)?.planId || null,
@@ -606,6 +611,11 @@ const result = await this.svc.createPlan(
 );
 if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.redirectTo || '/latest-itinerary');
 
+    // Pair the timeline with the job state observed before reading its rows. If a write
+    // commits during this read, the pending state tells Details to fetch the saved result.
+    const automaticOptimization = itineraryAutomaticOptimizationEnabled()
+      ? { enabled: true, run: await this.automaticOptimization.status(quoteId) }
+      : { enabled: false, run: null };
     const groupTypeNum = groupType !== undefined ? Number(groupType) : undefined;
     const details = await this.detailsService.getItineraryDetails(
       quoteId,
@@ -621,7 +631,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
       }));
       details.quoteRevision.entries = entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     }
-    return details;
+    return { ...details, automaticOptimization };
   }
 
   @Patch(':id/hotel-recommendation')
@@ -635,6 +645,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     this.itineraryAccessService.assertVehicleAgentHotelMutation(user);
     await this.itineraryAccessService.assertCanEditPlan(planId, user);
     const quoteId = await this.svc.saveHotelRecommendation(planId, body?.groupType);
+    await this.automaticOptimization.afterSave(planId, user, 'hotel');
     return this.getItineraryDetails(quoteId, req);
   }
 
@@ -1883,10 +1894,12 @@ async getAvailableActivities(
   async selectHotel(@Body() body: any, @Req() req: Request) {
     this.itineraryAccessService.assertVehicleAgentHotelMutation((req as any).user);
     await this.itineraryAccessService.assertCanEditPlan(Number(body.planId), (req as any).user);
-    return this.svc.selectHotel({
+    const result = await this.svc.selectHotel({
       ...body,
       requestedBy: Number((req as any).user?.userId || 1),
     });
+    await this.automaticOptimization.afterSave(Number(body.planId), (req as any).user, 'hotel');
+    return result;
   }
 
   @Post('hotels/select-intent')
@@ -1894,10 +1907,12 @@ async getAvailableActivities(
   async selectHotelIntent(@Body() body: any, @Req() req: Request) {
     this.itineraryAccessService.assertVehicleAgentHotelMutation((req as any).user);
     await this.itineraryAccessService.assertCanEditPlan(Number(body.planId), (req as any).user);
-    return this.svc.selectHotelIntent({
+    const result = await this.svc.selectHotelIntent({
       ...body,
       requestedBy: Number((req as any).user?.userId || 1),
     });
+    await this.automaticOptimization.afterSave(Number(body.planId), (req as any).user, 'hotel');
+    return result;
   }
 
   @Post('hotels/select-intent-preview')
@@ -1947,11 +1962,13 @@ async getAvailableActivities(
   async bulkSaveHotels(@Body() body: { planId: number; hotels: any[] }, @Req() req: Request) {
     this.itineraryAccessService.assertVehicleAgentHotelMutation((req as any).user);
     await this.itineraryAccessService.assertCanEditPlan(Number(body.planId), (req as any).user);
-    return this.svc.bulkSaveHotels(
+    const result = await this.svc.bulkSaveHotels(
       body.planId,
       body.hotels,
       Number((req as any).user?.userId || 1),
     );
+    await this.automaticOptimization.afterSave(Number(body.planId), (req as any).user, 'hotel');
+    return result;
   }
 
   @Post('vehicles/select-vendor')
@@ -3003,6 +3020,7 @@ const clientIp = String(
     },
     @Req() req: any,
   ) {
+    if (itineraryAutomaticOptimizationEnabled()) await this.itineraryAccessService.assertCanEditPlan(planId, req.user);
     return this.svc.confirmManualHotspotFitHere(
       planId,
       {
@@ -3096,6 +3114,32 @@ const clientIp = String(
     return result;
   }
 
+  @Post(':planId/automatic-sightseeing/improve')
+  @ApiOperation({ summary: 'Request a fresh AI sightseeing optimization for an editable quotation' })
+  improveSightseeing(@Param('planId', ParseIntPipe) planId: number, @Req() req: Request) {
+    return this.automaticOptimization.improveWithAi(planId, (req as any).user);
+  }
+
+  @Post(':planId/automatic-sightseeing')
+  @ApiOperation({ summary: 'Schedule selected hotspots together in the destination stay' })
+  addAutomaticSightseeing(@Param('planId', ParseIntPipe) planId: number,
+    @Body() body: { routeId?: number; hotspotIds?: number[] }, @Req() req: Request) {
+    const routeId = Number(body?.routeId);
+    if (!Number.isSafeInteger(routeId) || routeId <= 0) throw new BadRequestException('Select an itinerary day.');
+    return this.automaticOptimization.addVisits(planId, routeId, body?.hotspotIds, (req as any).user);
+  }
+
+  @Get(':quoteId/automatic-sightseeing')
+  @Header('Cache-Control', 'no-store')
+  async automaticSightseeingStatus(@Param('quoteId') quoteId: string, @Req() req: Request, @Query('run') run?: string) {
+    if (!itineraryAutomaticOptimizationEnabled()) throw new NotFoundException();
+    const decision = await this.itineraryAccessService.getQuoteAccessDecision(quoteId, (req as any).user);
+    if (!decision.exists || !decision.allowed) throw new NotFoundException();
+    const runId = run === undefined ? undefined : Number(run);
+    if (runId !== undefined && (!Number.isSafeInteger(runId) || runId <= 0)) throw new BadRequestException('Invalid optimization run.');
+    return this.automaticOptimization.status(quoteId, runId);
+  }
+
   @Delete(':id/manual-hotspot/:hotspotId')
   @ApiOperation({ summary: 'Remove a manual hotspot and rebuild timeline' })
   async removeManualHotspot(
@@ -3117,7 +3161,9 @@ const clientIp = String(
     @Req() req: any,
   ) {
     const userId = Number(req.user?.userId ?? 1);
-    return this.svc.rebuildRouteHotspotsForDay(planId, routeId, userId);
+    const result = await this.svc.rebuildRouteHotspotsForDay(planId, routeId, userId);
+    await this.automaticOptimization.afterSave(planId, req.user, 'reset', routeId);
+    return result;
   }
 
   @Post(':planId/routes/:routeId/rebuild-hotspots')
@@ -3130,7 +3176,9 @@ const clientIp = String(
     @Req() req: any,
   ) {
     const userId = Number(req.user?.userId ?? 1);
-    return this.svc.rebuildRouteHotspotsForDay(planId, routeId, userId);
+    const result = await this.svc.rebuildRouteHotspotsForDay(planId, routeId, userId);
+    await this.automaticOptimization.afterSave(planId, req.user, 'reset', routeId);
+    return result;
   }
 
    @Patch(':id/route/:routeId/via-routes')
@@ -3150,7 +3198,9 @@ const clientIp = String(
       throw new ForbiddenException('An authenticated user is required.');
     }
     await this.itineraryAccessService.assertCanEditPlan(planId, viewer);
-    return this.svc.updateDayViaRoutes(planId, routeId, userId, body?.viaRouteIds, body?.expectedViaRouteIds);
+    const result = await this.svc.updateDayViaRoutes(planId, routeId, userId, body?.viaRouteIds, body?.expectedViaRouteIds);
+    await this.automaticOptimization.afterSave(planId, viewer, 'route', routeId);
+    return result;
   }
 
   @Patch(':id/route/:routeId/times')
@@ -3172,8 +3222,10 @@ const clientIp = String(
     },
     @Req() req: any,
   ) {
-    const userId = Number(req.user?.userId ?? 1);
-    return this.svc.updateRouteTimes(
+    const userId = Number(req.user?.userId);
+    if (!Number.isSafeInteger(userId) || userId <= 0) throw new ForbiddenException('An authenticated user is required.');
+    await this.itineraryAccessService.assertCanEditPlan(planId, req.user);
+    const result = await this.svc.updateRouteTimes(
       planId,
       routeId,
       body.startTime,
@@ -3187,6 +3239,8 @@ const clientIp = String(
       body.changeType,
       userId,
     );
+    await this.automaticOptimization.afterSave(planId, req.user, 'route', routeId);
+    return result;
   }
 
   @Post(':id/cross-day-optimizer/dry-run')

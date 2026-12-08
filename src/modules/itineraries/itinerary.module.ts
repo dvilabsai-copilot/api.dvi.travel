@@ -52,6 +52,7 @@ import { TripAdvisorService } from './services/trip-advisor.service';
 import { DailyOptimizationController } from './daily-optimization.controller';
 import { ItineraryApprovalController } from './itinerary-approval.controller';
 import { ItineraryApprovalService } from './services/itinerary-approval.service';
+import { ItineraryAutomaticOptimizationService } from './services/itinerary-automatic-optimization.service';
 import { DailyOptimizationContextService } from './services/daily-optimization-context';
 import { DailyOptimizationService } from './services/daily-optimization.service';
 import { SightseeingTemplatesController } from './sightseeing-templates.controller';
@@ -161,6 +162,7 @@ import { TboVoucherRetryScheduler } from './services/tbo-voucher-retry.scheduler
     DestinationIntelligenceService,
     DestinationStayService,
     ItineraryApprovalService,
+    ItineraryAutomaticOptimizationService,
  // core services
     ItinerariesService,
     ItineraryDetailsService,

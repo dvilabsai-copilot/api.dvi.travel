@@ -4,6 +4,7 @@ import { TimelineSlotPolicyService } from '../engines/helpers/timeline-slot-poli
 import { secondsToTime } from '../engines/helpers/time.helper';
 import { visitOptions } from './automatic-hotspot-preview.optimizer';
 import { END, MAX_DRAFT_STOPS, START, venueRef, type DraftRoadContext, type DraftRoads, type DraftStop, type EligibleStop, type FixedStop, type SavedDay } from './daily-optimization.types';
+import { visitsRepeatVenue } from './sightseeing-venue-identity';
 import { tripAdvisorRoadTable, type RoadLeg } from './trip-advisor-road';
 
 const slots = new TimelineSlotPolicyService();
@@ -86,7 +87,8 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads): DraftRoa
   for (const candidate of day.candidates) {
     if (fixed.has(candidate.id)) continue;
     const needsAdmission = candidate.hours !== 'closed' && admissionUnconfirmed(candidate);
-    const reason = candidate.routingHold ? 'Venue entrance coordinates need review before routing.' :
+    const reason = candidate.venueScheduledElsewhere && !candidate.explicitVenueRepeat ? 'This physical attraction is already on the itinerary.' :
+      candidate.routingHold ? 'Venue entrance coordinates need review before routing.' :
       candidate.hours === 'closed' ? 'Closed on this date.' :
       needsAdmission ? 'The session or admission needs separate confirmation.' :
       candidate.hours === 'unknown' ? 'Opening hours are unknown.' :
@@ -144,6 +146,50 @@ function timedLeg(leg: RoadLeg, at: number, final: boolean, lunch: boolean) {
   return { departPrevious, arrive: departPrevious + bufferedDriveMinutes, roadMinutes, bufferedDriveMinutes, km };
 }
 
+/** Validate the saved clock times with the same directional legs and lunch policy as proposals. */
+export function savedSightseeingConflict(context: DraftRoadContext) {
+  const { day, roads, eligible } = context;
+  const { stops, arrival } = day.saved;
+  const policy = arrivalPolicy(day);
+  if (day.blockers.length) return day.blockers[0];
+  if (arrival === null || arrival > policy.target ||
+      (day.departureKind && (day.departure === null || arrival > day.departure - policy.minutes))) {
+    return 'The saved itinerary does not demonstrate the required arrival margin.';
+  }
+  if (stops.filter(stop => stop.kind === 'via').map(stop => stop.ref).join(',') !== day.vias.map(via => via.ref).join(',')) {
+    return 'The saved itinerary does not show every required via in order.';
+  }
+  const travel = lookup(roads);
+  const candidates = new Map(day.candidates.map(stop => [venueRef(stop.id), stop]));
+  const editable = new Set(eligible.map(stop => venueRef(stop.id)));
+  if (day.fixed.some(fixed => !stops.some(stop => stop.ref === fixed.ref &&
+      stop.start !== null && stop.end !== null && stop.start <= fixed.start && stop.end >= fixed.end))) {
+    return 'The saved itinerary does not show every fixed commitment.';
+  }
+  let previous = START;
+  let time = day.start;
+  for (const { ref, name, kind, start, end } of [...stops, { ref: END, name: 'arrival', kind: 'end', start: arrival, end: arrival }]) {
+    if (start === null || end === null || end < start) return `The saved time for ${name} could not be verified.`;
+    const leg = travel(previous, ref);
+    if (!leg || timedLeg(leg, time, ref === END, day.lunch).arrive > start) {
+      return `The saved travel time to ${name} could not be verified.`;
+    }
+    if (kind === 'fixed' || kind === 'visit') {
+      const venue = candidates.get(ref);
+      if (!venue || admissionUnconfirmed(venue) || venue.hours === 'closed' ||
+          (kind === 'visit' && !editable.has(ref)) ||
+          !(venue.bookedAdmission || venue.windows.some(window => start >= window.start && end <= window.end &&
+            start <= (window.lastEntry ?? window.end))) ||
+          (day.lunch && overlapsLunch(start * 60, end * 60))) {
+        return `The saved time for ${name} conflicts with current visit constraints.`;
+      }
+    }
+    previous = ref;
+    time = end;
+  }
+  return null;
+}
+
 function fixedGroups(fixed: FixedStop[]) {
   const groups: FixedStop[] = [];
   for (const item of fixed) {
@@ -174,7 +220,7 @@ function prepareDay({ day, roads, eligible }: DraftRoadContext) {
 
 function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: ReturnType<typeof prepareDay>, chosen: DraftStop[], cutoff: number,
   reserve?: ReadonlySet<number>) {
-  if (!roads || day.blockers.length) return null;
+  if (!roads || day.blockers.length || visitsRepeatVenue(chosen.map(stop => stop.id), editable)) return null;
   let frontier: State[] = [{ ref: START, time: day.start, next: 0, anchor: 0, via: 0, fallbacks: 0, visits: [] }];
   for (let level = 0; level < chosen.length + fixed.length + day.vias.length; level++) {
     const best = new Map<string, State>();

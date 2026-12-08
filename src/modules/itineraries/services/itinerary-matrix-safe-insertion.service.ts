@@ -2,6 +2,8 @@
 
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
+import { itineraryAutomaticOptimizationEnabled } from './itinerary-approval-state';
+import { isFitHereMeal } from './itinerary-fit-here-validation';
 import { TimeConverter } from '../engines/helpers/time-converter';
 
 type ManualHotspotTimingPolicy = any;
@@ -965,7 +967,7 @@ export class ItineraryMatrixSafeInsertionService {
     }
 
  // Route-local travel persistence in timeline order (without global rebuild).
-    const travelRows = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
+    const routeTravelRows = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
       where: {
         itinerary_plan_ID: planId,
         itinerary_route_ID: routeId,
@@ -978,6 +980,10 @@ export class ItineraryMatrixSafeInsertionService {
         { route_hotspot_ID: 'asc' },
       ],
     });
+
+    // A saved meal is a fixed break, even though travel and breaks share item type 3.
+    const strictMeals = itineraryAutomaticOptimizationEnabled() && params.trustedPreviewConfirmation === true;
+    const travelRows = strictMeals ? routeTravelRows.filter((row: any) => !isFitHereMeal(row)) : routeTravelRows;
 
     const timelineRows = Array.isArray(adjustedTimeline) ? adjustedTimeline : [];
     const isAttractionRowForApply = (row: any): boolean => {
@@ -1069,7 +1075,7 @@ export class ItineraryMatrixSafeInsertionService {
     };
 
     const finalTravelSegments = (adjustedTimeline || [])
-      .filter((row: any) => String(row?.type || '').toLowerCase() === 'travel');
+      .filter((row: any) => String(row?.type || '').toLowerCase() === 'travel' && (!strictMeals || !isFitHereMeal(row)));
 
     for (let idx = 0; idx < finalTravelSegments.length; idx += 1) {
       const seg = finalTravelSegments[idx];
@@ -1121,9 +1127,18 @@ export class ItineraryMatrixSafeInsertionService {
           ? resolvedDistanceKm
           : resolvedDistanceKm ?? distance;
 
+      const isTravelToHotel = Number(seg?.item_type || 0) === 5
+        || String(seg?.toName || seg?.displayToName || '').trim().toLowerCase() === 'hotel'
+        || String(seg?.text || seg?.name || '').toLowerCase().includes('travel to hotel');
+      const travelType = isTravelToHotel ? 5 : 3;
+      const via = Number(seg?.allow_via_route) === 1;
       const payload = {
         hotspot_order: idx + 1,
         hotspot_ID: 0,
+        // A reused type-3 row may have been a leisure break or a different road leg.
+        // Keep the validated segment's classification when writing it back.
+        ...(strictMeals && { item_type: travelType, allow_break_hours: 0,
+          allow_via_route: Number(via), via_location_name: via ? seg.via_location_name : null }),
         hotspot_traveling_time: this.minutesToUtcTimeDate(Math.max(0, duration)),
         hotspot_travelling_distance: Number.isFinite(normalizedDistance as number) && Number(normalizedDistance) > 0
           ? String(Number(normalizedDistance).toFixed(2))
@@ -1139,14 +1154,11 @@ export class ItineraryMatrixSafeInsertionService {
           data: payload,
         });
       } else {
-        const isTravelToHotel = Number(seg?.item_type || 0) === 5
-          || String(seg?.toName || seg?.displayToName || '').trim().toLowerCase() === 'hotel'
-          || String(seg?.text || seg?.name || '').toLowerCase().includes('travel to hotel');
         await (tx as any).dvi_itinerary_route_hotspot_details.create({
           data: {
             itinerary_plan_ID: planId,
             itinerary_route_ID: routeId,
-            item_type: isTravelToHotel ? 5 : 3,
+            item_type: travelType,
             hotspot_ID: 0,
             itinerary_travel_type_buffer_time: this.minutesToUtcTimeDate(0),
             createdby: userId,

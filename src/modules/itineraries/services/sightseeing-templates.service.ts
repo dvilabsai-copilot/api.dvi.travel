@@ -13,6 +13,8 @@ import { cityKey, type IntelligenceEntry } from './destination-intelligence.serv
 export type TemplateVersion = dvi_hotspot_day_plan_versions;
 export type TemplateDefinition = { profile: ReuseProfile; start: number; end: number };
 export type TemplateWindow = { start: number; end: number };
+type TemplateDb = Prisma.TransactionClient;
+const aiApprovalSource = 'approved-ai-improvement';
 export const templateJson = (value: unknown) => value as Prisma.InputJsonValue;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const active = { status: 1, deleted: 0 };
@@ -64,30 +66,126 @@ export class SightseeingTemplatesService {
   constructor(private readonly db: PrismaService, private readonly contexts: DailyOptimizationContextService) {}
 
   async matches(profile: ReuseProfile, day: SavedDay) {
-    if (!profile.sightseeingAllowed || !['active', 'own'].includes(profile.vehicle)) return [];
+    if (!profile.sightseeingAllowed || !['active', 'own'].includes(profile.vehicle) ||
+        profile.weekday !== new Date(day.date).getUTCDay()) return [];
     const rows = await this.db.dvi_hotspot_day_plan_versions.findMany({ where: {
       route_key: profile.routeKey, profile_key: reusableProfileKey(profile), active_key: { not: null },
     }, orderBy: { approved_at: 'desc' } });
+    const systemApproved = (version: TemplateVersion) => (version.verification as { source?: string } | null)?.source === aiApprovalSource;
     const distance = (definition: TemplateDefinition) => Math.abs(day.start - definition.start) + Math.abs(day.deadline - definition.end);
     return rows.map(row => ({ row, definition: row.definition as unknown as TemplateDefinition, stops: approvedStops(row.stops) ?? [] }))
       .filter(({ definition, stops }) => stops.length && day.deadline > definition.start && day.start < definition.end)
-      .sort((a, b) => distance(a.definition) - distance(b.definition) || b.row.id - a.row.id);
+      .sort((a, b) => Number(systemApproved(a.row)) - Number(systemApproved(b.row)) ||
+        distance(a.definition) - distance(b.definition) || b.row.id - a.row.id);
   }
 
-  async list(query: string, before?: number) {
-    const search = query.trim().toLowerCase();
-    // Show the latest revision for each variant, while preserving its independently active approval.
-    const batches = await this.db.dvi_hotspot_day_plan_versions.groupBy({ by: ['template_key'],
-      where: search ? { OR: ['from', 'to'].map(side => ({ definition: { path: `$.profile.${side}.id`, string_contains: search } })) } : undefined,
-      _max: { id: true }, orderBy: { _max: { id: 'desc' } },
-      having: before ? { id: { _max: { lt: before } } } : undefined, take: 31 });
-    const keys = batches.slice(0, 30).map(batch => batch.template_key);
+  async saveApprovedAi(tx: TemplateDb, input: {
+    applicationId: number; draft: { kind: 'daily' | 'stay'; id: number }; actor: number;
+    days: { profile: ReuseProfile; roads: DraftRoadContext; validation: ReturnType<typeof validateDailyDraft> }[];
+  }) {
+    const days = input.days.flatMap(({ profile, roads, validation }) => {
+      const { day } = roads;
+      const stops = approvedStops(validation.placed);
+      if (!stops || !profile.sightseeingAllowed || !['active', 'own'].includes(profile.vehicle) ||
+          day.start >= day.deadline || profile.weekday !== new Date(day.date).getUTCDay()) return [];
+      const templateValidation = resolveTemplateOrder(roads, stops);
+      if (!templateValidation || templateValidation.blockers.length || templateValidation.skipped.length ||
+          !templateValidation.proposed?.road || templateValidation.proposed.arrival > templateValidation.policy.target) return [];
+      const definition = { profile, start: day.start, end: day.deadline };
+      const profileKey = reusableProfileKey(profile);
+      const templateKey = digest([aiApprovalSource, profileKey, definition.start, definition.end]);
+      return [{ day, definition, profileKey, templateKey, stops, templateValidation, eligible: roads.eligible }];
+    }).sort((a, b) => a.definition.profile.routeKey.localeCompare(b.definition.profile.routeKey) || a.templateKey.localeCompare(b.templateKey));
+    if (!days.length) return [];
+    const catalogue = await this.catalogue([...new Set(days.flatMap(day => reusableStopIds(day.stops)))], tx);
+    const saved: number[] = [];
+    for (const { day, definition, profileKey, templateKey, stops, templateValidation, eligible } of days) {
+      const routeKey = definition.profile.routeKey;
+      // Serialize template versions for the route across quotation transactions.
+      await tx.dvi_approved_hotspot_day_plans.upsert({ where: { route_key: routeKey }, update: {},
+        create: { route_key: routeKey, stops: [], approved_by: input.actor, approved_at: new Date() } });
+      await tx.$queryRaw(Prisma.sql`SELECT route_key FROM dvi_approved_hotspot_day_plans WHERE route_key = ${routeKey} FOR UPDATE`);
+      const latest = await tx.dvi_hotspot_day_plan_versions.findFirst({ where: { template_key: templateKey }, orderBy: { version: 'desc' } });
+      // A disabled variant, human revision or pending human draft needs administrator review.
+      if (latest && (latest.disabled_at || !latest.approved_at ||
+          (latest.verification as { source?: string } | null)?.source !== aiApprovalSource)) continue;
+      const dependencyHash = this.dependencies(definition, stops, catalogue, true);
+      if (latest?.active_key && latest.dependency_hash === dependencyHash && digest(approvedStops(latest.stops)) === digest(stops)) {
+        saved.push(latest.id);
+        continue;
+      }
+      await tx.dvi_hotspot_day_plan_versions.updateMany({ where: { active_key: templateKey }, data: { active_key: null } });
+      const row = await tx.dvi_hotspot_day_plan_versions.create({ data: {
+        route_key: routeKey, profile_key: profileKey, template_key: templateKey,
+        version: (latest?.version ?? 0) + 1, active_key: templateKey, definition: templateJson(definition), stops: templateJson(stops),
+        source_quote: day.quoteId, source_day: day.day, source_date: day.date, source_draft: input.draft.id,
+        created_by: input.actor, approved_at: new Date(), dependency_hash: dependencyHash,
+        verification: templateJson({ kind: 'current-data', orderFits: true, dependencyVersion: 2,
+          source: aiApprovalSource, applicationId: input.applicationId, draftKind: input.draft.kind,
+          quote: day.quoteId, day: day.day, date: day.date, checkedAt: new Date(), dependencyHash,
+          validation: templateValidation, eligible: eligible.map(({ id, name }) => ({ id, name })) }),
+      } });
+      saved.push(row.id);
+    }
+    return saved;
+  }
+
+  async retireRolledBackAi(tx: TemplateDb, applicationId: number) {
+    await tx.dvi_hotspot_day_plan_versions.updateMany({ where: { active_key: { not: null }, AND: [
+      { verification: { path: '$.source', equals: aiApprovalSource } },
+      { verification: { path: '$.applicationId', equals: applicationId } },
+    ] }, data: { active_key: null } });
+  }
+
+  async cities() {
+    const routes = await this.db.$queryRaw<{ from: string; to: string; via: string | null }[]>`
+      SELECT DISTINCT route.from_city AS \`from\`, route.to_city AS \`to\`, route.via_city AS via
+      FROM dvi_hotspot_day_plan_versions
+      CROSS JOIN JSON_TABLE(definition, '$.profile' COLUMNS (
+        from_city VARCHAR(500) PATH '$.from.name',
+        to_city VARCHAR(500) PATH '$.to.name',
+        NESTED PATH '$.vias[*]' COLUMNS (via_city VARCHAR(500) PATH '$.name')
+      )) AS route
+      WHERE route.from_city <> '' AND route.to_city <> ''
+    `;
+    const names = (field: 'from' | 'to' | 'via') =>
+      [...new Set(routes.map(route => route[field]).filter((name): name is string => Boolean(name?.trim())))]
+        .sort((a, b) => a.localeCompare(b, 'en-IN'));
+    return { from: names('from'), to: names('to'), via: names('via'), routes };
+  }
+
+  async list(query: string, before?: number, filters: { from?: string; to?: string; via?: string; exact?: boolean } = {}) {
+    const fromPath = '$.profile.from.id';
+    const toPath = '$.profile.to.id';
+    const search = query.trim();
+    const cityMatches = (city: string, path: string, exact = false) => {
+      const literal = city.toLowerCase().replace(/\s+/g, ' ').replace(/[!%_]/g, '!$&');
+      const pattern = exact ? literal : `%${literal}%`;
+      return Prisma.sql`JSON_SEARCH(definition, 'one', ${pattern}, '!', ${path}) IS NOT NULL`;
+    };
+    const predicates = [
+      ...(search ? [Prisma.sql`(${cityMatches(search, fromPath)} OR ${cityMatches(search, toPath)})`] : []),
+      ...([[filters.from, fromPath], [filters.to, toPath], [filters.via, '$.profile.vias[*].id']] as const)
+        .flatMap(([value, path]) => value?.trim() ? [cityMatches(value.trim(), path, filters.exact)] : []),
+    ];
+    // Every revision shares the route profile. Filter it before applying the latest-version cursor.
+    const batches = await this.db.$queryRaw<{ template_key: string; latest_id: number | bigint }[]>(Prisma.sql`
+      SELECT template_key, MAX(id) AS latest_id
+      FROM dvi_hotspot_day_plan_versions
+      ${predicates.length ? Prisma.sql`WHERE ${Prisma.join(predicates, ' AND ')}` : Prisma.empty}
+      GROUP BY template_key
+      ${before ? Prisma.sql`HAVING MAX(id) < ${before}` : Prisma.empty}
+      ORDER BY latest_id DESC
+      LIMIT 31
+    `);
+    const page = batches.slice(0, 30);
+    const keys = page.map(batch => batch.template_key);
     const rows = await this.db.dvi_hotspot_day_plan_versions.findMany({ where: { template_key: { in: keys },
-      OR: [{ id: { in: batches.slice(0, 30).map(batch => batch._max.id!) } }, { active_key: { not: null } }] }, orderBy: { id: 'desc' } });
+      OR: [{ id: { in: page.map(batch => Number(batch.latest_id)) } }, { active_key: { not: null } }] }, orderBy: { id: 'desc' } });
     const items = await this.describe(rows);
     return { items: keys.map(key => ({ latest: items.find(item => item.templateKey === key)!,
       approved: items.find(item => item.templateKey === key && item.active) ?? null })),
-      next: batches.length > 30 ? batches[29]._max.id : null };
+      next: batches.length > 30 ? Number(page[29].latest_id) : null };
   }
 
   async history(id: number) {
@@ -122,7 +220,7 @@ export class SightseeingTemplatesService {
     const available = await this.db.dvi_hotspot_place.count({ where: { hotspot_ID: { in: ids }, ...active } });
     if (available !== ids.length) throw new BadRequestException('Choose active catalogue hotspots and substitutes.');
     return this.append({ definition: row.definition as unknown as TemplateDefinition, stops, quote: row.source_quote,
-      day: row.source_day, date: row.source_date, draft: row.source_draft }, actor, row.version);
+      day: row.source_day, date: row.source_date, draft: row.source_draft }, actor, row.version, row.template_key);
   }
 
   async check(id: number, reference?: { quote: string; day: number; date: string }) {
@@ -169,10 +267,10 @@ export class SightseeingTemplatesService {
   }
 
   private async append(input: { definition: TemplateDefinition; stops: ApprovedStop[]; quote: string; day: number; date: string;
-    draft: number | null }, actor: number, expectedVersion?: number) {
+    draft: number | null }, actor: number, expectedVersion?: number, existingKey?: string) {
     const { definition, stops, quote, day, date, draft } = input;
     const profileKey = reusableProfileKey(definition.profile);
-    const templateKey = digest([profileKey, definition.start, definition.end]);
+    const templateKey = existingKey ?? digest([profileKey, definition.start, definition.end]);
     if (definition.start >= definition.end || !stops.length) throw new BadRequestException('Choose a valid window and at least one stop.');
     try {
       return await this.db.$transaction(async tx => {
@@ -211,15 +309,15 @@ export class SightseeingTemplatesService {
       validation: result, eligible: context.eligible.map(stop => ({ id: stop.id, name: stop.name })), dependencyHash, dependencyVersion: 2 };
   }
 
-  private async catalogue(ids: number[]) {
+  private async catalogue(ids: number[], db: TemplateDb = this.db) {
     const [venues, timings, verified, intelligence] = await Promise.all([
-      this.db.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: ids }, ...active }, select: { hotspot_ID: true,
+      db.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: ids }, ...active }, select: { hotspot_ID: true,
         hotspot_name: true, hotspot_location: true, hotspot_address: true, hotspot_type: true,
         hotspot_latitude: true, hotspot_longitude: true, hotspot_duration: true, hotspot_priority: true, hotspot_rating: true } }),
-      this.db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active }, orderBy: [{ hotspot_start_time: 'asc' },
+      db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active }, orderBy: [{ hotspot_start_time: 'asc' },
         { hotspot_end_time: 'asc' }, { hotspot_timing_ID: 'asc' }] }),
-      this.db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } } }),
-      this.db.dvi_destination_intelligence_versions.findMany({ where: { active_key: { not: null } },
+      db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } } }),
+      db.dvi_destination_intelligence_versions.findMany({ where: { active_key: { not: null } },
         select: { id: true, destination: true, entries: true, approved_at: true }, orderBy: { destination: 'asc' } }),
     ]);
     return { venues: new Map(venues.map(venue => [venue.hotspot_ID, venue])), timings, intelligence,
