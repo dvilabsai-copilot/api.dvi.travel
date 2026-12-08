@@ -1,6 +1,8 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { BadRequestException, ForbiddenException, HttpException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service';
+import { SystemRole } from '../../auth/constants/system-role.constants';
 import { lockItineraryForRebuild, withRebuildTransactionRetry } from '../utils/rebuild-transaction.util';
 import { approvalHash, itineraryApprovalBaseline, itineraryAutomaticOptimizationEnabled } from './itinerary-approval-state';
 import { ItineraryApprovalService, type ApprovalDraft } from './itinerary-approval.service';
@@ -12,13 +14,21 @@ import { TripAdvisorContextService } from './trip-advisor-context';
 import type { OptimizationSource, OptimizationTrigger } from './itinerary-optimization-evidence';
 
 const kind = 'auto-job';
-const policyVersion = 3;
+const policyVersion = 4;
 const leaseMs = 5 * 60_000;
+const heartbeatMs = 30_000;
+const dayMs = 24 * 60 * 60_000;
+
+export function sightseeingAiLimit(name: string, fallback: number, maximum: number) {
+  const raw = process.env[name];
+  return raw && /^\d+$/.test(raw) ? Math.min(Number(raw), maximum) : fallback;
+}
 type Viewer = ItineraryViewer & { userId?: unknown; isImpersonating?: boolean };
 type Request = { planId: number; trigger: OptimizationTrigger; routeId?: number; requested: number[]; baseline: string; policyVersion: number };
 type Outcome = { days: number[]; state: string; source?: OptimizationSource; reason?: string; application?: number; apiRequests: number;
+  estimatedCostUsd?: number | null;
   omissions?: { id: number; name?: string; reason: string }[] };
-type State = { state: 'queued' | 'running' | 'finished' | 'blocked'; lease?: number; outcomes?: Outcome[]; reason?: string;
+type State = { state: 'queued' | 'running' | 'finished' | 'blocked'; lease?: number; owner?: string; activeScope?: number[]; outcomes?: Outcome[]; reason?: string;
   afterBaseline?: string; placed?: number[]; missing?: number[] };
 type DB = Prisma.TransactionClient;
 const view = (row: { id: number; result: Prisma.JsonValue | null }) => {
@@ -27,7 +37,7 @@ const view = (row: { id: number; result: Prisma.JsonValue | null }) => {
     scope.reason && /unresolved schedule constraint|needs verified start and end coordinates|actual pickup and overnight locations are needed/i.test(scope.reason) ? [{ days: scope.days, reason: scope.reason }] : []);
   return { id: row.id, state, placed, missing, reason, unresolved,
     applied: outcomes?.some(scope => scope.state === 'applied'),
-    usedAi: outcomes?.some(scope => scope.source === 'ai'),
+    usedAi: outcomes?.some(scope => scope.apiRequests > 0 || scope.source === 'ai'),
     issue: outcomes?.find(scope => scope.reason)?.reason };
 };
 
@@ -95,6 +105,8 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
     if (!Number.isSafeInteger(actor) || actor <= 0 || viewer?.isImpersonating) throw new ForbiddenException();
     await this.access.assertCanEditPlan(planId, viewer);
     const result = await withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
+      const fresh = trigger === 'improve';
+      if (fresh) await tx.$queryRaw`SELECT userID FROM dvi_users WHERE userID = ${actor} FOR UPDATE`;
       await lockItineraryForRebuild(tx, planId);
       const plan = await tx.dvi_itinerary_plan_details.findUnique({ where: { itinerary_plan_ID: planId },
         select: { itinerary_quote_ID: true, quotation_status: true, itinerary_preference: true, status: true, deleted: true } });
@@ -108,7 +120,6 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
         throw new NotFoundException('Itinerary day not found.');
       }
       const baseline = await itineraryApprovalBaseline(tx, planId);
-      const fresh = trigger === 'improve';
       const key = approvalHash([policyVersion, planId, baseline, routeId ?? null, requested, ...(fresh ? [trigger] : [])]);
       const recent = await tx.dvi_destination_planning_runs.findMany({ where: { kind, scope: quoteId },
         orderBy: { id: 'desc' }, take: 30, select: { context_hash: true, id: true, request: true, result: true } });
@@ -122,6 +133,7 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
           previous.requested.join(',') === requested.join(',') && state.afterBaseline === baseline);
       });
       if (duplicate) return duplicate;
+      if (fresh) await this.checkImproveBudget(tx, quoteId, actor);
       const request: Request = { planId, routeId, trigger, requested, baseline, policyVersion };
       return tx.dvi_destination_planning_runs.create({ data: {
         kind, scope: quoteId, context_hash: key, actor_id: actor, request: destinationJson(request),
@@ -130,6 +142,24 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
     this.wake();
     return view(result);
+  }
+
+  private async checkImproveBudget(tx: DB, quote: string, actor: number) {
+    const since = new Date(Date.now() - dayMs);
+    const where = { kind, created_at: { gte: since }, request: { path: '$.trigger', equals: 'improve' } };
+    const quoteMax = sightseeingAiLimit('ITINERARY_IMPROVE_MAX_PER_QUOTE_DAY', 3, 100);
+    const actorMax = sightseeingAiLimit('ITINERARY_IMPROVE_MAX_PER_ACTOR_DAY', 12, 500);
+    const cooldown = sightseeingAiLimit('ITINERARY_IMPROVE_COOLDOWN_SECONDS', 120, 86400);
+    const [quoteRuns, actorRuns, recent] = await Promise.all([
+      tx.dvi_destination_planning_runs.count({ where: { ...where, scope: quote } }),
+      tx.dvi_destination_planning_runs.count({ where: { ...where, actor_id: actor } }),
+      tx.dvi_destination_planning_runs.findFirst({ where: { ...where, scope: quote,
+        created_at: { gte: new Date(Date.now() - cooldown * 1000) } }, select: { id: true } }),
+    ]);
+    if (quoteRuns >= quoteMax || actorRuns >= actorMax) {
+      throw new HttpException('The daily Improve with AI limit has been reached. The saved itinerary is still available.', 429);
+    }
+    if (recent) throw new HttpException('Wait before requesting another AI review for this quotation.', 429);
   }
 
   async latest(quote: string, planId: number, runId?: number) {
@@ -154,10 +184,16 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
   }
 
   private async processNext() {
-    const queue = await this.db.dvi_destination_planning_runs.findMany({ where: { kind, OR: [
-      { result: { path: '$.state', equals: 'queued' } }, { result: { path: '$.state', equals: 'running' } },
-    ] }, orderBy: { id: 'asc' }, take: 30 });
-    const next = queue.find(job => ((job.result as State).lease ?? 0) < Date.now());
+    const [candidate] = await this.db.$queryRaw<{ id: number }[]>`
+      SELECT id FROM dvi_destination_planning_runs
+      WHERE kind = ${kind} AND (
+        JSON_UNQUOTE(JSON_EXTRACT(result, '$.state')) = 'queued'
+        OR (JSON_UNQUOTE(JSON_EXTRACT(result, '$.state')) = 'running'
+          AND COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(result, '$.lease')) AS UNSIGNED), 0) < ${Date.now()})
+      )
+      ORDER BY id LIMIT 1
+    `;
+    const next = candidate && await this.db.dvi_destination_planning_runs.findUnique({ where: { id: candidate.id } });
     if (!next) return;
     const request = next.request as Request;
     const claim = await withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
@@ -165,14 +201,35 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
       const current = await tx.dvi_destination_planning_runs.findUniqueOrThrow({ where: { id: next.id } });
       const state = current.result as State;
       if (state.state !== 'queued' && (state.state !== 'running' || (state.lease ?? 0) >= Date.now())) return null;
-      const lease = Date.now() + leaseMs;
-      await this.saveState(tx, next.id, { state: 'running', lease, outcomes: [] });
-      return lease;
+      if (state.state === 'running' && (!state.owner || state.activeScope)) {
+        await this.saveState(tx, next.id, { state: 'blocked', outcomes: state.outcomes,
+          reason: 'The worker stopped during a scheduling step. The saved itinerary was kept. Start a new review if needed.' });
+        return null;
+      }
+      const owner = randomUUID();
+      const claimed = { ...state, state: 'running' as const, owner, lease: Date.now() + leaseMs, outcomes: state.outcomes ?? [] };
+      await this.saveState(tx, next.id, claimed);
+      return claimed;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
     if (!claim) return;
-    const setState = (state: State) => this.saveState(this.db, next.id, state);
+    const setState = (state: State) => this.writeClaim(next.id, claim.owner, state);
+    const heartbeat = setInterval(() => {
+      void this.renewClaim(next.id, claim.owner).catch(error =>
+        this.log.warn(`Optimization lease renewal failed: ${error instanceof Error ? error.name : 'Error'}`));
+    }, heartbeatMs);
+    heartbeat.unref();
+    const outcomes = [...claim.outcomes];
+    let baseline = claim.afterBaseline ?? request.baseline;
     try {
-      if (request.baseline !== await itineraryApprovalBaseline(this.db, request.planId)) {
+      const { actor_id: actor } = next;
+      const user = await this.db.dvi_users.findUnique({ where: { userID: BigInt(actor) },
+        select: { roleID: true, agent_id: true, staff_id: true, guide_id: true, vendor_id: true, status: true, deleted: true, userbanned: true, userapproved: true } });
+      if (!user || user.status !== 1 || user.deleted || user.userbanned ||
+          ((user.roleID === SystemRole.AGENT || user.roleID === SystemRole.VEHICLE_AGENT) && user.userapproved !== 1)) {
+        throw new ForbiddenException();
+      }
+      await this.access.assertCanEditPlan(request.planId, user);
+      if (baseline !== await itineraryApprovalBaseline(this.db, request.planId)) {
         await setState({ state: 'blocked', reason: 'The quotation changed before optimization. The newer itinerary was kept.' });
         return;
       }
@@ -182,9 +239,8 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
       const routeDay = request.routeId ? trip.endpointSources.findIndex(fact => fact.routeId === request.routeId) + 1 : undefined;
       if (routeDay === 0) throw new NotFoundException();
       const scopes = automaticStayScopes(facts, routeDay);
-      const outcomes: Outcome[] = [];
-      let baseline = request.baseline;
-      for (const days of scopes) {
+      const jobLimit = sightseeingAiLimit('ITINERARY_AI_MAX_REQUESTS_PER_JOB', 1, 60);
+      for (const days of scopes.slice(outcomes.length)) {
         if (!days.length || baseline !== await itineraryApprovalBaseline(this.db, request.planId)) {
           outcomes.push({ days, state: 'blocked', reason: 'The saved itinerary changed before this stay could be optimized.', apiRequests: 0 });
           break;
@@ -195,50 +251,67 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
             (day > 1 && !fact.pickupHotel);
         })) {
           outcomes.push({ days, state: 'blocked', reason: 'The actual pickup and overnight locations are needed before optimizing this stay.', apiRequests: 0 });
+          await setState({ state: 'running', outcomes, afterBaseline: baseline });
           continue;
         }
-        const outcome = await this.optimizeScope(next.scope, next.id, next.actor_id, baseline, request, days);
+        const remaining = jobLimit - outcomes.reduce((total, scope) => total + scope.apiRequests, 0);
+        await setState({ state: 'running', activeScope: days, outcomes, afterBaseline: baseline });
+        const outcome = await this.optimizeScope(next.scope, next.id, actor, baseline, request, days, remaining > 0, claim.owner);
         outcomes.push(outcome.evidence);
         baseline = outcome.baseline ?? baseline;
-        await setState({ state: 'running', lease: Date.now() + leaseMs, outcomes });
+        await setState({ state: 'running', outcomes, afterBaseline: baseline });
       }
       const placed = await this.placed(request.planId, request.requested);
       await setState({ state: 'finished', outcomes, afterBaseline: baseline, placed,
         missing: request.requested.filter(id => !placed.includes(id)) });
     } catch (error) {
       this.log.warn(`Optimization run ${next.id} ended: ${error instanceof Error ? error.name : 'Error'}`);
-      await setState({ state: 'blocked', reason: 'Optimization could not finish. The last saved itinerary is available.' });
+      await setState({ state: 'blocked', outcomes, afterBaseline: baseline, reason: error instanceof ForbiddenException
+        ? 'The original editor no longer has access to this quotation.' : 'Optimization could not finish. The last saved itinerary is available.' });
+    } finally {
+      clearInterval(heartbeat);
     }
   }
 
-  private async optimizeScope(quote: string, runId: number, actor: number, baseline: string, request: Request, days: number[]) {
+  private async optimizeScope(quote: string, runId: number, actor: number, baseline: string, request: Request, days: number[],
+    allowAi = true, owner?: string) {
     const evidence: Outcome = { days, state: 'blocked', apiRequests: 0 };
-    const fresh = request.trigger === 'improve';
+    const fresh = request.trigger === 'improve' && allowAi;
+    if (!allowAi && request.trigger === 'improve') evidence.reason = 'The AI request limit was reached. DVi continued with reusable or rules-based schedules.';
     let draft: ApprovalDraft;
+    let usage: unknown;
     try {
       if (days.length === 1 && !request.requested.length) {
-        const result = await this.daily.generate(quote, days[0], undefined, fresh, actor, true);
+        const result = allowAi ? await this.daily.generate(quote, days[0], undefined, fresh, actor, true) :
+          await this.daily.generate(quote, days[0], undefined, false, actor, true, false);
         draft = { kind: 'daily', day: days[0], id: result.id };
         evidence.source = result.reused || ['template', 'approved', 'reuse'].includes(result.source) ? 'reuse' :
           result.source === 'ai' ? 'ai' : 'rules';
         evidence.apiRequests = result.apiRequests;
+        usage = result.usage;
         if (result.providerFallback) evidence.reason = 'AI did not return a usable recommendation. DVi rules evaluated the schedule.';
       } else {
         const result = await this.stay.preview(quote, { day: days[0], singleDay: days.length === 1, preference: 'general',
-          required: request.requested, ai: fresh ? 'refresh' : 'auto', automatic: true }, actor);
+          required: request.requested, ai: fresh ? 'refresh' : allowAi ? 'auto' : 'rules', automatic: true }, actor);
         draft = { kind: 'stay', id: result.id };
         evidence.source = result.source as OptimizationSource;
         evidence.apiRequests = result.apiRequests;
+        usage = result.usage;
         if (result.providerFallback) evidence.reason = 'AI did not return a usable recommendation. DVi rules evaluated the schedule.';
         evidence.omissions = result.omissions;
         if (request.requested.length && request.requested.every(id => result.required.missing.includes(id))) {
           return { evidence: { ...evidence, reason: 'None of the requested visits fit this stay.' } };
         }
       }
+      if (evidence.apiRequests) {
+        const estimated = (usage as { estimatedCostUsd?: number } | null)?.estimatedCostUsd;
+        evidence.estimatedCostUsd = typeof estimated === 'number' && Number.isFinite(estimated) ? estimated : null;
+      }
       const applied = await this.approval.applyAutomatically(quote, draft, request.planId, actor, {
-        runId, trigger: request.trigger, source: evidence.source ?? 'rules', requested: request.requested, apiRequests: evidence.apiRequests, baseline,
+        runId, trigger: request.trigger, source: evidence.source ?? 'rules', requested: request.requested, apiRequests: evidence.apiRequests, baseline, owner,
       });
-      return { evidence: { ...evidence, state: applied.state, application: applied.id }, baseline: applied.baseline };
+      return { evidence: { ...evidence, state: applied.state, application: applied.id,
+        source: applied.source ?? evidence.source, reason: applied.state === 'blocked' ? applied.reason : evidence.reason }, baseline: applied.baseline };
     } catch (error) {
       return { evidence: { ...evidence, reason: error instanceof Error &&
         ['ConflictException', 'BadRequestException', 'NotFoundException'].includes(error.name) ? error.message :
@@ -251,6 +324,28 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
     const rows = await this.db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId,
       item_type: 4, hotspot_ID: { in: ids }, status: 1, deleted: 0 }, select: { hotspot_ID: true }, distinct: ['hotspot_ID'] });
     return rows.map(row => row.hotspot_ID);
+  }
+
+  private async renewClaim(id: number, owner: string) {
+    const now = Date.now();
+    await this.db.$executeRaw`
+      UPDATE dvi_destination_planning_runs SET result = JSON_SET(result, '$.lease', ${now + leaseMs})
+      WHERE id = ${id} AND JSON_UNQUOTE(JSON_EXTRACT(result, '$.owner')) = ${owner}
+        AND JSON_UNQUOTE(JSON_EXTRACT(result, '$.state')) = 'running'
+        AND CAST(JSON_UNQUOTE(JSON_EXTRACT(result, '$.lease')) AS UNSIGNED) >= ${now}
+    `;
+  }
+
+  private async writeClaim(id: number, owner: string, state: State) {
+    const now = Date.now();
+    const current = state.state === 'running' ? { ...state, owner, lease: now + leaseMs } : state;
+    const count = await this.db.$executeRaw`
+      UPDATE dvi_destination_planning_runs SET result = CAST(${JSON.stringify(current)} AS JSON)
+      WHERE id = ${id} AND JSON_UNQUOTE(JSON_EXTRACT(result, '$.owner')) = ${owner}
+        AND JSON_UNQUOTE(JSON_EXTRACT(result, '$.state')) = 'running'
+        AND CAST(JSON_UNQUOTE(JSON_EXTRACT(result, '$.lease')) AS UNSIGNED) >= ${now}
+    `;
+    if (count !== 1) throw new Error('The optimization worker no longer owns this run.');
   }
 
   private saveState(db: DB, id: number, state: State) {

@@ -3213,7 +3213,9 @@ const clientIp = String(
     },
     @Req() req: any,
   ) {
-    const userId = Number(req.user?.userId ?? 1);
+    const userId = Number(req.user?.userId);
+    if (!Number.isSafeInteger(userId) || userId <= 0) throw new ForbiddenException('An authenticated user is required.');
+    await this.itineraryAccessService.assertCanEditPlan(planId, req.user);
     const result = await this.svc.updateRouteTimes(
       planId,
       routeId,

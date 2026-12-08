@@ -70,13 +70,13 @@ export class DailyOptimizationService {
   constructor(private readonly db: PrismaService, private readonly contexts: DailyOptimizationContextService,
     private readonly templates?: SightseeingTemplatesService) {}
 
-  async generate(quoteId: string, number: number, date: string | undefined, regenerate: boolean, actorId: number, automatic = false) {
+  async generate(quoteId: string, number: number, date: string | undefined, regenerate: boolean, actorId: number, automatic = false, allowAi = true) {
     const { planId, day, profile } = await this.contexts.load(quoteId, number, date);
     const baseline = await draftApprovalBaseline(this.db, planId);
     const model = itineraryAiModel();
     const fingerprint = hash(day, model);
     const matches = !regenerate && profile && this.templates ? await this.templates.matches(profile, day) : [];
-    const cacheKey = `${planId}:${day.routeId}:${fingerprint}:${baseline ?? ''}:${matches.map(match => match.row.id).join(',')}:${automatic}:${regenerate}`;
+    const cacheKey = `${planId}:${day.routeId}:${fingerprint}:${baseline ?? ''}:${matches.map(match => match.row.id).join(',')}:${automatic}:${regenerate}:${allowAi}`;
     if (!regenerate && !matches.length) {
       const prior = await this.cachedDraft(planId, day.routeId, fingerprint, baseline);
       if (prior) {
@@ -89,7 +89,7 @@ export class DailyOptimizationService {
       const { draft } = await running;
       return view(draft, draft, true, 0, draft.source === 'template');
     }
-    const promise = this.build(planId, day, fingerprint, model, regenerate, actorId, matches, baseline, automatic);
+    const promise = this.build(planId, day, fingerprint, model, regenerate, actorId, matches, baseline, automatic, allowAi);
     this.running.set(cacheKey, promise);
     try {
       const { draft, reused } = await promise;
@@ -114,7 +114,7 @@ export class DailyOptimizationService {
   }
 
   private async build(planId: number, day: SavedDay, fingerprint: string, model: string, regenerate: boolean, actorId: number,
-    matches: TemplateMatch[], baseline?: string, automatic = false): Promise<BuildResult> {
+    matches: TemplateMatch[], baseline?: string, automatic = false, allowAi = true): Promise<BuildResult> {
     const templateIds = [...new Set(matches.flatMap(match => reusableStopIds(match.stops)))];
     const draftDay = templateIds.some(id => !day.candidates.some(stop => stop.id === id))
       ? (await this.contexts.load(day.quoteId, day.day, day.date, templateIds)).day : day;
@@ -160,6 +160,7 @@ export class DailyOptimizationService {
       const prior = await this.cachedDraft(planId, day.routeId, fingerprint, baseline);
       if (prior) return { draft: prior, reused: true };
     }
+    if (!allowAi) return save('rules', buildModelDraft(context, emptyOptimizationAdvice));
     const key = process.env.OPENAI_API_KEY?.trim();
     if (!key) {
       if (automatic) return save('rules', { ...buildModelDraft(context, emptyOptimizationAdvice), providerFallback: true });

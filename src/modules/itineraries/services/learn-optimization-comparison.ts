@@ -1,14 +1,15 @@
 import type { PrismaService } from '../../../prisma.service';
 import type { DraftRoadContext } from './daily-optimization.types';
 import type { validateDailyDraft } from './daily-optimization-scheduler';
-import type { AutomaticDecisionDay } from './itinerary-optimization-evidence';
+import type { AutomaticDecisionDay, OptimizationSource } from './itinerary-optimization-evidence';
 
 type Validation = ReturnType<typeof validateDailyDraft>;
 type Proposal = Validation['proposed'];
 type Road = NonNullable<Proposal>['road'];
-type StoredDay = { day: number; proposed: Proposal; savedRoad?: Road };
+type StoredDay = { day: number; proposed: Proposal; savedRoad?: Road; rules?: Proposal; candidate?: Proposal };
 type Decision = { id: number; saved: boolean; rolledBack: boolean; draft?: { kind: 'daily' | 'stay'; id: number };
-  days: AutomaticDecisionDay[]; comparison?: { reason: string; days: StoredDay[] } };
+  days: AutomaticDecisionDay[]; comparison?: { reason: string; days: StoredDay[]; winner?: OptimizationSource | 'saved';
+    candidateSource?: OptimizationSource; baselineIssue?: string | null; rulesIssue?: string | null; candidateIssue?: string | null } };
 type DraftDay = { day: number; validation: Validation };
 type StayDraft = { days: DraftDay[]; rulesProposal?: StoredDay[] };
 type DailyDraft = { validation: Validation; rulesProposal?: Proposal };
@@ -80,23 +81,29 @@ export async function readLearnComparison(db: PrismaService, quoteId: string, pl
     const candidate = recorded?.proposed ?? draft?.proposed;
     const proposedRoad = day.travel?.after ?? candidate?.road ?? null;
     const rulesPlan = rules.find(item => item.day === day.day)?.proposed;
-    if (!decision.saved && !candidate) return [];
+    if (!decision.saved && !candidate && !decision.comparison?.winner) return [];
     return [{ day: day.day, date: day.date, savedRoad: originalRoad, proposedRoad,
       rules: Boolean(rulesPlan),
       baseline: rulesPlan ? proposedTimeline(rulesPlan, context, day.before) : timeline(day.before, originalRoad, context),
-      reviewed: decision.saved ? timeline(day.after, proposedRoad, context) : proposedTimeline(candidate!, context, day.before),
+      reviewed: decision.saved ? timeline(day.after, proposedRoad, context) : candidate ? proposedTimeline(candidate, context, day.before) : timeline([], null, context),
+      ...(decision.comparison?.winner && { savedBefore: timeline(day.before, originalRoad, context),
+        deterministic: recorded?.rules ? proposedTimeline(recorded.rules, context, day.before) : null,
+        candidate: recorded?.candidate ? proposedTimeline(recorded.candidate, context, day.before) : null,
+        persisted: decision.saved ? timeline(day.after, proposedRoad, context) : timeline(day.before, originalRoad, context) }),
       changes: day.changes.map(({ name, type, reason }) => ({ name, type, reason })),
     }];
   });
   const days = comparisons.filter(day => dayNo === undefined || day.day === dayNo);
   if (!days.length) return null;
   const before = totalRoad(comparisons.map(day => day.savedRoad));
-  const after = totalRoad(comparisons.map(day => day.proposedRoad));
+  const after = decision.comparison?.winner && !decision.saved ? before : totalRoad(comparisons.map(day => day.proposedRoad));
   const duplicate = decision.days.some(day => day.changes.some(change => change.reason.includes('this physical attraction was retained')));
   const legacyReason = duplicate ? 'A duplicate physical attraction was removed and another listing for the same place was retained.' :
     decision.saved ? 'The proposal passed DVi’s sightseeing priority and timing checks and was saved.' :
     before && after && before.minutes === after.minutes && after.km > before.km + 0.05
       ? 'Estimated driving time ties and the proposal increases driving distance.' : 'DVi kept the saved itinerary after comparing sightseeing priority and driving.';
   return { decisionId: decision.id, saved: decision.saved, rolledBack: decision.rolledBack,
-    reason: decision.comparison?.reason ?? legacyReason, before, after, days };
+    reason: decision.comparison?.reason ?? legacyReason, before, after, days,
+    ...(decision.comparison?.winner && { winner: decision.comparison.winner, candidateSource: decision.comparison.candidateSource,
+      baselineIssue: decision.comparison.baselineIssue, rulesIssue: decision.comparison.rulesIssue, candidateIssue: decision.comparison.candidateIssue }) };
 }

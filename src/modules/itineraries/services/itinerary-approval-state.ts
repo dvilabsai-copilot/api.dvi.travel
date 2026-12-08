@@ -8,6 +8,10 @@ export function itineraryAutomaticOptimizationEnabled() {
   return process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED === 'true';
 }
 
+export function itineraryAiTemplatePublishingEnabled() {
+  return process.env.ITINERARY_AI_TEMPLATE_PUBLISHING_ENABLED === 'true';
+}
+
 export function itineraryApprovalEnabled() {
   try {
     return new URL(process.env.DATABASE_URL ?? '').pathname === '/dvi_staging_preview';

@@ -141,16 +141,16 @@ export class ItineraryScenarioSourceService {
       return [[`## ${state} · #${row.id}`, `${stamp} · ${sources[request.automatic.source]}`, ...days.map(dayMarkdown)].join('\n\n')];
     });
     if (!sections.length) return null;
-    const latestAi = rows.find(row => {
+    const latestComparison = rows.find(row => {
       const request = row.request as RunView;
       const result = row.result as RunView;
-      return (row.kind === 'apply' || row.kind === 'auto-noop') && request?.automatic?.source === 'ai' &&
+      return (row.kind === 'apply' || row.kind === 'auto-noop') && (result?.comparison?.winner || request?.automatic?.source === 'ai') &&
         (result?.learn ?? result?.days)?.some(day => dayNo === undefined || day.day === dayNo);
     });
-    const request = latestAi?.request as RunView | undefined;
-    const result = latestAi?.result as RunView | undefined;
-    const comparison = latestAi && result ? await readLearnComparison(this.prisma, quoteId, plan.itinerary_plan_ID, {
-      id: latestAi.id, saved: latestAi.kind === 'apply', rolledBack: rolledBack.has(latestAi.id),
+    const request = latestComparison?.request as RunView | undefined;
+    const result = latestComparison?.result as RunView | undefined;
+    const comparison = latestComparison && result ? await readLearnComparison(this.prisma, quoteId, plan.itinerary_plan_ID, {
+      id: latestComparison.id, saved: latestComparison.kind === 'apply', rolledBack: rolledBack.has(latestComparison.id),
       draft: request?.draft, days: result.learn ?? result.days ?? [], comparison: result.comparison,
     }, dayNo) : null;
     return { markdown: sections.join('\n\n'), ...(comparison && { comparison }) };

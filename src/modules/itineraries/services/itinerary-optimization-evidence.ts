@@ -11,9 +11,50 @@ export type AutomaticApplyEvidence = {
   requested: number[];
   apiRequests: number;
   baseline: string;
+  owner?: string;
 };
 
-type ValidatedDay = ApprovedDay & { validation: ReturnType<typeof validateDailyDraft>; roads: DraftRoadContext };
+type Validation = ReturnType<typeof validateDailyDraft>;
+type ValidatedDay = ApprovedDay & { validation: Validation; roads: DraftRoadContext };
+export type AutomaticCandidateDay = { day: DraftRoadContext['day']; roads: DraftRoadContext; validation: Validation };
+export type AutomaticCandidate = { source: OptimizationSource; days: AutomaticCandidateDay[]; issue: string | null };
+
+export function selectAutomaticSightseeing(rules: AutomaticCandidate, candidate: AutomaticCandidate,
+  baselineIssue: string | null, requested: number[]) {
+  const beforeProposal = (entry: AutomaticCandidateDay): ValidatedDay => ({
+    ...entry, proposed: entry.validation.proposed!, policy: entry.validation.policy, warnings: entry.validation.warnings,
+  });
+  let choice = candidate.issue ? rules : candidate;
+  let reason = candidate.issue && !rules.issue ? 'DVi rules passed current validation. The other proposal did not.' : '';
+  if (!rules.issue && !candidate.issue) {
+    const against = (left: AutomaticCandidate, right: AutomaticCandidate) => left.days.map((entry, index) => {
+      const day = beforeProposal(entry);
+      const previous = right.days[index].validation.proposed!;
+      return {
+        ...day,
+        day: { ...day.day, saved: { ...day.day.saved, stops: previous.stops.flatMap(({ kind, ...stop }) =>
+          kind === 'end' ? [] : [{ ...stop, kind }]) } },
+        validation: { ...day.validation, saved: { ...day.validation.saved, road: previous.road } },
+      };
+    });
+    const prefersCandidate = compareSavedSightseeing(against(candidate, rules), requested);
+    if (!prefersCandidate.improved &&
+        (candidate.source === 'ai' || compareSavedSightseeing(against(rules, candidate), requested).improved)) {
+      choice = rules;
+      reason = 'DVi rules ranked at least as well as the other proposal.';
+    } else if (prefersCandidate.improved) {
+      reason = prefersCandidate.reason;
+    }
+  }
+  if (choice.issue) return { winner: 'saved' as const, choice: null, blocked: Boolean(baselineIssue),
+    reason: `No proposal passed current validation. ${baselineIssue ?? 'The saved itinerary passed current checks.'}` };
+  const comparison = compareSavedSightseeing(choice.days.map(beforeProposal), requested);
+  if (!baselineIssue && !comparison.improved) {
+    return { winner: 'saved' as const, choice: null, blocked: false, reason: comparison.reason };
+  }
+  return { winner: choice.source, choice, blocked: false,
+    reason: [reason, baselineIssue || comparison.reason].filter(Boolean).join(' ') };
+}
 
 export function sightseeingOrderChanged(before: { id: number | null; position: number }[],
   after: { id: number | null; position: number }[], id: number) {
