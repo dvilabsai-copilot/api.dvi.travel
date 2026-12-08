@@ -31,13 +31,22 @@ export class SightseeingTemplatesController {
   @Get()
   @Header('Cache-Control', 'no-store')
   list(@Req() req: Request, @Query('search') query?: string, @Query('before') before?: string,
-    @Query('from') from?: string, @Query('to') to?: string, @Query('via') via?: string) {
+    @Query('from') from?: string, @Query('to') to?: string, @Query('via') via?: string, @Query('exact') exact?: string) {
     admin(req);
-    if ([query, from, to, via].some(value => value !== undefined && (typeof value !== 'string' || value.length > 100)) ||
+    if ((query !== undefined && (typeof query !== 'string' || query.length > 100)) ||
+      [from, to, via].some(value => value !== undefined && (typeof value !== 'string' || value.length > 500)) ||
+      (exact !== undefined && exact !== '1') ||
       (before !== undefined && (typeof before !== 'string' || !/^\d{1,10}$/.test(before)))) {
       throw new BadRequestException('Invalid search input.');
     }
-    return this.templates.list(query ?? '', before === undefined ? undefined : Number(before), { from, to, via });
+    return this.templates.list(query ?? '', before === undefined ? undefined : Number(before), { from, to, via, exact: exact === '1' });
+  }
+
+  @Get('cities')
+  @Header('Cache-Control', 'no-store')
+  cities(@Req() req: Request) {
+    admin(req);
+    return this.templates.cities();
   }
 
   @Get(':id/versions')

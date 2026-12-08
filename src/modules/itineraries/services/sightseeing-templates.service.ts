@@ -137,18 +137,37 @@ export class SightseeingTemplatesService {
     ] }, data: { active_key: null } });
   }
 
-  async list(query: string, before?: number, filters: { from?: string; to?: string; via?: string } = {}) {
+  async cities() {
+    const rows = await this.db.$queryRaw<{ field: 'from' | 'to' | 'via'; name: string | null }[]>`
+      SELECT 'from' AS field, JSON_UNQUOTE(JSON_EXTRACT(definition, '$.profile.from.name')) AS name
+      FROM dvi_hotspot_day_plan_versions
+      UNION DISTINCT
+      SELECT 'to' AS field, JSON_UNQUOTE(JSON_EXTRACT(definition, '$.profile.to.name')) AS name
+      FROM dvi_hotspot_day_plan_versions
+      UNION DISTINCT
+      SELECT 'via' AS field, vias.name
+      FROM dvi_hotspot_day_plan_versions
+      CROSS JOIN JSON_TABLE(definition, '$.profile.vias[*]' COLUMNS (name VARCHAR(500) PATH '$.name')) AS vias
+      ORDER BY name
+    `;
+    const cities = { from: [] as string[], to: [] as string[], via: [] as string[] };
+    for (const { field, name } of rows) if (name?.trim()) cities[field].push(name);
+    return cities;
+  }
+
+  async list(query: string, before?: number, filters: { from?: string; to?: string; via?: string; exact?: boolean } = {}) {
     const fromPath = '$.profile.from.id';
     const toPath = '$.profile.to.id';
     const search = query.trim();
-    const cityMatches = (city: string, path: string) => {
-      const pattern = `%${city.toLowerCase().replace(/\s+/g, ' ').replace(/[!%_]/g, '!$&')}%`;
+    const cityMatches = (city: string, path: string, exact = false) => {
+      const literal = city.toLowerCase().replace(/\s+/g, ' ').replace(/[!%_]/g, '!$&');
+      const pattern = exact ? literal : `%${literal}%`;
       return Prisma.sql`JSON_SEARCH(definition, 'one', ${pattern}, '!', ${path}) IS NOT NULL`;
     };
     const predicates = [
       ...(search ? [Prisma.sql`(${cityMatches(search, fromPath)} OR ${cityMatches(search, toPath)})`] : []),
       ...([[filters.from, fromPath], [filters.to, toPath], [filters.via, '$.profile.vias[*].id']] as const)
-        .flatMap(([value, path]) => value?.trim() ? [cityMatches(value.trim(), path)] : []),
+        .flatMap(([value, path]) => value?.trim() ? [cityMatches(value.trim(), path, filters.exact)] : []),
     ];
     // Every revision shares the route profile. Filter it before applying the latest-version cursor.
     const batches = await this.db.$queryRaw<{ template_key: string; latest_id: number | bigint }[]>(Prisma.sql`
