@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { BadRequestException, ForbiddenException, HttpException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, Logger, NotFoundException,
+  OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service';
 import { SystemRole } from '../../auth/constants/system-role.constants';
 import { lockItineraryForRebuild, withRebuildTransactionRetry } from '../utils/rebuild-transaction.util';
-import { approvalHash, itineraryApprovalBaseline, itineraryAutomaticOptimizationEnabled } from './itinerary-approval-state';
+import { approvalHash, automaticHotspotAiDisabled, itineraryApprovalBaseline, itineraryAutomaticHotspotAiEnabled,
+  itineraryAutomaticOptimizationEnabled } from './itinerary-approval-state';
 import { ItineraryApprovalService, type ApprovalDraft } from './itinerary-approval.service';
 import { ItineraryAccessService, type ItineraryViewer } from './itinerary-access.service';
 import { DailyOptimizationService } from './daily-optimization.service';
@@ -77,6 +79,7 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
   async afterSave(planId: number, viewer: Viewer | undefined, trigger: OptimizationTrigger, routeId?: number) {
     if (!itineraryAutomaticOptimizationEnabled() || !Number.isSafeInteger(planId) || planId <= 0) return;
     try {
+      if (!await itineraryAutomaticHotspotAiEnabled(this.db)) return;
       return await this.enqueue(planId, viewer, trigger, routeId);
     } catch (error) {
       this.log.warn(`Optimization could not be queued for itinerary ${planId}: ${error instanceof Error ? error.name : 'Error'}`);
@@ -92,7 +95,9 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
     const requested = [...new Set<number>(input)].sort((a, b) => a - b);
     const active = await this.db.dvi_hotspot_place.count({ where: { hotspot_ID: { in: requested }, status: 1, deleted: 0 } });
     if (active !== requested.length) throw new BadRequestException('Select known active hotspots.');
-    return this.enqueue(planId, viewer, 'manual', routeId, requested);
+    const run = await this.enqueue(planId, viewer, 'manual', routeId, requested);
+    if (!run) throw new ConflictException(automaticHotspotAiDisabled);
+    return run;
   }
 
   async improveWithAi(planId: number, viewer?: Viewer) {
@@ -108,6 +113,7 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
       const fresh = trigger === 'improve';
       if (fresh) await tx.$queryRaw`SELECT userID FROM dvi_users WHERE userID = ${actor} FOR UPDATE`;
       await lockItineraryForRebuild(tx, planId);
+      if (!fresh && !await itineraryAutomaticHotspotAiEnabled(tx)) return null;
       const plan = await tx.dvi_itinerary_plan_details.findUnique({ where: { itinerary_plan_ID: planId },
         select: { itinerary_quote_ID: true, quotation_status: true, itinerary_preference: true, status: true, deleted: true } });
       if (!plan?.itinerary_quote_ID || plan.deleted || plan.quotation_status !== 0 || plan.status !== 1 ||
@@ -129,6 +135,9 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
         if (fresh) return previous.trigger === 'improve' && previous.planId === planId &&
           (state.state === 'queued' || state.state === 'running');
         if (previous.trigger === 'improve') return false;
+        if (state.reason === automaticHotspotAiDisabled || state.outcomes?.some(outcome => outcome.reason === automaticHotspotAiDisabled)) {
+          return false;
+        }
         return row.context_hash === key || (previous.policyVersion === policyVersion && previous.planId === planId && previous.routeId === routeId &&
           previous.requested.join(',') === requested.join(',') && state.afterBaseline === baseline);
       });
@@ -140,6 +149,7 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
         result: destinationJson({ state: 'queued' } satisfies State),
       } });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+    if (!result) return;
     this.wake();
     return view(result);
   }
@@ -175,6 +185,12 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
     return plan?.itinerary_quote_ID ? this.latest(plan.itinerary_quote_ID, plan.itinerary_plan_ID, runId) : null;
   }
 
+  async detailsStatus(quote: string) {
+    if (!itineraryAutomaticOptimizationEnabled()) return { enabled: false, selectionEnabled: false, run: null };
+    const [selectionEnabled, run] = await Promise.all([itineraryAutomaticHotspotAiEnabled(this.db), this.status(quote)]);
+    return { enabled: true, selectionEnabled, run };
+  }
+
   private wake() {
     if (this.busy || !itineraryAutomaticOptimizationEnabled()) return;
     this.busy = true;
@@ -204,6 +220,10 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
       if (state.state === 'running' && (!state.owner || state.activeScope)) {
         await this.saveState(tx, next.id, { state: 'blocked', outcomes: state.outcomes,
           reason: 'The worker stopped during a scheduling step. The saved itinerary was kept. Start a new review if needed.' });
+        return null;
+      }
+      if (request.trigger !== 'improve' && !await itineraryAutomaticHotspotAiEnabled(tx)) {
+        await this.saveState(tx, next.id, { state: 'blocked', outcomes: state.outcomes, reason: automaticHotspotAiDisabled });
         return null;
       }
       const owner = randomUUID();
@@ -241,6 +261,10 @@ export class ItineraryAutomaticOptimizationService implements OnModuleInit, OnMo
       const scopes = automaticStayScopes(facts, routeDay);
       const jobLimit = sightseeingAiLimit('ITINERARY_AI_MAX_REQUESTS_PER_JOB', 1, 60);
       for (const days of scopes.slice(outcomes.length)) {
+        if (request.trigger !== 'improve' && !await itineraryAutomaticHotspotAiEnabled(this.db)) {
+          await setState({ state: 'blocked', outcomes, afterBaseline: baseline, reason: automaticHotspotAiDisabled });
+          return;
+        }
         if (!days.length || baseline !== await itineraryApprovalBaseline(this.db, request.planId)) {
           outcomes.push({ days, state: 'blocked', reason: 'The saved itinerary changed before this stay could be optimized.', apiRequests: 0 });
           break;

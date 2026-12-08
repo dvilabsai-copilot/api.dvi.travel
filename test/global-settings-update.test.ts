@@ -1,5 +1,10 @@
+import "reflect-metadata";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { plainToInstance } from "class-transformer";
+import { validate } from "class-validator";
+import { UpdateGlobalSettingsDto } from "../src/modules/settings/global-settings/dto/update-global-settings.dto";
+import { GlobalSettingsController } from "../src/modules/settings/global-settings/global-settings.controller";
 import { GlobalSettingsService } from "../src/modules/settings/global-settings/global-settings.service";
 
 function serviceWithExisting(existing: Record<string, unknown>) {
@@ -21,6 +26,26 @@ function serviceWithExisting(existing: Record<string, unknown>) {
 }
 
 const commonBufferTime = new Date(Date.UTC(1970, 0, 1, 1, 0));
+
+test("global settings accepts actual booleans, rejects coerced inputs and protects this option from non-admin writes", async () => {
+  const parse = (value: object) => plainToInstance(UpdateGlobalSettingsDto, value, { enableImplicitConversion: true });
+  const flagErrors = async (value: unknown) =>
+    (await validate(parse({ automatic_hotspot_ai_enabled: value }))).filter(error => error.property === "automatic_hotspot_ai_enabled");
+  const { service, updates } = serviceWithExisting({ ...existingSettings(), automatic_hotspot_ai_enabled: true });
+  const controller = new GlobalSettingsController(service);
+  const off = parse({ automatic_hotspot_ai_enabled: false });
+  assert.equal(off.automatic_hotspot_ai_enabled, false);
+  assert.equal((await flagErrors(false)).length, 0);
+  assert.equal((await flagErrors("false")).length, 1);
+  assert.equal((await flagErrors(null)).length, 1);
+  assert.throws(() => controller.updateGlobalSettings(off, { user: { roleID: 4 } }), /Only an administrator/);
+  assert.throws(() => controller.updateGlobalSettings(off, { user: { roleID: 1, isImpersonating: true } }), /Only an administrator/);
+  await controller.updateGlobalSettings(parse({ hotel_margin: 10 }), { user: { roleID: 4 } });
+  assert.equal(updates.length, 0);
+  await controller.updateGlobalSettings(off, { user: { roleID: 1 } });
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].automatic_hotspot_ai_enabled, false);
+});
 
 function existingSettings() {
   return {
@@ -125,7 +150,7 @@ test('GET returns the configured hotel hold bands and reminder settings', async 
   };
   const { service } = serviceWithExisting(expected);
 
-  assert.deepEqual(await service.getGlobalSettings(), expected);
+  assert.deepEqual(await service.getGlobalSettings(), { ...expected, houseboat_only_cities: [] });
 });
 
 test("persists the configurable hotel hold policy fields", async () => {

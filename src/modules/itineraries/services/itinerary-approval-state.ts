@@ -8,6 +8,15 @@ export function itineraryAutomaticOptimizationEnabled() {
   return process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED === 'true';
 }
 
+export const automaticHotspotAiDisabled = 'Automatic hotspot AI improvement is off in Global Settings.';
+
+export async function itineraryAutomaticHotspotAiEnabled(db: Pick<Db, 'dvi_global_settings'>) {
+  const settings = await db.dvi_global_settings.findFirst({
+    where: { deleted: 0 }, orderBy: { global_settings_ID: 'asc' }, select: { automatic_hotspot_ai_enabled: true },
+  });
+  return settings?.automatic_hotspot_ai_enabled === true;
+}
+
 export function itineraryAiTemplatePublishingEnabled() {
   return process.env.ITINERARY_AI_TEMPLATE_PUBLISHING_ENABLED === 'true';
 }

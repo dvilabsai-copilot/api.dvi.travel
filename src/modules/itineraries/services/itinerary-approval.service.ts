@@ -11,7 +11,8 @@ import { loadDailyRoadContext, optimizeDailyDraft, savedSightseeingConflict, val
 import type { DraftRoadContext, ReuseProfile } from './daily-optimization.types';
 import { approvedVenueRestrictions, cityKey, destinationJson, DestinationIntelligenceService } from './destination-intelligence.service';
 import { approvedMustVisits, destinationStayIndexes, useReviewedHours, type DestinationStaySnapshot } from './destination-stay.service';
-import { approvalHash, approvedTimelineHash, itineraryAiTemplatePublishingEnabled, itineraryApprovalEnabled, itineraryAutomaticOptimizationEnabled, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
+import { approvalHash, approvedTimelineHash, automaticHotspotAiDisabled, itineraryAiTemplatePublishingEnabled, itineraryApprovalEnabled,
+  itineraryAutomaticHotspotAiEnabled, itineraryAutomaticOptimizationEnabled, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
 import { automaticDecisionDays, compareSavedSightseeing, selectAutomaticSightseeing, type AutomaticApplyEvidence, type AutomaticCandidateDay } from './itinerary-optimization-evidence';
 import { invalidateAutomaticSequence, saveAutomaticSequence } from './itinerary-automatic-reuse';
 import { SightseeingTemplatesService } from './sightseeing-templates.service';
@@ -319,6 +320,9 @@ export class ItineraryApprovalService {
     const days = decision?.days ?? await this.refresh(observed);
     return withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
       await lockItineraryForRebuild(tx, planId);
+      if (automatic && automatic.trigger !== 'improve' && !await itineraryAutomaticHotspotAiEnabled(tx)) {
+        throw stale(automaticHotspotAiDisabled);
+      }
       if (automatic?.owner) {
         const job = await tx.dvi_destination_planning_runs.findUnique({ where: { id: automatic.runId }, select: { result: true } });
         const claim = job?.result as { owner?: string; lease?: number; state?: string } | null;

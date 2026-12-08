@@ -4,7 +4,8 @@ import test from 'node:test';
 import { ItinerariesController } from '../src/modules/itineraries/itineraries.controller';
 import { ItineraryScenarioSourceController } from '../src/modules/itineraries/itinerary-scenario-source.controller';
 import { automaticStayScopes, ItineraryAutomaticOptimizationService, sightseeingAiLimit } from '../src/modules/itineraries/services/itinerary-automatic-optimization.service';
-import { itineraryAiTemplatePublishingEnabled, itineraryAutomaticOptimizationEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
+import { automaticHotspotAiDisabled, itineraryAiTemplatePublishingEnabled, itineraryAutomaticHotspotAiEnabled,
+  itineraryAutomaticOptimizationEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
 import { improvesSavedSightseeing, selectAutomaticSightseeing, sightseeingOrderChanged, type AutomaticCandidate } from '../src/modules/itineraries/services/itinerary-optimization-evidence';
 
 test('a consecutive Bangalore stay has one planning scope, and route edits select that same stay', () => {
@@ -121,14 +122,14 @@ test('Details keeps a pending state when optimization commits while the timeline
     let jobState = 'running';
     const controller = {
       itineraryAccessService: { getQuoteAccessDecision: async () => ({ exists: true, allowed: true }) },
-      automaticOptimization: { status: async () => ({ id: 123, state: jobState }) },
+      automaticOptimization: { detailsStatus: async () => ({ enabled: true, selectionEnabled: true, run: { id: 123, state: jobState } }) },
       detailsService: { getItineraryDetails: async () => {
         jobState = 'finished';
         return { planId: 42 };
       } },
     };
     const result = await ItinerariesController.prototype.getItineraryDetails.call(controller as any, 'QA-REFRESH', {} as any);
-    assert.deepEqual(result.automaticOptimization, { enabled: true, run: { id: 123, state: 'running' } });
+    assert.deepEqual(result.automaticOptimization, { enabled: true, selectionEnabled: true, run: { id: 123, state: 'running' } });
     assert.equal(jobState, 'finished');
   } finally {
     if (value === undefined) delete process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
@@ -199,6 +200,50 @@ test('an expired in-flight scope is recorded as interrupted without repeating th
   assert.equal(updates[0].data.result.state, 'blocked');
   assert.match(updates[0].data.result.reason, /worker stopped/);
   assert.deepEqual(updates[0].data.result.outcomes, job.result.outcomes);
+});
+
+test('the global setting defaults to off and gates automatic saves but can be switched on at runtime', async () => {
+  const flag = process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
+  process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = 'true';
+  try {
+    let setting: boolean | undefined;
+    const db = { dvi_global_settings: { findFirst: async () => setting === undefined ? null : { automatic_hotspot_ai_enabled: setting } } };
+    const service = new ItineraryAutomaticOptimizationService(db as any, {} as any, {} as any, {} as any, {} as any, {} as any) as any;
+    const enqueued: unknown[][] = [];
+    service.enqueue = async (...args: unknown[]) => { enqueued.push(args); return { id: 10 }; };
+    const viewer = { userId: 7 };
+    assert.equal(await itineraryAutomaticHotspotAiEnabled(db as any), false);
+    for (const trigger of ['save', 'hotel', 'route', 'reset']) {
+      assert.equal(await service.afterSave(42, viewer, trigger), undefined);
+    }
+    setting = false;
+    assert.equal(await service.afterSave(42, viewer, 'save'), undefined);
+    assert.deepEqual(enqueued, []);
+    setting = true;
+    assert.deepEqual(await service.afterSave(42, viewer, 'route', 12), { id: 10 });
+    setting = false;
+    assert.equal(await service.afterSave(42, viewer, 'save'), undefined);
+    assert.deepEqual(enqueued, [[42, viewer, 'route', 12]]);
+  } finally {
+    if (flag === undefined) delete process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED;
+    else process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = flag;
+  }
+});
+
+test('turning off automatic hotspot AI stops a queued automatic job before routing, template reuse or AI', async () => {
+  const job = { id: 92, request: { planId: 42, trigger: 'save' }, result: { state: 'queued' } };
+  const updates: unknown[] = [];
+  const tx = {
+    $queryRaw: async () => [{ itinerary_plan_ID: 42 }],
+    dvi_global_settings: { findFirst: async () => ({ automatic_hotspot_ai_enabled: false }) },
+    dvi_destination_planning_runs: { findUniqueOrThrow: async () => job, update: async (args: unknown) => updates.push(args) },
+  };
+  const db = { $queryRaw: async () => [{ id: job.id }], $transaction: async (run: (client: typeof tx) => unknown) => run(tx),
+    dvi_destination_planning_runs: { findUnique: async () => job } };
+  const service = new ItineraryAutomaticOptimizationService(db as any, {} as any, {} as any,
+    {} as any, {} as any, {} as any) as any;
+  await service.processNext();
+  assert.deepEqual(updates, [{ where: { id: job.id }, data: { result: { state: 'blocked', reason: automaticHotspotAiDisabled } } }]);
 });
 
 test('a route timing edit checks quote authorization before any schedule or pricing write', async () => {

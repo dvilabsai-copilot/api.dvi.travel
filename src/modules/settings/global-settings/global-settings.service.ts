@@ -42,6 +42,7 @@ const GLOBAL_SETTINGS_UPDATE_FIELDS = [
   "hotel_hold_final_reminder_minutes",
   "tbo_hold_lcd_buffer_days",
   "hotel_choose_rate_reuse_minutes",
+  "automatic_hotspot_ai_enabled",
   "same_city_hotspot_rank_enabled",
   "same_city_hotspot_max_rank",
   "same_city_hotspot_base_increment",
@@ -336,6 +337,7 @@ export class GlobalSettingsService {
  // If there is no row yet, create one first.
     const existing = await this.prisma.dvi_global_settings.findFirst({
       where: { deleted: 0 },
+      orderBy: { global_settings_ID: "asc" },
     });
 
     this.validateSameCityHotspotSettings(normalizedData, existing);

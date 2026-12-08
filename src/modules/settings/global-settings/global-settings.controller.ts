@@ -6,10 +6,12 @@ import {
   Post,
   Put,
   Delete,
+  ForbiddenException,
   Body,
   Query,
   Param,
   ParseIntPipe,
+  Req,
 } from "@nestjs/common";
 import { ApiBearerAuth, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { GlobalSettingsService } from "./global-settings.service";
@@ -19,6 +21,7 @@ import {
   UpdateGlobalSettingsDto,
 } from "./dto/update-global-settings.dto";
 import { StateConfigUpdateDto } from "./dto/state-config.dto";
+import { getRoleId, SystemRole } from "../../auth/constants/system-role.constants";
 
 @ApiTags("global-settings")
 @ApiBearerAuth()
@@ -43,9 +46,13 @@ export class GlobalSettingsController {
   @Put()
   updateGlobalSettings(
     @Body() dto: UpdateGlobalSettingsDto,
- // if you have auth, inject user from request and pass user.id into service
+    @Req() req: { user?: { roleID?: number; role?: number; isImpersonating?: boolean } },
   ) {
- return this.service.updateGlobalSettings(dto /*, userId */);
+    if (dto.automatic_hotspot_ai_enabled !== undefined &&
+        (getRoleId(req.user) !== SystemRole.ADMIN || req.user?.isImpersonating)) {
+      throw new ForbiddenException("Only an administrator can change automatic hotspot AI improvement.");
+    }
+    return this.service.updateGlobalSettings(dto);
   }
 
  /**

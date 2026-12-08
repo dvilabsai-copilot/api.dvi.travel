@@ -7,16 +7,24 @@ import {
   ArrayNotEmpty,
   ArrayUnique,
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsNumber,
   IsOptional,
   Max,
   Min,
+  ValidateIf,
 } from "class-validator";
 
 
 export class UpdateGlobalSettingsDto {
+  // Keep false as a JSON boolean when the global validation pipe enables coercion.
+  @Type(() => Object)
+  @ValidateIf((_dto, value) => value !== undefined)
+  @IsBoolean()
+  automatic_hotspot_ai_enabled?: boolean;
+
   @IsOptional()
   @IsArray()
   @ArrayUnique()
