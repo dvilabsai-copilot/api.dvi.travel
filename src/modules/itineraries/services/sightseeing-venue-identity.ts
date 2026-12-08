@@ -19,6 +19,15 @@ export function reviewedSightseeingVenue(id: number): number | undefined {
   return reviewed.get(id);
 }
 
+/** Find a different catalogue record for the same reviewed venue. */
+export function findReviewedSightseeingAlias(id: number, occupiedIds: Iterable<number>): number | undefined {
+  const venue = reviewedSightseeingVenue(id);
+  if (venue === undefined) return;
+  for (const occupiedId of occupiedIds) {
+    if (occupiedId !== id && reviewedSightseeingVenue(occupiedId) === venue) return occupiedId;
+  }
+}
+
 export function visitsRepeatVenue(ids: number[], candidates: ReadonlyMap<number, Candidate>, occupied: Iterable<number> = []) {
   const used = new Set(occupied);
   for (const id of ids) {

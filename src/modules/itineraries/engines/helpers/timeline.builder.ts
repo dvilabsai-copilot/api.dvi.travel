@@ -17,6 +17,8 @@ import { Prisma } from "@prisma/client";
 import { BadRequestException } from "@nestjs/common";
 import { chooseFeasibleViaSelectedOrder } from "./selected-via-schedule-order.helper";
 import { normaliseViaSelectedHotspotIds, reserveExplicitViaVisits, mayAutoScheduleViaHotspot } from "../../utils/via-selected-hotspot-mode";
+import { findReviewedSightseeingAlias } from "../../services/sightseeing-venue-identity";
+import { isManualRouteHotspot } from "../../services/same-city-cross-day-optimizer.shared";
 import { HotspotDetailRow, RouteRejectionSummary } from "./types";
 import { RefreshmentBuilder } from "./refreshment.builder";
 import { TravelSegmentBuilder } from "./travel-segment.builder";
@@ -120,6 +122,9 @@ interface RouteRow {
 // You MUST adjust table/field names in fetchSelectedHotspotsForRoute().
 interface SelectedHotspot {
   hotspot_ID: number;
+  isManualSelection?: boolean;
+  isManual?: boolean;
+  hotspot_plan_own_way?: number;
   display_order?: number;
   hotspot_priority?: number;
   matched_bucket?: string;
@@ -622,6 +627,16 @@ const reservedSameCityHotspotIdsByRoute =
  // Some Prisma/raw rows can return number/string/BigInt depending on query path.
  // If we add one shape and check another shape, duplicates can slip through.
     const addedHotspotIds = new Set<number>();
+    const reservedHotspotIds = new Set([...reservedExplicitViaIdToRoute.keys(), ...protectedScopedHotspotIds]);
+    const preservedHotspotIds = new Set<number>();
+    for (const row of existingHotspots ?? []) {
+      if (Number(row.item_type) !== 4 || Number(row.deleted) !== 0 || Number(row.status) !== 1) continue;
+      if (isManualRouteHotspot(row)) reservedHotspotIds.add(Number(row.hotspot_ID));
+      if (options?.scopeToRouteId && options.preserveExistingHotspots !== false &&
+          Number(row.itinerary_route_ID) === Number(options.scopeToRouteId)) {
+        preservedHotspotIds.add(Number(row.hotspot_ID));
+      }
+    }
 
     const normalizePlannedHotspotId = (value: any): number => {
       const id = Number(value || 0);
@@ -640,6 +655,13 @@ const reservedSameCityHotspotIdsByRoute =
       }
     };
 
+    const automaticVenueConflict = (hotspotId: number, selection?: SelectedHotspot) => {
+      if (selection?.isManualSelection || selection?.isManual || Number(selection?.hotspot_plan_own_way) === 1 ||
+          reservedHotspotIds.has(hotspotId) || preservedHotspotIds.has(hotspotId)) return undefined;
+      return findReviewedSightseeingAlias(hotspotId, addedHotspotIds) ??
+        findReviewedSightseeingAlias(hotspotId, reservedHotspotIds);
+    };
+
     const rejectDuplicatePlanHotspot = (
       hotspotIdValue: any,
       context: {
@@ -649,12 +671,14 @@ const reservedSameCityHotspotIdsByRoute =
         destinationCity?: string;
         branch: string;
         hotspotName?: string;
+        selection?: SelectedHotspot;
       },
     ): boolean => {
       const hotspotId = normalizePlannedHotspotId(hotspotIdValue);
       if (!hotspotId) return true;
 
-      if (!addedHotspotIds.has(hotspotId)) {
+      const matchingVenueRecord = automaticVenueConflict(hotspotId, context.selection);
+      if (!addedHotspotIds.has(hotspotId) && matchingVenueRecord === undefined) {
         return false;
       }
 
@@ -673,8 +697,9 @@ const reservedSameCityHotspotIdsByRoute =
         hotspotId,
         hotspotName: context.hotspotName || '',
         branch: context.branch,
-        reason:
-          'Hotspot already scheduled earlier in this generated plan. Rejecting before travel/hotspot row insertion.',
+        reason: matchingVenueRecord === undefined
+          ? 'Hotspot already scheduled earlier in this generated plan.'
+          : `Reviewed record ${matchingVenueRecord} for this venue is already scheduled or explicitly reserved.`,
       });
 
       return true;
@@ -2141,6 +2166,7 @@ if (isHouseboatDay) {
         for (const sh of selectedHotspots) {
           if (reservedExplicitViaIdToRoute.has(Number(sh.hotspot_ID)) &&
               reservedExplicitViaIdToRoute.get(Number(sh.hotspot_ID)) !== Number(route.itinerary_route_ID)) continue;
+          if (automaticVenueConflict(Number(sh.hotspot_ID), sh) !== undefined) continue;
           const returnDecision = await checkAutomaticCorridorReturn(sh);
           if (!returnDecision.allowed) continue;
           const bucket = this.resolveTimelineBucket(sh);
@@ -2518,6 +2544,7 @@ if (isHouseboatDay) {
     sourceCity,
     destinationCity,
     branch: 'day1_open_window_fill',
+    selection: sh,
     hotspotName: String(
       (hotspotData as any)?.hotspot_name || '',
     ),
@@ -2876,6 +2903,7 @@ for (const sh of skippedHotspots) {
     sourceCity,
     destinationCity,
     branch: 'day1_open_window_fill',
+    selection: sh,
     hotspotName: String(
       (hotspotData as any)?.hotspot_name || '',
     ),
@@ -4611,7 +4639,7 @@ const normalizedBucket = String(
  // Line 15159 in sql_functions.php: check_hotspot_already_added_the_itineary_plan
      if (
   (!preserveScopedHotspot || isExplicitUserViaHotspot) &&
-  isHotspotAlreadyPlanned(sh.hotspot_ID)
+  (isHotspotAlreadyPlanned(sh.hotspot_ID) || automaticVenueConflict(hotspotId, sh) !== undefined)
 ) {
           logHotspotBucketTrace({
             hotspotId,
@@ -5486,6 +5514,7 @@ if (!sharedFeasibility.feasible) {
     sourceCity,
     destinationCity,
     branch: 'main_scheduling_loop',
+    selection: sh,
     hotspotName: String(
       (hotspotData as any)?.hotspot_name ||
       (sh as any)?.hotspot_name ||
@@ -5855,6 +5884,7 @@ if (!sharedFeasibility.feasible) {
               sourceCity,
               destinationCity,
               branch: 'protected_strict_slot_repair',
+              selection: strictSource,
               hotspotName: String((hotspotData as any)?.hotspot_name || ''),
             })
           ) {
@@ -6090,6 +6120,7 @@ if (!sharedFeasibility.feasible) {
         });
 
         for (const sh of cycle4Candidates) {
+          if (automaticVenueConflict(Number(sh.hotspot_ID), sh) !== undefined) continue;
           let cycle4CurrentSeconds = timeToSeconds(currentTime);
           if (cycle4CurrentSeconds < routeStartSeconds) {
             cycle4CurrentSeconds += 86400;
@@ -6407,6 +6438,7 @@ if (!sharedCycle4Feasibility.feasible) {
               sourceCity,
               destinationCity,
               branch: 'empty_intercity_emergency_fill',
+              selection: sh,
               hotspotName: String((hotspotData as any)?.hotspot_name || (sh as any)?.hotspot_name || ''),
             })
           ) {
@@ -7018,6 +7050,7 @@ if (!sharedCycle4Feasibility.feasible) {
                 sourceCity,
                 destinationCity,
                 branch: 'manual_hotspot_force_insert',
+                selection: manualHotspot,
                 hotspotName: String((hotspotData as any)?.hotspot_name || ''),
               })
             ) {
@@ -7694,6 +7727,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
                 sourceCity,
                 destinationCity,
                 branch: 'last_route_empty_day_rescue',
+                selection: sh,
                 hotspotName: String(
                   hotspotData?.hotspot_name ||
                     (sh as any)?.hotspot_name ||
