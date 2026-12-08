@@ -81,6 +81,7 @@ import {
   shouldDeferSameCityAutomaticCandidate,
   SameCityHotspotPolicyConfig,
   SameCityRoutePolicyContext,
+  type SameCityPriorityDecision,
 } from './same-city-hotspot-priority-policy';
 import { LUNCH_END_SECONDS, LUNCH_LABEL, requiresLunch, overlapsLunch, lunchSafeDeparture, outsideLunch, planLunchFinalTransfer, splitLunchFinalTransfer } from './timeline-lunch-policy';
 import * as fs from 'fs';
@@ -116,6 +117,7 @@ interface RouteRow {
   location_name: string | null;
   next_visiting_location: string | null;
   location_id: number | null;
+  same_city_priority_decision?: Prisma.JsonValue;
 }
 
 // Minimal view of a selected hotspot row.
@@ -414,8 +416,10 @@ export class TimelineBuilder {
     hotspotRows: HotspotDetailRow[];
     parkingRows: ParkingChargeRow[];
     routeRejectionSummaryByRoute: Record<number, RouteRejectionSummary>;
+    sameCityPriorityDecisions: Map<number, SameCityPriorityDecision | null>;
   }> {
     this.rejectionPolicyService.clear();
+    const sameCityPriorityDecisions = new Map<number, SameCityPriorityDecision | null>();
 
     const buildStart = Date.now();
     this.logTimeline('[TIMELINE] buildTimelineForPlan started for planId:', planId, existingHotspots ? `with ${existingHotspots.length} pre-loaded hotspots` : '');
@@ -425,7 +429,7 @@ export class TimelineBuilder {
     this.logTimeline('[TIMELINE] Fetch plan:', Date.now() - opStart, 'ms');
 
     if (!plan) {
-      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {} };
+      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions };
     }
 
     this.currentQuoteId = String(
@@ -444,7 +448,7 @@ export class TimelineBuilder {
     this.logTimeline('[TIMELINE] Fetch routes:', Date.now() - opStart, 'ms, count:', routes.length);
 
     if (!routes.length) {
-      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {} };
+      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions };
     }
 
  // When scoped to a single route (preview mode), skip all other routes.
@@ -465,8 +469,15 @@ export class TimelineBuilder {
     hotspotRows: [],
     parkingRows: [],
     routeRejectionSummaryByRoute: {},
+    sameCityPriorityDecisions,
   };
 }
+
+    for (const route of scopedRoutes) {
+      if (route.same_city_priority_decision != null) {
+        sameCityPriorityDecisions.set(route.itinerary_route_ID, null);
+      }
+    }
 
 const protectedScopedHotspotIds = new Set<number>(
   (options?.protectedHotspotIds || [])
@@ -884,6 +895,7 @@ for (const route of scopedRoutes) {
       futureCapacity: futureSameCityCapacity,
       routeOnlyHotspotIds,
       unavailableHotspotIds: unavailableSameCityHotspotIds,
+      findBlockedVenueAlias: automaticVenueConflict,
       hotspotLocationMatchesCity: (location: string, cityKey: string) =>
         this.hotspotLocationMatchesCity(location, cityKey),
     });
@@ -955,6 +967,11 @@ for (const route of scopedRoutes) {
       });
     }
 
+    if (stage === 'post-scoped-preservation' && result.priorityDecision &&
+        !skipAutomaticHillStationSightseeing && !isHouseboatDay && !existingForceNoSightseeingOnThisRoute &&
+        !normaliseViaSelectedHotspotIds((route as any).via_selected_hotspot_ids).length) {
+      sameCityPriorityDecisions.set(route.itinerary_route_ID, result.priorityDecision);
+    }
     return result.candidates as T;
   };
 
@@ -8638,7 +8655,7 @@ if (
         );
       }
     }
-    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute };
+    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions };
   }
 
  /**

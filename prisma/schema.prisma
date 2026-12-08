@@ -4700,6 +4700,7 @@ model dvi_itinerary_route_details {
   excluded_hotspot_ids          Json
   via_selected_hotspot_ids      Json? // Non-empty = selected-only; null/empty = automatic
   via_selected_hotspot_groups   Json? // Exact per-Via checkbox choices; never infer from master matches
+  same_city_priority_decision   Json?
 
   @@index([createdby], map: "idx_dvi_itinerary_route_details_createdby")
   @@index([createdon], map: "idx_dvi_itinerary_route_details_createdon")

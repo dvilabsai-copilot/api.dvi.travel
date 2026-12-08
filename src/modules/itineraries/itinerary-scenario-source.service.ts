@@ -95,7 +95,7 @@ export class ItineraryScenarioSourceService {
     return {
       quoteId: normalizedQuoteId,
       dayNo: normalizedDayNo ?? null,
-      markdown: `> Legacy scenario reconstructed from the current itinerary. Reasons are inferred.\n\n${markdown}`,
+      markdown: `> Learn uses the saved itinerary. Sections marked Recorded come from the timeline build. Other explanations are inferred.\n\n${markdown}`,
       sourceFile: 'live-db-generator',
       heading: scenarioLabel,
     };

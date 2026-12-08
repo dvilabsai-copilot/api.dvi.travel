@@ -30,12 +30,20 @@ export type SameCityPoolDiagnostics = {
   duplicatePriorities: number[];
 };
 
+export type SameCityPriorityDecision = {
+  limitBeforeAliases: number;
+  limit: number;
+  blockedAliases: { hotspotId: number; matchingHotspotId: number }[];
+  newlyEligible: { hotspotId: number; priority: number }[];
+};
+
 export type SameCityCandidatePolicyResult<T> = {
   candidates: T[];
   removed: T[];
   limit: number;
   diagnostics: SameCityPoolDiagnostics;
   capacity: SameCityCapacityAllocation;
+  priorityDecision?: SameCityPriorityDecision;
 };
 
 export type SameCityCapacityAllocation = {
@@ -348,6 +356,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
   futureCapacity = 0,
   routeOnlyHotspotIds = new Set<number>(),
   unavailableHotspotIds = new Set<number>(),
+  findBlockedVenueAlias,
   hotspotLocationMatchesCity,
 }: {
   candidates: T[];
@@ -358,6 +367,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
   futureCapacity?: number;
   routeOnlyHotspotIds?: Set<number>;
   unavailableHotspotIds?: ReadonlySet<number>;
+  findBlockedVenueAlias?: (hotspotId: number) => number | undefined;
   hotspotLocationMatchesCity: (location: string, cityKey: string) => boolean;
 }): SameCityCandidatePolicyResult<T> {
   if (!config.enabled || !context?.eligible || !context.cityKey || config.distributionMode !== "BALANCED") {
@@ -415,25 +425,50 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
       (!toLocation || hotspotLocationMatchesCity(toLocation, context.cityKey));
   };
 
-  const availablePriorities = new Set<number>();
-  const usedPriorities = new Set<number>();
-  for (const hotspot of pool) {
-    const priority = Number(hotspot.hotspot_priority);
-    if (!Number.isInteger(priority) || priority < 1 || priority > calculation.effectiveCount) continue;
-    const priorities = unavailableHotspotIds.has(Number(hotspot.hotspot_ID)) ? usedPriorities : availablePriorities;
-    priorities.add(priority);
-  }
+  const limitAfterUnavailablePriorities = (unavailable: ReadonlySet<number>) => {
+    const availablePriorities = new Set<number>();
+    const usedPriorities = new Set<number>();
+    for (const hotspot of pool) {
+      const priority = Number(hotspot.hotspot_priority);
+      if (!Number.isInteger(priority) || priority < 1 || priority > calculation.effectiveCount) continue;
+      const priorities = unavailable.has(Number(hotspot.hotspot_ID)) ? usedPriorities : availablePriorities;
+      priorities.add(priority);
+    }
 
-  // A priority used on another route leaves room for the next available priority.
-  let limit = calculation.limit;
-  for (let priority = 1; priority <= limit && limit < calculation.effectiveCount; priority++) {
-    if (usedPriorities.has(priority) && !availablePriorities.has(priority)) limit++;
-  }
+    // A fully used priority leaves room for the next available priority.
+    let limit = calculation.limit;
+    for (let priority = 1; priority <= limit && limit < calculation.effectiveCount; priority++) {
+      if (usedPriorities.has(priority) && !availablePriorities.has(priority)) limit++;
+    }
+    return limit;
+  };
 
+  const blockedAliases = findBlockedVenueAlias ? pool.flatMap(hotspot => {
+    const hotspotId = Number(hotspot.hotspot_ID);
+    if (unavailableHotspotIds.has(hotspotId)) return [];
+    const matchingHotspotId = findBlockedVenueAlias(hotspotId);
+    return matchingHotspotId === undefined ? [] : [{ hotspotId, matchingHotspotId }];
+  }) : [];
+  const unavailableForAutomaticSelection = blockedAliases.length
+    ? new Set([...unavailableHotspotIds, ...blockedAliases.map(alias => alias.hotspotId)])
+    : unavailableHotspotIds;
+  const limitBeforeAliases = limitAfterUnavailablePriorities(unavailableHotspotIds);
+  const limit = blockedAliases.length
+    ? limitAfterUnavailablePriorities(unavailableForAutomaticSelection)
+    : limitBeforeAliases;
+
+  const candidatePriority = (candidate: T) =>
+    Number(candidate.hotspot_priority ?? poolById.get(Number(candidate.hotspot_ID || 0))?.hotspot_priority ?? 0);
   const localAutomaticCandidates = (candidates || []).filter(
     (candidate) => !isManual(candidate) && isLocalCandidate(candidate) &&
-      !unavailableHotspotIds.has(Number(candidate.hotspot_ID)),
+      !unavailableForAutomaticSelection.has(Number(candidate.hotspot_ID)),
   );
+  const newlyEligible = limit > limitBeforeAliases ? localAutomaticCandidates.flatMap(candidate => {
+    const priority = candidatePriority(candidate);
+    return Number.isInteger(priority) && priority > limitBeforeAliases && priority <= limit
+      ? [{ hotspotId: Number(candidate.hotspot_ID), priority }]
+      : [];
+  }) : [];
   const capacity = buildSameCityCapacityAllocation({
     candidateCount: new Set(
       localAutomaticCandidates
@@ -449,7 +484,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
   const removed: T[] = [];
   const priorityEligible = (candidates || []).filter((candidate) => {
     if (isManual(candidate) || !isLocalCandidate(candidate)) return true;
-    const priority = Number(candidate.hotspot_priority ?? poolById.get(Number(candidate.hotspot_ID || 0))?.hotspot_priority ?? 0);
+    const priority = candidatePriority(candidate);
     const allowed = Number.isInteger(priority) && priority >= 1 && priority <= limit;
     if (!allowed) removed.push(candidate);
     return allowed;
@@ -465,6 +500,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
     limit,
     diagnostics,
     capacity,
+    ...(newlyEligible.length ? { priorityDecision: { limitBeforeAliases, limit, blockedAliases, newlyEligible } } : {}),
   };
 }
 

@@ -289,7 +289,7 @@ const manualHotspots = existingHotspots.filter((h: any) => {
       }
     }
 
-   const { hotspotRows, parkingRows, routeRejectionSummaryByRoute } =
+   const { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions } =
   await new TimelineBuilder().buildTimelineForPlan(tx, planId, existingHotspots, {
     manualPlacementByRoute,
     sameCityAllocationPlan: options?.sameCityAllocationPlan || null,
@@ -2536,6 +2536,13 @@ if (missingTravelLegRows.length > 0) {
       } catch (error: any) {
         throw new BadRequestException(String(error?.message || error));
       }
+    }
+
+    for (const [routeId, decision] of sameCityPriorityDecisions) {
+      await tx.dvi_itinerary_route_details.update({
+        where: { itinerary_route_ID: routeId },
+        data: { same_city_priority_decision: decision ?? Prisma.DbNull },
+      });
     }
 
     const attemptedHotspotRows = (hotspotRows as any[]).filter(

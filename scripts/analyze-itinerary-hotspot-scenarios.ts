@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { isManualRouteHotspot } from "../src/modules/itineraries/services/same-city-cross-day-optimizer.shared";
 import { SameCityCrossDayOptimizerService } from "../src/modules/itineraries/services/same-city-cross-day-optimizer.service";
 import { findReviewedSightseeingAlias } from "../src/modules/itineraries/services/sightseeing-venue-identity";
+import type { SameCityPriorityDecision } from "../src/modules/itineraries/engines/helpers/same-city-hotspot-priority-policy";
 
 type RouteRow = {
   itinerary_route_ID: number;
@@ -22,6 +23,7 @@ type RouteRow = {
   route_start_time: Date | null;
   route_end_time: Date | null;
   excluded_hotspot_ids: unknown;
+  same_city_priority_decision?: unknown;
 };
 
 type RouteHotspotRow = {
@@ -1422,6 +1424,24 @@ export async function buildScenarioMarkdown(
     renderedLines.push(`- Via locations: ${viaNames.length > 0 ? viaNames.join(", ") : "none"}`);
     renderedLines.push(`- Distance on route row: ${String(route.no_of_km || "N/A")}`);
     renderedLines.push("");
+    const priorityDecision = route.same_city_priority_decision as SameCityPriorityDecision | null | undefined;
+    if (priorityDecision) {
+      const name = (id: number) => hotspotNames.get(id) || `Hotspot ${id}`;
+      renderedLines.push("**Recorded same-city priority decision**");
+      renderedLines.push("");
+      renderedLines.push(`- The cutoff rose from priority ${priorityDecision.limitBeforeAliases} to ${priorityDecision.limit} after treating blocked venue aliases as unavailable.`);
+      for (const alias of priorityDecision.blockedAliases) {
+        renderedLines.push(`- ${name(alias.hotspotId)} was unavailable because it shares a reviewed venue with ${name(alias.matchingHotspotId)}.`);
+      }
+      for (const admitted of priorityDecision.newlyEligible) {
+        const visit = selectedAttractions.find(row => Number(row.hotspot_ID) === admitted.hotspotId && !isManualRouteHotspot(row));
+        const result = visit
+          ? `Saved visit ${formatTimeRange(visit.hotspot_start_time, visit.hotspot_end_time)}.`
+          : "The saved day has no automatic visit for this hotspot.";
+        renderedLines.push(`- ${name(admitted.hotspotId)} (priority ${admitted.priority}) passed the priority cutoff. ${result}`);
+      }
+      renderedLines.push("");
+    }
     renderedLines.push("Human-readable selection story:");
     buildHumanReadableDayStory({
       route,
@@ -1545,17 +1565,19 @@ export async function buildScenarioMarkdown(
         const aliasId = findReviewedSightseeingAlias(candidate.hotspotId, savedVisitIds);
         const reason = aliasId !== undefined
           ? `same reviewed physical attraction as ${hotspotNames.get(aliasId) || `Hotspot ${aliasId}`}, which is already in the saved itinerary`
-          : buildNearMissReason({
-            candidate,
-            selectedAttractions,
-            routeRows: perRouteRows,
-            timingRows: allTimings,
-            routeDate,
-            route,
-            routeIndex,
-            totalRoutes: routes.length,
-            candidateData,
-          });
+          : priorityDecision?.newlyEligible.some(item => item.hotspotId === candidate.hotspotId)
+            ? "passed the recorded same-city priority cutoff. The saved day has no visit for this hotspot"
+            : buildNearMissReason({
+              candidate,
+              selectedAttractions,
+              routeRows: perRouteRows,
+              timingRows: allTimings,
+              routeDate,
+              route,
+              routeIndex,
+              totalRoutes: routes.length,
+              candidateData,
+            });
         renderedLines.push(
           `- ${candidate.name} | raw priority ${candidate.rawPriority} | buckets: ${candidate.membership.join(", ")} | reason: ${reason}`,
         );
