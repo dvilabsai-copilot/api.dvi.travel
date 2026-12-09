@@ -3,6 +3,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { airportFitError, airportRowMinutes, assertSingleAirportVisit, chooseAirportVisit, isEmptyDepartureLeisureTimeline, loadAirportFitContext, positiveRoadLeg, resolveVerifiedAirportTerminalLeg, resolveAirportLeisureWindow, isTerminalReturn, isGeneratedLeisure, loadExistingAirportFitContext, completeExistingAirportFitTimeline } from '../utils/departure-fit-here-policy.util';
+import { getSavedDirectAirportSightseeingLeg, resolveVerifiedAirportSightseeingLeg } from '../utils/departure-fit-here-policy.util';
 
 type ManualHotspotCityContext = 'SOURCE_CITY' | 'DESTINATION_CITY' | 'UNKNOWN';
 type ExactAnchorRebuildCallbacks = Record<string, (...args: any[]) => any>;
@@ -280,7 +281,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
       ? await loadExistingAirportFitContext(tx, Number(params.planId), Number(params.routeId), [
           ...persistedRouteAttractions.map((row: any) => ({ ...row, item_type: 4 })),
           ...await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
-            where: { itinerary_plan_ID: Number(params.planId), itinerary_route_ID: Number(params.routeId), item_type: 7, deleted: 0, status: 1 },
+            where: { itinerary_plan_ID: Number(params.planId), itinerary_route_ID: Number(params.routeId), item_type: { in: [3, 7] }, deleted: 0, status: 1 },
           }),
         ])
       : null;
@@ -708,7 +709,9 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
       if (!previousAttraction) {
         const toId = getHotspotId(currentAttraction);
         if (toId > 0 && currentAttraction === firstAttractionRow) {
-          const sourceLeg = await this.resolveSourceToHotspotLeg(tx, Number(params.routeId), toId);
+          const sourceLeg = existingAirportContext
+            ? { sourceName: existingAirportContext.source, distanceKm: null, durationMin: null }
+            : await this.resolveSourceToHotspotLeg(tx, Number(params.routeId), toId);
           const initialTravelReplicaCandidate =
             this.findManualFitMainTimelineTravelReplica(authoritativeTravelReplicaMap, {
               toHotspotId: toId,
@@ -744,25 +747,13 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
               ),
             ),
           );
-          // SCRUM-475: recover missing measured airport road metadata.
-          // Reuse real saved metrics only when both distance and duration are present.
-          // Otherwise require the verified source road result, never a 10-minute estimate.
           let initialDisplayReplica = initialTravelReplica;
           if (existingAirportContext) {
-            const replicaKm = initialTravelReplica ? this.parseManualFitTravelReplicaDistanceKm(
-              initialTravelReplica.matrixDistanceKm ?? initialTravelReplica.distanceKm ??
-              initialTravelReplica.travelDistanceKm ?? initialTravelReplica.hotspot_travelling_distance ?? initialTravelReplica.distance,
-            ) : null;
-            const replicaMinutes = initialTravelReplica ? Number(this.getManualFitTravelReplicaDurationMinutes(initialTravelReplica)) : 0;
-            if (Number(replicaKm) > 0 && replicaMinutes > 0 && initialTravelReplica?.isEstimatedTravel !== true) {
-              const measured = positiveRoadLeg({ distanceKm: replicaKm, durationMin: replicaMinutes });
-              initialDistanceKm = measured.km; initialTravelMinutes = measured.minutes;
-            } else {
-              if (sourceLeg?.osrmUsed !== true) airportFitError('Verified road travel to ' + getName(currentAttraction) + ' is unavailable.');
-              const measured = positiveRoadLeg(sourceLeg);
-              initialDistanceKm = measured.km; initialTravelMinutes = measured.minutes;
-              initialDisplayReplica = null;
-            }
+            const measured = getSavedDirectAirportSightseeingLeg(existingAirportContext, 0, toId) ??
+              await resolveVerifiedAirportSightseeingLeg(tx, Number(params.planId), Number(params.routeId), 0, toId);
+            initialDistanceKm = measured.km;
+            initialTravelMinutes = measured.minutes;
+            initialDisplayReplica = null;
           }
           const initialTravelDisplay = this.buildManualFitTravelReplicaDisplayFields(
             initialDisplayReplica,
@@ -864,7 +855,8 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
             toName: toLabel,
           })
           || fallbackPairTravel;
-        const leg = mainTimelineTravelReplica ? null : await this.getCachedRouteMatrixLeg(tx, fromId, toId);
+        const leg = mainTimelineTravelReplica || existingAirportContext
+          ? null : await this.getCachedRouteMatrixLeg(tx, fromId, toId);
         const fallbackTravelMinutes = Number(
           this.getManualFitTravelReplicaDurationMinutes(mainTimelineTravelReplica)
           || fallbackPairTravel?.matrixDurationMin
@@ -901,24 +893,11 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
         );
         let pairDisplayReplica = mainTimelineTravelReplica;
         if (existingAirportContext) {
-          const replicaKm = mainTimelineTravelReplica ? this.parseManualFitTravelReplicaDistanceKm(
-            mainTimelineTravelReplica.matrixDistanceKm ?? mainTimelineTravelReplica.distanceKm ??
-            mainTimelineTravelReplica.travelDistanceKm ?? mainTimelineTravelReplica.hotspot_travelling_distance ?? mainTimelineTravelReplica.distance,
-          ) : null;
-          const replicaMinutes = mainTimelineTravelReplica ? Number(this.getManualFitTravelReplicaDurationMinutes(mainTimelineTravelReplica)) : 0;
-          if (Number(replicaKm) > 0 && replicaMinutes > 0 && mainTimelineTravelReplica?.isEstimatedTravel !== true) {
-            const measured = positiveRoadLeg({ distanceKm: replicaKm, durationMin: replicaMinutes });
-            pairDistanceKm = measured.km; travelMinutes = measured.minutes;
-          } else {
-            // getCachedRouteMatrixLeg resolves OSRM; it returns null metrics on failure.
-            const measuredRoad = leg ?? await this.getCachedRouteMatrixLeg(tx, fromId, toId);
-            if (!(Number(measuredRoad?.distanceKm) > 0) || !(Number(measuredRoad?.durationMin) > 0)) {
-              airportFitError('Verified road travel from ' + fromLabel + ' to ' + toLabel + ' is unavailable.');
-            }
-            const measured = positiveRoadLeg(measuredRoad);
-            pairDistanceKm = measured.km; travelMinutes = measured.minutes;
-            pairDisplayReplica = null;
-          }
+          const measured = getSavedDirectAirportSightseeingLeg(existingAirportContext, fromId, toId) ??
+            await resolveVerifiedAirportSightseeingLeg(tx, Number(params.planId), Number(params.routeId), fromId, toId);
+          pairDistanceKm = measured.km;
+          travelMinutes = measured.minutes;
+          pairDisplayReplica = null;
         }
         const pairTravelDisplay = this.buildManualFitTravelReplicaDisplayFields(
           pairDisplayReplica,

@@ -1,6 +1,6 @@
 // Narrow Fit Here policy for a same-day, final airport transfer.
 import { ConflictException } from '@nestjs/common';
-import { TimelineRouteDirectionService } from '../engines/helpers/timeline-route-direction.service';
+import { TimelineRouteDirectionService, type RoadPoint } from '../engines/helpers/timeline-route-direction.service';
 
 export const isTerminalReturn = (row: any): boolean =>
   Number(row?.item_type ?? row?.itemType) === 7 || String(row?.type || '').toLowerCase() === 'return' || row?.isDepartureTerminalTransfer === true;
@@ -191,6 +191,19 @@ export function assertSingleAirportVisit(rows: any[], ctx: AirportFitContext, se
 
 // The airport endpoint must come from the actual route's stored location,
 // not a city/hotel fallback. The road provider must supply both metrics.
+function airportRoadPoint(lat: unknown, lon: unknown) {
+  if (lat == null || lon == null || !String(lat).trim() || !String(lon).trim()) return null;
+  const point = { lat: Number(lat), lon: Number(lon) };
+  return TimelineRouteDirectionService.usable(point) ? point : null;
+}
+
+async function airportHotspotPoint(tx: any, hotspotId: number) {
+  return tx.dvi_hotspot_place.findFirst({
+    where: { hotspot_ID: hotspotId, deleted: 0 },
+    select: { hotspot_latitude: true, hotspot_longitude: true, hotspot_location: true },
+  });
+}
+
 export async function resolveVerifiedAirportTerminalLeg(
   tx: any, planId: number, routeId: number, hotspotId: number, ctx: AirportFitContext,
   roads: Pick<TimelineRouteDirectionService, 'journey'> = new TimelineRouteDirectionService(),
@@ -211,17 +224,9 @@ export async function resolveVerifiedAirportTerminalLeg(
       labelKey(stored.destination_location) !== labelKey(ctx.destination)) {
     airportFitError('The saved road endpoint does not match the departure airport.');
   }
-  const hotspot = await tx.dvi_hotspot_place.findFirst({
-    where: { hotspot_ID: hotspotId, deleted: 0 },
-    select: { hotspot_latitude: true, hotspot_longitude: true, hotspot_location: true },
-  });
-  const point = (lat: unknown, lon: unknown) => {
-    if (lat == null || lon == null || !String(lat).trim() || !String(lon).trim()) return null;
-    const result = { lat: Number(lat), lon: Number(lon) };
-    return TimelineRouteDirectionService.usable(result) ? result : null;
-  };
-  const from = point(hotspot?.hotspot_latitude, hotspot?.hotspot_longitude);
-  const to = point(stored.destination_location_lattitude, stored.destination_location_longitude);
+  const hotspot = await airportHotspotPoint(tx, hotspotId);
+  const from = airportRoadPoint(hotspot?.hotspot_latitude, hotspot?.hotspot_longitude);
+  const to = airportRoadPoint(stored.destination_location_lattitude, stored.destination_location_longitude);
   if (!from || !to || (from.lat === to.lat && from.lon === to.lon)) {
     airportFitError('Verified hotspot and airport coordinates are required.');
   }
@@ -284,21 +289,138 @@ const airportTimeLabel = (minute: number) => {
   const h = Math.floor(minute / 60);
   return String(h % 12 || 12).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0') + (h >= 12 ? ' PM' : ' AM');
 };
-export async function loadExistingAirportFitContext(tx: any, planId: number, routeId: number, saved: any[]): Promise<AirportFitContext | null> {
+
+type ExistingAirportFitContext = AirportFitContext & {
+  savedSightseeingTrips?: ReadonlyMap<number, { fromId: number; roads: any[] }>;
+};
+
+export async function loadExistingAirportFitContext(tx: any, planId: number, routeId: number, saved: any[]): Promise<ExistingAirportFitContext | null> {
   if (!saved.some(airportVisit)) return null;
   const ctx = await loadAirportFitContext(tx, planId, routeId);
   if (!ctx) return null;
   const terminals = saved.filter(isTerminalReturn);
   const end = terminals.length === 1 ? airportRowMinutes(terminals[0], true) : null;
   if (end == null || Math.min(ctx.deadline, end) <= ctx.start) airportFitError('Cannot verify the saved airport reporting time.');
-  return { ...ctx, deadline: Math.min(ctx.deadline, end) };
+  const ordered = [...saved].sort((a, b) => (airportRowMinutes(a) ?? Infinity) - (airportRowMinutes(b) ?? Infinity));
+  const savedSightseeingTrips = new Map<number, { fromId: number; roads: any[] }>();
+  let fromId = 0;
+  let roads: any[] = [];
+  for (const row of ordered) {
+    if (airportVisit(row)) {
+      const toId = airportVisitId(row);
+      savedSightseeingTrips.set(toId, { fromId, roads });
+      fromId = toId;
+      roads = [];
+    } else if (airportRoad(row) && !isTerminalReturn(row)) {
+      roads.push(row);
+    }
+  }
+  return { ...ctx, deadline: Math.min(ctx.deadline, end), savedSightseeingTrips };
+}
+
+const airportLegMinutes = (row: any) => {
+  const start = airportRowMinutes(row), end = airportRowMinutes(row, true);
+  return start === null || end === null ? NaN : end - start;
+};
+const airportVia = (row: any) => Number(row.allow_via_route || 0) === 1;
+
+export function getSavedDirectAirportSightseeingLeg(ctx: ExistingAirportFitContext, fromId: number, toId: number) {
+  const saved = ctx.savedSightseeingTrips?.get(toId);
+  if (!saved || saved.fromId !== fromId || saved.roads.length !== 1) return null;
+  const [road] = saved.roads;
+  const km = airportKm(road);
+  const minutes = airportLegMinutes(road);
+  return !airportVia(road) && Number(road.hotspot_ID) === toId && km > 0.1 && minutes > 0
+    ? { km, minutes } : null;
+}
+
+export async function resolveVerifiedAirportSightseeingLeg(
+  tx: any, planId: number, routeId: number, fromId: number, toId: number,
+  roads: Pick<TimelineRouteDirectionService, 'journey'> = new TimelineRouteDirectionService(),
+) {
+  let from: RoadPoint | null;
+  if (fromId > 0) {
+    const hotspot = await airportHotspotPoint(tx, fromId);
+    from = airportRoadPoint(hotspot?.hotspot_latitude, hotspot?.hotspot_longitude);
+  } else {
+    const route = await tx.dvi_itinerary_route_details.findFirst({
+      where: { itinerary_plan_ID: planId, itinerary_route_ID: routeId, deleted: 0 },
+      select: { location_id: true },
+    });
+    const stored = Number(route?.location_id) > 0 ? await tx.dvi_stored_locations.findFirst({
+      where: { location_ID: Number(route.location_id), deleted: 0 },
+      select: { source_location_lattitude: true, source_location_longitude: true },
+    }) : null;
+    from = airportRoadPoint(stored?.source_location_lattitude, stored?.source_location_longitude);
+  }
+  const hotspot = await airportHotspotPoint(tx, toId);
+  const to = airportRoadPoint(hotspot?.hotspot_latitude, hotspot?.hotspot_longitude);
+  if (!from || !to || (from.lat === to.lat && from.lon === to.lon)) {
+    airportFitError('Verified road endpoints are unavailable for the airport sightseeing leg.');
+  }
+  const measured = await roads.journey([from, to]);
+  if (!measured || !Number.isFinite(measured.distanceKm) || measured.distanceKm <= 0 ||
+      !Number.isFinite(measured.durationSeconds) || measured.durationSeconds <= 0) {
+    airportFitError('Verified road travel is unavailable for the airport sightseeing leg.');
+  }
+  return { km: measured.distanceKm, minutes: Math.ceil(measured.durationSeconds / 60) };
+}
+
+async function assertAirportSightseeingTrip(
+  tx: any, planId: number, routeId: number, ctx: ExistingAirportFitContext,
+  previousVisit: any, visit: any, legs: any[], roads: Pick<TimelineRouteDirectionService, 'journey'>,
+) {
+  const fromId = airportVisitId(previousVisit);
+  const toId = airportVisitId(visit);
+  const stop = airportVisitLabel(visit);
+  const incoming = legs[legs.length - 1];
+  if (!incoming || airportVia(incoming) || legs.some(leg => leg.isEstimatedTravel === true) ||
+      labelKey(incoming.toName || incoming.to || incoming.displayToName) !== labelKey(stop)) {
+    airportFitError('A verified travel segment is required before ' + stop + '.');
+  }
+
+  let origin = previousVisit ? labelKey(airportVisitLabel(previousVisit)) : labelKey(ctx.source);
+  for (const [index, leg] of legs.entries()) {
+    const actualOrigin = labelKey(leg.fromName || leg.from || leg.displayFromName);
+    const sourcePlaceholder = !previousVisit && index === 0 &&
+      ['route start', 'hotel / route start'].includes(actualOrigin);
+    if (!origin || (actualOrigin !== origin && !sourcePlaceholder) ||
+        (index < legs.length - 1 && !airportVia(leg))) {
+      airportFitError('Travel before ' + stop + ' does not connect the scheduled stops.');
+    }
+    origin = labelKey(leg.toName || leg.to || leg.displayToName);
+  }
+  const fromHotspotId = Number(legs[0].fromHotspotId || legs[0].from_hotspot_id || 0);
+  const toHotspotId = Number(incoming.toHotspotId || incoming.to_hotspot_id || 0);
+  if ((fromHotspotId > 0 && fromHotspotId !== fromId) || (toHotspotId > 0 && toHotspotId !== toId)) {
+    airportFitError('Travel before ' + stop + ' does not connect the scheduled stops.');
+  }
+
+  // The committed route establishes the endpoints of saved legs. Reuse their
+  // travel budgets only when the adjacent visits, leg kinds and metrics match.
+  const saved = ctx.savedSightseeingTrips?.get(toId);
+  if (saved?.fromId === fromId && saved.roads.length === legs.length &&
+      Number(saved.roads[saved.roads.length - 1].hotspot_ID) === toId &&
+      legs.every((leg, i) => {
+        const old = saved.roads[i];
+        return airportVia(old) === airportVia(leg) &&
+          (!airportVia(leg) || labelKey(airportLabel(old)) === labelKey(airportLabel(leg))) &&
+          airportKm(old) > 0.1 && Math.abs(airportKm(old) - airportKm(leg)) <= 0.01 &&
+          airportLegMinutes(old) === airportLegMinutes(leg);
+      })) return;
+
+  if (legs.length !== 1) airportFitError('Changed Via Route travel before ' + stop + ' needs road verification.');
+  const measured = await resolveVerifiedAirportSightseeingLeg(tx, planId, routeId, fromId, toId, roads);
+  if (airportLegMinutes(incoming) < measured.minutes || Math.abs(airportKm(incoming) - measured.km) > 0.01) {
+    airportFitError('Verified road travel before ' + stop + ' does not fit the proposed schedule.');
+  }
 }
 
 // Reconnect the proposed final visit to the stored terminal. Only an explicit
 // previous terminal or a generated hotel-transfer placeholder may be replaced.
 // Keep the rest of the validated preview rather than running a global rebuild.
 export async function completeExistingAirportFitTimeline(tx: any, planId: number, routeId: number,
-  rows: any[], ctx: AirportFitContext, selectedId: number,
+  rows: any[], ctx: ExistingAirportFitContext, selectedId: number,
   roads?: Pick<TimelineRouteDirectionService, 'journey'>): Promise<any[]> {
   const lastIndex = rows.map(airportVisit).lastIndexOf(true);
   if (lastIndex < 0) airportFitError('No airport sightseeing visit is scheduled.');
@@ -338,8 +460,9 @@ export async function completeExistingAirportFitTimeline(tx: any, planId: number
 // In addition to the terminal, ensure every visit has a real preceding road
 // row. A waiting/break row must not stand in for travel to another attraction.
 export async function assertExistingAirportFitTimeline(tx: any, planId: number, routeId: number,
-  rows: any[], ctx: AirportFitContext, selectedId: number,
-  roads?: Pick<TimelineRouteDirectionService, 'journey'>): Promise<void> {
+  rows: any[], ctx: ExistingAirportFitContext, selectedId: number,
+  roads: Pick<TimelineRouteDirectionService, 'journey'> = new TimelineRouteDirectionService(),
+): Promise<void> {
   const visits = rows.filter(airportVisit);
   const ids = visits.map(airportVisitId);
   if (!ids.length || ids.some(id => id <= 0) || new Set(ids).size !== ids.length || !ids.includes(selectedId)) airportFitError('The airport visit sequence is incomplete or duplicated.');
@@ -352,12 +475,11 @@ export async function assertExistingAirportFitTimeline(tx: any, planId: number, 
   for (const visit of visits) {
     const index = rows.indexOf(visit);
     const roadsToVisit = rows.slice(previous+1,index).filter(r => airportRoad(r) && !isTerminalReturn(r));
-    const incoming = roadsToVisit[roadsToVisit.length-1];
-    if (!incoming || Number(incoming.allow_via_route || 0) === 1 ||
-        labelKey(incoming.toName || incoming.to || incoming.displayToName) !== labelKey(airportVisitLabel(visit))) {
-      airportFitError('A verified travel segment is required before ' + airportVisitLabel(visit) + '.');
-    }
+    await assertAirportSightseeingTrip(tx, planId, routeId, ctx, rows[previous], visit, roadsToVisit, roads);
     previous = index;
+  }
+  if (rows.slice(previous + 1).some(row => airportRoad(row) && !isTerminalReturn(row))) {
+    airportFitError('Airport travel after the final visit must go directly to the terminal.');
   }
   await assertVerifiedAirportTerminalLeg(tx, planId, routeId, airportVisitId(last), timed, ctx, roads);
 }
