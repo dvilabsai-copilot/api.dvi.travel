@@ -52,7 +52,7 @@ import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasib
 import { TimelineCandidatePolicyService } from './timeline-candidate-policy.service';
 import { TimelineDay1SourceFallbackService } from './timeline-day1-source-fallback.service';
 import { TimelineRouteHotspotSelectionService } from './timeline-route-hotspot-selection.service';
-import { TimelineArrivalHotelDecisionService } from './timeline-arrival-hotel-decision.service';
+import { TimelineArrivalHotelDecisionService, shouldKeepDestinationCandidatesBeforeMorningAirport } from './timeline-arrival-hotel-decision.service';
 import { TimelineHotelFirstInsertionService } from './timeline-hotel-first-insertion.service';
 import { TimelineNonHotelCutoffService } from './timeline-non-hotel-cutoff.service';
 import { TimelineRouteHotspotPlanningService } from './timeline-route-hotspot-planning.service';
@@ -83,7 +83,7 @@ import {
   SameCityRoutePolicyContext,
   type SameCityPriorityDecision,
 } from './same-city-hotspot-priority-policy';
-import { LUNCH_END_SECONDS, LUNCH_LABEL, requiresLunch, overlapsLunch, lunchSafeDeparture, outsideLunch, planLunchFinalTransfer, splitLunchFinalTransfer } from './timeline-lunch-policy';
+import { LUNCH_START_SECONDS, LUNCH_END_SECONDS, LUNCH_LABEL, requiresLunch, overlapsLunch, lunchSafeDeparture, outsideLunch, planLunchFinalTransfer, splitLunchFinalTransfer } from './timeline-lunch-policy';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -149,6 +149,7 @@ interface CarryForwardHotspot extends SelectedHotspot {
 }
 
 interface CandidateFeasibilityInput {
+  allowSplitSightseeingTravel?: boolean;
   reserveLunch?: boolean;
   canFinishLunchHotelTransfer?: (endSeconds: number, location: string, coords: { lat: number; lon: number }) => Promise<boolean>;
   tx: Tx;
@@ -176,6 +177,7 @@ interface CandidateFeasibilityInput {
 }
 
 interface CandidateFeasibilityResult {
+  lunchSplitTravel?: { start: number; travel: number };
   lunchTravelStartTime?: string;
   feasible: boolean;
   reason?: string;
@@ -631,6 +633,9 @@ const reservedSameCityHotspotIdsByRoute =
     const parkingRows: ParkingChargeRow[] = [];
     const viaSelectedPreflightFailures = new Map<number, string[]>();
     const lunchRouteIds = new Set<number>();
+    // Keep a single occupied travel interval during optimisation. Materialise
+    // the two physical driving rows only after candidate removal/reordering.
+    const lunchSplitSightseeingRows = new Map<HotspotDetailRow, NonNullable<ReturnType<typeof splitLunchFinalTransfer>>>();
 
  // Track hotspots already added to THIS generated plan during this build.
  // IMPORTANT:
@@ -1204,6 +1209,8 @@ for (const route of scopedRoutes) {
         routeEndSeconds,
         lastRouteArrivalDeadlineSeconds,
         computeRouteEndSeconds,
+        allowMorningAirportSightseeing:
+          process.env.DVI_DEPARTURE_MORNING_SIGHTSEEING === '1' && !options?.scopeToRouteId,
       });
 
       effectiveRouteStartTime = arrivalHotelDecision.effectiveRouteStartTime;
@@ -1490,7 +1497,62 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
         // Match the split eligibility at final insertion: the last hotspot may
         // already be in the destination city, in which case splitting is not allowed.
         const allowSplit = this.canonicalCityKey(from) !== this.canonicalCityKey(to);
-        return planLunchFinalTransfer(endSeconds, lunchHotelDeadline, metrics.travel, metrics.buffer, metrics.km, allowSplit) !== null;
+        const scheduled = planLunchFinalTransfer(endSeconds, lunchHotelDeadline, metrics.travel, metrics.buffer, metrics.km, allowSplit);
+        if (!scheduled) {
+          this.logBookingRule({ rule: 'LUNCH_HOTEL_TIMING_DETAIL', planId,
+            routeId: route.itinerary_route_ID, from, to, visitEndSeconds: endSeconds,
+            deadlineSeconds: lunchHotelDeadline, travelSeconds: metrics.travel,
+            bufferSeconds: metrics.buffer, distanceKm: metrics.km, allowSplit });
+        }
+        return scheduled !== null;
+      };
+
+      // Source-phase transitions may advance the logical clock without a real
+      // activity. Keep the original position/time for a narrow final-transfer
+      // recovery; never move a persisted activity or change the phase policy.
+      let sourcePhaseClockAdvance: {
+        fromTime: string;
+        toTime: string;
+        rowCount: number;
+        positionKey: string;
+      } | null = null;
+      const sourcePhasePositionKey = () => JSON.stringify([
+        currentLocationName,
+        currentCoords?.lat ?? null,
+        currentCoords?.lon ?? null,
+      ]);
+      const advanceSourcePhaseClock = (toTime: string): void => {
+        if (reserveInteriorHotelTravel &&
+            timeToSeconds(currentTime) < timeToSeconds(toTime)) {
+          sourcePhaseClockAdvance = {
+            fromTime: currentTime,
+            toTime,
+            rowCount: hotspotRows.length,
+            positionKey: sourcePhasePositionKey(),
+          };
+        }
+        currentTime = toTime;
+      };
+      const recoverableSourcePhaseDeparture = (hotelStartTime: string): number | null => {
+        const advance = sourcePhaseClockAdvance;
+        if (!reserveInteriorHotelTravel || !advance ||
+            hotelStartTime !== advance.toTime ||
+            hotspotRows.length !== advance.rowCount ||
+            sourcePhasePositionKey() !== advance.positionKey) return null;
+        const earlier = this.toAbsoluteSecondsForRoute(advance.fromTime, routeStartSeconds);
+        const later = this.toAbsoluteSecondsForRoute(advance.toTime, routeStartSeconds);
+        if (!Number.isSafeInteger(earlier) || !Number.isSafeInteger(later) ||
+            earlier < routeStartSeconds || earlier >= later) return null;
+        // A later scheduler pass may have adjusted an existing row in place.
+        // Do not rewind over any activity already recorded for this route.
+        const noLaterActivity = hotspotRows.every(row => {
+          if (Number(row.itinerary_route_ID) !== Number(route.itinerary_route_ID)) return true;
+          if (row.hotspot_end_time == null) return false;
+          const end = this.toAbsoluteSecondsForRoute(
+            TimeConverter.toTimeString(row.hotspot_end_time), routeStartSeconds);
+          return Number.isSafeInteger(end) && end <= earlier;
+        });
+        return noLaterActivity ? earlier : null;
       };
 
       const isHotelPreferenceEarlyArrival =
@@ -1732,6 +1794,27 @@ const getTransportDay1CandidateEndSeconds = (
       ) as SelectedHotspot[];
       const { routeDesiredMovableSet, desiredMovableOrderRank, routePreferredAdjacencyPairs } = manualPlacementOrdering;
 
+      // A short final airport day is not a full local sightseeing day. Keep
+      // destination candidates available today; normal feasibility and plan-wide
+      // duplicate checks decide which are actually scheduled.
+      const nextRouteIdForMorningReservation = Number(nextRoute?.itinerary_route_ID || 0);
+      const keepDestinationCandidatesBeforeMorningAirport = shouldKeepDestinationCandidatesBeforeMorningAirport({
+        enabled: process.env.DVI_DEPARTURE_MORNING_SIGHTSEEING === '1' && !options?.scopeToRouteId,
+        eligibleForReservation: isEligibleForDestinationReservation,
+        movementFirst: isIntercityMovementFirstTransfer,
+        nextRouteIsLast: nextRouteIdForMorningReservation > 0 &&
+          nextRouteIdForMorningReservation === Number(routes[routes.length - 1]?.itinerary_route_ID || 0),
+        nextRoute, plan,
+        departureSeconds: this.extractPlanTimeOfDaySeconds((plan as any).trip_end_date_and_time) ??
+          this.extractPlanTimeOfDaySeconds((plan as any).trip_end_date),
+        nextRouteEndBufferSeconds: nextRouteIdForMorningReservation > 0
+          ? this.getRouteEndBufferSeconds(nextRouteIdForMorningReservation) : 0,
+      });
+      if (keepDestinationCandidatesBeforeMorningAirport) {
+        this.logBookingRule({ rule: 'DESTINATION_RESERVATION_SKIPPED_SHORT_AIRPORT_DAY', planId,
+          routeId: route.itinerary_route_ID, nextRouteId: nextRouteIdForMorningReservation,
+          candidateCount: selectedHotspots.length });
+      }
       selectedHotspots = isHouseboatDay ? [] : skipAutomaticHillStationSightseeing ? selectedHotspots : await this.destinationReservationService.apply({
         tx,
         planId,
@@ -1742,7 +1825,7 @@ const getTransportDay1CandidateEndSeconds = (
         sourceCity,
         destinationCity,
         currentRouteViaLocationNames,
-        isEligibleForDestinationReservation,
+        isEligibleForDestinationReservation: isEligibleForDestinationReservation && !keepDestinationCandidatesBeforeMorningAirport,
         isIntercityMovementFirstTransfer,
         allHotspots,
         addedHotspotIds,
@@ -2074,6 +2157,9 @@ const useAutomaticCorridorOrder = this.canonicalCityKey(sourceCity) !== this.can
   !(options?.scopeToRouteId && options?.preserveExistingHotspots !== false) &&
   !(selectedHotspots as any[]).some(h => h.isManualSelection || h.isManual);
 const useRouteDirectionPolicy = useAutomaticCorridorOrder && Number((route as any).direct_to_next_visiting_place || 0) !== 1;
+// Local rollout gate: automatic, non-scoped interior intercity routes only.
+const allowSplitSightseeingTravel = process.env.DVI_SPLIT_LUNCH_SIGHTSEEING === '1' &&
+  reserveInteriorHotelTravel && !options?.scopeToRouteId && useRouteDirectionPolicy;
 const directionCoords = (hs: any) => {
   const master = hotspotMap.get(Number(hs.hotspot_ID)) as any;
   return { lat: Number(master?.hotspot_latitude), lon: Number(master?.hotspot_longitude) };
@@ -2119,6 +2205,7 @@ const prepareAutomaticApproach = async (queue: SelectedHotspot[], candidates: Se
         tx, currentLocationName, String(master.hotspot_location || ''), from, directionCoords(hs),
       ));
       const projected = await this.evaluateCandidateInsertion({
+        allowSplitSightseeingTravel,
         reserveLunch,
         canFinishLunchHotelTransfer,
         tx, route, isLastRoute, routeStartSeconds, routeEndSeconds: getTransportDay1CandidateEndSeconds(false),
@@ -2180,9 +2267,39 @@ if (isHouseboatDay) {
  // Process each hotspot in priority order, wait for next operating window if needed
 
         selectedHotspots = await prepareAutomaticApproach(selectedHotspots, selectedHotspots);
-        for (const sh of selectedHotspots) {
+        // Keep the original strict pass intact. Retry only destination fillers
+        // when it produced no sightseeing, without enabling legacy gap mutation.
+        const allowDay1DestinationFallback =
+          process.env.DVI_DAY1_DESTINATION_FALLBACK === '1' &&
+          isFirstRoute && !isLastRoute && isRouteSourceTerminal &&
+          isArrivalAfterNoon && !reserveLunch && !forceNoSightseeingOnThisRoute &&
+          !skipAutomaticHillStationSightseeing && !options?.scopeToRouteId &&
+          useRouteDirectionPolicy && !hasExplicitViaRouteOnCurrentRoute &&
+          !selectedHotspots.some(h => (h as any).isManualSelection || (h as any).isManual);
+        const destinationFallbackCandidates = allowDay1DestinationFallback
+          ? this.day1CandidateGateService.destinationFallbackCandidates(
+              selectedHotspots, h => this.resolveTimelineBucket(h),
+              bucket => this.isRouteMovementBucket(bucket),
+            )
+          : [];
+        let destinationFallbackStarted = false;
+        const day1Attempts = [
+          ...selectedHotspots.map(sh => ({ sh, destinationFallback: false })),
+          ...destinationFallbackCandidates.map(sh => ({ sh, destinationFallback: true })),
+        ];
+        for (const { sh, destinationFallback } of day1Attempts) {
+          // Preserve latest staging Via Route reservation protection.
           if (reservedExplicitViaIdToRoute.has(Number(sh.hotspot_ID)) &&
               reservedExplicitViaIdToRoute.get(Number(sh.hotspot_ID)) !== Number(route.itinerary_route_ID)) continue;
+          if (destinationFallback && !destinationFallbackStarted) {
+            if (hotspotRows.some(row =>
+              Number(row.itinerary_route_ID) === Number(route.itinerary_route_ID) &&
+              Number(row.item_type) === 4 && Number(row.hotspot_ID) > 0)) break;
+            destinationFallbackStarted = true;
+            this.logBookingRule({ rule: 'DAY1_DESTINATION_FALLBACK_STARTED', planId,
+              routeId: route.itinerary_route_ID,
+              candidateIds: destinationFallbackCandidates.map(h => Number(h.hotspot_ID)) });
+          }
           if (automaticVenueConflict(Number(sh.hotspot_ID), sh) !== undefined) continue;
           const returnDecision = await checkAutomaticCorridorReturn(sh);
           if (!returnDecision.allowed) continue;
@@ -2216,6 +2333,7 @@ if (isHouseboatDay) {
             currentTime,
             isRouteSourceTerminal,
             hasLaterOvernightInSourceCity,
+            allowDestinationFallback: destinationFallback,
             isShoppingHotspot:
               this.isShoppingHotspotType(gateHotspotType),
             isHotspotAlreadyPlanned,
@@ -2479,6 +2597,41 @@ if (isHouseboatDay) {
               ],
             });
               continue;
+          }
+
+          // The fallback may wait for opening hours. Recheck the actual final
+          // transfer (including buffer) after waiting, against the saved day end.
+          if (destinationFallback) {
+            const deadline = Math.min(routeEndSeconds, timeToSeconds(routeEndTime));
+            if (!this.hasUsableCoords(destCoords) || !Number.isFinite(deadline) ||
+                absoluteVisitEndSeconds > deadline) continue;
+            if (!didHotelFirstCheckin || shouldHotelLastByDistance) {
+              const hotel = hotelInfoForRoute ?? await this.getHotelDetailsForRoute(tx, planId, route.itinerary_route_ID);
+              const city = String(route.next_visiting_location || destinationCity).split('|')[0].trim();
+              const overnight = Number(plan.itinerary_preference || 0) === 2
+                ? String((plan as any).transport_overnight_location_name ?? '').trim() : '';
+              const target = overnight || city;
+              const overnightCoords = overnight && this.normalizePlaceLookupKey(overnight) !== this.normalizePlaceLookupKey(city)
+                ? await this.resolvePlaceCoords(tx, overnight, 'destination') : undefined;
+              const targetCoords = validHotelTransferCoords(hotel?.coords) ??
+                (overnight && this.normalizePlaceLookupKey(overnight) !== this.normalizePlaceLookupKey(city)
+                  ? validHotelTransferCoords(overnightCoords) : validHotelTransferCoords(destCityCoords));
+              if (!target || !targetCoords) continue;
+              const transfer = await this.distanceHelper.fromSourceAndDestination(
+                tx, hotspotLocationName.split('|')[0].trim(), target, 2, destCoords, targetCoords, false,
+              );
+              const travelSeconds = timeToSeconds(transfer.travelTime);
+              const bufferSeconds = timeToSeconds(transfer.bufferTime);
+              const km = Number(transfer.distanceKm);
+              if (!Number.isFinite(km) || km <= 0 || !Number.isFinite(travelSeconds) || travelSeconds <= 0 ||
+                  !Number.isFinite(bufferSeconds) || bufferSeconds < 0 ||
+                  absoluteVisitEndSeconds + travelSeconds + bufferSeconds > deadline) {
+                this.logBookingRule({ rule: 'DAY1_DESTINATION_FALLBACK_TRANSFER_REJECTED', planId,
+                  routeId: route.itinerary_route_ID, hotspotId: sh.hotspot_ID,
+                  visitEndSeconds: absoluteVisitEndSeconds, travelSeconds, bufferSeconds, deadline });
+                continue;
+              }
+            }
           }
 
           // Transport Only, Day 1, local arrival-city stay:
@@ -4346,7 +4499,7 @@ const PASS_STRICT = 1;
                 });
               } else {
                 if (!(useRouteDirectionPolicy && priorityDestinationPreemption)) {
-                  currentTime = secondsToTime(sourcePhaseEndSeconds);
+                  advanceSourcePhaseClock(secondsToTime(sourcePhaseEndSeconds));
                 }
                 hotspotsToTry = getPendingPostSourcePhaseCandidates(strictPassHotspots);
                 this.logBookingRule({
@@ -4435,7 +4588,7 @@ const PASS_STRICT = 1;
                 toTime: '12:00:00',
                 reason: 'No source-phase candidates remain before noon; advance scheduler clock before intercity movement.',
               });
-              currentTime = '12:00:00';
+              advanceSourcePhaseClock('12:00:00');
             }
           }
           this.logBookingRule({
@@ -4762,7 +4915,7 @@ const normalizedBucket = String(
               isSourcePhaseEligibleCandidate,
               (candidate: any) => isHotspotAlreadyPlanned(Number(candidate?.hotspot_ID || 0)),
             )) {
-              currentTime = secondsToTime(sourcePhaseEndSeconds);
+              advanceSourcePhaseClock(secondsToTime(sourcePhaseEndSeconds));
               sourcePhaseActive = false;
               this.logBookingRule({
                 rule: 'SOURCE_PHASE_ADVANCED_TO_POST_SOURCE_CANDIDATE',
@@ -5179,6 +5332,7 @@ if (
         );
 
         const sharedFeasibility = await this.evaluateCandidateInsertion({
+          allowSplitSightseeingTravel: allowSplitSightseeingTravel && !(sh as any).isManualSelection && !(sh as any).isManual,
           reserveLunch,
           canFinishLunchHotelTransfer,
           tx,
@@ -5553,6 +5707,7 @@ if (!sharedFeasibility.feasible) {
 
         if (
           isEarlyArrivalHotelDeparture &&
+          !sharedFeasibility.lunchSplitTravel &&
           sharedFeasibility.startSeconds !== undefined &&
           sharedFeasibility.travelTimeToHotspot
         ) {
@@ -5641,14 +5796,31 @@ if (!sharedFeasibility.feasible) {
             destCoords: destCoords,
           });
 
-        hotspotRows.push(
-          this.dataAccessService.normalizeTravelRowDistance(
-            travelRow,
-            currentLocationName,
-            hotspotLocationName,
-          ),
+        const normalizedTravelRow = this.dataAccessService.normalizeTravelRowDistance(
+          travelRow, currentLocationName, hotspotLocationName,
         );
-        currentTime = tToHotspot;
+        const split = sharedFeasibility.lunchSplitTravel;
+        if (split) {
+          const measured = timeToSeconds(TimeConverter.toTimeString(normalizedTravelRow.hotspot_traveling_time));
+          const buffer = normalizedTravelRow.itinerary_travel_type_buffer_time == null ? 0 :
+            timeToSeconds(TimeConverter.toTimeString(normalizedTravelRow.itinerary_travel_type_buffer_time));
+          const actualStart = this.toAbsoluteSecondsForRoute(travelStartTime, routeStartSeconds);
+          const parts = actualStart === split.start && measured === split.travel && buffer === 0 &&
+            this.toAbsoluteSecondsForRoute(tToHotspot, routeStartSeconds) === actualStart + measured &&
+            Number(normalizedTravelRow.hotspot_travelling_distance) > 0.1
+            ? splitLunchFinalTransfer(actualStart, actualStart + measured,
+                Number(sharedFeasibility.startSeconds), measured, 0,
+                Number(normalizedTravelRow.hotspot_travelling_distance)) : null;
+          if (!parts) {
+            throw new BadRequestException(`Unable to verify lunch-split sightseeing travel on route ${route.itinerary_route_ID}. Rebuild the route.`);
+          }
+          normalizedTravelRow.hotspot_end_time = TimeConverter.toDate(secondsToTime(wrapToDay(parts[1].end)));
+          lunchSplitSightseeingRows.set(normalizedTravelRow, parts);
+          currentTime = secondsToTime(wrapToDay(parts[1].end));
+        } else {
+          currentTime = tToHotspot;
+        }
+        hotspotRows.push(normalizedTravelRow);
 
         const gapBeforeVisitSeconds = alignedDepartureFromHotel
           ? 0
@@ -7500,10 +7672,32 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
               this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity);
             // Use the same feasibility calculation as candidate admission, with
             // the final row's measured travel and buffer; reject inconsistent timing.
-            const scheduled = absoluteEnd - absoluteStart === travelSeconds + bufferSeconds
+            const durationMatches = absoluteEnd - absoluteStart === travelSeconds + bufferSeconds;
+            const measuredKm = Number(adjustedHotelRow.hotspot_travelling_distance);
+            let scheduled = durationMatches
               ? planLunchFinalTransfer(absoluteStart, deadline, travelSeconds, bufferSeconds,
-                  Number(adjustedHotelRow.hotspot_travelling_distance), allowSplit)
+                  measuredKm, allowSplit)
               : null;
+            // Reuse the final row's measured metrics, not an independent route
+            // projection. Only recover artificial idle time if it is enough.
+            if (!scheduled && durationMatches && allowSplit &&
+                Number.isFinite(measuredKm) && measuredKm > 0) {
+              const earlier = recoverableSourcePhaseDeparture(hotelStartTime);
+              if (earlier !== null) {
+                const recovered = planLunchFinalTransfer(earlier, deadline, travelSeconds,
+                  bufferSeconds, measuredKm, allowSplit);
+                if (recovered) {
+                  scheduled = recovered;
+                  this.logBookingRule({ rule: 'SOURCE_PHASE_CLOCK_RECOVERED_FOR_LUNCH',
+                    planId, routeId: route.itinerary_route_ID, day: routeIndex,
+                    originalStart: hotelStartTime,
+                    recoveredStart: secondsToTime(wrapToDay(recovered.start)),
+                    recoveredEnd: secondsToTime(wrapToDay(recovered.end)),
+                    recoveredIdleSeconds: absoluteStart - earlier,
+                    travelSeconds, bufferSeconds, measuredKm });
+                }
+              }
+            }
             splitFinalTransfer = scheduled?.parts ?? null;
             if (!scheduled) {
               console.warn('[RouteLunch] FINAL_TRANSFER_CANNOT_FIT', {
@@ -7511,6 +7705,8 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
                 sourceCity, destination: finalTravelDestinationName,
                 start: hotelStartTime, end: hotelArrivalTimeWrapped,
                 deadline: secondsToTime(wrapToDay(deadline)),
+                travelSeconds, bufferSeconds, measuredKm, durationMatches,
+                recoverableDepartureSeconds: recoverableSourcePhaseDeparture(hotelStartTime),
               });
               throw new BadRequestException(`Day ${routeIndex}: ${sourceCity} to ${finalTravelDestinationName} cannot fit the full final transfer and fixed lunch break before ${secondsToTime(wrapToDay(deadline))}. Reduce sightseeing or adjust route timing and rebuild.`);
             }
@@ -8455,6 +8651,33 @@ if (
       }
     }
 
+    // Materialise only surviving, unchanged split candidates. Existing visit
+    // removal still operates on a single incoming travel row during scheduling.
+    for (const [row, parts] of lunchSplitSightseeingRows) {
+      const index = hotspotRows.indexOf(row);
+      if (index < 0) continue;
+      const read = (value: any) => timeToSeconds(TimeConverter.toTimeString(value));
+      const visit = hotspotRows.find(candidate => Number(candidate.itinerary_route_ID) === Number(row.itinerary_route_ID) &&
+        Number(candidate.item_type) === 4 && Number(candidate.hotspot_ID) === Number(row.hotspot_ID));
+      if (!visit || read(row.hotspot_start_time) !== parts[0].start ||
+          read(row.hotspot_end_time) !== parts[1].end || read(visit.hotspot_start_time) < parts[1].end ||
+          read(row.hotspot_traveling_time) !== parts[0].travelSeconds + parts[1].travelSeconds ||
+          Math.round(Number(row.hotspot_travelling_distance) * 100) !==
+            Math.round(Number(parts[0].distanceKm) * 100) + Math.round(Number(parts[1].distanceKm) * 100)) {
+        throw new BadRequestException(`Lunch-split sightseeing travel changed during optimisation on route ${row.itinerary_route_ID}. Rebuild the route.`);
+      }
+      hotspotRows.splice(index, 1, ...parts.map(part => ({
+        ...row,
+        hotspot_start_time: TimeConverter.toDate(secondsToTime(part.start)),
+        hotspot_end_time: TimeConverter.toDate(secondsToTime(part.end)),
+        hotspot_traveling_time: TimeConverter.toDate(secondsToTime(part.travelSeconds)),
+        itinerary_travel_type_buffer_time: TimeConverter.toDate(secondsToTime(part.bufferSeconds)),
+        hotspot_travelling_distance: part.distanceKm,
+      })));
+      this.logBookingRule({ rule: 'LUNCH_SPLIT_SIGHTSEEING_TRAVEL', planId,
+        routeId: row.itinerary_route_ID, hotspotId: row.hotspot_ID, parts });
+    }
+
     // Persist one fixed lunch row per eligible route. Do not hide conflicting visits
     // or create a break on top of an actual drive. Existing flexible waits are split.
     for (const routeId of lunchRouteIds) {
@@ -8884,7 +9107,17 @@ if (
   private async evaluateCandidateInsertion(
     input: CandidateFeasibilityInput,
   ): Promise<CandidateFeasibilityResult> {
-    const initial = await this.candidateFeasibilityService.evaluateCandidateInsertion(input);
+    const traceTiming = (phase: string) => input.reserveLunch
+      ? (details: Record<string, unknown>) => this.logBookingRule({
+          rule: 'LUNCH_CANDIDATE_TIMING_DETAIL', phase, planId: input.route.itinerary_plan_ID,
+          routeId: input.route.itinerary_route_ID, hotspotId: input.hotspotId,
+          from: input.currentLocationName, to: input.hotspotLocationName,
+          destination: input.destinationCity, ...details,
+        })
+      : undefined;
+    const initial = await this.candidateFeasibilityService.evaluateCandidateInsertion({
+      ...input, onLunchTimingRejection: traceTiming('initial'),
+    });
     if (!input.reserveLunch || !initial.feasible || initial.startSeconds == null || initial.endSeconds == null || !initial.travelTimeToHotspot) return initial;
     const current = this.toAbsoluteSecondsForRoute(input.currentTime, input.routeStartSeconds);
     const travel = timeToSeconds(initial.travelTimeToHotspot);
@@ -8901,15 +9134,45 @@ if (
       ...input,
       rejectIfOutsideOperatingWindow: true,
       currentTime: secondsToTime(wrapToDay(shifted.evaluationDeparture)),
+      onLunchTimingRejection: traceTiming('after_lunch_shift'),
     });
-    if (!evaluated.feasible || evaluated.startSeconds == null || evaluated.endSeconds == null ||
-        overlapsLunch(evaluated.startSeconds, evaluated.endSeconds)) {
-      return { feasible: false, reason: 'lunch_window_visit_does_not_fit' };
+    if (!evaluated.feasible) {
+      traceTiming('shift_rejected')?.({ reason: evaluated.reason, originalDepartureSeconds: current,
+        originalVisitStartSeconds: initial.startSeconds, originalVisitEndSeconds: initial.endSeconds,
+        travelDurationSeconds: travel, shiftedDepartureSeconds: shifted.departure,
+        evaluationDepartureSeconds: shifted.evaluationDeparture });
     }
-    return checkFinalTransfer({
-      ...evaluated,
-      lunchTravelStartTime: secondsToTime(wrapToDay(shifted.departure)),
+    const normalResult: CandidateFeasibilityResult = !evaluated.feasible ||
+      evaluated.startSeconds == null || evaluated.endSeconds == null ||
+      overlapsLunch(evaluated.startSeconds, evaluated.endSeconds)
+      ? { feasible: false, reason: 'lunch_window_visit_does_not_fit' }
+      : await checkFinalTransfer({ ...evaluated,
+          lunchTravelStartTime: secondsToTime(wrapToDay(shifted.departure)) });
+    if (normalResult.feasible || !input.allowSplitSightseeingTravel || input.isLastRoute ||
+        !input.canFinishLunchHotelTransfer || !this.hasUsableCoords(input.currentCoords) ||
+        !this.hasUsableCoords(input.hotspotCoords) ||
+        !Number.isSafeInteger(current) || !Number.isSafeInteger(travel) ||
+        current < input.routeStartSeconds || current >= LUNCH_START_SECONDS ||
+        current + travel <= LUNCH_START_SECONDS || input.routeEndSeconds >= 86400 ||
+        this.canonicalCityKey(input.currentLocationName) === this.canonicalCityKey(input.hotspotLocationName)) {
+      return normalResult;
+    }
+    // Virtual departure shifts arrival by exactly 45 minutes; actual driving
+    // starts at current, is interrupted by lunch, and resumes at 13:45.
+    const splitArrival = current + travel + LUNCH_END_SECONDS - LUNCH_START_SECONDS;
+    const splitEvaluation = await this.candidateFeasibilityService.evaluateCandidateInsertion({
+      ...input, rejectIfOutsideOperatingWindow: true,
+      currentTime: secondsToTime(current + LUNCH_END_SECONDS - LUNCH_START_SECONDS),
+      onLunchTimingRejection: traceTiming('split_sightseeing_travel'),
     });
+    if (!splitEvaluation.feasible || splitEvaluation.startSeconds == null || splitEvaluation.endSeconds == null ||
+        splitEvaluation.startSeconds < splitArrival || splitEvaluation.endSeconds > input.routeEndSeconds ||
+        timeToSeconds(splitEvaluation.travelTimeToHotspot || '') !== travel ||
+        overlapsLunch(splitEvaluation.startSeconds, splitEvaluation.endSeconds)) return normalResult;
+    const checked = await checkFinalTransfer(splitEvaluation);
+    if (!checked.feasible) return checked;
+    return { ...checked, lunchTravelStartTime: secondsToTime(current),
+      lunchSplitTravel: { start: current, travel } };
   }
 
   private async evaluateAnchorGapInsertion(

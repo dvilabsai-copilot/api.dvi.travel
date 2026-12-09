@@ -1,3 +1,5 @@
+import { completeExistingAirportFitTimeline, loadExistingAirportFitContext } from '../utils/departure-fit-here-policy.util';
+
 export function buildManualFitAttemptLogImpl(this: any, previewResult: any): any[] {
   const validation = previewResult?.validation || {};
   const resolution = previewResult?.resolution || {};
@@ -416,11 +418,8 @@ let requiresTimingRiskConfirmation =
               .filter((id: number) => Number.isFinite(id) && id > 0),
           );
           const sameRemovalSet =
-            planRemovalIds.size === 0 ||
-            (
-              removedIds.size === planRemovalIds.size &&
-              Array.from(planRemovalIds).every((id: number) => removedIds.has(id))
-            );
+            removedIds.size === planRemovalIds.size &&
+            Array.from(planRemovalIds).every((id: number) => removedIds.has(id));
 
           return (
             sameRemovalSet &&
@@ -430,12 +429,7 @@ let requiresTimingRiskConfirmation =
             pickAttemptTimeline(attempt).length > 0
           );
         })
-        || attempts.find((attempt: any) => (
-          attempt?.resolved === true &&
-          !attempt?.selectedOpeningConflict &&
-          Number(attempt?.selectedClosingOverflowMinutes || 0) <= 0 &&
-          pickAttemptTimeline(attempt).length > 0
-        ));
+        ;
 
       const resolvedTimeline = pickAttemptTimeline(resolvedAttempt);
       if (resolvedTimeline.length > 0) {
@@ -1245,6 +1239,26 @@ if (
   }
 }
 
+// The general exact-anchor scheduler can omit the departure terminal.
+// Finalize the real terminal before producing the trusted preview fingerprint.
+let airportRouteError: string | null = null;
+if (canConfirm && Number(params.planId)>0 && Number(params.routeId)>0) {
+  try {
+    const saved = await this.prisma.dvi_itinerary_route_hotspot_details.findMany({
+      where: { itinerary_plan_ID: Number(params.planId), itinerary_route_ID: Number(params.routeId), deleted: 0, status: 1 },
+      orderBy: [{hotspot_order:'asc'}, {route_hotspot_ID:'asc'}],
+    });
+    const ctx = await loadExistingAirportFitContext(this.prisma, Number(params.planId), Number(params.routeId), saved);
+    if (ctx) finalizedTimeline = await completeExistingAirportFitTimeline(this.prisma, Number(params.planId), Number(params.routeId), finalizedTimeline, ctx, Number(params.selectedHotspotId));
+  } catch (error: any) {
+    const response = error?.getResponse?.();
+    if (response?.code !== 'AIRPORT_FIT_HERE_INVALID') throw error;
+    airportRouteError = String(response.message || 'Airport travel cannot be verified.');
+    canConfirm = false;
+    resultType = 'CANNOT_FIT';
+  }
+}
+
 const rejectedReasons = canConfirm
   ? []
   : [
@@ -1254,6 +1268,7 @@ const rejectedReasons = canConfirm
               `${selectedOpeningConflict?.hotspotName || 'Selected hotspot'} cannot be inserted here because attempted visit time is ${selectedOpeningConflict?.attemptedVisitTime || 'outside operating hours'}, but operating hours are ${selectedOpeningConflict?.operatingHours || 'not available'}.`,
             )
           : String(
+    airportRouteError ||
     finalizedDay1TimingError ||
     validation?.reason ||
     params.previewResult?.message ||
@@ -1276,9 +1291,10 @@ const rejectedReasons = canConfirm
     selectedHotspotId: params.selectedHotspotId,
     resultType,
     canConfirm,
-    canForceConflict:
+    airportRouteError,
+    canForceConflict: !airportRouteError && (
       resolution?.canForceConflict === true ||
-      (hasSelectedOpeningConflict && allowClosedHotspotForceConflict),
+      (hasSelectedOpeningConflict && allowClosedHotspotForceConflict)),
     selectedOpeningConflict,
     requiresP3Confirmation: canConfirm ? false : safeP3Hotspots.length > 0,
     requiresP1P2Override: affectedPriorityHotspots.some((row: any) => Number(row?.priority || 0) > 0 && Number(row?.priority || 0) <= 2),
@@ -1557,6 +1573,31 @@ export function buildManualFitFinalizedPreviewTimelineImpl(this: any, timeline: 
   });
 }
 
+// Preserve authoritative measured road metadata across rescue/display snapshots.
+// The preview envelope also consumes these snapshots; labels alone are not a schedule.
+function manualFitRoadSnapshotFields(row: any): Record<string, any> {
+  const fields = [
+    'item_type', 'itemType', 'allow_break_hours', 'allow_via_route', 'via_location_name',
+    'fromName', 'toName', 'from', 'to', 'displayFromName', 'displayToName',
+    'fromHotspotId', 'toHotspotId', 'from_hotspot_id', 'to_hotspot_id',
+    'matrixDistanceKm', 'distanceKm', 'travelDistanceKm', 'distance',
+    'hotspot_travelling_distance', 'hotspot_traveling_distance',
+    'matrixDurationMin', 'durationMinutes', 'duration', 'travelDuration',
+    'hotspot_travelling_time', 'hotspot_traveling_time',
+    'hotspot_start_time', 'hotspot_end_time', 'isEstimatedTravel',
+    'isDepartureTerminalTransfer', 'isMatrixReconnectedTravel',
+    'isMainTimelineTravelReplica', 'isSyntheticWaiting', 'gapMinutes',
+  ];
+  const result: Record<string, any> = {};
+  for (const key of fields) {
+    if (row?.[key] !== undefined) result[key] = row[key];
+  }
+  // Preserve the original row kind even when the source is a display snapshot.
+  const itemType = Number(row?.item_type ?? row?.itemType ?? 0);
+  if (itemType > 0) result.item_type = itemType;
+  return result;
+}
+
 export function buildManualFitAttemptTimelineSnapshotImpl(this: any, timeline: any[], params: any = {}): any[] {
   const removedSet = new Set(
     (params.removedHotspotIds || [])
@@ -1609,9 +1650,10 @@ export function buildManualFitAttemptTimelineSnapshotImpl(this: any, timeline: a
       null;
 
     return {
+      ...manualFitRoadSnapshotFields(row),
       index,
       type: row?.type || null,
-      itemType: Number(row?.item_type || 0) || null,
+      itemType: Number(row?.item_type ?? row?.itemType ?? 0) || null,
       hotspotId: hotspotId || null,
       routeHotspotId: getRouteHotspotId(row) || null,
       name: getName(row),
@@ -1710,10 +1752,11 @@ export function buildManualFitAttemptDisplayTimelineSnapshotImpl(this: any, disp
         : null;
 
     return {
+      ...manualFitRoadSnapshotFields(row),
       index,
       originalIndex: index,
       type: row?.type || null,
-      itemType: Number(row?.item_type || 0) || null,
+      itemType: Number(row?.item_type ?? row?.itemType ?? 0) || null,
       hotspotId: hotspotId || null,
       routeHotspotId: getRouteHotspotId(row) || null,
       name: getName(row),
@@ -1813,10 +1856,11 @@ export function buildManualFitAttemptComputedDisplayTimelineSnapshotImpl(
           : null;
 
       return {
+        ...manualFitRoadSnapshotFields(row),
         index,
         originalIndex: index,
         type: row?.type || null,
-        itemType: Number(row?.item_type || 0) || null,
+        itemType: Number(row?.item_type ?? row?.itemType ?? 0) || null,
         hotspotId: hotspotId || null,
         routeHotspotId: Number(row?.routeHotspotId || row?.route_hotspot_ID || row?.route_hotspot_id || 0) || null,
         fromHotspotId: Number(row?.fromHotspotId || row?.from_hotspot_ID || row?.fromHotspot_ID || 0) || null,

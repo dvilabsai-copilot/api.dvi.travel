@@ -3,6 +3,7 @@
 import { Injectable, BadRequestException, ConflictException } from '@nestjs/common';
 import { createHash } from 'crypto';
 import { PrismaService } from '../../../prisma.service';
+import { airportClockMinutes, airportFitError, assertSingleAirportVisit, assertVerifiedAirportTerminalLeg, loadTransferOnlyAirportFitContext, resolveAirportLeisureWindow } from '../utils/departure-fit-here-policy.util';
 import {
   getRouteHotspotOperatingStatus,
   RouteHotspotOperatingStatus,
@@ -845,6 +846,32 @@ private saveManualFitAttemptEntry(...args: any[]) {
       enforceTrustedPreviewConfirmation?: boolean;
     },
   ) {
+    const saved = await tx.dvi_itinerary_route_hotspot_details.findMany({
+      where: { itinerary_plan_ID: Number(params.planId), itinerary_route_ID: Number(params.entry.routeId), deleted: 0, status: 1 },
+      orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }],
+    });
+    const airport = await loadTransferOnlyAirportFitContext(tx, Number(params.planId), Number(params.entry.routeId), saved);
+    if (airport) {
+      const window = resolveAirportLeisureWindow(saved, airport);
+      if (!window) airportFitError('This departure schedule needs a verified morning leisure window.');
+      const context = { ...airport, deadline: window.deadline };
+      const proposed = params.entry.proposedTimelineSnapshot || [];
+      assertSingleAirportVisit(proposed, context, Number(params.entry.selectedHotspotId));
+      await assertVerifiedAirportTerminalLeg(tx, Number(params.planId), Number(params.entry.routeId), Number(params.entry.selectedHotspotId), proposed, context);
+      const result = await applyManualFitAttemptWithinTransactionImpl.call(this, tx, params);
+      const after = await tx.dvi_itinerary_route_hotspot_details.findMany({
+        where: { itinerary_plan_ID: Number(params.planId), itinerary_route_ID: Number(params.entry.routeId), deleted: 0, status: 1 },
+        orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }],
+      });
+      if (after.length !== proposed.length || after.some((row: any, idx: number) => {
+        const expected = proposed[idx];
+        const times = this.parsePreviewTimeRangeToUtcDates(expected.timeRange);
+        return Number(row.item_type) !== Number(expected.item_type) ||
+          airportClockMinutes(row.hotspot_start_time) !== airportClockMinutes(times.start) ||
+          airportClockMinutes(row.hotspot_end_time) !== airportClockMinutes(times.end);
+      })) airportFitError('The confirmed airport schedule did not match the preview. Changes rolled back.');
+      return result;
+    }
     return applyManualFitAttemptWithinTransactionImpl.call(this, tx, params);
   }
 

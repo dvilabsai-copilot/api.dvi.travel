@@ -2,9 +2,66 @@
 
 import { Injectable } from '@nestjs/common';
 import { TimeConverter } from '../engines/helpers/time-converter';
+import { loadExistingAirportFitContext, assertExistingAirportFitTimeline, isTerminalReturn, airportRowMinutes } from '../utils/departure-fit-here-policy.util';
 
 type ProgressivePriorityRemovalCallbacks = Record<string, (...args: any[]) => any>;
 type ManualHotspotCityContext = any;
+
+// SCRUM-475: evaluate the zero-removal airport candidate first.
+async function tryAirportWithoutRemovals(
+  tx: any, params: any, callbacks: ProgressivePriorityRemovalCallbacks,
+  evaluateTimeline: (rows: any[]) => Promise<any>, targetHotspotId: number,
+  loadContext = loadExistingAirportFitContext, validateAirport = assertExistingAirportFitTimeline,
+): Promise<any | null> {
+  if (params.exactAnchorMode !== true || !(targetHotspotId > 0)) return null;
+  try {
+    const planId = Number(params.planId), routeId = Number(params.routeId);
+    const saved = await tx.dvi_itinerary_route_hotspot_details.findMany({
+      where: { itinerary_plan_ID: planId, itinerary_route_ID: routeId, deleted: 0, status: 1 },
+      orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }],
+    });
+    if (!saved.some(isTerminalReturn)) return null;
+    const ctx = await loadContext(tx, planId, routeId, saved);
+    if (!ctx) return null;
+    const ids = (rows: any[]) => rows.filter(r => Number(r?.item_type ?? r?.itemType) === 4 || String(r?.type || '').toLowerCase() === 'attraction')
+      .map(r => Number(r?.hotspot_ID || r?.locationId || r?.hotspotId || r?.hotspot_id || 0));
+    const expected = ids(saved);
+    if (!expected.length || expected.some(id => !(id > 0)) || new Set(expected).size !== expected.length || expected.includes(targetHotspotId)) return null;
+    let at = 0;
+    if (params.anchorIntent === 'AFTER_ATTRACTION') {
+      const anchor = expected.indexOf(Number(params.afterHotspotId));
+      if (anchor < 0) return null;
+      at = anchor + 1;
+    } else if (params.anchorIntent !== 'AFTER_START') return null;
+    if (Number(params.beforeHotspotId || 0) > 0 && expected[at] !== Number(params.beforeHotspotId)) return null;
+    expected.splice(at, 0, targetHotspotId);
+    const baseline = await callbacks.getRouteTimelineForScoring(tx, planId, routeId);
+    if (!Array.isArray(baseline) || !baseline.length) return null;
+    const candidate = await callbacks.buildExactAnchorSequentialTimelineAfterRemoval(tx, baseline, {
+      removedHotspotIds: [], targetHotspotId, routeId, planId,
+      anchorIntent: params.anchorIntent, afterHotspotId: params.afterHotspotId,
+      beforeHotspotId: params.beforeHotspotId, allowSelectedClosingAnchorBypass: false,
+    });
+    if (!Array.isArray(candidate) || !candidate.length) return null;
+    const result = await evaluateTimeline(candidate);
+    const rows: any[] = result.evaluatedTimeline;
+    if (result.valid !== true || !result.selectedTargetRow || result.selectedOpeningConflict || !Array.isArray(rows)) return null;
+    const actual = ids(rows);
+    if (actual.length !== expected.length || !expected.every((id, i) => actual[i] === id)) return null;
+    // Never silently remove a fixed lunch/dinner break or Via Route.
+    const label = (r: any) => String(r?.via_location_name || r?.name || r?.text || r?.location || '').trim().toLowerCase();
+    for (const fixed of saved.filter((r: any) => Number(r.allow_via_route || 0) === 1 || (Number(r.allow_break_hours || 0) === 1 && /^(lunch|dinner) break$/i.test(label(r))))) {
+      if (!rows.some(r => label(r) === label(fixed) && airportRowMinutes(r) === airportRowMinutes(fixed) && airportRowMinutes(r, true) === airportRowMinutes(fixed, true) && Number(r.allow_via_route || 0) === Number(fixed.allow_via_route || 0))) return null;
+    }
+    await validateAirport(tx, planId, routeId, rows, ctx, targetHotspotId);
+    return result;
+  } catch (error: any) {
+    const body = error?.getResponse?.();
+    if (body?.code !== 'AIRPORT_FIT_HERE_INVALID') throw error;
+    console.warn('[FitHere][AIRPORT_ZERO_REMOVAL_REJECTED]', { routeId: Number(params.routeId), reason: body.message });
+    return null;
+  }
+}
 
 @Injectable()
 export class ItineraryProgressivePriorityRemovalService {
@@ -695,6 +752,25 @@ export class ItineraryProgressivePriorityRemovalService {
         selectedOpeningConflict: null,
       };
     };
+
+    // Prefer a verified, anchor-preserving airport fit with every saved visit intact.
+    const zeroRemovalAirportFit = await tryAirportWithoutRemovals(tx, params, this.callbacks, evaluateTimeline, targetHotspotId);
+    if (zeroRemovalAirportFit) {
+      const rows = zeroRemovalAirportFit.evaluatedTimeline;
+      console.log('[FitHere][AIRPORT_ZERO_REMOVAL_ACCEPTED]', { routeId: Number(params.routeId), targetHotspotId });
+      return {
+        resolved: true, algorithm: 'PROGRESSIVE_PRIORITY_REMOVAL', validationMode,
+        removedHotspots: [], candidateHotspots: candidateRows, finalTimeline: rows,
+        finalOverflowMinutes: 0, finalArrivalTime: zeroRemovalAirportFit.finalArrivalTime,
+        simulationAttempts: [{ attemptNumber: 1, strategy: 'VERIFIED_AIRPORT_ZERO_REMOVAL',
+          resolved: true, valid: true, removedHotspotIds: [], removedHotspotNames: [], removedCount: 0,
+          selectedOpeningConflict: null, selectedClosingOverflowMinutes: 0,
+          dayEndOverflowMinutes: 0, finalOverflowMinutes: 0,
+          finalArrivalTime: zeroRemovalAirportFit.finalArrivalTime, previewTimeline: rows }],
+        rejectedAttempts: [], candidateAudit,
+        message: 'The selected hotspot fits with all existing sightseeing and the verified airport transfer preserved.',
+      };
+    }
 
     const rebuildAfterRemoval = async (removedIds: number[]) => {
       if (removedIds.length === 0) return sourceTimeline;
