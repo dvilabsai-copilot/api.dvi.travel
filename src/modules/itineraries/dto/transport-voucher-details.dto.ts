@@ -89,5 +89,10 @@ export interface TransportVoucherDetails {
     notes: string[];
     emergencyPhone: string;
     emergencyEmail: string;
+    stateContacts?: Array<{
+      stateName: string;
+      onGroundSupportNumber: string;
+      escalationCallNumber: string;
+    }>;
   };
 }
