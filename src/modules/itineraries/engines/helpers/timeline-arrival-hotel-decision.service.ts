@@ -13,6 +13,61 @@ import {
 
 type Tx = Prisma.TransactionClient;
 
+/** Strict business-local wall-clock values. Missing or overnight inputs do not
+ * opt into the morning-airport policy. */
+export function readMorningRouteClock(value: unknown): number | null {
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    return value.getUTCHours() * 3600 + value.getUTCMinutes() * 60 + value.getUTCSeconds();
+  }
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value.trim());
+  if (!match) return null;
+  const [hour, minute, second] = [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)];
+  return hour < 24 && minute < 60 && second < 60
+    ? hour * 3600 + minute * 60 + second : null;
+}
+
+export function isPlanAirportDepartureRoute(route: any, plan: any): boolean {
+  const firstLocation = (value: unknown) => String(value ?? '').split('|')[0].trim().toLowerCase();
+  const terminal = firstLocation(plan?.departure_location);
+  return Number(plan?.departure_type) === 1 && terminal !== '' &&
+    terminal === firstLocation(route?.next_visiting_location);
+}
+
+/** Identify a short morning reporting window, not actual sightseeing capacity. */
+export function isMorningAirportReportWindow(
+  start: number | null, deadline: number | null, departure: number | null,
+): boolean {
+  if (start === null || deadline === null || departure === null ||
+      ![start, deadline, departure].every(Number.isSafeInteger)) return false;
+  return start >= 0 && departure < 86400 && departure > start &&
+    deadline >= start && deadline <= 12 * 3600 &&
+    deadline <= Math.max(start, departure - 2 * 3600);
+}
+
+/** Match the existing airport-report deadline calculation without changing it. */
+export function shouldKeepDestinationCandidatesBeforeMorningAirport(input: {
+  enabled: boolean;
+  eligibleForReservation: boolean;
+  movementFirst: boolean;
+  nextRouteIsLast: boolean;
+  nextRoute: any;
+  plan: any;
+  departureSeconds: number | null;
+  nextRouteEndBufferSeconds: number;
+}): boolean {
+  if (!input.enabled || !input.eligibleForReservation || input.movementFirst ||
+      !input.nextRouteIsLast || !isPlanAirportDepartureRoute(input.nextRoute, input.plan)) return false;
+  const start = readMorningRouteClock(input.nextRoute?.route_start_time);
+  const end = readMorningRouteClock(input.nextRoute?.route_end_time);
+  const departure = input.departureSeconds;
+  const buffer = input.nextRouteEndBufferSeconds;
+  if (start === null || end === null || departure === null || end < start ||
+      !Number.isSafeInteger(buffer) || buffer < 0) return false;
+  const deadline = Math.min(end + buffer, Math.max(start, departure - 2 * 3600));
+  return isMorningAirportReportWindow(start, deadline, departure);
+}
+
 export interface TimelineArrivalHotelDecisionCallbacks {
   getHotelDetailsForRoute: (...args: any[]) => Promise<any>;
   canonicalCityKey: (...args: any[]) => any;
@@ -44,6 +99,7 @@ export interface TimelineArrivalHotelDecisionInput {
   routeEndSeconds: number;
   lastRouteArrivalDeadlineSeconds: number;
   computeRouteEndSeconds: (startSeconds: number) => number;
+  allowMorningAirportSightseeing?: boolean;
 }
 
 export class TimelineArrivalHotelDecisionService {
@@ -458,7 +514,29 @@ const firstSightseeingMovementTime =
         }
       }
 
-      if (isTransferOnlyLastRouteByReportDeadline) {
+      // Keep the existing short-window flag for refreshment handling. Only the
+      // automatic sightseeing ban is relaxed, for a verified local airport route.
+      const allowMorningAirportSightseeing =
+        input.allowMorningAirportSightseeing === true &&
+        isTransferOnlyLastRouteByReportDeadline && !isFirstRoute && !isHouseboatDay &&
+        normalizedSourceCity !== '' && normalizedSourceCity === normalizedDestinationCity &&
+        isPlanAirportDepartureRoute(route, plan) &&
+        lastRouteArrivalDeadlineSeconds > routeStartSeconds &&
+        isMorningAirportReportWindow(
+          routeStartSeconds, lastRouteArrivalDeadlineSeconds,
+          this.callbacks.extractPlanTimeOfDaySeconds(plan.trip_end_date_and_time) ??
+          this.callbacks.extractPlanTimeOfDaySeconds(plan.trip_end_date),
+        );
+
+      if (allowMorningAirportSightseeing) {
+        this.callbacks.logBookingRule({
+          rule: 'MORNING_AIRPORT_SIGHTSEEING_EVALUATION_ENABLED', planId,
+          routeId: route.itinerary_route_ID, routeStartSeconds,
+          lastRouteArrivalDeadlineSeconds,
+        });
+      }
+
+      if (isTransferOnlyLastRouteByReportDeadline && !allowMorningAirportSightseeing) {
         forceNoSightseeingOnThisRoute = true;
         this.callbacks.logTimeline('[TIMELINE] LAST_ROUTE_REPORT_CUTOFF_SKIP_SIGHTSEEING', {
           quoteId: this.callbacks.getCurrentQuoteId(),

@@ -2,6 +2,7 @@
 
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
+import { airportFitError, airportRowMinutes, assertSingleAirportVisit, chooseAirportVisit, isEmptyDepartureLeisureTimeline, loadAirportFitContext, positiveRoadLeg, resolveVerifiedAirportTerminalLeg, resolveAirportLeisureWindow, isTerminalReturn, isGeneratedLeisure, loadExistingAirportFitContext, completeExistingAirportFitTimeline } from '../utils/departure-fit-here-policy.util';
 
 type ManualHotspotCityContext = 'SOURCE_CITY' | 'DESTINATION_CITY' | 'UNKNOWN';
 type ExactAnchorRebuildCallbacks = Record<string, (...args: any[]) => any>;
@@ -136,9 +137,6 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
     const ordered = Array.isArray(timeline) ? timeline : [];
     const cacheKey = this.buildExactAnchorSequentialTimelineCacheKey(ordered, params);
     const cachedTimeline = this.exactAnchorSequentialTimelineCache.get(cacheKey);
-    if (Array.isArray(cachedTimeline) && cachedTimeline.length > 0) {
-      return this.cloneTimelineRowsForPreview(cachedTimeline);
-    }
 
     const removedSet = new Set(
       (params.removedHotspotIds || [])
@@ -276,6 +274,23 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
       orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }],
     });
 
+    // A departure transfer is a terminal constraint, never a leading static row.
+    // Read the original saved terminal deadline instead of a shifted preview time.
+    const existingAirportContext = persistedRouteAttractions.length > 0
+      ? await loadExistingAirportFitContext(tx, Number(params.planId), Number(params.routeId), [
+          ...persistedRouteAttractions.map((row: any) => ({ ...row, item_type: 4 })),
+          ...await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
+            where: { itinerary_plan_ID: Number(params.planId), itinerary_route_ID: Number(params.routeId), item_type: 7, deleted: 0, status: 1 },
+          }),
+        ])
+      : null;
+
+    // Candidate rows may have lost their item-7 return during rescue simulation.
+    // Only the saved route establishes airport context and its reporting deadline.
+    // Do not reuse a cached airport candidate after the saved route/road data changes.
+    if (!existingAirportContext && Array.isArray(cachedTimeline) && cachedTimeline.length > 0) {
+      return this.cloneTimelineRowsForPreview(cachedTimeline);
+    }
     const persistedHotspotIds = Array.from(new Set(
       (persistedRouteAttractions || [])
         .map((row: any) => Number(row?.hotspot_ID || 0))
@@ -362,6 +377,57 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
       originalAttractions.find((row: any) => getHotspotId(row) === Number(params.targetHotspotId || 0))
       || selectedAttractionRow;
 
+    // An empty airport day is not a hotel day. Replace its generated leisure/return
+    // pair with a real source -> visit -> airport schedule, retaining the report time.
+    if (isEmptyDepartureLeisureTimeline(ordered) && String(params.anchorIntent || '').toUpperCase() === 'AFTER_START') {
+      const airport = await loadAirportFitContext(tx, Number(params.planId), Number(params.routeId));
+      if (airport) {
+        const window = resolveAirportLeisureWindow(ordered, airport);
+        if (!window || !selectedAttractionRow) {
+          airportFitError('This departure schedule needs a verified morning leisure window.');
+        }
+        const { start, deadline } = window;
+        const id = Number(params.targetHotspotId);
+        const sourceResult = await this.resolveSourceToHotspotLeg(tx, Number(params.routeId), id);
+        if (sourceResult?.osrmUsed !== true) airportFitError('The source-to-hotspot road route is unavailable. Retry when the routing service is available.');
+        const source = positiveRoadLeg(sourceResult);
+        const final = await resolveVerifiedAirportTerminalLeg(tx, Number(params.planId), Number(params.routeId), id, airport);
+        const duration = getDurationMinutes(selectedAttractionRow, 0);
+        const visit = chooseAirportVisit({ start, deadline, sourceMinutes: source.minutes,
+          visitMinutes: duration, terminalMinutes: final.minutes,
+          adjust: (at, minutes) => this.adjustManualFitVisitStartToOperatingWindow(selectedAttractionRow, at, minutes),
+        });
+        const label = getName(selectedAttractionRow);
+        const travel = (from: string, to: string, leg: { km: number; minutes: number }, at: number, itemType: 3 | 7) => ({
+          ...this.buildManualFitTravelReplicaDisplayFields(null, leg.minutes, leg.km),
+          type: 'travel', item_type: itemType, allow_break_hours: 0, hotspot_ID: 0,
+          text: `Travel to ${to}`, name: `Travel to ${to}`, fromName: from, toName: to,
+          from, to, displayFromName: from, displayToName: to,
+          matrixDistanceKm: leg.km, distanceKm: leg.km, travelDistanceKm: leg.km,
+          matrixDurationMin: leg.minutes, durationMinutes: leg.minutes,
+          timeRange: this.minutesRangeToFitPreviewLabel(at, at + leg.minutes),
+          hotspot_start_time: null, hotspot_end_time: null,
+          isMatrixReconnectedTravel: true, isDepartureTerminalTransfer: itemType === 7,
+        });
+        const result: any[] = [];
+        if (visit.travelStart > start) result.push({ ...ordered[0], type: 'break',
+          text: 'Leisure / Shopping Time', name: 'Leisure / Shopping Time',
+          timeRange: this.minutesRangeToFitPreviewLabel(start, visit.travelStart),
+          durationMinutes: visit.travelStart - start, matrixDurationMin: visit.travelStart - start,
+          duration: `${visit.travelStart - start} min`, hotspot_start_time: null, hotspot_end_time: null,
+          distance: null, distanceKm: null, matrixDistanceKm: null, travelDistanceKm: null,
+          hotspot_travelling_distance: null, hotspot_traveling_distance: null,
+        });
+        result.push(travel(airport.source, label, source, visit.travelStart, 3),
+          { ...scheduleRow(selectedAttractionRow, visit.visitStart, duration), isManual: true,
+            isUserSelectedPreview: true, isConflict: false, conflictReason: null },
+          travel(label, airport.destination, final, visit.visitEnd, 7));
+        const indexed = result.map((row, index) => ({ ...row, previewOrder: index, matrixPreviewOrder: index }));
+        assertSingleAirportVisit(indexed, { ...airport, deadline }, id);
+        return indexed;
+      }
+    }
+
     const survivingAttractions = originalAttractions.filter((row: any) => {
       const hotspotId = getHotspotId(row);
       return hotspotId > 0 && hotspotId !== Number(params.targetHotspotId || 0) && !removedSet.has(hotspotId);
@@ -444,7 +510,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
       : 'UNKNOWN';
 
     const directionRank = (row: any): number => {
-      if (sameCityRoute || !['SOURCE_CITY', 'DESTINATION_CITY'].includes(selectedCityContext)) return 0;
+      if (existingAirportContext || sameCityRoute || !['SOURCE_CITY', 'DESTINATION_CITY'].includes(selectedCityContext)) return 0;
 
       const rowContext = getAttractionCityContext(row);
       if (rowContext === selectedCityContext) return 0;
@@ -473,7 +539,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
     };
 
     const stabilizePrefixRowsBeforeDirectionalPivot = (rows: any[]): { keptPrefixRows: any[]; deferredRows: any[] } => {
-      if (sameCityRoute || !['SOURCE_CITY', 'DESTINATION_CITY'].includes(selectedCityContext)) {
+      if (existingAirportContext || sameCityRoute || !['SOURCE_CITY', 'DESTINATION_CITY'].includes(selectedCityContext)) {
         return {
           keptPrefixRows: [...rows],
           deferredRows: [],
@@ -583,14 +649,16 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
     });
 
     const rebuilt: any[] = [];
-    let cursor = firstStartMinutes;
+    let cursor = existingAirportContext?.start ?? firstStartMinutes;
     let previousAttraction: any | null = null;
-    const authoritativeTravelReplicaMap = this.buildManualFitMainTimelineTravelReplicaMap(ordered);
+    const authoritativeTravelReplicaMap = this.buildManualFitMainTimelineTravelReplicaMap(
+      existingAirportContext ? ordered.filter(row => !isTerminalReturn(row) && row?.type !== 'break' && Number(row?.allow_break_hours || 0) !== 1 && Number(row?.allow_via_route || 0) !== 1) : ordered,
+    );
 
     const hotelRows = keptRows.filter((row: any) => isHotelLikeRow(row));
     const firstAttractionRow = scheduledAttractions[0] || null;
     const fallbackInitialTravel = keptRows.find((row: any) => {
-      if (!isTravelRow(row) || isHotelLikeRow(row)) return false;
+      if (!isTravelRow(row) || isHotelLikeRow(row) || (existingAirportContext && (isTerminalReturn(row) || row?.type === 'break' || Number(row?.allow_break_hours || 0) === 1 || Number(row?.allow_via_route || 0) === 1))) return false;
       if (!isSourceLikeInitialTravelReplica(row)) return false;
       const toHotspotId = Number(row?.toHotspotId || 0);
       const toName = String(row?.toName || row?.text || row?.name || '').trim().toLowerCase();
@@ -603,6 +671,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
     }) || null;
 
    const leadingStaticRows = keptRows.filter((row: any) => {
+  if (existingAirportContext && (isTerminalReturn(row) || isGeneratedLeisure(row))) return false;
   if (isHotelLikeRow(row)) return false;
   if (isTravelRow(row)) return false;
   if (isAttractionRow(row)) return false;
@@ -649,7 +718,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
           const initialTravelReplica = isSourceLikeInitialTravelReplica(initialTravelReplicaCandidate)
             ? initialTravelReplicaCandidate
             : null;
-          const initialDistanceKm = this.chooseReliableTravelDistanceKm(
+          let initialDistanceKm = this.chooseReliableTravelDistanceKm(
             initialTravelReplica
               ? this.parseManualFitTravelReplicaDistanceKm(
                   initialTravelReplica?.matrixDistanceKm ??
@@ -663,7 +732,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
               ? Number(fallbackInitialTravel.matrixDistanceKm)
               : (fallbackInitialTravel?.distanceKm != null ? Number(fallbackInitialTravel.distanceKm) : null),
           );
-          const initialTravelMinutes = Math.max(
+          let initialTravelMinutes = Math.max(
             1,
             Math.round(
               Number(
@@ -675,8 +744,28 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
               ),
             ),
           );
+          // SCRUM-475: recover missing measured airport road metadata.
+          // Reuse real saved metrics only when both distance and duration are present.
+          // Otherwise require the verified source road result, never a 10-minute estimate.
+          let initialDisplayReplica = initialTravelReplica;
+          if (existingAirportContext) {
+            const replicaKm = initialTravelReplica ? this.parseManualFitTravelReplicaDistanceKm(
+              initialTravelReplica.matrixDistanceKm ?? initialTravelReplica.distanceKm ??
+              initialTravelReplica.travelDistanceKm ?? initialTravelReplica.hotspot_travelling_distance ?? initialTravelReplica.distance,
+            ) : null;
+            const replicaMinutes = initialTravelReplica ? Number(this.getManualFitTravelReplicaDurationMinutes(initialTravelReplica)) : 0;
+            if (Number(replicaKm) > 0 && replicaMinutes > 0 && initialTravelReplica?.isEstimatedTravel !== true) {
+              const measured = positiveRoadLeg({ distanceKm: replicaKm, durationMin: replicaMinutes });
+              initialDistanceKm = measured.km; initialTravelMinutes = measured.minutes;
+            } else {
+              if (sourceLeg?.osrmUsed !== true) airportFitError('Verified road travel to ' + getName(currentAttraction) + ' is unavailable.');
+              const measured = positiveRoadLeg(sourceLeg);
+              initialDistanceKm = measured.km; initialTravelMinutes = measured.minutes;
+              initialDisplayReplica = null;
+            }
+          }
           const initialTravelDisplay = this.buildManualFitTravelReplicaDisplayFields(
-            initialTravelReplica,
+            initialDisplayReplica,
             initialTravelMinutes,
             initialDistanceKm,
           );
@@ -705,7 +794,8 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
           rebuilt.push({
             ...(initialTravelReplica || fallbackInitialTravel || {}),
             type: 'travel',
-            item_type: Number(initialTravelReplica?.item_type || fallbackInitialTravel?.item_type || 3),
+            item_type: existingAirportContext ? 3 : Number(initialTravelReplica?.item_type || fallbackInitialTravel?.item_type || 3),
+            ...(existingAirportContext ? { allow_break_hours: 0, allow_via_route: 0 } : {}),
             text: `Travel to ${toLabel}`,
             name: `Travel to ${toLabel}`,
             fromName: fromLabel,
@@ -731,7 +821,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
             timeRange: this.minutesRangeToFitPreviewLabel(cursor, cursor + initialTravelMinutes),
             isMatrixReconnectedTravel: true,
             isEstimatedTravel:
-              initialTravelReplica == null
+              !existingAirportContext && initialTravelReplica == null
               && fallbackInitialTravel?.matrixDurationMin == null
               && this.getPreviewRowDurationMinutes(fallbackInitialTravel) == null
               && sourceLeg.durationMin == null,
@@ -753,7 +843,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
         const toLabelKey = toLabel.trim().toLowerCase();
 
         const fallbackPairTravel = [...ordered, ...keptRows].find((row: any) => {
-          if (!isTravelRow(row) || isHotelLikeRow(row)) return false;
+          if (!isTravelRow(row) || isHotelLikeRow(row) || (existingAirportContext && (isTerminalReturn(row) || row?.type === 'break' || Number(row?.allow_break_hours || 0) === 1 || Number(row?.allow_via_route || 0) === 1))) return false;
 
           const rowFromId = Number(row?.fromHotspotId || row?.from_hotspot_id || 0);
           const rowToId = Number(row?.toHotspotId || row?.to_hotspot_id || 0);
@@ -782,7 +872,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
           || fallbackPairTravel?.durationMinutes
           || 0,
         );
-        const travelMinutes = Math.max(
+        let travelMinutes = Math.max(
           1,
           Math.round(
             Number(
@@ -793,7 +883,7 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
             ),
           ),
         );
-        const pairDistanceKm = this.chooseReliableTravelDistanceKm(
+        let pairDistanceKm = this.chooseReliableTravelDistanceKm(
           mainTimelineTravelReplica
             ? this.parseManualFitTravelReplicaDistanceKm(
                 mainTimelineTravelReplica?.matrixDistanceKm ??
@@ -809,8 +899,29 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
               ),
           leg?.distanceKm != null ? Number(leg.distanceKm) : null,
         );
+        let pairDisplayReplica = mainTimelineTravelReplica;
+        if (existingAirportContext) {
+          const replicaKm = mainTimelineTravelReplica ? this.parseManualFitTravelReplicaDistanceKm(
+            mainTimelineTravelReplica.matrixDistanceKm ?? mainTimelineTravelReplica.distanceKm ??
+            mainTimelineTravelReplica.travelDistanceKm ?? mainTimelineTravelReplica.hotspot_travelling_distance ?? mainTimelineTravelReplica.distance,
+          ) : null;
+          const replicaMinutes = mainTimelineTravelReplica ? Number(this.getManualFitTravelReplicaDurationMinutes(mainTimelineTravelReplica)) : 0;
+          if (Number(replicaKm) > 0 && replicaMinutes > 0 && mainTimelineTravelReplica?.isEstimatedTravel !== true) {
+            const measured = positiveRoadLeg({ distanceKm: replicaKm, durationMin: replicaMinutes });
+            pairDistanceKm = measured.km; travelMinutes = measured.minutes;
+          } else {
+            // getCachedRouteMatrixLeg resolves OSRM; it returns null metrics on failure.
+            const measuredRoad = leg ?? await this.getCachedRouteMatrixLeg(tx, fromId, toId);
+            if (!(Number(measuredRoad?.distanceKm) > 0) || !(Number(measuredRoad?.durationMin) > 0)) {
+              airportFitError('Verified road travel from ' + fromLabel + ' to ' + toLabel + ' is unavailable.');
+            }
+            const measured = positiveRoadLeg(measuredRoad);
+            pairDistanceKm = measured.km; travelMinutes = measured.minutes;
+            pairDisplayReplica = null;
+          }
+        }
         const pairTravelDisplay = this.buildManualFitTravelReplicaDisplayFields(
-          mainTimelineTravelReplica,
+          pairDisplayReplica,
           travelMinutes,
           pairDistanceKm,
         );
@@ -830,7 +941,8 @@ private findManualFitMainTimelineTravelReplica(...args: any[]): any {
         rebuilt.push({
           ...(mainTimelineTravelReplica || fallbackPairTravel || {}),
           type: 'travel',
-          item_type: Number(mainTimelineTravelReplica?.item_type || fallbackPairTravel?.item_type || 3),
+          item_type: existingAirportContext ? 3 : Number(mainTimelineTravelReplica?.item_type || fallbackPairTravel?.item_type || 3),
+          ...(existingAirportContext ? { allow_break_hours: 0, allow_via_route: 0, isEstimatedTravel: false } : {}),
           text: `Travel to ${toLabel}`,
           name: `Travel to ${toLabel}`,
           fromName: fromLabel,
@@ -988,7 +1100,13 @@ const operatingAdjustment = this.adjustManualFitVisitStartToOperatingWindow(
       })),
     );
 
-    const normalized = this.normalizeTravelLabelsToNextStop(enriched);
+    const normalizedRows = this.normalizeTravelLabelsToNextStop(enriched);
+    // Complete the airport leg before the exact-anchor candidate is evaluated by
+    // downstream priority/feasibility logic, not just at final confirmation.
+    const normalized = existingAirportContext
+      ? await completeExistingAirportFitTimeline(tx, Number(params.planId), Number(params.routeId),
+          normalizedRows, existingAirportContext, Number(params.targetHotspotId))
+      : normalizedRows;
     this.rememberExactAnchorSequentialTimeline(cacheKey, normalized);
  console.log('[FitHere][APJ_PIVOT_REBUILT_TIMELINE]', {
       routeId: Number(params.routeId),

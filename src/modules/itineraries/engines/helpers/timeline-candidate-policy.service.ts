@@ -103,6 +103,23 @@ export class TimelineCandidatePolicyService {
     const currentCityKey = this.callbacks.canonicalCityKey(
       String((route as any).location_name || (route as any).next_visiting_location || ''),
     );
+    // A normal same-city day visits attractions on its own calendar date.
+    // Yesterday's closure must not exclude an attraction that opens today.
+    // Keep the legacy previous-day policy for intercity and overnight routes.
+    const sourceCityKey = this.callbacks.canonicalCityKey(String(route.location_name || ''));
+    const destinationCityKey = this.callbacks.canonicalCityKey(String(route.next_visiting_location || ''));
+    const startTime = this.formatTimingTime(route.route_start_time);
+    const endTime = this.formatTimingTime(route.route_end_time);
+    const validClockTime = /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/;
+    if (
+      visitDays.size === 1 && Array.from(visitDays).every(Number.isInteger) &&
+      sourceCityKey && sourceCityKey === destinationCityKey &&
+      startTime && endTime && validClockTime.test(startTime) &&
+      validClockTime.test(endTime) && startTime < endTime
+    ) {
+      return visitDays;
+    }
+
     const prevDestKey = this.callbacks.canonicalCityKey(String((previousRoute as any).next_visiting_location || ''));
     const prevSourceKey = this.callbacks.canonicalCityKey(String((previousRoute as any).location_name || ''));
 

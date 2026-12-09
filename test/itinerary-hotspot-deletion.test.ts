@@ -47,6 +47,9 @@ test('deletes dependent rows, records route exclusion and rebuilds pricing', asy
   };
   const prisma: any = {
     $transaction: async (callback: (client: any) => Promise<any>) => callback(tx),
+    dvi_itinerary_route_details: {
+      findMany: async () => [{ via_selected_hotspot_ids: null }],
+    },
   };
   const hotspotEngine: any = {
     rebuildRouteHotspots: async () => { calls.push('hotspot.rebuild'); return { rebuildSummary: { routes: 1 }, warnings: [] }; },
@@ -109,6 +112,9 @@ test('freshly reselects automatic hotspots after the last manual hotspot is dele
   };
   const prisma: any = {
     $transaction: async (callback: (client: any) => Promise<any>) => callback(tx),
+    dvi_itinerary_route_details: {
+      findMany: async () => [{ via_selected_hotspot_ids: null }],
+    },
   };
   const hotspotEngine: any = {
     rebuildRouteHotspots: async (_tx: any, _planId: number, existing: any[], options: any) => {
@@ -154,6 +160,9 @@ test('does not reprice after the cross-day optimizer fails', async () => {
   };
   const prisma: any = {
     $transaction: async (callback: (client: any) => Promise<any>) => callback(tx),
+    dvi_itinerary_route_details: {
+      findMany: async () => [{ via_selected_hotspot_ids: null }],
+    },
   };
   const hotspotEngine: any = {
     rebuildRouteHotspots: async () => ({ rebuildSummary: { routes: 1 }, warnings: [] }),

@@ -40,6 +40,7 @@ export interface CandidateFeasibilityInput {
   lastRouteArrivalDeadlineSeconds: number;
   allowWaitUntilOpen: boolean;
   rejectIfOutsideOperatingWindow: boolean;
+  onLunchTimingRejection?: (details: Record<string, unknown>) => void;
 }
 
 export interface CandidateFeasibilityResult {
@@ -154,7 +155,13 @@ export class TimelineCandidateFeasibilityService {
       }
     }
 
+    const traceTiming = (reason: string, extra: Record<string, unknown> = {}) => {
+      input.onLunchTimingRejection?.({ reason, currentTimeSeconds, travelDurationSeconds,
+        hotspotDurationSeconds, startSeconds, endSeconds, routeEndSeconds: input.routeEndSeconds,
+        nextWindowStart: operatingHoursCheck.nextWindowStart, ...extra });
+    };
     if (input.rejectIfOutsideOperatingWindow && (operatingHoursCheck.isClosedForDay || !operatingHoursCheck.canVisitNow)) {
+      traceTiming(operatingHoursCheck.isClosedForDay ? 'closed_for_day_at_visit_time' : 'outside_operating_hours_for_visit_window');
       return {
         feasible: false,
         reason: operatingHoursCheck.isClosedForDay
@@ -164,6 +171,7 @@ export class TimelineCandidateFeasibilityService {
     }
 
     if (endSeconds > input.routeEndSeconds) {
+      traceTiming('visit_overflows_route_end_after_travel_and_duration');
       return {
         feasible: false,
         reason: 'visit_overflows_route_end_after_travel_and_duration',
@@ -181,6 +189,7 @@ export class TimelineCandidateFeasibilityService {
       );
 
       if (projectedArrival.projectedArrivalSeconds > input.routeEndSeconds) {
+        traceTiming('route_end_return_check_failed', { projectedArrivalSeconds: projectedArrival.projectedArrivalSeconds, travelToDestSeconds: projectedArrival.travelToDestSeconds });
         return {
           feasible: false,
           reason: 'route_end_return_check_failed',
