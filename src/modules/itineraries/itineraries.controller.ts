@@ -2627,20 +2627,41 @@ const clientIp = String(
     );
   }
 
-  @Get(':id/pluck-card-data')
-  @ApiOperation({ summary: 'Get pluck card data for a confirmed itinerary' })
-  async getPluckCardData(@Param('id', ParseIntPipe) id: number) {
-    return this.svc.getPluckCardData(id);
-  }
+@Get(':id/pluck-card-data')
+@ApiOperation({
+  summary: 'Get pluck card data for a confirmed itinerary'
+})
+async getPluckCardData(
+  @Param('id', ParseIntPipe) id: number,
+  @Req() req: Request,
+) {
+  await this.itineraryAccessService.assertCanViewPlan(
+    id,
+    (req as any).user,
+  );
 
-  @Get(':id/pluck-card-pdf')
-  @ApiOperation({ summary: 'Download pluck card PDF for a confirmed itinerary' })
-  async downloadPluckCardPdf(
-    @Param('id', ParseIntPipe) id: number,
-    @Res() res: Response,
-  ) {
-    await this.itineraryPdfService.downloadPluckCardPdf(id, res);
-  }
+  return this.svc.getPluckCardData(id);
+}
+
+@Get(':id/pluck-card-pdf')
+@ApiOperation({
+  summary: 'Download pluck card PDF for a confirmed itinerary'
+})
+async downloadPluckCardPdf(
+  @Param('id', ParseIntPipe) id: number,
+  @Res() res: Response,
+  @Req() req: Request,
+) {
+  await this.itineraryAccessService.assertCanViewPlan(
+    id,
+    (req as any).user,
+  );
+
+  await this.itineraryPdfService.downloadPluckCardPdf(
+    id,
+    res,
+  );
+}
 
  // Hotel Voucher Endpoints
   @Get(':id/hotel-vouchers/cancellation-policies')
@@ -2861,11 +2882,32 @@ const clientIp = String(
     );
   }
 
-  @Get('confirmed/:confirmedId/pluck-card-data')
-  @ApiOperation({ summary: 'Get pluck card data by confirmed plan id' })
-  async getPluckCardDataByConfirmedId(@Param('confirmedId', ParseIntPipe) confirmedId: number) {
-    return this.svc.getPluckCardDataByConfirmedId(confirmedId);
+@Get('confirmed/:confirmedId/pluck-card-data')
+@ApiOperation({
+  summary: 'Get pluck card data by confirmed plan id'
+})
+async getPluckCardDataByConfirmedId(
+  @Param('confirmedId', ParseIntPipe)
+  confirmedId: number,
+  @Req() req: Request,
+) {
+  const access =
+    await this.itineraryAccessService
+      .getConfirmedPlanAccessDecision(
+        confirmedId,
+        (req as any).user,
+      );
+
+  if (!access.exists || !access.allowed) {
+    return this.denyItineraryAccess(
+      access.redirectTo || '/confirmed-itinerary',
+    );
   }
+
+  return this.svc.getPluckCardDataByConfirmedId(
+    confirmedId,
+  );
+}
 
   @Get(':id/invoice-data')
   @ApiOperation({ summary: 'Get invoice data for a confirmed itinerary' })
