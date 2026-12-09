@@ -413,6 +413,12 @@ export function renderTransportVoucherHtml(
         <ul class="footer-list">
           <li>${safeText(`Customer Support: ${data.footer.emergencyPhone || '--'}`)}</li>
           <li>${safeText(`Email: ${data.footer.emergencyEmail || '--'}`)}</li>
+          ${(data.footer.stateContacts || []).map(contact => `
+            <li><strong>${safeText(contact.stateName)}</strong></li>
+            <li>${safeText(`On Ground Support: ${contact.onGroundSupportNumber || 'Not configured'}`)}</li>
+            <li>${safeText(`Escalation Call Number: ${contact.escalationCallNumber || 'Not configured'}`)}</li>
+          `).join('')}
+          ${!data.footer.stateContacts?.length ? '<li>State support contacts unavailable</li>' : ''}
         </ul>
       </div>
     </section>
