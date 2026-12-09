@@ -463,9 +463,13 @@ export class ConfirmQuotationDto {
   @IsString()
   primary_guest_contact_no!: string;
 
-  @ApiProperty({ example: '34' })
-  @IsString()
-  primary_guest_age!: string;
+@ApiProperty({
+  example: '34',
+  required: false,
+})
+@IsOptional()
+@IsString()
+primary_guest_age?: string;
 
   @ApiProperty({ example: '', required: false })
   @IsOptional()

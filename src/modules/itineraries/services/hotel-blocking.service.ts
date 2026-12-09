@@ -1487,14 +1487,62 @@ export class HotelBlockingService {
     if (!Number.isInteger(normalizedPlanId) || normalizedPlanId <= 0) {
       throw new BadRequestException('A valid itinerary plan is required.');
     }
-    const name = normalizeText(payload?.name);
-    const phone = normalizeText(payload?.contactNo ?? payload?.phone);
-    const email = firstEmail(payload?.emailId ?? payload?.email);
-    const age = Number(payload?.age || 0);
-    if (!name || !phone || !email || !Number.isFinite(age) || age <= 0) {
-      throw new BadRequestException('Lead guest name, age, mobile and email are required.');
-    }
-    const serialized = JSON.stringify({ ...payload, emailId: email, name, contactNo: phone, age: String(age) });
+const name = normalizeText(payload?.name);
+
+const phone = normalizeText(
+  payload?.contactNo ?? payload?.phone,
+);
+
+const emailText = normalizeText(
+  payload?.emailId ?? payload?.email,
+);
+
+const email = emailText
+  ? firstEmail(emailText)
+  : '';
+
+const ageText = normalizeText(payload?.age);
+
+const age = Number(ageText);
+
+if (!name || !phone) {
+  throw new BadRequestException(
+    'Lead guest name and mobile number are required.',
+  );
+}
+
+if (
+  emailText &&
+  (
+    !email ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailText)
+  )
+) {
+  throw new BadRequestException(
+    'Please enter a valid guest email address.',
+  );
+}
+
+if (
+  ageText &&
+  (
+    !Number.isInteger(age) ||
+    age <= 0 ||
+    age > 120
+  )
+) {
+  throw new BadRequestException(
+    'Guest age must be between 1 and 120.',
+  );
+}
+
+const serialized = JSON.stringify({
+  ...payload,
+  emailId: email,
+  name,
+  contactNo: phone,
+  age: ageText ? String(age) : '',
+});
     await (this.prisma as any).$executeRawUnsafe(
       `INSERT INTO dvi_hotel_block_guest_details
         (itinerary_plan_id, guest_payload, created_by, updated_at)
