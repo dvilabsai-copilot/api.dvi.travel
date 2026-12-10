@@ -39,11 +39,11 @@ import {
 
 @Injectable()
 export class ItineraryPdfService {
-  constructor(
-    private readonly itinerariesService: ItinerariesService,
-    private readonly prisma: PrismaService,
-    private readonly hotelBlocking: HotelBlockingService,
-  ) {}
+constructor(
+  private readonly itinerariesService: ItinerariesService,
+  private readonly prisma: PrismaService,
+  private readonly hotelBlocking: HotelBlockingService,
+) {}
 
   private normalizeCurrency(value: any): string {
     return Number(value || 0).toLocaleString('en-IN', {
@@ -598,7 +598,7 @@ doc
   }
 
   // Unsupported or incomplete hotel data must not produce a confirmed voucher.
-  // Keep the original price-free booking summary available for these cases.
+  // Use the price-free premium reference document for these cases.
 const downloadHotelReference = async () => {
   const context = await loadOfflineHotelVoucherContext(
     this.prisma,
@@ -648,19 +648,130 @@ const downloadHotelReference = async () => {
     .map((line) => line.trim())
     .filter(Boolean);
 
-  const checkIn = new Date(
-    data.summary.tripStartDateTime,
-  ).toISOString().slice(0, 10);
+const confirmedPlan =
+  await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
+    where: {
+      itinerary_plan_ID: itineraryPlanId,
+      deleted: 0,
+    },
+    orderBy: {
+      confirmed_itinerary_plan_ID: 'desc',
+    },
+  });
 
-  const checkOut = new Date(
-    data.summary.tripEndDateTime,
-  ).toISOString().slice(0, 10);
+if (!confirmedPlan) {
+  throw new NotFoundException(
+    'Confirmed itinerary not found.',
+  );
+}
+
+const hotelData =
+  await this.itinerariesService.getConfirmedItineraryDetails(
+    confirmedPlan.confirmed_itinerary_plan_ID,
+  );
+
+const selectedRows = (hotelData.hotels || [])
+  .filter((row) => !row.voucherCancelled &&
+    /^\d{4}-\d{2}-\d{2}$/.test(String(row.date || '')) &&
+    Number.isFinite(Date.parse(row.date)) &&
+    Number(row.itineraryRouteId) > 0)
+  .map((row) => ({
+    ...row,
+    hotelName: String(row.hotelName || '').trim() || 'Booked hotel name missing',
+    roomType: String(row.roomType || '').trim() || 'Not recorded',
+    mealPlan: String(row.mealPlan || '').trim() || 'UNKNOWN',
+  }));
+
+const combinedPdf = await PDFMerger.create();
+
+const nextDay = (value: string): string => {
+  const date = new Date(`${value}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString().slice(0, 10);
+};
+
+const rowsByHotel = new Map<
+  string,
+  typeof selectedRows
+>();
+
+for (const row of selectedRows) {
+  const key = [
+    row.groupType,
+    row.provider || 'offline',
+    (row.hotelCode && row.hotelCode !== '0') ? row.hotelCode :
+      (row.hotelId > 0 ? String(row.hotelId) : `unknown-route:${row.itineraryRouteId}`),
+    row.destination,
+  ].join('|');
+
+  const existing = rowsByHotel.get(key) || [];
+  existing.push(row);
+  rowsByHotel.set(key, existing);
+}
+
+const stays: Array<typeof selectedRows> = [];
+
+for (const rows of rowsByHotel.values()) {
+  rows.sort((a, b) =>
+    String(a.date).localeCompare(String(b.date)),
+  );
+
+  let current: typeof selectedRows = [];
+
+  for (const row of rows) {
+    const previous = current[current.length - 1];
+
+    if (
+      previous &&
+      row.date !== previous.date &&
+      row.date !== nextDay(String(previous.date))
+    ) {
+      stays.push(current);
+      current = [];
+    }
+
+    current.push(row);
+  }
+
+  if (current.length) {
+    stays.push(current);
+  }
+}
+
+// Retain the premium reference PDF when no hotel
+// selection data is available.
+if (!stays.length) {
+  stays.push([]);
+}
+
+for (const rows of stays) {
+  const first = rows[0];
+  const last = rows[rows.length - 1];
+
+  const checkIn = first?.date ||
+    new Date(
+      data.summary.tripStartDateTime,
+    ).toISOString().slice(0, 10);
+
+  const checkOut = last?.date
+    ? nextDay(last.date)
+    : new Date(
+        data.summary.tripEndDateTime,
+      ).toISOString().slice(0, 10);
 
   const stay: OfflineVoucherStayDto = {
-    routeId: 0,
-    hotelKey: 'reference-only',
-    hotelName: 'Hotel reservation details unavailable',
-    destination: '',
+    routeId: first?.itineraryRouteId || 0,
+    hotelKey: first
+      ? `${first.provider || 'offline'}:${first.hotelCode || first.hotelId}`
+      : 'reference-only',
+
+    hotelName: first
+      ? [first.hotelName, first.destination]
+          .filter(Boolean)
+          .join(' - ')
+      : 'Hotel reservation details unavailable',
+
+    destination: first?.destination || '',
     checkIn,
     checkOut,
   };
@@ -670,9 +781,26 @@ const downloadHotelReference = async () => {
     emails: [],
     phone: '',
     status: 'pending',
-    rooms: [],
+    rooms: rows
+      .filter((row) => Number.isSafeInteger(Number(row.noOfRooms)) && Number(row.noOfRooms) > 0)
+      .map((row) => ({
+        category: row.roomType,
+        quantity: Number(row.noOfRooms),
+        rate: 0,
+        extraBeds: 0,
+        extraBedRate: 0,
+        childrenWithoutBed: 0,
+        childWithoutBedRate: 0,
+        nightDate: row.date,
+      })),
     cancellationPolicies: [],
   };
+
+  const mealPlans = new Map<string, string>();
+  for (const row of rows) {
+    const meals = new Set([...(mealPlans.get(row.date) || '').split(' / ').filter(Boolean), row.mealPlan]);
+    mealPlans.set(row.date, [...meals].join(' / '));
+  }
 
   const voucher = renderOfflineHotelVoucher(
     {
@@ -684,46 +812,73 @@ const downloadHotelReference = async () => {
     {
       brandedPreview: true,
       hidePrices: true,
+      mealPlans,
       cancellationPolicy,
     },
   );
 
-  const html = voucher.html
+  let html = voucher.html
     .replace(
       /Awaiting confirmation/gi,
       'Confirmation unavailable',
     )
     .replace(
       'Reservation details for review and confirmation.',
-      'Itinerary reference only. Hotel reservation is not verified.',
+      'Selected hotel details. Reservation confirmation is not verified.',
     )
     .replace(
       'Thank you for your support. Please review the stay details below and confirm the reservation.',
-      'Hotel confirmation records are unavailable for this itinerary.',
-    )
-    .replaceAll('>Check-in<', '>Trip Start<')
-    .replaceAll('>Check-out<', '>Trip End<');
+      'Hotel reservation confirmation is unavailable.',
+    );
 
-  const filename = this.sanitizeFileName(
-    `hotel-voucher-${context.quote}.pdf`,
+  if (!rows.length) {
+    html = html
+      .replaceAll('>Check-in<', '>Trip Start<')
+      .replaceAll('>Check-out<', '>Trip End<');
+  } else {
+    // The confirmed screen does not expose per-room supplement quantities.
+    // Do not present the internal zero placeholders as verified quantities.
+    html = html.replace('<div class="room-scroll">',
+      '<p style="font-size:11px;padding:4px 12px">Reference only. Extra bed and child-no-bed quantities are not verified.</p><div class="room-scroll">');
+  }
+
+  const pageBuffer =
+    await renderOfflineVoucherPdf({
+      html,
+      filename: 'hotel-voucher.pdf',
+      logoUrl: logoDataUri || undefined,
+    });
+
+  const hotelPdf = await PDFMerger.load(pageBuffer);
+
+  const pages = await combinedPdf.copyPages(
+    hotelPdf,
+    hotelPdf.getPageIndices(),
   );
 
-  const pdfBuffer = await renderOfflineVoucherPdf({
-    html,
-    filename,
-    logoUrl: logoDataUri || undefined,
-  });
+  for (const page of pages) {
+    combinedPdf.addPage(page);
+  }
+}
 
-  res.setHeader('Content-Type', 'application/pdf');
+const filename = this.sanitizeFileName(
+  `hotel-voucher-${context.quote}.pdf`,
+);
 
-  res.setHeader(
-    'Content-Disposition',
-    `attachment; filename="${filename}"`,
-  );
+const pdfBuffer = Buffer.from(
+  await combinedPdf.save(),
+);
 
-  res.setHeader('Content-Length', pdfBuffer.length);
+res.setHeader('Content-Type', 'application/pdf');
 
-  res.end(pdfBuffer);
+res.setHeader(
+  'Content-Disposition',
+  `attachment; filename="${filename}"`,
+);
+
+res.setHeader('Content-Length', pdfBuffer.length);
+
+res.end(pdfBuffer);
 };
 
  const selectedHotels =
