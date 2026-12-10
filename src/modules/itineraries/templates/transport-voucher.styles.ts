@@ -1369,8 +1369,446 @@ export const TRANSPORT_VOUCHER_STYLES = `
     overflow: visible !important;
   }
 
-  .vehicle-section .vehicle-summary-grid {
-    align-items: start !important;
-  }
+.vehicle-section .vehicle-summary-grid {
+  align-items: start !important;
+}
+
+/* DVI_TRANSPORT_COMPACT_LAYOUT_V2 */
+
+.voucher-header {
+  height: auto !important;
+  min-height: 36mm !important;
+  max-height: none !important;
+  grid-template-rows: auto auto !important;
+  align-items: center !important;
+  padding: 2.5mm 3mm !important;
+  overflow: visible !important;
+}
+
+.voucher-meta {
+  align-self: center !important;
+  overflow: visible !important;
+}
+
+.voucher-title-enhanced {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 1.2mm !important;
+  padding: 2.5mm 2mm !important;
+  margin-bottom: 1.8mm !important;
+  white-space: normal !important;
+  height: auto !important;
+}
+
+.voucher-main-title {
+  font-size: 14px !important;
+  font-weight: 900 !important;
+  line-height: 1.15 !important;
+  color: #ffffff !important;
+}
+
+.voucher-booking-id {
+  font-size: 16px !important;
+  font-weight: 900 !important;
+  line-height: 1.15 !important;
+  color: #ffffff !important;
+  overflow-wrap: anywhere !important;
+}
+
+.voucher-travel-dates {
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  line-height: 1.2 !important;
+  color: #ffffff !important;
+}
+
+.meta-row {
+  margin-bottom: 0.7mm !important;
+  grid-template-columns: 20mm minmax(0, 1fr) !important;
+}
+
+.contact-row {
+  margin-top: 1mm !important;
+}
+
+/* GUEST, TRIP AND FLIGHT DETAILS */
+
+.info-grid {
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  overflow: visible !important;
+}
+
+.info-card {
+  min-width: 0 !important;
+  padding: 2.5mm 3mm !important;
+}
+
+.info-card .section-heading {
+  margin-bottom: 1.6mm !important;
+}
+
+.detail-row {
+  grid-template-columns:
+    minmax(0, 43%)
+    2mm
+    minmax(0, 1fr) !important;
+
+  gap: 1mm !important;
+  margin-bottom: 1.25mm !important;
+}
+
+.detail-value {
+  overflow-wrap: anywhere !important;
+}
+
+.flight-box {
+  padding: 1.8mm 2mm !important;
+}
+
+/* COMPACT VEHICLE DETAILS */
+
+.voucher-page .vehicle-section {
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  padding: 2mm 3mm !important;
+}
+
+.vehicle-section .vehicle-list {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  gap: 1.2mm !important;
+}
+
+.vehicle-section .vehicle-row-compact {
+  display: grid !important;
+
+  grid-template-columns:
+    minmax(0, 1fr)
+    minmax(0, 0.8fr)
+    minmax(0, 0.9fr)
+    minmax(0, 1.3fr) !important;
+
+  align-items: center !important;
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  padding: 1.8mm 2mm !important;
+  gap: 1.5mm !important;
+  overflow: visible !important;
+  break-inside: avoid;
+}
+
+.vehicle-inline-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8mm;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.vehicle-inline-label {
+  font-size: 8.8px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.vehicle-inline-item strong {
+  font-size: 10.5px;
+  line-height: 1.2;
+  font-weight: 900;
+  color: var(--primary-dark);
+}
+
+.vehicle-inline-extra {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4mm;
+  padding-top: 1mm;
+  border-top: 1px solid var(--border);
+  font-size: 9px;
+  overflow-wrap: anywhere;
+}
+
+/* CANCELLATION POLICY */
+
+.cancellation-section {
+  border: 1px solid var(--border);
+  border-radius: 2.5mm;
+  background: #faf9ff;
+  padding: 2mm 3mm;
+  height: auto;
+  min-height: 0;
+  overflow: visible;
+}
+
+.cancellation-section .section-heading {
+  margin-bottom: 1.2mm !important;
+  break-after: avoid;
+}
+
+.cancellation-description {
+  font-size: 9.5px;
+  line-height: 1.3;
+  color: var(--primary-dark);
+}
+
+.cancellation-list {
+  margin: 0;
+  padding-left: 4mm;
+}
+
+.cancellation-list li {
+  font-size: 9.5px;
+  line-height: 1.3;
+  margin-bottom: 0.7mm;
+  overflow-wrap: anywhere;
+  break-inside: avoid;
+}
+
+.cancellation-list li:last-child {
+  margin-bottom: 0;
+}
+
+/* REDUCE UNNECESSARY VERTICAL GAPS */
+
+.voucher-page > * + * {
+  margin-top: 1mm !important;
+}
+
+.itinerary-title {
+  margin-bottom: 1mm !important;
+}
+
+.footer-grid {
+  margin-top: 1.5mm !important;
+}
+
+/* DVI_TRANSPORT_PREMIUM_HEADER_V5 */
+
+.voucher-header {
+  display: grid !important;
+
+  grid-template-columns:
+    minmax(0, 1fr)
+    66mm
+    minmax(0, 1fr) !important;
+
+  grid-template-rows: auto auto !important;
+
+  align-items: center !important;
+
+  column-gap: 2mm !important;
+  row-gap: 1mm !important;
+
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+
+  padding: 3mm !important;
+
+  background: linear-gradient(
+    135deg,
+    #ffffff 0%,
+    #fcfbff 100%
+  ) !important;
+
+  overflow: visible !important;
+}
+
+/* LEFT - DVI LOGO AND ADDRESS */
+
+.voucher-header .brand-block {
+  grid-column: 1 !important;
+  grid-row: 1 !important;
+
+  display: flex !important;
+  flex-direction: column !important;
+
+  align-items: flex-start !important;
+  justify-content: center !important;
+
+  width: 100% !important;
+  min-width: 0 !important;
+
+  gap: 1mm !important;
+  overflow: visible !important;
+}
+
+.voucher-header .logo-area {
+  width: 28mm !important;
+  min-width: 0 !important;
+  height: 20mm !important;
+
+  flex: 0 0 auto !important;
+}
+
+.voucher-header .logo-area img {
+  object-position: left center !important;
+}
+
+.brand-address {
+  width: 100%;
+  min-width: 0;
+
+  font-size: 8px;
+  line-height: 1.35;
+  color: #625d78;
+
+  overflow-wrap: anywhere;
+}
+
+.brand-address-name {
+  font-weight: 700;
+  font-size: 8.5px;
+  color: var(--primary-dark);
+}
+
+.brand-address-line {
+  font-size: 8px;
+  font-weight: 500;
+  margin-top: 0.6mm;
+}
+
+.brand-address-line:empty {
+  display: none;
+}
+
+/* CENTRE - VOUCHER TITLE */
+
+.voucher-header .voucher-center-block {
+  grid-column: 2 !important;
+  grid-row: 1 !important;
+
+  display: flex !important;
+  flex-direction: column !important;
+
+  align-items: center !important;
+  justify-content: center !important;
+  justify-self: center !important;
+  align-self: center !important;
+
+  width: 100% !important;
+  min-width: 0 !important;
+
+  gap: 1.6mm !important;
+
+  text-align: center !important;
+  overflow: visible !important;
+}
+
+.voucher-header .voucher-title-pill {
+  display: inline-flex !important;
+
+  align-items: center !important;
+  justify-content: center !important;
+
+  background: var(--primary) !important;
+  color: #ffffff !important;
+
+  width: fit-content !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+
+  font-size: 14px !important;
+  font-weight: 900 !important;
+  line-height: 1.2 !important;
+
+  padding: 2.5mm 4mm !important;
+  margin: 0 !important;
+
+  border-radius: 1.5mm !important;
+  white-space: normal !important;
+}
+
+/* BOOKING ID */
+
+.voucher-header .voucher-booking-id {
+  display: block !important;
+
+  color: var(--primary-dark) !important;
+  background: transparent !important;
+
+  font-size: 17px !important;
+  font-weight: 900 !important;
+  line-height: 1.15 !important;
+
+  overflow-wrap: anywhere !important;
+}
+
+/* TRAVEL DATES */
+
+.voucher-header .voucher-travel-dates {
+  display: block !important;
+
+  color: var(--primary) !important;
+  background: transparent !important;
+
+  font-size: 10.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.25 !important;
+}
+
+/* RIGHT - PREMIUM TRAVEL ILLUSTRATION */
+
+.voucher-travel-art {
+  grid-column: 3;
+  grid-row: 1;
+
+  width: 42mm;
+  max-width: 100%;
+
+  justify-self: end;
+  align-self: center;
+
+  text-align: center;
+}
+
+.voucher-travel-art svg {
+  display: block;
+
+  width: 100%;
+  height: auto;
+  max-height: 28mm;
+
+  margin: 0 auto;
+}
+
+.voucher-art-caption {
+  font-size: 8px;
+  font-weight: 600;
+
+  letter-spacing: 0.25px;
+  color: var(--muted);
+
+  margin-top: 0.5mm;
+}
+
+/* COMPANY CONTACT DETAILS */
+
+.voucher-header .contact-row {
+  grid-column: 1 / -1 !important;
+  grid-row: 2 !important;
+
+  margin-top: 1mm !important;
+  padding-top: 1.3mm !important;
+
+  border-top: 1px solid var(--border);
+
+  font-size: 9px !important;
+  overflow: visible !important;
+}
+
+/* PRINT QUALITY */
+
+.voucher-header {
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
 
 `;

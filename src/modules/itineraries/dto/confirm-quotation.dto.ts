@@ -57,11 +57,15 @@ export class HotelPassengerDto {
   @IsBoolean()
   leadPassenger!: boolean;
 
-  @ApiProperty({ example: 30 })
-  @IsInt()
-  @Min(0)
-  @Max(120)
-  age!: number;
+ @ApiProperty({
+  example: 30,
+  required: false,
+})
+@IsOptional()
+@IsInt()
+@Min(0)
+@Max(120)
+age?: number;
 
   @ApiProperty({ example: '', required: false })
   @IsOptional()

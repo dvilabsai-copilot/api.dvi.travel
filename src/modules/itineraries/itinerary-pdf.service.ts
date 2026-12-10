@@ -1,7 +1,15 @@
-import { Injectable } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from '@nestjs/common';
+
+import { plainToInstance } from 'class-transformer';
+import { validateSync } from 'class-validator';
 import { Response } from 'express';
 import { PassThrough } from 'stream';
 import PDFDocument from 'pdfkit';
+import { PDFDocument as PDFMerger } from 'pdf-lib';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as QRCode from 'qrcode';
@@ -12,11 +20,29 @@ import { renderInvoicePdfKit } from './templates/invoice-pdfkit.template';
 import { getPdfHotelRatingText } from './templates/hotel-rating-pdf-text';
 import { renderTransportVoucherHtml } from './templates/transport-voucher.template';
 
+import { renderOfflineHotelVoucher } from './templates/offline-hotel-voucher.template';
+
+import { renderOfflineVoucherPdf } from './services/offline-voucher-pdf';
+
+import { loadOfflineHotelVoucherContext } from './services/offline-hotel-voucher-context';
+
+import { loadOfflineHotelAddresses } from './services/offline-hotel-contacts';
+
+import { loadOfflineVoucherMealPlans } from './utils/offline-hotel-voucher-daily.util';
+
+import { HotelBlockingService } from './services/hotel-blocking.service';
+
+import {
+  OfflineHotelBookingDetailsDto,
+  OfflineVoucherStayDto,
+} from './dto/offline-hotel-booking.dto';
+
 @Injectable()
 export class ItineraryPdfService {
   constructor(
     private readonly itinerariesService: ItinerariesService,
     private readonly prisma: PrismaService,
+    private readonly hotelBlocking: HotelBlockingService,
   ) {}
 
   private normalizeCurrency(value: any): string {
@@ -556,9 +582,363 @@ doc
     }
   }
 
-  async downloadHotelVoucherPdf(itineraryPlanId: number, res: Response) {
-    return this.downloadVoucherPdfByScope(itineraryPlanId, 'hotel', res);
+ async downloadHotelVoucherPdf(
+  itineraryPlanId: number,
+  res: Response,
+) {
+  const data =
+    await this.itinerariesService.getVoucherDetails(
+      itineraryPlanId,
+    );
+
+  if (!data?.summary?.shouldShowHotels) {
+    throw new NotFoundException(
+      'No hotel booking available for this itinerary.',
+    );
   }
+
+ const selectedHotels =
+  await this.prisma
+    .dvi_confirmed_itinerary_plan_hotel_details
+    .findMany({
+      where: {
+        itinerary_plan_id: itineraryPlanId,
+        deleted: 0,
+        status: 1,
+        hotel_cancellation_status: 0,
+      },
+      orderBy: {
+        itinerary_route_date: 'asc',
+      },
+    });
+
+if (!selectedHotels.length) {
+  throw new NotFoundException(
+    'No confirmed hotel reservation is available for this itinerary.',
+  );
+}
+  // Do not generate an offline voucher for a live
+  // supplier booking without supplier verification.
+  if (
+    selectedHotels.some(
+      (hotel) =>
+        String(
+          hotel.hotel_provider || 'offline',
+        ).toLowerCase() !== 'offline' ||
+        !hotel.hotel_id,
+    )
+  ) {
+    throw new ConflictException(
+      'This itinerary requires supplier hotel voucher verification.',
+    );
+  }
+
+  const bookings =
+    await this.prisma
+      .dvi_itinerary_offline_hotel_booking
+      .findMany({
+        where: {
+          itinerary_plan_id: itineraryPlanId,
+        },
+        orderBy: [
+          { check_in: 'asc' },
+          { route_id: 'asc' },
+        ],
+      });
+
+  const dateOnly = (value: Date): string =>
+    value.toISOString().slice(0, 10);
+
+  const matchingBookings = bookings.filter(
+    (booking) =>
+      selectedHotels.some(
+        (hotel) =>
+          hotel.group_type === booking.group_type &&
+          hotel.itinerary_route_id === booking.route_id &&
+          booking.hotel_key === `offline:${hotel.hotel_id}` &&
+          hotel.itinerary_route_date &&
+          dateOnly(hotel.itinerary_route_date) >=
+            dateOnly(booking.check_in) &&
+          dateOnly(hotel.itinerary_route_date) <
+            dateOnly(booking.check_out),
+      ),
+  );
+
+  if (!matchingBookings.length) {
+    throw new NotFoundException(
+      'Please save and confirm the Hotel Stays details first.',
+    );
+  }
+
+  // Verify every selected hotel night has exactly
+  // one matching saved booking.
+  for (const hotel of selectedHotels) {
+    const night = hotel.itinerary_route_date
+      ? dateOnly(hotel.itinerary_route_date)
+      : '';
+
+    const matches = matchingBookings.filter(
+      (booking) =>
+        booking.group_type === hotel.group_type &&
+        booking.hotel_key === `offline:${hotel.hotel_id}` &&
+        night >= dateOnly(booking.check_in) &&
+        night < dateOnly(booking.check_out),
+    );
+
+    if (matches.length !== 1) {
+      throw new ConflictException(
+        'Hotel stay details are missing or overlapping. Please review Hotel Stays.',
+      );
+    }
+  }
+
+  const context =
+    await loadOfflineHotelVoucherContext(
+      this.prisma,
+      this.hotelBlocking,
+      itineraryPlanId,
+    );
+
+  const logoDataUri = this.fileToDataUri(
+    this.resolveLogoPath(
+      '/uploads/logo/dvi-voucher-logo.png',
+    ),
+  );
+
+  if (!logoDataUri) {
+    throw new NotFoundException(
+      'DVI voucher logo not found.',
+    );
+  }
+
+  const voucherContext = {
+    ...context,
+    logoUrl: logoDataUri,
+  };
+
+  const addresses =
+    await loadOfflineHotelAddresses(
+      this.prisma,
+      matchingBookings.map(
+        (booking) => booking.hotel_key,
+      ),
+    );
+
+const hotelVoucherSettings =
+  await this.prisma.dvi_global_settings.findFirst({
+    where: {
+      status: 1,
+      deleted: 0,
+    },
+    orderBy: {
+      global_settings_ID: 'asc',
+    },
+    select: {
+      hotel_voucher_terms_condition: true,
+    },
+  });
+
+const decodePolicyHtml = (value: string): string =>
+  value
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;|&#160;/gi, ' ');
+
+const hotelVoucherTerms = decodePolicyHtml(
+  decodePolicyHtml(
+    String(
+      hotelVoucherSettings?.hotel_voucher_terms_condition || '',
+    ),
+  ),
+)
+  .replace(/<br\s*\/?>/gi, '\n')
+  .replace(/<\/(?:p|div|li|h[1-6])\s*>/gi, '\n')
+  .replace(/<[^>]*>/g, '')
+  .trim();
+
+const hotelPolicyMatch = hotelVoucherTerms.match(
+  /\bCancellation\s+(?:Policy|Policies|Terms)\s*:?\s*([\s\S]*)$/i,
+);
+
+const hotelCancellationPolicy =
+  (hotelPolicyMatch?.[1] || '')
+    .replace(
+      /\bEnd of Cancellation Policy\b[\s\S]*$/i,
+      '',
+    )
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+const combinedPdf = await PDFMerger.create();
+
+for (const booking of matchingBookings) {
+    const details = plainToInstance(
+      OfflineHotelBookingDetailsDto,
+      booking.details,
+    );
+
+if (
+  !details ||
+  validateSync(details).length > 0 ||
+  !details.rooms.length
+) {
+  throw new ConflictException(
+    'Valid saved hotel and room details are required before downloading.',
+  );
+}
+
+if (details.status !== 'confirmed') {
+  throw new ConflictException(
+    'Please confirm the hotel reservation before downloading the Hotel Voucher.',
+  );
+}
+    const hotelId = Number(
+      booking.hotel_key.replace(/^offline:/, ''),
+    );
+
+    const hotelMaster =
+      await this.prisma.dvi_hotel.findFirst({
+        where: {
+          hotel_id: hotelId,
+        },
+        select: {
+          hotel_name: true,
+        },
+      });
+
+    if (!hotelMaster?.hotel_name) {
+      throw new NotFoundException(
+        'Hotel information not found.',
+      );
+    }
+
+    const selectedHotel = selectedHotels.find(
+      (hotel) =>
+        hotel.group_type === booking.group_type &&
+        hotel.hotel_id === hotelId &&
+        hotel.itinerary_route_id === booking.route_id,
+    );
+
+    const stay: OfflineVoucherStayDto = {
+      routeId: booking.route_id,
+      hotelKey: booking.hotel_key,
+      hotelName: hotelMaster.hotel_name,
+      destination:
+        selectedHotel?.itinerary_route_location || '',
+      checkIn: dateOnly(booking.check_in),
+      checkOut: dateOnly(booking.check_out),
+    };
+
+    // Validate the entire stay against selected nights.
+    for (
+      let day = new Date(`${stay.checkIn}T00:00:00Z`);
+      dateOnly(day) < stay.checkOut;
+      day.setUTCDate(day.getUTCDate() + 1)
+    ) {
+      const night = dateOnly(day);
+
+      const selected = selectedHotels.some(
+        (hotel) =>
+          hotel.group_type === booking.group_type &&
+          hotel.hotel_id === hotelId &&
+          hotel.itinerary_route_date &&
+          dateOnly(hotel.itinerary_route_date) === night,
+      );
+
+      const roomRecorded = details.rooms.some(
+        (room) =>
+          !room.nightDate ||
+          room.nightDate === night,
+      );
+
+      if (!selected || !roomRecorded) {
+        throw new ConflictException(
+          'Hotel voucher contains unmatched or incomplete stay details.',
+        );
+      }
+    }
+
+    const mealPlans =
+      await loadOfflineVoucherMealPlans(
+        this.prisma,
+        itineraryPlanId,
+        booking.group_type,
+        stay,
+      );
+
+ const voucher = renderOfflineHotelVoucher(
+  voucherContext,
+  stay,
+  details,
+  {
+    brandedPreview: true,
+    hidePrices: true,
+    hotelAddress: addresses.get(
+      booking.hotel_key,
+    ),
+    mealPlans,
+    cancellationPolicy: hotelCancellationPolicy,
+  },
+);
+
+    const pdfBuffer =
+      await renderOfflineVoucherPdf({
+        html: voucher.html,
+        filename: this.sanitizeFileName(
+          `hotel-voucher-${hotelId}.pdf`,
+        ),
+        logoUrl: voucherContext.logoUrl,
+      });
+
+    const hotelPdf = await PDFMerger.load(
+      pdfBuffer,
+    );
+
+    const pages = await combinedPdf.copyPages(
+      hotelPdf,
+      hotelPdf.getPageIndices(),
+    );
+
+    for (const page of pages) {
+      combinedPdf.addPage(page);
+    }
+  }
+
+  if (!combinedPdf.getPageCount()) {
+    throw new NotFoundException(
+      'No hotel voucher pages available.',
+    );
+  }
+
+  const pdfBuffer = Buffer.from(
+    await combinedPdf.save(),
+  );
+
+  const filename = this.sanitizeFileName(
+    `hotel-voucher-${context.quote}.pdf`,
+  );
+
+  res.setHeader(
+    'Content-Type',
+    'application/pdf',
+  );
+
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${filename}"`,
+  );
+
+  res.setHeader(
+    'Content-Length',
+    pdfBuffer.length,
+  );
+
+  res.end(pdfBuffer);
+}
 
 async createVehicleVoucherPdfBuffer(
   itineraryPlanId: number,
@@ -729,25 +1109,32 @@ async downloadVehicleVoucherPdf(
     }
   }
 
-  private async buildTransportVoucherAssets(
-    data: TransportVoucherDetails,
-    itineraryPlanId: number,
-  ): Promise<{
-    logoDataUri?: string | null;
-    vehicleImageDataUri?: string | null;
-    qrDataUri?: string | null;
-  }> {
-    const logoPath = this.resolveLogoPath(data.company.logoPath || '');
-    const vehicleImagePath =
-      this.resolveLogoPath(data.vehicle.imagePath || '')
-      || this.resolveTransportDefaultVehicleImage(data.vehicle.type);
+private async buildTransportVoucherAssets(
+  data: TransportVoucherDetails,
+  itineraryPlanId: number,
+): Promise<{
+  logoDataUri?: string | null;
+  vehicleImageDataUri?: string | null;
+  qrDataUri?: string | null;
+}> {
+  // Always use the original DVI logo for Transport Vouchers.
+  const logoPath = this.resolveLogoPath(
+    '/uploads/logo/dvi-voucher-logo.png',
+  );
 
-    return {
-      logoDataUri: this.fileToDataUri(logoPath),
-      vehicleImageDataUri: this.fileToDataUri(vehicleImagePath),
-      qrDataUri: await this.buildTransportVoucherQrDataUri(data, itineraryPlanId),
-    };
-  }
+  const vehicleImagePath =
+    this.resolveLogoPath(data.vehicle.imagePath || '')
+    || this.resolveTransportDefaultVehicleImage(data.vehicle.type);
+
+  return {
+    logoDataUri: this.fileToDataUri(logoPath),
+    vehicleImageDataUri: this.fileToDataUri(vehicleImagePath),
+    qrDataUri: await this.buildTransportVoucherQrDataUri(
+      data,
+      itineraryPlanId,
+    ),
+  };
+}
 
   private async renderHtmlToPdfBuffer(html: string): Promise<Buffer> {
     const { chromium } = await import('playwright');
