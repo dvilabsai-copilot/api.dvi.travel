@@ -36,7 +36,10 @@ export function renderOfflineHotelVoucher(
   const { quote, customerName } = context;
   const { siteTitle, logoUrl, travelExpert, guestName, greeting, welcome, introduction } =
     offlineHotelVoucherPresentation(context, details, hotelAddress);
-  const status = offlineHotelBookingStatusLabels[details.status];
+ const status =
+  hidePrices && details.status === 'pending'
+    ? 'Confirmation unavailable'
+    : offlineHotelBookingStatusLabels[details.status];
   const title = `Hotel Voucher - ${status}`;
   const linkLabel = details.status === 'pending' ? 'Confirm Book' : 'View Voucher';
   // DVI SCRUM-466 daily offline hotel voucher
@@ -199,7 +202,12 @@ const brandedPreviewHtml = () => {
     ).join('');
     const bookingRows = fields.filter(([label]) => label !== 'Booking ID');
     const contactRows: Array<[string, string]> = [['Company', contactCompany], ...expertContact];
-    const statusText = details.status === 'pending' ? 'Awaiting confirmation' : status;
+   const statusText =
+  hidePrices && details.status === 'pending'
+    ? 'Confirmation unavailable'
+    : details.status === 'pending'
+      ? 'Awaiting confirmation'
+      : status;
     const heading = (icon: string, label: string) => '<h2 class="bar"><span aria-hidden="true">' + icon + '</span>' + label + '</h2>';
     const dataTable = (labels: string[], values: Array<Array<string | number>>, css = '') => !values.length
       ? '<p class="empty">No details recorded.</p>'
