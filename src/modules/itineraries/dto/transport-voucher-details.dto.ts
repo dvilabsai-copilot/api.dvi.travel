@@ -22,34 +22,45 @@ export interface TransportVoucherDetails {
     pickupLocation: string;
     dropLocation: string;
   };
-  trip: {
-    tourType: string;
-    travelRegion: string;
-    checkInDate: string;
-    checkOutDate: string;
-    duration: string;
-    earlyArrivalPreferenceMessage?: string | null;
+trip: {
+  tourType: string;
+  travelRegion: string;
+checkInDate: string;
+checkOutDate: string;
+arrivalTime?: string;
+departureTime?: string;
+duration: string;
+  earlyArrivalPreferenceMessage?: string | null;
+
+  nightLocations?: Array<{
+    nightNo: number;
+    date: string;
+    location: string;
+  }>;
+};
+flight: {
+  arrival: {
+    mode?: 'flight' | 'train' | 'other';
+    airline: string;
+    flightNo: string;
+    from: string;
+    to: string;
+    date: string;
+    time: string;
+    rawText?: string;
   };
-  flight: {
-    arrival: {
-      airline: string;
-      flightNo: string;
-      from: string;
-      to: string;
-      date: string;
-      time: string;
-      rawText?: string;
-    };
-    departure: {
-      airline: string;
-      flightNo: string;
-      from: string;
-      to: string;
-      date: string;
-      time: string;
-      rawText?: string;
-    };
+
+  departure: {
+    mode?: 'flight' | 'train' | 'other';
+    airline: string;
+    flightNo: string;
+    from: string;
+    to: string;
+    date: string;
+    time: string;
+    rawText?: string;
   };
+};
   vehicle: {
     type: string;
     vehicleNo: string;
@@ -84,9 +95,10 @@ export interface TransportVoucherDetails {
     startTime: string;
     endTime: string;
   }>;
-  footer: {
-    inclusions: string[];
-    notes: string[];
+footer: {
+  inclusions: string[];
+  notes: string[];
+  cancellationPolicy?: string[];
     emergencyPhone: string;
     emergencyEmail: string;
     stateContacts?: Array<{

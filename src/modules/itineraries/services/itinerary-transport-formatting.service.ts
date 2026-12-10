@@ -64,34 +64,172 @@ export class ItineraryTransportFormattingService {
     return String(value || '').replace(/&amp;/gi, '&').replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/\s+/g, ' ').trim();
   }
 
-  parseTransportFlightDetails(raw: unknown, fallbackDateTime?: Date | string | null) {
-    const emptyFlight = {
-      airline: 'Not Provided', flightNo: 'Not Provided', from: 'Not Provided', to: 'Not Provided',
-      date: this.formatTransportVoucherDate(fallbackDateTime),
-      time: this.formatTransportTime(fallbackDateTime),
-      rawText: typeof raw === 'string' && raw.trim() ? this.decodeTransportHtml(raw.trim()) : 'Not Provided',
-    };
-    if (!raw) return emptyFlight;
-    if (typeof raw === 'object' && raw !== null) {
-      const parsed = raw as Record<string, unknown>;
-      return {
-        airline: this.pickTransportFlightValue(parsed, ['airline', 'airlineName', 'carrier', 'name']) || 'Not Provided',
-        flightNo: this.pickTransportFlightValue(parsed, ['flightNo', 'flight_no', 'flightNumber', 'number']) || 'Not Provided',
-        from: this.pickTransportFlightValue(parsed, ['from', 'origin', 'departure', 'source']) || 'Not Provided',
-        to: this.pickTransportFlightValue(parsed, ['to', 'destination', 'arrival']) || 'Not Provided',
-        date: this.pickTransportFlightValue(parsed, ['date', 'travelDate']) || emptyFlight.date,
-        time: this.pickTransportFlightValue(parsed, ['time', 'arrivalTime', 'departureTime']) || emptyFlight.time,
-        rawText: this.decodeTransportHtml(JSON.stringify(parsed)),
-      };
-    }
-    const text = String(raw || '').trim();
-    if (!text) return emptyFlight;
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed === 'object') return this.parseTransportFlightDetails(parsed, fallbackDateTime);
- } catch { /* preserve raw text */ }
-    return { ...emptyFlight, rawText: this.decodeTransportHtml(text) };
+ parseTransportFlightDetails(
+  raw: unknown,
+  fallbackDateTime?: Date | string | null,
+) {
+  type TravelMode = 'flight' | 'train' | 'other';
+
+const emptyFlight = {
+  mode: undefined as TravelMode | undefined,
+    airline: 'Not Provided',
+    flightNo: 'Not Provided',
+    from: 'Not Provided',
+    to: 'Not Provided',
+    date: this.formatTransportVoucherDate(
+      fallbackDateTime,
+    ),
+    time: this.formatTransportTime(
+      fallbackDateTime,
+    ),
+    rawText: 'Not Provided',
+  };
+
+  if (!raw) {
+    return emptyFlight;
   }
+
+  if (
+    typeof raw === 'object' &&
+    raw !== null &&
+    !Array.isArray(raw)
+  ) {
+    const parsed = raw as Record<string, unknown>;
+
+    const modeValue = String(
+      parsed.mode || 'flight',
+    ).trim().toLowerCase();
+
+    const mode: TravelMode =
+      modeValue === 'train'
+        ? 'train'
+        : modeValue === 'other'
+          ? 'other'
+          : 'flight';
+
+    const travelDate =
+      this.pickTransportFlightValue(
+        parsed,
+        ['date', 'travelDate'],
+      );
+
+    const travelTime =
+      this.pickTransportFlightValue(
+        parsed,
+        ['time', 'arrivalTime', 'departureTime'],
+      );
+
+    const notes =
+      this.pickTransportFlightValue(
+        parsed,
+        ['notes', 'rawText'],
+      );
+
+    const hasExplicitMode =
+      typeof parsed.mode === 'string';
+
+    return {
+      mode,
+
+      airline:
+        this.pickTransportFlightValue(
+          parsed,
+          [
+            'name',
+            'airline',
+            'airlineName',
+            'carrier',
+            'trainName',
+          ],
+        ) || 'Not Provided',
+
+      flightNo:
+        this.pickTransportFlightValue(
+          parsed,
+          [
+            'number',
+            'flightNo',
+            'flight_no',
+            'flightNumber',
+            'trainNo',
+            'trainNumber',
+          ],
+        ) || 'Not Provided',
+
+      from:
+        this.pickTransportFlightValue(
+          parsed,
+          ['from', 'origin', 'departure', 'source'],
+        ) || 'Not Provided',
+
+      to:
+        this.pickTransportFlightValue(
+          parsed,
+          ['to', 'destination', 'arrival'],
+        ) || 'Not Provided',
+
+      date: travelDate
+        ? /^\d{4}-\d{2}-\d{2}$/.test(travelDate)
+          ? this.formatTransportVoucherDate(
+              `${travelDate}T12:00:00`,
+            )
+          : travelDate
+        : hasExplicitMode
+          ? '--'
+          : emptyFlight.date,
+
+      time:
+        travelTime ||
+        (
+          hasExplicitMode
+            ? 'Not Provided'
+            : emptyFlight.time
+        ),
+
+      rawText: notes
+        ? this.decodeTransportHtml(notes)
+        : 'Not Provided',
+    };
+  }
+
+  const text = String(raw || '').trim();
+
+  if (!text) {
+    return emptyFlight;
+  }
+
+  try {
+    const parsed = JSON.parse(text);
+
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed)
+    ) {
+      return this.parseTransportFlightDetails(
+        parsed,
+        fallbackDateTime,
+      );
+    }
+  } catch {
+    // Preserve existing plain-text flight information.
+  }
+
+const mode: TravelMode =
+  /\b(train|railway|express|rail)\b/i.test(text)
+    ? 'train'
+    : /\b(flight|airline|airport|indigo|air india)\b/i.test(text)
+      ? 'flight'
+      : 'other';
+
+return {
+  ...emptyFlight,
+  mode,
+  date: '--',
+  time: 'Not Provided',
+  rawText: this.decodeTransportHtml(text),
+};
+}
 
   private pickTransportFlightValue(parsed: Record<string, unknown>, keys: string[]): string {
     for (const key of keys) {

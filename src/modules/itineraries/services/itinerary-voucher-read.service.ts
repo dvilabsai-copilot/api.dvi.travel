@@ -746,11 +746,12 @@ canCreateVoucher:
       this.prisma.dvi_confirmed_itinerary_customer_details.findFirst({
         where: { itinerary_plan_ID: itineraryPlanId, primary_customer: 1, deleted: 0 },
       }),
-     this.prisma.dvi_global_settings.findFirst({
+this.prisma.dvi_global_settings.findFirst({
   where: { status: 1, deleted: 0 },
   select: {
     company_contact_no: true,
     company_email_id: true,
+    vehicle_voucher_terms_condition: true,
   },
 }),
       this.prisma.dvi_confirmed_itinerary_route_details.findMany({
@@ -1270,14 +1271,77 @@ canCreateVoucher:
       };
     });
 
-    const fallbackVoucherNo = this.buildTransportVoucherNumber(itineraryPlanId, plan.createdon || new Date());
+   const totalNights = Math.max(
+  0,
+  Number(plan.no_of_nights || 0),
+);
+
+const nightLocations = routes
+  .slice(0, totalNights)
+  .map((route, index) => {
+    const location = String(
+      route.next_visiting_location ||
+      routes[index + 1]?.location_name ||
+      '',
+    ).trim();
+
+    return {
+      nightNo: index + 1,
+
+      date: this.formatTransportVoucherDate(
+        route.itinerary_route_date,
+      ),
+
+      location: location
+        ? this.decodeTransportHtml(location)
+        : 'To be advised',
+    };
+  });
+
+const fallbackVoucherNo = this.buildTransportVoucherNumber(
+  itineraryPlanId,
+  plan.createdon || new Date(),
+);
     const rawVoucherNo = String(selectedVehicleVoucher?.vehicle_confirmed_reservation || '').trim();
     const voucherNo = rawVoucherNo && rawVoucherNo.length > 3 ? rawVoucherNo : fallbackVoucherNo;
 
     const primaryGuestName = customer
       ? `${String(customer.customer_salutation || '').trim()} ${String(customer.customer_name || '').trim()}`.trim()
       : '';
-    const guestName = primaryGuestName || 'Guest';
+const guestName = primaryGuestName || 'Guest';
+
+/* GLOBAL SETTINGS - TRANSPORT CANCELLATION POLICY */
+
+const vehicleVoucherTerms = String(
+  settings?.vehicle_voucher_terms_condition || '',
+);
+
+const decodedVoucherTerms = this.decodeTransportHtml(
+  this.decodeTransportHtml(vehicleVoucherTerms),
+);
+
+const voucherTermsText = this.decodeTransportHtml(
+  decodedVoucherTerms
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' '),
+);
+
+const cancellationPolicyMatch =
+  voucherTermsText.match(
+    /\bCancellation\s+(?:Policy|Policies|Terms)\s*:?\s*([\s\S]*)$/i,
+  );
+
+const cancellationPolicyText =
+  cancellationPolicyMatch?.[1]
+    ?.replace(
+      /\bEnd of Cancellation Policy\b[\s\S]*$/i,
+      '',
+    )
+    .trim() || '';
+
+const cancellationPolicy = cancellationPolicyText
+  ? [cancellationPolicyText]
+  : [];
     const flightArrival = this.parseTransportFlightDetails(customer?.arrival_flight_details, customer?.arrival_date_and_time || plan.trip_start_date_and_time);
     const flightDeparture = this.parseTransportFlightDetails(customer?.departure_flight_details, customer?.departure_date_and_time || plan.trip_end_date_and_time);
 
@@ -1323,16 +1387,29 @@ canCreateVoucher:
         pickupLocation: this.shortTransportLocationName(String(plan.arrival_location || routeLocations[0] || '').trim()) || 'To be advised',
         dropLocation: departureLocation || 'To be advised',
       },
-      trip: {
-        tourType: 'Private',
-        travelRegion: routeLocations.length > 0 ? routeLocations.join(' - ') : 'Travel region to be advised',
-        checkInDate: this.formatTransportVoucherDate(plan.trip_start_date_and_time),
-        checkOutDate: this.formatTransportVoucherDate(plan.trip_end_date_and_time),
-        duration: `${Number(plan.no_of_days || 0)} Days / ${Number(plan.no_of_nights || 0)} Nights`,
-        earlyArrivalPreferenceMessage: getTransportEarlyArrivalMessage(
-          (plan as any).transport_early_arrival_option,
-        ),
-      },
+   trip: {
+  tourType: 'Private',
+  travelRegion: routeLocations.length > 0
+    ? routeLocations.join(' - ')
+    : 'Travel region to be advised',
+checkInDate: this.formatTransportVoucherDate(plan.trip_start_date_and_time),
+
+checkOutDate: this.formatTransportVoucherDate(plan.trip_end_date_and_time),
+
+arrivalTime: plan.trip_start_date_and_time
+  ? this.formatTime(plan.trip_start_date_and_time)
+  : 'Not Provided',
+
+departureTime: plan.trip_end_date_and_time
+  ? this.formatTime(plan.trip_end_date_and_time)
+  : 'Not Provided',
+  duration: `${Number(plan.no_of_days || 0)} Days / ${Number(plan.no_of_nights || 0)} Nights`,
+  earlyArrivalPreferenceMessage: getTransportEarlyArrivalMessage(
+    (plan as any).transport_early_arrival_option,
+  ),
+
+  nightLocations,
+},
         flight: {
           arrival: flightArrival,
           departure: flightDeparture,
@@ -1353,9 +1430,10 @@ canCreateVoucher:
           'Please carry a valid ID proof during travel.',
           'Please be ready 10 minutes before the scheduled start time.',
         ],
-        emergencyPhone: voucherPhone,
-        emergencyEmail: voucherEmail,
-        stateContacts: await this.loadTransportStateContacts(routes),
+cancellationPolicy,
+emergencyPhone: voucherPhone,
+emergencyEmail: voucherEmail,
+stateContacts: await this.loadTransportStateContacts(routes),
       },
     };
   }
