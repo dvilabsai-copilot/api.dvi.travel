@@ -597,25 +597,152 @@ doc
     );
   }
 
+  // Unsupported or incomplete hotel data must not produce a confirmed voucher.
+  // Keep the original price-free booking summary available for these cases.
+const downloadHotelReference = async () => {
+  const context = await loadOfflineHotelVoucherContext(
+    this.prisma,
+    this.hotelBlocking,
+    itineraryPlanId,
+  );
+
+  const logoDataUri = this.fileToDataUri(
+    this.resolveLogoPath(
+      '/uploads/logo/dvi-voucher-logo.png',
+    ),
+  );
+
+  const settings =
+    await this.prisma.dvi_global_settings.findFirst({
+      where: {
+        status: 1,
+        deleted: 0,
+      },
+      orderBy: {
+        global_settings_ID: 'asc',
+      },
+      select: {
+        hotel_voucher_terms_condition: true,
+      },
+    });
+
+  const terms = String(
+    settings?.hotel_voucher_terms_condition || '',
+  )
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|h[1-6])\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .trim();
+
+  const policyMatch = terms.match(
+    /\bCancellation\s+(?:Policy|Policies|Terms)\s*:?\s*([\s\S]*)$/i,
+  );
+
+  const cancellationPolicy = (policyMatch?.[1] || '')
+    .replace(/\bEnd of Cancellation Policy\b[\s\S]*$/i, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const checkIn = new Date(
+    data.summary.tripStartDateTime,
+  ).toISOString().slice(0, 10);
+
+  const checkOut = new Date(
+    data.summary.tripEndDateTime,
+  ).toISOString().slice(0, 10);
+
+  const stay: OfflineVoucherStayDto = {
+    routeId: 0,
+    hotelKey: 'reference-only',
+    hotelName: 'Hotel reservation details unavailable',
+    destination: '',
+    checkIn,
+    checkOut,
+  };
+
+  const details: OfflineHotelBookingDetailsDto = {
+    confirmedBy: '',
+    emails: [],
+    phone: '',
+    status: 'pending',
+    rooms: [],
+    cancellationPolicies: [],
+  };
+
+  const voucher = renderOfflineHotelVoucher(
+    {
+      ...context,
+      logoUrl: logoDataUri || undefined,
+    },
+    stay,
+    details,
+    {
+      brandedPreview: true,
+      hidePrices: true,
+      cancellationPolicy,
+    },
+  );
+
+  const html = voucher.html
+    .replace(
+      /Awaiting confirmation/gi,
+      'Confirmation unavailable',
+    )
+    .replace(
+      'Reservation details for review and confirmation.',
+      'Itinerary reference only. Hotel reservation is not verified.',
+    )
+    .replace(
+      'Thank you for your support. Please review the stay details below and confirm the reservation.',
+      'Hotel confirmation records are unavailable for this itinerary.',
+    )
+    .replaceAll('>Check-in<', '>Trip Start<')
+    .replaceAll('>Check-out<', '>Trip End<');
+
+  const filename = this.sanitizeFileName(
+    `hotel-voucher-${context.quote}.pdf`,
+  );
+
+  const pdfBuffer = await renderOfflineVoucherPdf({
+    html,
+    filename,
+    logoUrl: logoDataUri || undefined,
+  });
+
+  res.setHeader('Content-Type', 'application/pdf');
+
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${filename}"`,
+  );
+
+  res.setHeader('Content-Length', pdfBuffer.length);
+
+  res.end(pdfBuffer);
+};
+
  const selectedHotels =
   await this.prisma
     .dvi_confirmed_itinerary_plan_hotel_details
     .findMany({
-      where: {
-        itinerary_plan_id: itineraryPlanId,
-        deleted: 0,
-        status: 1,
-        hotel_cancellation_status: 0,
-      },
+   where: {
+  itinerary_plan_id: itineraryPlanId,
+  deleted: 0,
+  hotel_required: 1,
+  hotel_cancellation_status: 0,
+},
       orderBy: {
         itinerary_route_date: 'asc',
       },
     });
 
 if (!selectedHotels.length) {
-  throw new NotFoundException(
-    'No confirmed hotel reservation is available for this itinerary.',
-  );
+  return downloadHotelReference();
 }
   // Do not generate an offline voucher for a live
   // supplier booking without supplier verification.
@@ -628,9 +755,7 @@ if (!selectedHotels.length) {
         !hotel.hotel_id,
     )
   ) {
-    throw new ConflictException(
-      'This itinerary requires supplier hotel voucher verification.',
-    );
+    return downloadHotelReference();
   }
 
   const bookings =
@@ -665,9 +790,7 @@ if (!selectedHotels.length) {
   );
 
   if (!matchingBookings.length) {
-    throw new NotFoundException(
-      'Please save and confirm the Hotel Stays details first.',
-    );
+    return downloadHotelReference();
   }
 
   // Verify every selected hotel night has exactly
@@ -686,9 +809,7 @@ if (!selectedHotels.length) {
     );
 
     if (matches.length !== 1) {
-      throw new ConflictException(
-        'Hotel stay details are missing or overlapping. Please review Hotel Stays.',
-      );
+      return downloadHotelReference();
     }
   }
 
@@ -706,9 +827,7 @@ if (!selectedHotels.length) {
   );
 
   if (!logoDataUri) {
-    throw new NotFoundException(
-      'DVI voucher logo not found.',
-    );
+    return downloadHotelReference();
   }
 
   const voucherContext = {
@@ -784,17 +903,14 @@ for (const booking of matchingBookings) {
 if (
   !details ||
   validateSync(details).length > 0 ||
+  !Array.isArray(details.rooms) ||
   !details.rooms.length
 ) {
-  throw new ConflictException(
-    'Valid saved hotel and room details are required before downloading.',
-  );
+  return downloadHotelReference();
 }
 
 if (details.status !== 'confirmed') {
-  throw new ConflictException(
-    'Please confirm the hotel reservation before downloading the Hotel Voucher.',
-  );
+  return downloadHotelReference();
 }
     const hotelId = Number(
       booking.hotel_key.replace(/^offline:/, ''),
@@ -811,9 +927,7 @@ if (details.status !== 'confirmed') {
       });
 
     if (!hotelMaster?.hotel_name) {
-      throw new NotFoundException(
-        'Hotel information not found.',
-      );
+      return downloadHotelReference();
     }
 
     const selectedHotel = selectedHotels.find(
@@ -856,9 +970,7 @@ if (details.status !== 'confirmed') {
       );
 
       if (!selected || !roomRecorded) {
-        throw new ConflictException(
-          'Hotel voucher contains unmatched or incomplete stay details.',
-        );
+        return downloadHotelReference();
       }
     }
 
@@ -909,9 +1021,7 @@ if (details.status !== 'confirmed') {
   }
 
   if (!combinedPdf.getPageCount()) {
-    throw new NotFoundException(
-      'No hotel voucher pages available.',
-    );
+    return downloadHotelReference();
   }
 
   const pdfBuffer = Buffer.from(
@@ -2056,8 +2166,12 @@ private async buildTransportVoucherAssets(
     itineraryPlanId: number,
     scope: 'all' | 'hotel' | 'vehicle',
     res: Response,
+    hotelReferenceOnly = false,
   ) {
     const data: any = await this.itinerariesService.getVoucherDetails(itineraryPlanId);
+    if (hotelReferenceOnly && !data?.summary?.shouldShowHotels) {
+      throw new NotFoundException('No hotel booking available for this itinerary.');
+    }
    const settings = await this.prisma.dvi_global_settings.findFirst({
   where: { status: 1, deleted: 0 },
   select: {
@@ -2096,7 +2210,7 @@ private async buildTransportVoucherAssets(
       doc,
       brand,
       scope === 'hotel'
-        ? 'Hotel Voucher Details'
+        ? (hotelReferenceOnly ? 'Hotel Booking Summary' : 'Hotel Voucher Details')
         : scope === 'vehicle'
           ? 'Vehicle Voucher Details'
           : 'Voucher Details',
@@ -2189,8 +2303,16 @@ private async buildTransportVoucherAssets(
 
     const hotelGroups = Array.isArray(data?.hotelVoucherGroups) ? data.hotelVoucherGroups : [];
     if (scope !== 'vehicle' && Boolean(data?.summary?.shouldShowHotels)) {
-      this.drawSectionBand(doc, 'Hotel Voucher Details', doc.y);
+      this.drawSectionBand(doc, hotelReferenceOnly ? 'Hotel Booking Details (Reference Only)' : 'Hotel Voucher Details', doc.y);
       doc.y += 34;
+
+      if (hotelReferenceOnly) {
+        doc.font('Helvetica').fontSize(9).fillColor('#9A3412').text(
+          'Recorded booking details only. This summary is not a confirmed accommodation voucher. Verify the reservation with the hotel or reservations team.',
+          40, doc.y, { width: doc.page.width - 80 },
+        );
+        doc.y += 12;
+      }
 
 if (hotelGroups.length === 0) {
   doc.font('Helvetica-Bold')
@@ -2245,7 +2367,7 @@ if (hotelGroups.length === 0) {
           const status = String(group?.bookingStatusLabel || 'Not Created');
           const meta = `Vouchers: ${Number(group?.voucherCount || 0)}\nPolicies: ${Number(group?.cancellationPolicyCount || 0)}\nInvoice: ${String(group?.invoiceToLabel || 'Not Set')}`;
           const confirmation = group?.confirmedBy || group?.confirmedMobile || group?.confirmedEmail
-            ? `Confirmed: ${String(group?.confirmedBy || '--')} | ${String(group?.confirmedMobile || '--')} | ${String(group?.confirmedEmail || '--')}`
+            ? `${hotelReferenceOnly ? 'Hotel contact' : 'Confirmed'}: ${String(group?.confirmedBy || '--')} | ${String(group?.confirmedMobile || '--')} | ${String(group?.confirmedEmail || '--')}`
             : '';
 
           const hotelNameTop = 6;
