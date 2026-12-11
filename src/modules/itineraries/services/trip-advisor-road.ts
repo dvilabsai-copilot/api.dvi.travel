@@ -46,11 +46,19 @@ function roadTableEndpoints() {
     .filter((url): url is string => !!url && /^https?:\/\/[^/?#]+\/.*table\/v1\/[^/?#]+$/.test(url));
 }
 
-export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof fetch = fetch, maxSnapMetres?: number): Promise<(RoadLeg | null)[][] | null> {
+function sightseeingRouteEndpoint(): string | undefined {
+  const endpoint = process.env.ROUTE_OPT_OSRM_ROUTE_URL?.trim().replace(/\/+$/, '');
+  return endpoint && /^https?:\/\/[^/?#]+\/.*route\/v1\/[^/?#]+$/.test(endpoint) ? endpoint : undefined;
+}
+
+export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof fetch = fetch, maxSnapMetres?: number,
+  useSchedulingGraph = false): Promise<(RoadLeg | null)[][] | null> {
   if (points.length < 2 || points.length > 60) return null;
   const coordinates = points.map(({ lon, lat }) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join(';');
   const radiuses = maxSnapMetres === undefined ? '' : `&radiuses=${points.map(() => maxSnapMetres).join(';')}`;
-  for (const table of roadTableEndpoints()) {
+  const dedicated = useSchedulingGraph ? sightseeingRouteEndpoint() : undefined;
+  const tables = dedicated ? [dedicated.replace('/route/v1/', '/table/v1/')] : roadTableEndpoints();
+  for (const table of tables) {
     try {
       const response = await request(`${table}/${coordinates}?annotations=duration,distance${radiuses}`, { signal: AbortSignal.timeout(4200), redirect: 'error' });
       if (!response.ok) continue;
@@ -92,14 +100,16 @@ function roadShape(leg: RouteLeg): RoutedLeg | null {
   return { coordinates, km: Math.round(leg.distance / 100) / 10, minutes: Math.ceil(leg.duration / 60) };
 }
 
-export async function proposedRoadShapes(points: (TripPoint | null)[], request: typeof fetch = fetch) {
+export async function proposedRoadShapes(points: (TripPoint | null)[], request: typeof fetch = fetch, useSchedulingGraph = false) {
   if (points.length < 2 || points.length > 60 || points.some(p => !p || !tripPoint(p.lat, p.lon))) return null;
   const coordinates = points.map(p => `${p!.lon.toFixed(6)},${p!.lat.toFixed(6)}`).join(';');
   const params = new URLSearchParams({ overview: 'false', steps: 'true', geometries: 'geojson',
     continue_straight: 'false', radiuses: points.map(() => '2000').join(';') });
-  for (const table of roadTableEndpoints()) {
+  const dedicated = useSchedulingGraph ? sightseeingRouteEndpoint() : undefined;
+  const routes = dedicated ? [dedicated] : roadTableEndpoints().map(table => table.replace('/table/v1/', '/route/v1/'));
+  for (const route of routes) {
     try {
-      const response = await request(`${table.replace('/table/v1/', '/route/v1/')}/${coordinates}?${params}`,
+      const response = await request(`${route}/${coordinates}?${params}`,
         { signal: AbortSignal.timeout(6500), redirect: 'error' });
       if (!response.ok) continue;
       const payload = await response.json();
