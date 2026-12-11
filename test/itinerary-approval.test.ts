@@ -6,6 +6,7 @@ import type { SavedDay } from '../src/modules/itineraries/services/daily-optimiz
 import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
 import { ItineraryApprovalController } from '../src/modules/itineraries/itinerary-approval.controller';
 import type { ItineraryApprovalService } from '../src/modules/itineraries/services/itinerary-approval.service';
+import { proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
 
 const day: SavedDay = {
   quoteId: 'PHASE4-TEST', routeId: 8, day: 1, date: '2026-12-28', savedDate: '2026-12-28', route: { from: 'Airport', to: 'City' },
@@ -25,6 +26,16 @@ const approved: ApprovedDay = { day, warnings: [], policy: { kind: 'hotel', targ
     ] },
 };
 const empty: RebuildRows = { timeline: [], entries: [], parking: [] };
+test('manual fit map follows validated refs including via and destination, preserving wait and road data', () => {
+  const point = { lat: 9, lon: 77 };
+  const stops = proposedMapStops({ ...day, points: [{ ref: 'h66', name: 'Temple', point }] }, approved.proposed, 700);
+  assert.deepEqual(stops.map(stop => stop.kind), ['start', 'via', 'visit', 'end']);
+  assert.equal(stops[0].start, 700);
+  assert.equal(stops[1].point, null);
+  assert.deepEqual(stops[2], { kind: 'visit', name: 'Temple', point, hotspotId: 66, start: 900, end: 960,
+    incoming: { start: 825, end: 850, km: 4 } });
+  assert.equal(stops[3].incoming?.km, 8.5);
+});
 const plan = { itinerary_plan_ID: 17, entry_ticket_required: 1, nationality: 101,
   total_adult: 2, total_children: 1, total_infants: 0 } as dvi_itinerary_plan_details;
 const fakeDb = (links: { route_hotspot_ID: number }[] = []) => ({

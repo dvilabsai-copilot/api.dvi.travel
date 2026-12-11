@@ -58,7 +58,20 @@ function assertEditable(state: Awaited<ReturnType<typeof protectedItineraryState
   return state.plan;
 }
 
-function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<number, string>) {
+export function proposedMapStops(day: ApprovedDay['day'], proposed: ApprovedDay['proposed'], pickupTime: number) {
+  const points = new Map(day.points.map(point => [point.ref, point]));
+  return [
+    { kind: 'start', name: points.get('start')?.name || day.route.from, point: points.get('start')?.point ?? null,
+      hotspotId: null, start: pickupTime, end: pickupTime, incoming: null },
+    ...proposed.stops.map(stop => ({
+      kind: stop.kind, name: stop.name, point: points.get(stop.ref)?.point ?? null, hotspotId: stop.id,
+      start: stop.start, end: stop.end,
+      incoming: { start: stop.departPrevious, end: stop.arrive, km: Number(stop.km.toFixed(2)) },
+    })),
+  ];
+}
+
+function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<number, string>, includeMap = false) {
   return days.map(({ day, policy, proposed, warnings }) => {
     const venues = new Map(day.candidates.map(venue => [venue.id, venue]));
     const timeline = rows.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
@@ -68,6 +81,8 @@ function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<numbe
     return {
       day: day.day, date: day.date, route: day.route, deadline: day.deadline, target: policy.target, margin: policy.minutes,
       destination: day.points.at(-1)?.name, pickup: day.points[0]?.name, warnings,
+      ...(includeMap && { mapStops: proposedMapStops(day, proposed,
+        timeline[0]?.hotspot_start_time ? approvedWallClock(timeline[0].hotspot_start_time) : day.start) }),
       arrival: arrival ? approvedWallClock(arrival.hotspot_end_time!) : null, plannedArrival: proposed.arrival,
       timeline: timeline.map(row => {
         const visit = row.item_type === 4;
@@ -301,7 +316,7 @@ export class ItineraryApprovalService {
     const review = await this.db.dvi_destination_planning_runs.create({ data: { kind: operation.review, scope: quote, actor_id: actor,
       context_hash: fingerprint, request: destinationJson({ draft, planId: loaded.plan.itinerary_plan_ID, fingerprint }) } });
     return { state: 'review', id: review.id, expiresAt: new Date(review.created_at.getTime() + REVIEW_MINUTES * 60000),
-      before: previewRows(loaded.before, days, names), after: previewRows(planned, days, names), apiRequests: 0 };
+      before: previewRows(loaded.before, days, names), after: previewRows(planned, days, names, draft.kind === 'manual-fit'), apiRequests: 0 };
   }
 
   async apply(quote: string, reviewId: number, actor: number, manualFitConfirmed = false) {
