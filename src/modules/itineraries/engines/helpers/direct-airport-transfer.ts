@@ -1,0 +1,71 @@
+import { BadRequestException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import { arrivalMarginMinutes, bufferedRoadMinutes } from '../../services/arrival-time-policy';
+import { matchingHotelPoint } from '../../services/matching-hotel-point';
+import { tripAdvisorRoadTable, tripPoint } from '../../services/trip-advisor-road';
+import { secondsToTime } from './time.helper';
+import { TimeConverter } from './time-converter';
+import type { HotspotDetailRow } from './types';
+
+export async function buildDirectAirportTransfer(
+  tx: Prisma.TransactionClient,
+  input: {
+    planId: number;
+    routeId: number;
+    locationId: number | null;
+    hotelId: number;
+    source: string;
+    destination: string;
+    pickupSeconds: number;
+    reportDeadlineSeconds: number;
+    order: number;
+    userId: number;
+  },
+  readRoads = tripAdvisorRoadTable,
+): Promise<HotspotDetailRow> {
+  const { planId, routeId, locationId, hotelId, source, destination, pickupSeconds, reportDeadlineSeconds, order, userId } = input;
+  const [pickup, stored] = await Promise.all([
+    matchingHotelPoint(tx, hotelId, source),
+    locationId ? tx.dvi_stored_locations.findFirst({
+      where: { location_ID: BigInt(locationId), status: 1, deleted: 0 },
+      select: { destination_location: true, destination_location_lattitude: true, destination_location_longitude: true },
+    }) : null,
+  ]);
+  const terminal = stored?.destination_location?.trim().toLowerCase() === destination.toLowerCase()
+    ? tripPoint(stored?.destination_location_lattitude, stored?.destination_location_longitude)
+    : null;
+  const roads = pickup && terminal ? await readRoads([pickup, terminal], undefined, 2000) : null;
+  const leg = roads?.[0]?.[1];
+  if (!leg || leg[0] <= 0 || leg[1] <= 0) {
+    throw new BadRequestException('Cannot verify the road transfer from the selected hotel to ' + destination + '. Check the hotel and airport route coordinates.');
+  }
+
+  const [roadMinutes, km] = leg;
+  const tripMinutes = bufferedRoadMinutes(roadMinutes, true);
+  const arrivalSeconds = pickupSeconds + tripMinutes * 60;
+  const margin = arrivalMarginMinutes(/\bdomestic\b/i.test(destination) ? 'domestic' : 'international');
+  const arrivalTarget = reportDeadlineSeconds - margin * 60;
+  if (arrivalSeconds > arrivalTarget) {
+    const latestPickup = arrivalTarget - tripMinutes * 60;
+    throw new BadRequestException(
+      'The saved pickup at ' + secondsToTime(pickupSeconds).slice(0, 5) + ' reaches ' + destination + ' at ' +
+      secondsToTime(arrivalSeconds).slice(0, 5) + ' and misses the required ' + margin + '-minute reporting margin.' +
+      (latestPickup >= 0 ? ' Pick up by ' + secondsToTime(latestPickup).slice(0, 5) + '.' : ''),
+    );
+  }
+
+  return {
+    itinerary_plan_ID: planId,
+    itinerary_route_ID: routeId,
+    item_type: 7,
+    hotspot_order: order,
+    hotspot_start_time: TimeConverter.toDate(secondsToTime(pickupSeconds)),
+    hotspot_end_time: TimeConverter.toDate(secondsToTime(arrivalSeconds)),
+    hotspot_traveling_time: TimeConverter.toDate(secondsToTime(roadMinutes * 60)),
+    itinerary_travel_type_buffer_time: TimeConverter.toDate(secondsToTime((tripMinutes - roadMinutes) * 60)),
+    hotspot_travelling_distance: String(km),
+    createdby: userId,
+    status: 1,
+    deleted: 0,
+  };
+}

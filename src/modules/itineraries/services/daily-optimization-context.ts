@@ -5,6 +5,7 @@ import { PrismaService } from '../../../prisma.service';
 import { resolveHouseboatSightseeingDay } from '../engines/helpers/timeline-travel-data.service';
 import { approvedStops, hotspotRouteKey } from './automatic-hotspot-reuse';
 import { TripAdvisorContextService } from './trip-advisor-context';
+import { matchingHotelPoint } from './matching-hotel-point';
 import { distanceFromRoute, tripPoint } from './trip-advisor-road';
 import { approvedVenueRestrictions, type VenueRestrictions } from './destination-intelligence.service';
 import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
@@ -60,41 +61,6 @@ function savedDrive(rows: dvi_itinerary_route_hotspot_details[]) {
 export class DailyOptimizationContextService {
   constructor(@Inject(PrismaService) private readonly db: Prisma.TransactionClient, private readonly advisor: TripAdvisorContextService) {}
 
-  private async matchingHotelPoint(hotelId: number | null, routeCity: string) {
-    if (!hotelId) return null;
-    const selected = await this.db.dvi_hotel.findUnique({ where: { hotel_id: hotelId },
-      select: { hotel_name: true, hotel_address: true, hotel_latitude: true, hotel_longitude: true, hotel_place: true } });
-    const direct = tripPoint(selected?.hotel_latitude, selected?.hotel_longitude);
-    if (direct || !selected?.hotel_name?.trim() || !selected.hotel_address?.trim()) return direct;
-    // Local hotel masters can contain multiple supplier rows for the very same property.
-    // Use only a full address and name match, and require the matching rows to agree on the location.
-    const matches = await this.db.dvi_hotel.findMany({ where: {
-      hotel_name: selected.hotel_name, hotel_address: selected.hotel_address,
-      deleted: false, status: 1, hotel_latitude: { not: null }, hotel_longitude: { not: null },
-    }, orderBy: { hotel_id: 'asc' }, select: { hotel_latitude: true, hotel_longitude: true } });
-    const valid = matches.flatMap(row => {
-      const point = tripPoint(row.hotel_latitude, row.hotel_longitude);
-      return point ? [point] : [];
-    });
-    const city = place(selected.hotel_place || routeCity).split(',')[0].trim();
-    const postcode = selected.hotel_address.match(/\b\d{6}\b/)?.[0];
-    if (!valid.length && city && postcode) {
-      const name = selected.hotel_name.trim();
-      const supplier = await this.db.tbo_hotel_master.findMany({ where: {
-        status: 1, city_name: city, hotel_name: { in: [name, `${name} ${city}`] },
-        hotel_address: { contains: postcode },
-      }, orderBy: { id: 'asc' }, select: { hotel_address: true, hotel_latitude: true, hotel_longitude: true } });
-      const localWords = new Set(selected.hotel_address.toLowerCase().match(/[a-z]{4,}/g));
-      for (const row of supplier) {
-        const common = [...new Set(row.hotel_address?.toLowerCase().match(/[a-z]{4,}/g))].filter(word => localWords.has(word));
-        const point = common.length >= 2 ? tripPoint(row.hotel_latitude, row.hotel_longitude) : null;
-        if (point) valid.push(point);
-      }
-    }
-    const locations = new Set(valid.map(point => `${point.lat.toFixed(4)},${point.lon.toFixed(4)}`));
-    return locations.size === 1 ? valid[0] : null;
-  }
-
   async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = [], stay?: {
     days: ReadonlySet<number>; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
   }): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
@@ -146,9 +112,9 @@ export class DailyOptimizationContextService {
     const startPoint = { ref: START, name: facts.start.name ?? facts.from, point: facts.start.point };
     const endPoint = { ref: END, name: facts.end.name ?? facts.to, point: facts.end.point };
     const [pickupHotelPoint, overnightHotelPoint] = await Promise.all([
-      facts.pickupHotel ? evidence.pickupHotelPoint ?? this.matchingHotelPoint(evidence.pickupHotelId, facts.from) : null,
+      facts.pickupHotel ? evidence.pickupHotelPoint ?? matchingHotelPoint(this.db, evidence.pickupHotelId, facts.from) : null,
       facts.selectedHotel && !facts.departureDay
-        ? evidence.overnightHotelPoint ?? this.matchingHotelPoint(evidence.overnightHotelId, facts.to) : null,
+        ? evidence.overnightHotelPoint ?? matchingHotelPoint(this.db, evidence.overnightHotelId, facts.to) : null,
     ]);
     if (facts.pickupHotel) startPoint.point = pickupHotelPoint;
     if (facts.selectedHotel && !facts.departureDay) endPoint.point = overnightHotelPoint;
