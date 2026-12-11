@@ -54,25 +54,42 @@ function sightseeingRouteEndpoint(): string | undefined {
 export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof fetch = fetch, maxSnapMetres?: number,
   useSchedulingGraph = false): Promise<(RoadLeg | null)[][] | null> {
   if (points.length < 2 || points.length > 60) return null;
-  const coordinates = points.map(({ lon, lat }) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join(';');
-  const radiuses = maxSnapMetres === undefined ? '' : `&radiuses=${points.map(() => maxSnapMetres).join(';')}`;
   const dedicated = useSchedulingGraph ? sightseeingRouteEndpoint() : undefined;
   const tables = dedicated ? [dedicated.replace('/route/v1/', '/table/v1/')] : roadTableEndpoints();
   for (const table of tables) {
     try {
-      const response = await request(`${table}/${coordinates}?annotations=duration,distance${radiuses}`, { signal: AbortSignal.timeout(4200), redirect: 'error' });
-      if (!response.ok) continue;
-      const { code, durations, distances } = await response.json() as { code: string; durations?: unknown[][]; distances?: unknown[][] };
-      const size = points.length;
-      const valid = (rows?: unknown[][]): rows is unknown[][] => Array.isArray(rows) && rows.length === size &&
-        rows.every(row => Array.isArray(row) && row.length === size);
-      if (code !== 'Ok' || !valid(durations) || !valid(distances)) continue;
-      return durations.map((row, i) => row.map((seconds, j) => {
-        const metres = distances[i][j];
-        return typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 &&
-          typeof metres === 'number' && Number.isFinite(metres) && metres >= 0
-          ? [Math.ceil(seconds / 60), Math.round(metres / 100) / 10] : null;
-      }));
+      const indexes = points.map((_, index) => index);
+      for (let attempt = 0; attempt < (dedicated ? 4 : 1) && indexes.length > 1; attempt++) {
+        const coordinates = indexes.map(index => {
+          const { lon, lat } = points[index];
+          return `${lon.toFixed(6)},${lat.toFixed(6)}`;
+        }).join(';');
+        const radiuses = maxSnapMetres === undefined ? '' : `&radiuses=${indexes.map(() => maxSnapMetres).join(';')}`;
+        const response = await request(`${table}/${coordinates}?annotations=duration,distance${radiuses}`, { signal: AbortSignal.timeout(4200), redirect: 'error' });
+        if (!response.ok && (!dedicated || response.status !== 400)) break;
+        const { code, message, durations, distances } = await response.json() as {
+          code: string; message?: string; durations?: unknown[][]; distances?: unknown[][];
+        };
+        // OSRM rejects the whole matrix if one candidate cannot snap to the road network.
+        const unsnapped = dedicated && code === 'NoSegment' && message?.match(/matching segment for coordinate (\d+)$/);
+        if (unsnapped && Number(unsnapped[1]) < indexes.length) {
+          indexes.splice(Number(unsnapped[1]), 1);
+          continue;
+        }
+        const size = indexes.length;
+        const valid = (rows?: unknown[][]): rows is unknown[][] => Array.isArray(rows) && rows.length === size &&
+          rows.every(row => Array.isArray(row) && row.length === size);
+        if (!response.ok || code !== 'Ok' || !valid(durations) || !valid(distances)) break;
+        const result = points.map(() => points.map((): RoadLeg | null => null));
+        durations.forEach((row, i) => row.forEach((seconds, j) => {
+          const metres = distances[i][j];
+          if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 &&
+              typeof metres === 'number' && Number.isFinite(metres) && metres >= 0) {
+            result[indexes[i]][indexes[j]] = [Math.ceil(seconds / 60), Math.round(metres / 100) / 10];
+          }
+        }));
+        return result;
+      }
     } catch { /* Try the next routing provider. Stored travel rows remain available. */ }
   }
   return null;

@@ -30,6 +30,22 @@ test('airport transfer leaves at the saved pickup and records the buffered direc
   assert.equal(row.hotspot_travelling_distance, '142.7');
 });
 
+test('supplier hotel transfer preserves the larger reporting margin and uses the scheduling graph', async () => {
+  const pickup = { lat: 11.92981, lon: 79.82548 };
+  const transfer = await buildDirectAirportTransfer(db(), {
+    ...base, hotelId: null, verifiedSupplierPickup: pickup, pickupSeconds: 8 * 3600,
+    reserveLeisure: true, minimumReportingMarginSeconds: 3600,
+  }, async (points, _, radius, scheduling) => {
+    assert.deepEqual(points[0], pickup);
+    assert.equal(radius, 2000);
+    assert.equal(scheduling, true);
+    return [[null, [13, 5.3]], [null, null]];
+  });
+  assert.equal(transfer.hotspot_travelling_distance, '5.3');
+  assert.equal(TimeConverter.toTimeString(transfer.hotspot_start_time), '10:27:00');
+  assert.equal(TimeConverter.toTimeString(transfer.hotspot_end_time), '11:00:00');
+});
+
 test('a pickup that would miss the operational margin is rejected with the latest feasible pickup', async () => {
   await assert.rejects(buildDirectAirportTransfer(db(), { ...base, pickupSeconds: 8 * 3600 }, road),
     /saved pickup at 08:00 reaches Cochin International Airport at 11:30.*Pick up by 07:45/);
