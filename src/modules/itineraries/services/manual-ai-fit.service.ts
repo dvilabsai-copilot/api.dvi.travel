@@ -8,7 +8,7 @@ import { ItineraryApprovalService } from './itinerary-approval.service';
 import { destinationJson } from './destination-intelligence.service';
 import { itineraryAiModel, tripAdvisorMarkdown } from './trip-advisor-luna';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
-import { proposedRoadShapes } from './trip-advisor-road';
+import { proposedRoadShapes, type RoutedLeg } from './trip-advisor-road';
 
 type Proposal = { order: number[]; reason: string };
 export type ManualFitSnapshot = {
@@ -145,10 +145,14 @@ export class ManualAiFitService {
   }
 
   async roadMap(planId: number, reviewId: number, actor: number) {
-    const { fit } = await this.reviewedFit(planId, reviewId, actor);
+    const { review, fit } = await this.reviewedFit(planId, reviewId, actor);
+    const saved = (review.snapshot as unknown as { mappedLegs?: RoutedLeg[] } | null)?.mappedLegs;
+    if (saved) return { legs: saved };
     const points = new Map(fit.context.day.points.map(p => [p.ref, p.point]));
     const stops = fit.validation.proposed?.stops ?? [];
-    return { legs: await proposedRoadShapes([points.get('start') ?? null, ...stops.map(s => points.get(s.ref) ?? null)]) };
+    // Older reviews (and reviews created during a directions outage) only have matrix estimates.
+    const legs = await proposedRoadShapes([points.get('start') ?? null, ...stops.map(s => points.get(s.ref) ?? null)]);
+    return { legs: legs?.every((leg, i) => leg.km === stops[i].km && leg.minutes === stops[i].roadMinutes) ? legs : null };
   }
 
   async confirm(planId: number, reviewId: number, actor: number, acknowledged: boolean) {

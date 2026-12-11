@@ -71,10 +71,12 @@ export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof 
 }
 
 type ShapeCoordinate = [longitude: number, latitude: number];
-type RouteLeg = { distance: number; steps: { geometry: { type: string; coordinates: ShapeCoordinate[] } }[] };
+export type RoutedLeg = { coordinates: ShapeCoordinate[]; km: number; minutes: number };
+type RouteLeg = { distance: number; duration: number; steps: { geometry: { type: string; coordinates: ShapeCoordinate[] } }[] };
 
-function roadShape(leg: RouteLeg) {
-  if (!Number.isFinite(leg?.distance) || leg.distance < 0 || !Array.isArray(leg.steps)) return null;
+function roadShape(leg: RouteLeg): RoutedLeg | null {
+  if (!Number.isFinite(leg?.distance) || leg.distance < 0 || !Number.isFinite(leg.duration) ||
+    leg.duration < 0 || !Array.isArray(leg.steps)) return null;
   const coordinates: ShapeCoordinate[] = [];
   for (const step of leg.steps) {
     const geometry = step?.geometry;
@@ -87,7 +89,7 @@ function roadShape(leg: RouteLeg) {
     }
   }
   if (coordinates.length < (leg.distance === 0 ? 1 : 2)) return null;
-  return { coordinates, km: Math.round(leg.distance / 100) / 10 };
+  return { coordinates, km: Math.round(leg.distance / 100) / 10, minutes: Math.ceil(leg.duration / 60) };
 }
 
 export async function proposedRoadShapes(points: (TripPoint | null)[], request: typeof fetch = fetch) {
