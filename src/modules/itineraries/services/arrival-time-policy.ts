@@ -8,3 +8,7 @@ export function arrivalMarginMinutes(kind: keyof typeof defaultArrivalMargins): 
 export function bufferedRoadMinutes(roadMinutes: number, final: boolean): number {
   return Math.ceil(roadMinutes * 1.35) + (final ? 15 : 5);
 }
+
+export function sightseeingDriveMinutes(roadMinutes: number, km: number): number {
+  return roadMinutes === 0 && km === 0 ? 0 : bufferedRoadMinutes(roadMinutes, false);
+}

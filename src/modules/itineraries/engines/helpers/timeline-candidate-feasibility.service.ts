@@ -18,6 +18,7 @@ export interface CandidateRoute {
 }
 
 export interface CandidateFeasibilityInput {
+  scheduledTravelTime?: string;
   tx: Tx;
   route: CandidateRoute;
   isLastRoute: boolean;
@@ -96,7 +97,7 @@ export class TimelineCandidateFeasibilityService {
   async evaluateCandidateInsertion(
     input: CandidateFeasibilityInput,
   ): Promise<CandidateFeasibilityResult> {
-    const travelTimeToHotspot = await this.travelDataService.calculateTravelTimeWithCoords(
+    const travelTimeToHotspot = input.scheduledTravelTime ?? await this.travelDataService.calculateTravelTimeWithCoords(
       input.tx,
       input.currentLocationName,
       input.hotspotLocationName,

@@ -48,6 +48,7 @@ import { DayTimeSlot, TimelineSlotPolicyService } from './timeline-slot-policy.s
 import { TimelineRejectionPolicyService } from './timeline-rejection-policy.service';
 import { ArrivalPolicyDecisionState, TimelineDataAccessService } from './timeline-data-access.service';
 import { TimelineTravelDataService } from './timeline-travel-data.service';
+import { loadSightseeingLegs, shouldSwapForClosingTime } from './automatic-sightseeing-roads';
 import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasibility.service';
 import { TimelineCandidatePolicyService } from './timeline-candidate-policy.service';
 import { TimelineDay1SourceFallbackService } from './timeline-day1-source-fallback.service';
@@ -151,6 +152,7 @@ interface CarryForwardHotspot extends SelectedHotspot {
 }
 
 interface CandidateFeasibilityInput {
+  scheduledTravelTime?: string;
   allowSplitSightseeingTravel?: boolean;
   reserveLunch?: boolean;
   canFinishLunchHotelTransfer?: (endSeconds: number, location: string, coords: { lat: number; lon: number }) => Promise<boolean>;
@@ -3734,6 +3736,33 @@ const strictHotspots = (
             }),
         });
 
+        // Explicit selections and saved placements keep their own timing and order contracts.
+        const automaticDay = !options?.scopeToRouteId && !hasExplicitViaRouteOnCurrentRoute &&
+          !viaSelectedIds.length && !routeDesiredMovableSet.size &&
+          !selectedHotspots.some(h => h.isManualSelection || h.isManual || isScopedProtectedHotspot(h.hotspot_ID));
+        const roadLeg = automaticDay && selectedHotspots.length
+          ? await loadSightseeingLegs([currentCoords, ...selectedHotspots.map(directionCoords)])
+          : undefined;
+        const weekday = (new Date(route.itinerary_route_date).getDay() + 6) % 7;
+        type VisitCursor = { time: string; location: string; coords: typeof currentCoords };
+        const projectRoadVisit = async (candidate: SelectedHotspot, cursor: VisitCursor): Promise<VisitCursor | undefined> => {
+          const master = hotspotMap.get(candidate.hotspot_ID);
+          const coords = directionCoords(candidate);
+          const leg = roadLeg?.(cursor.coords, coords);
+          if (!master || !leg || isHotspotAlreadyPlanned(candidate.hotspot_ID)) return undefined;
+          const location = String(master.hotspot_location || '');
+          const checked = await this.evaluateCandidateInsertion({
+            tx, route, plan, isLastRoute, routeStartSeconds, routeEndSeconds: getTransportDay1CandidateEndSeconds(false),
+            dayOfWeek: weekday, timingMap, currentTime: cursor.time, currentLocationName: cursor.location,
+            currentCoords: cursor.coords, scheduledTravelTime: leg.travelTime, destinationCoords: destCityCoords,
+            destinationCity, lastRouteArrivalDeadlineSeconds, reserveLunch, canFinishLunchHotelTransfer,
+            hotspotId: candidate.hotspot_ID, hotspotLocationName: location, hotspotCoords: coords,
+            hotspotDuration: master.hotspot_duration || '01:00:00', hotspotPriority: candidate.hotspot_priority,
+            hotspotType: String(master.hotspot_type || ''), rejectIfOutsideOperatingWindow: true, allowWaitUntilOpen: true,
+          });
+          return checked.feasible && checked.timeAfterSightseeing
+            ? { time: checked.timeAfterSightseeing, location, coords } : undefined;
+        };
         let strictPassHotspots = [...strictHotspots];
         const sourcePhaseEndSeconds = timeToSeconds('12:00:00');
         let priorityDestinationPreemption: SelectedHotspot | null = null;
@@ -4779,10 +4808,28 @@ const PASS_STRICT = 1;
             });
           }
 
-          if (pass === PASS_STRICT) hotspotsToTry = await prepareAutomaticApproach(hotspotsToTry, strictPassHotspots);
+          if (pass === PASS_STRICT) hotspotsToTry = [...await prepareAutomaticApproach(hotspotsToTry, strictPassHotspots)];
 
  // Build travel + hotspot segments in order with the existing feasibility gates.
         for (let hsIdx = 0; hsIdx < hotspotsToTry.length; hsIdx++) {
+         const first = hotspotsToTry[hsIdx], next = hotspotsToTry[hsIdx + 1];
+         const firstRank = Number(first.hotspot_priority), nextRank = Number(next?.hotspot_priority);
+         if (roadLeg && pass === PASS_STRICT && next && !useAutomaticCorridorOrder &&
+             firstRank > 1 && nextRank >= firstRank && (firstRank <= 3) === (nextRank <= 3) &&
+             directionBucket(first) === directionBucket(next)) {
+           const close = (h: SelectedHotspot) => this.getTimingWindowSummary(timingMap, h.hotspot_ID, weekday).closingTime;
+           const firstClose = close(first), nextClose = close(next);
+           if (nextClose && firstClose && nextClose < firstClose &&
+               await shouldSwapForClosingTime(first, next, { time: currentTime, location: currentLocationName, coords: currentCoords }, projectRoadVisit, afterFirst => {
+                 const leg = roadLeg(afterFirst.coords, directionCoords(next));
+                 const duration = hotspotMap.get(next.hotspot_ID)?.hotspot_duration || '01:00:00';
+                 return !!leg && timeToSeconds(afterFirst.time) + timeToSeconds(leg.travelTime) + timeToSeconds(duration) > timeToSeconds(nextClose);
+               })) {
+             [hotspotsToTry[hsIdx], hotspotsToTry[hsIdx + 1]] = [next, first];
+             this.logBookingRule({ rule: 'EARLIER_CLOSING_VISIT_FIRST', planId, routeId: route.itinerary_route_ID,
+               earlierId: next.hotspot_ID, laterId: first.hotspot_ID, nextClose, firstClose });
+           }
+         }
          const sh = hotspotsToTry[hsIdx];
          const reservedOwner = reservedExplicitViaIdToRoute.get(Number((sh as any).hotspot_ID || 0));
          if (reservedOwner !== undefined && reservedOwner !== Number(route.itinerary_route_ID)) continue;
@@ -5406,7 +5453,9 @@ if (
           sharedDayOfWeek,
         );
 
+        const scheduledRoadLeg = roadLeg?.(currentCoords, destCoords);
         const sharedFeasibility = await this.evaluateCandidateInsertion({
+          scheduledTravelTime: scheduledRoadLeg?.travelTime,
           allowSplitSightseeingTravel: allowSplitSightseeingTravel && !(sh as any).isManualSelection && !(sh as any).isManual,
           reserveLunch,
           canFinishLunchHotelTransfer,
@@ -5866,6 +5915,7 @@ if (!sharedFeasibility.feasible) {
             sourceLocationName: currentLocationName,
             destinationLocationName: hotspotLocationName,
  hotspotId: sh.hotspot_ID, // PHP sets hotspot_ID for item_type=3
+            scheduledRoadLeg,
             fromHotspotId: lastAddedHotspotId ?? undefined,
  sourceCoords: currentCoords, // Use current location coordinates
             destCoords: destCoords,

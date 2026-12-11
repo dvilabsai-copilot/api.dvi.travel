@@ -2,7 +2,7 @@
 
 import { Prisma } from "@prisma/client";
 import { HotspotDetailRow } from "./types";
-import { DistanceHelper } from "./distance.helper";
+import { DistanceHelper, type DistanceResult } from "./distance.helper";
 import { addTimes, secondsToTime, timeToSeconds } from "./time.helper";
 import { TimeConverter } from "./time-converter";
 
@@ -35,6 +35,7 @@ export class TravelSegmentBuilder {
       sourceCoords?: { lat: number; lon: number };
       destCoords?: { lat: number; lon: number };
       preferStoredRouteDistance?: boolean;
+      scheduledRoadLeg?: DistanceResult;
       isConflict?: boolean;
       conflictReason?: string;
     },
@@ -64,7 +65,9 @@ export class TravelSegmentBuilder {
     let distanceResult;
 
  // ===== CACHE-FIRST FOR HOTSPOT-TO-HOTSPOT LEGS =====
-    if (
+    if (opts.scheduledRoadLeg) {
+      distanceResult = opts.scheduledRoadLeg;
+    } else if (
       fromHotspotId &&
       hotspotId &&
       sourceCoords &&
@@ -153,6 +156,7 @@ if (
 
     if (
       item_type === 3 &&
+      !opts.scheduledRoadLeg &&
       namesDiffer &&
       Number.isFinite(Number(distanceResult.distanceKm)) &&
       Number(distanceResult.distanceKm) <= 0.01
