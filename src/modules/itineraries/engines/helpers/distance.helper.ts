@@ -23,7 +23,7 @@ export interface DistanceResult {
  * Minimum travel time in minutes accounts for vehicle loading/unloading.
  * Keep this at module scope because DistanceHelper methods also use it.
  */
-const MIN_TRAVEL_MINUTES = 5;
+export const MIN_TRAVEL_MINUTES = 5;
 
 /**
  * Parse dvi_stored_locations.duration into TOTAL MINUTES.
@@ -470,7 +470,7 @@ export class DistanceHelper {
     return { distanceKm: 0, travelTime: "00:00:00", bufferTime: "00:00:00" };
   }
 
-  private async getBufferTime(tx: Tx, travelLocationType: 1 | 2): Promise<string> {
+  async getBufferTime(tx: Tx, travelLocationType: 1 | 2): Promise<string> {
     const gs = this.globalSettings || await (tx as any).dvi_global_settings.findFirst({
       where: { deleted: 0, status: 1 },
       select: {

@@ -48,6 +48,7 @@ import { DayTimeSlot, TimelineSlotPolicyService } from './timeline-slot-policy.s
 import { TimelineRejectionPolicyService } from './timeline-rejection-policy.service';
 import { ArrivalPolicyDecisionState, TimelineDataAccessService } from './timeline-data-access.service';
 import { TimelineTravelDataService } from './timeline-travel-data.service';
+import { matchingHotelPoint } from '../../services/matching-hotel-point';
 import { loadSightseeingLegs, shouldSwapForClosingTime, visitDuringOpeningWait } from './automatic-sightseeing-roads';
 import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasibility.service';
 import { TimelineCandidatePolicyService } from './timeline-candidate-policy.service';
@@ -1540,6 +1541,9 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
         coords && Number.isFinite(Number(coords.lat)) && Number.isFinite(Number(coords.lon)) &&
         (Number(coords.lat) !== 0 || Number(coords.lon) !== 0)
           ? { lat: Number(coords.lat), lon: Number(coords.lon) } : undefined;
+      let automaticHotelPoint: { lat: number; lon: number } | undefined;
+      let roadLeg: Awaited<ReturnType<typeof loadSightseeingLegs>> | undefined;
+      let hotelRoadBuffer: string | undefined;
       let lunchHotelInfoPromise: ReturnType<typeof this.getHotelDetailsForRoute> | undefined;
       const lunchHotelTransferCache = new Map<string, { travel: number; buffer: number; km: number }>();
       const canFinishLunchHotelTransfer = async (endSeconds: number, location: string, coords: { lat: number; lon: number }): Promise<boolean> => {
@@ -1549,13 +1553,14 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
         const from = location.split('|')[0].trim();
         const to = String(route.next_visiting_location || location).split('|')[0].trim();
         const fromCoords = validHotelTransferCoords(coords);
-        const toCoords = validHotelTransferCoords(hotel?.coords) ?? validHotelTransferCoords(destCityCoords);
+        const toCoords = automaticHotelPoint ?? validHotelTransferCoords(hotel?.coords) ?? validHotelTransferCoords(destCityCoords);
         const key = JSON.stringify([from, to, fromCoords, toCoords]);
         let metrics = lunchHotelTransferCache.get(key);
         if (!metrics) {
           // Match TravelSegmentBuilder item_type=5 (outstation travel + buffer).
           // A candidate is a sightseeing stop, so preferStoredRouteDistance is false.
-          const result = await this.distanceHelper.fromSourceAndDestination(tx, from, to, 2, fromCoords, toCoords, false);
+          const result = (automaticHotelPoint && roadLeg?.(fromCoords, automaticHotelPoint, hotelRoadBuffer)) ??
+            await this.distanceHelper.fromSourceAndDestination(tx, from, to, 2, fromCoords, toCoords, false);
           metrics = { travel: timeToSeconds(result.travelTime), buffer: timeToSeconds(result.bufferTime),
             km: Number(Number(result.distanceKm).toFixed(2)) };
           lunchHotelTransferCache.set(key, metrics);
@@ -3737,11 +3742,27 @@ const strictHotspots = (
         });
 
         // Explicit selections and saved placements keep their own timing and order contracts.
-        const automaticDay = !options?.scopeToRouteId && !hasExplicitViaRouteOnCurrentRoute &&
+        const automaticHotels = !isFirstRoute && !isLastRoute && !isHouseboatDay &&
+          Number(plan.itinerary_preference) === 3 && this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity);
+        const automaticDay = (!options?.scopeToRouteId || (automaticHotels && options.preserveExistingHotspots === false)) &&
+          !hasExplicitViaRouteOnCurrentRoute &&
           !viaSelectedIds.length && !routeDesiredMovableSet.size &&
           !selectedHotspots.some(h => h.isManualSelection || h.isManual || isScopedProtectedHotspot(h.hotspot_ID));
-        const roadLeg = automaticDay && selectedHotspots.length
-          ? await loadSightseeingLegs([currentCoords, ...selectedHotspots.map(directionCoords)])
+        if (automaticDay && automaticHotels && selectedHotspots.length) {
+          const previous = previousRouteByRouteId.get(Number(route.itinerary_route_ID));
+          const hasMoved = hotspotRows.some(row => row.itinerary_route_ID === route.itinerary_route_ID &&
+            ([4, 5, 7].includes(row.item_type) || row.item_type === 3 && !row.allow_break_hours));
+          const [pickupPoint, hotelPoint] = await Promise.all([
+            previous && !hasMoved && this.isSameCity(previous.next_visiting_location || '', sourceCity)
+              ? this.verifiedRouteHotelPoint(tx, planId, previous.itinerary_route_ID, sourceCity) : undefined,
+            this.verifiedRouteHotelPoint(tx, planId, route.itinerary_route_ID, destinationCity),
+          ]);
+          if (pickupPoint) currentCoords = pickupPoint;
+          automaticHotelPoint = hotelPoint;
+          if (hotelPoint) hotelRoadBuffer = await this.distanceHelper.getBufferTime(tx, 2);
+        }
+        roadLeg = automaticDay && selectedHotspots.length
+          ? await loadSightseeingLegs([currentCoords, ...selectedHotspots.map(directionCoords), automaticHotelPoint])
           : undefined;
         const weekday = (new Date(route.itinerary_route_date).getDay() + 6) % 7;
         type VisitCursor = { time: string; location: string; coords: typeof currentCoords };
@@ -7774,7 +7795,8 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
 
     // Prefer actual selected-hotel coordinates, then a resolvable guest
     // overnight location. City coordinates are the legacy fallback.
-    destCoords: hasValidHotelCoords
+    scheduledRoadLeg: automaticHotelPoint ? roadLeg?.(currentCoords, automaticHotelPoint, hotelRoadBuffer) : undefined,
+    destCoords: automaticHotelPoint ?? (hasValidHotelCoords
       ? {
           lat: Number(hotelDestinationCoords!.lat),
           lon: Number(hotelDestinationCoords!.lon),
@@ -7786,7 +7808,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
             lat: Number(destCityCoords!.lat),
             lon: Number(destCityCoords!.lon),
           }
-        : undefined,
+        : undefined),
     preferStoredRouteDistance,
   });
 
@@ -9200,6 +9222,19 @@ if (
     routeId: number,
   ): Promise<string | null> {
     return this.travelDataService.getHotelLocationNameForRoute(tx, planId, routeId);
+  }
+
+  private async verifiedRouteHotelPoint(tx: Prisma.TransactionClient, planId: number, routeId: number, city: string) {
+    const local = await this.getHotelDetailsForRoute(tx, planId, routeId);
+    if (local?.isHouseboat) return undefined;
+    if (local?.hotelId) return await matchingHotelPoint(tx, local.hotelId, city) ?? undefined;
+    try {
+      // The airport pickup resolver verifies the selected supplier code and coordinates in the TBO master.
+      return (await resolveSupplierAirportPickup(tx, planId, routeId)).point;
+    } catch (error) {
+      if (!isUnresolvedSupplierPickup(error)) throw error;
+      return undefined;
+    }
   }
 
   private async getHotelDetailsForRoute(

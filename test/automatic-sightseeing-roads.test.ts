@@ -10,6 +10,8 @@ test('the selector uses the directional buffered road time once and skips missin
     return [[[0, 0], [8, 5.1]], [null, [0, 0]]];
   });
   assert.deepEqual(lookup(airport, temple), { distanceKm: 5.1, travelTime: '00:16:00', bufferTime: '00:00:00' });
+  assert.deepEqual(lookup(airport, temple, '01:00:00'), { distanceKm: 5.1, travelTime: '00:08:00', bufferTime: '01:00:00' });
+  assert.equal(lookup(temple, temple, '01:00:00'), undefined);
   assert.equal(lookup(temple, airport), undefined);
   assert.equal(lookup(undefined, temple), undefined);
   assert.equal(lookup(temple, temple)?.travelTime, '00:00:00');
