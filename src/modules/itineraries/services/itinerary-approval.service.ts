@@ -445,7 +445,7 @@ export class ItineraryApprovalService {
         actor_id: actor, context_hash: approvalHash(id), request: destinationJson({ applicationId: id, planId }),
         snapshot: destinationJson({ before: snapshot.after, after: saved }), result: destinationJson({ apiRequests: 0 }) } });
       await this.templates.retireRolledBackAi(tx, id);
-      if (automatic) await invalidateAutomaticSequence(tx, automatic.runId, id);
+      if (automatic?.runId) await invalidateAutomaticSequence(tx, automatic.runId, id);
       return { state: 'rolled-back', id: undo.id, apiRequests: 0 };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000, maxWait: 10000 }));
   }
