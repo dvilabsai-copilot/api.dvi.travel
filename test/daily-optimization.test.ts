@@ -1,4 +1,5 @@
 import { evaluateManualFits } from '../src/modules/itineraries/services/manual-ai-fit.service';
+import { validateMappedFit } from '../src/modules/itineraries/services/itinerary-approval.service';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PrismaService } from '../src/prisma.service';
@@ -15,6 +16,20 @@ const candidate = (id: number, extra: Partial<Candidate> = {}): Candidate => ({
   duration: 40, windows: [{ start: 540, end: 1200 }], weeklyClosures: [], hours: 'master', sources: [], preference: null, ...extra,
 });
 const routePoint = (ref: string, i: number) => ({ ref, name: ref, point: { lat: 9.9 + i / 100, lon: 78.1 } });
+test('a manual review uses the mapped distance and drive time and still rejects a missed cutoff', () => {
+  const { day, roads } = fixture(undefined, { vias: [], lunch: false });
+  const context = dailyRoadEligibility(day, roads);
+  const original = validateDailyDraft(context, [{ id: 1, preference: null }]);
+  const prior = JSON.stringify(roads);
+  const legs = original.proposed!.stops.map(s => ({ minutes: s.roadMinutes, km: s.km, coordinates: [] }));
+  legs[0] = { minutes: 2, km: 0.9, coordinates: [] };
+  const checked = validateMappedFit(context, original, legs);
+  assert.equal(checked.proposed!.stops[0].km, 0.9);
+  assert.equal(checked.proposed!.stops[0].roadMinutes, 2);
+  assert.equal(JSON.stringify(roads), prior);
+  legs[0].minutes = 1500;
+  assert.throws(() => validateMappedFit(context, original, legs), /does not fit/);
+});
 function fixture(candidates: Candidate[] = [candidate(1), candidate(2)], extra: Partial<SavedDay> = {}) {
   const vias = [routePoint('via1', 1)];
   const points = [routePoint('start', 0), ...vias, ...candidates.map((stop, i) => routePoint(`h${stop.id}`, i + 2)), routePoint('end', 6)];

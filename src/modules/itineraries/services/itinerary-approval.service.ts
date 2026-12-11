@@ -22,6 +22,7 @@ import { isTerminalLocation, normalizeRouteCityKey } from './same-city-cross-day
 import { TripAdvisorContextService } from './trip-advisor-context';
 import { planDestinationStay } from './destination-stay.optimizer';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
+import { proposedRoadShapes, type RoutedLeg } from './trip-advisor-road';
 
 type Tx = Prisma.TransactionClient;
 type Validation = ReturnType<typeof validateDailyDraft>;
@@ -35,6 +36,27 @@ const operation = { review: 'apply-review', applied: 'apply', rolledBack: 'apply
 const stale = (message: string) => new ConflictException(message);
 const valid = (result: Validation) => ['verified', 'provisional'].includes(result.status) &&
   !result.blockers.length && !result.skipped.length && result.proposed?.road && result.proposed.arrival <= result.policy.target;
+
+/** Apply directions only to the chosen legs. The remaining matrix still supports feasibility checks. */
+export function validateMappedFit(context: DraftRoadContext, original: Validation, legs: RoutedLeg[]) {
+  const refs = ['start', ...(original.proposed?.stops.map(stop => stop.ref) ?? [])];
+  if (!context.roads || legs.length !== refs.length - 1) throw stale('The driving route is incomplete.');
+  const { matrix, refs: matrixRefs } = context.roads;
+  const updated = matrix.map(row => [...row]);
+  for (const [i, leg] of legs.entries()) {
+    const from = matrixRefs.indexOf(refs[i]), to = matrixRefs.indexOf(refs[i + 1]);
+    if (!matrix[from]?.[to]) throw stale('A scheduled road leg is unavailable.');
+    updated[from][to] = [leg.minutes, leg.km];
+  }
+  const fresh = validateDailyDraft({ ...context, roads: { refs: matrixRefs, matrix: updated } }, original.placed);
+  const stops = fresh.proposed?.stops ?? [];
+  if (!valid(fresh) || stops.length !== legs.length || stops.some((stop, i) =>
+    stop.ref !== refs[i + 1] || stop.km !== legs[i].km || stop.roadMinutes !== legs[i].minutes)) {
+    throw stale(['The mapped driving route does not fit the proposed stops and timing constraints.',
+      ...fresh.blockers, ...fresh.skipped.map(stop => stop.reason)].join(' '));
+  }
+  return fresh;
+}
 
 function selectRebuildRows(all: RebuildRows, routeIds: number[], include: boolean): RebuildRows {
   return {
@@ -240,7 +262,7 @@ export class ItineraryApprovalService {
   }
 
   private async refresh(loaded: Awaited<ReturnType<ItineraryApprovalService['load']>>, automatic = false):
-    Promise<(ApprovedDay & { validation: Validation; roads: DraftRoadContext; profile: ReuseProfile })[]> {
+    Promise<(ApprovedDay & { validation: Validation; roads: DraftRoadContext; profile: ReuseProfile; mappedLegs?: RoutedLeg[] | null })[]> {
     return Promise.all(loaded.freshDays.map(async ({ day, profile, validation }) => {
       const roads = await loadDailyRoadContext(day, true);
       const fresh = validateDailyDraft(roads, validation.placed, loaded.reserve);
@@ -251,7 +273,14 @@ export class ItineraryApprovalService {
       if (!automatic && approvalHash([validation.policy, validation.proposed]) !== approvalHash([fresh.policy, fresh.proposed])) {
         throw stale(`Day ${day.day} fresh road validation changes the approved schedule. Generate a fresh draft and review the new times.`);
       }
-      return { day, proposed: fresh.proposed!, policy: fresh.policy, warnings: fresh.warnings, validation: fresh, roads, profile };
+      let mappedLegs: RoutedLeg[] | null | undefined;
+      if (loaded.manualFit) {
+        const points = new Map(roads.day.points.map(p => [p.ref, p.point]));
+        mappedLegs = await proposedRoadShapes([points.get('start') ?? null,
+          ...fresh.proposed!.stops.map(stop => points.get(stop.ref) ?? null)]);
+      }
+      const checked = mappedLegs ? validateMappedFit(roads, fresh, mappedLegs) : fresh;
+      return { day, proposed: checked.proposed!, policy: checked.policy, warnings: checked.warnings, validation: checked, roads, profile, mappedLegs };
     }));
   }
 
@@ -314,7 +343,8 @@ export class ItineraryApprovalService {
     const names = new Map(days.flatMap(({ day }) => day.candidates.map(stop => [stop.id, stop.name] as const)));
     const fingerprint = approvalHash([loaded.fingerprint, approvedRowsEvidence(planned)]);
     const review = await this.db.dvi_destination_planning_runs.create({ data: { kind: operation.review, scope: quote, actor_id: actor,
-      context_hash: fingerprint, request: destinationJson({ draft, planId: loaded.plan.itinerary_plan_ID, fingerprint }) } });
+      context_hash: fingerprint, request: destinationJson({ draft, planId: loaded.plan.itinerary_plan_ID, fingerprint }),
+      ...(days[0]?.mappedLegs && { snapshot: destinationJson({ mappedLegs: days[0].mappedLegs }) }) } });
     return { state: 'review', id: review.id, expiresAt: new Date(review.created_at.getTime() + REVIEW_MINUTES * 60000),
       before: previewRows(loaded.before, days, names), after: previewRows(planned, days, names, draft.kind === 'manual-fit'), apiRequests: 0 };
   }
@@ -330,7 +360,9 @@ export class ItineraryApprovalService {
     const previous = await this.applied(this.db, quote, ticket.draft);
     if (previous) return { state: 'applied', id: previous.id, duplicate: true, apiRequests: 0 };
     if (Date.now() - review.created_at.getTime() >= REVIEW_MINUTES * 60000) throw stale('The approval review expired. Review the draft again.');
-    return this.applyDraft(quote, ticket.draft, ticket.planId, actor, { id: reviewId, fingerprint: ticket.fingerprint });
+    const mapped = (review.snapshot as unknown as { mappedLegs?: RoutedLeg[] } | null)?.mappedLegs;
+    return this.applyDraft(quote, ticket.draft, ticket.planId, actor, { id: reviewId, fingerprint: ticket.fingerprint,
+      ...(mapped && { roadHash: approvalHash(mapped) }) });
   }
 
   async applyAutomatically(quote: string, draft: ApprovalDraft, planId: number, actor: number, evidence: AutomaticApplyEvidence) {
@@ -339,7 +371,7 @@ export class ItineraryApprovalService {
   }
 
   private async applyDraft(quote: string, draft: ApprovalDraft, planId: number, actor: number,
-    review?: { id: number; fingerprint: string }, automatic?: AutomaticApplyEvidence): Promise<ApplyOutcome> {
+    review?: { id: number; fingerprint: string; roadHash?: string }, automatic?: AutomaticApplyEvidence): Promise<ApplyOutcome> {
     const observed = await this.load(this.db, quote, draft, planId, Boolean(automatic)).catch(async error => {
       if (await this.applied(this.db, quote, draft)) return null;
       throw error;
@@ -351,7 +383,11 @@ export class ItineraryApprovalService {
     }
     if (automatic && automatic.baseline !== observed.baseline) throw stale('The itinerary changed before the optimized schedule could be saved.');
     const decision = automatic ? await this.refreshAutomatic(observed, automatic) : null;
-    const days = decision?.days ?? await this.refresh(observed);
+    const verifiedDays = decision ? undefined : await this.refresh(observed);
+    if (review?.roadHash && review.roadHash !== approvalHash(verifiedDays?.[0]?.mappedLegs ?? null)) {
+      throw stale('The driving route changed or is unavailable. Reopen the preview before confirming.');
+    }
+    const days = decision?.days ?? verifiedDays!;
     return withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
       await lockItineraryForRebuild(tx, planId);
       if (automatic && automatic.trigger !== 'improve' && !await itineraryAutomaticHotspotAiEnabled(tx)) {
