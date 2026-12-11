@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { Prisma } from '@prisma/client';
 import {
   finalizeRebuiltHotspotVisits,
+  unchangedManualDayMap,
   getHotelAvailabilityResetReason,
   hasItineraryHotelCategoryChanged,
   hasItineraryMealPlanChanged,
@@ -93,6 +94,31 @@ test('full route rebuild keeps selected visits while removing stale manual visit
   visits[2].deleted = 0;
   visits[2].status = 1;
   await assert.rejects(() => finalizeRebuiltHotspotVisits(tx, 81, false), /unselected hotspot/);
+});
+
+test('manual visits follow regenerated route IDs only on matching active days', () => {
+  const day = {
+    itinerary_route_ID: 10, no_of_days: 1, itinerary_route_date: new Date('2027-01-15'),
+    location_name: 'Trivandrum Airport', next_visiting_location: 'Trivandrum',
+    route_start_time: new Date('1970-01-01T08:00:00Z'), route_end_time: new Date('1970-01-01T20:00:00Z'),
+    direct_to_next_visiting_place: 0, prefer_houseboats: false, vehicle_usage: 'ACTIVE' as const,
+    via_selected_hotspot_ids: null,
+  };
+  const second = { ...day, itinerary_route_ID: 11, no_of_days: 2, itinerary_route_date: new Date('2027-01-16'),
+    location_name: 'Trivandrum', next_visiting_location: 'Kanyakumari' };
+  const copy = { ...day, itinerary_route_ID: 20 };
+  const copy2 = { ...second, itinerary_route_ID: 21 };
+  const via = new Map([[21, [{ itinerary_via_location_ID: 7, itinerary_via_location_name: 'Suchindram' }]]]);
+  assert.deepEqual([...unchangedManualDayMap([day, second], [copy, copy2], new Map(), via)], [[10, 20]]);
+  for (const edited of [
+    { ...copy, vehicle_usage: 'STANDBY' as const }, { ...copy, prefer_houseboats: true },
+    { ...copy, via_selected_hotspot_ids: [55] }, { ...copy, route_end_time: copy.route_start_time },
+    { ...copy, next_visiting_location: 'Madurai' }, { ...copy, itinerary_route_date: second.itinerary_route_date },
+  ]) {
+    assert.equal(unchangedManualDayMap([day], [edited], new Map(), new Map()).size, 0);
+  }
+  assert.equal(unchangedManualDayMap([day], [], new Map(), new Map()).size, 0);
+  assert.equal(unchangedManualDayMap([day], [copy, { ...copy, itinerary_route_ID: 22 }], new Map(), new Map()).size, 0);
 });
 
 test('route reset detection ignores regenerated route IDs when the stay shape is unchanged', () => {
