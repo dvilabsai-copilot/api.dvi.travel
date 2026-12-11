@@ -39,15 +39,18 @@ export function distanceFromRoute(point: TripPoint, anchors: TripPoint[]) {
   }));
 }
 
+function roadTableEndpoints() {
+  const route = process.env.OSRM_BASE_URL?.trim().replace(/\/+$/, '').replace('/route/v1/', '/table/v1/');
+  return [...new Set([process.env.ROUTE_OPT_OSRM_TABLE_URL?.trim().replace(/\/+$/, ''), route,
+    'https://routing.openstreetmap.de/routed-car/table/v1/driving', 'https://router.project-osrm.org/table/v1/driving'])]
+    .filter((url): url is string => !!url && /^https?:\/\/[^/?#]+\/.*table\/v1\/[^/?#]+$/.test(url));
+}
+
 export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof fetch = fetch, maxSnapMetres?: number): Promise<(RoadLeg | null)[][] | null> {
   if (points.length < 2 || points.length > 60) return null;
-  const route = process.env.OSRM_BASE_URL?.trim().replace(/\/+$/, '').replace('/route/v1/', '/table/v1/');
-  const tables = [...new Set([process.env.ROUTE_OPT_OSRM_TABLE_URL?.trim().replace(/\/+$/, ''), route,
-    'https://routing.openstreetmap.de/routed-car/table/v1/driving', 'https://router.project-osrm.org/table/v1/driving'])];
   const coordinates = points.map(({ lon, lat }) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join(';');
   const radiuses = maxSnapMetres === undefined ? '' : `&radiuses=${points.map(() => maxSnapMetres).join(';')}`;
-  for (const table of tables) {
-    if (!table || !/^https?:\/\/[^/?#]+\/.*table\/v1\/[^/?#]+$/.test(table)) continue;
+  for (const table of roadTableEndpoints()) {
     try {
       const response = await request(`${table}/${coordinates}?annotations=duration,distance${radiuses}`, { signal: AbortSignal.timeout(4200), redirect: 'error' });
       if (!response.ok) continue;
@@ -63,6 +66,46 @@ export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof 
           ? [Math.ceil(seconds / 60), Math.round(metres / 100) / 10] : null;
       }));
     } catch { /* Try the next routing provider. Stored travel rows remain available. */ }
+  }
+  return null;
+}
+
+type ShapeCoordinate = [longitude: number, latitude: number];
+type RouteLeg = { distance: number; steps: { geometry: { type: string; coordinates: ShapeCoordinate[] } }[] };
+
+function roadShape(leg: RouteLeg) {
+  if (!Number.isFinite(leg?.distance) || leg.distance < 0 || !Array.isArray(leg.steps)) return null;
+  const coordinates: ShapeCoordinate[] = [];
+  for (const step of leg.steps) {
+    const geometry = step?.geometry;
+    if (geometry?.type !== 'LineString' || !Array.isArray(geometry.coordinates) || !geometry.coordinates.length) return null;
+    for (const point of geometry.coordinates) {
+      if (!Array.isArray(point) || point.length !== 2 || !Number.isFinite(point[0]) || Math.abs(point[0]) > 180 ||
+        !Number.isFinite(point[1]) || Math.abs(point[1]) > 90) return null;
+      const previous = coordinates.at(-1);
+      if (!previous || previous[0] !== point[0] || previous[1] !== point[1]) coordinates.push(point);
+    }
+  }
+  if (coordinates.length < (leg.distance === 0 ? 1 : 2)) return null;
+  return { coordinates, km: Math.round(leg.distance / 100) / 10 };
+}
+
+export async function proposedRoadShapes(points: (TripPoint | null)[], request: typeof fetch = fetch) {
+  if (points.length < 2 || points.length > 60 || points.some(p => !p || !tripPoint(p.lat, p.lon))) return null;
+  const coordinates = points.map(p => `${p!.lon.toFixed(6)},${p!.lat.toFixed(6)}`).join(';');
+  const params = new URLSearchParams({ overview: 'false', steps: 'true', geometries: 'geojson',
+    continue_straight: 'false', radiuses: points.map(() => '2000').join(';') });
+  for (const table of roadTableEndpoints()) {
+    try {
+      const response = await request(`${table.replace('/table/v1/', '/route/v1/')}/${coordinates}?${params}`,
+        { signal: AbortSignal.timeout(6500), redirect: 'error' });
+      if (!response.ok) continue;
+      const payload = await response.json();
+      const legs: RouteLeg[] = payload.routes?.[0]?.legs;
+      if (payload.code !== 'Ok' || !Array.isArray(legs) || legs.length !== points.length - 1) continue;
+      const shapes = legs.map(roadShape);
+      if (shapes.every(shape => shape !== null)) return shapes;
+    } catch { /* Try the next configured road source. */ }
   }
   return null;
 }
