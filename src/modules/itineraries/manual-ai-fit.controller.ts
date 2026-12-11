@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Header, NotFoundException, Param, ParseIntPipe, Post, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, NotFoundException, Param, ParseIntPipe, Post, Req } from '@nestjs/common';
 import { ItineraryAccessService, type ItineraryViewer } from './services/itinerary-access.service';
 import { itineraryApprovalEnabled } from './services/itinerary-approval-state';
 import { ManualAiFitService } from './services/manual-ai-fit.service';
@@ -19,6 +19,12 @@ export class ManualAiFitController {
   async preview(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
     @Body() body: { selectedHotspotId?: number }) {
     return this.fit.preview(plan, route, Number(body?.selectedHotspotId), await this.actor(req, plan));
+  }
+
+  @Get('reviews/:id/road-map')
+  @Header('Cache-Control', 'no-store')
+  async roadMap(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('id', ParseIntPipe) review: number) {
+    return this.fit.roadMap(plan, review, await this.actor(req, plan));
   }
 
   @Post('reviews/:id/confirm')

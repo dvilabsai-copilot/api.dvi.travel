@@ -8,6 +8,7 @@ import { ItineraryApprovalService } from './itinerary-approval.service';
 import { destinationJson } from './destination-intelligence.service';
 import { itineraryAiModel, tripAdvisorMarkdown } from './trip-advisor-luna';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
+import { proposedRoadShapes } from './trip-advisor-road';
 
 type Proposal = { order: number[]; reason: string };
 export type ManualFitSnapshot = {
@@ -133,12 +134,26 @@ export class ManualAiFitService {
     return row.id;
   }
 
-  async confirm(planId: number, reviewId: number, actor: number, acknowledged: boolean) {
+  private async reviewedFit(planId: number, reviewId: number, actor: number) {
     const review = await this.db.dvi_destination_planning_runs.findFirst({ where: { id: reviewId, actor_id: actor, kind: 'apply-review' } });
     const ticket = review?.request as { planId?: number; draft?: { kind: string; id: number } } | null;
     if (!review || ticket?.planId !== planId || ticket.draft?.kind !== 'manual-fit') throw new NotFoundException('Manual fit review not found.');
     const draft = await this.db.dvi_destination_planning_runs.findUnique({ where: { id: ticket.draft.id } });
-    if ((draft?.snapshot as unknown as ManualFitSnapshot)?.removed.length && !acknowledged) throw new BadRequestException('Acknowledge the displayed replacement.');
+    const fit = draft?.snapshot as unknown as ManualFitSnapshot | null;
+    if (!fit || fit.planId !== planId || draft.scope !== review.scope || draft.kind !== 'manual-ai-fit') throw new NotFoundException('Manual fit draft not found.');
+    return { review, fit };
+  }
+
+  async roadMap(planId: number, reviewId: number, actor: number) {
+    const { fit } = await this.reviewedFit(planId, reviewId, actor);
+    const points = new Map(fit.context.day.points.map(p => [p.ref, p.point]));
+    const stops = fit.validation.proposed?.stops ?? [];
+    return { legs: await proposedRoadShapes([points.get('start') ?? null, ...stops.map(s => points.get(s.ref) ?? null)]) };
+  }
+
+  async confirm(planId: number, reviewId: number, actor: number, acknowledged: boolean) {
+    const { review, fit } = await this.reviewedFit(planId, reviewId, actor);
+    if (fit.removed.length && !acknowledged) throw new BadRequestException('Acknowledge the displayed replacement.');
     return this.approvals.apply(review.scope, reviewId, actor, true);
   }
 }

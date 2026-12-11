@@ -1,0 +1,29 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { proposedRoadShapes } from '../src/modules/itineraries/services/trip-advisor-road';
+
+const points = [{ lon: 76, lat: 8 }, { lon: 76.01, lat: 8.1 }, { lon: 76.1, lat: 8.2 }];
+const step = (coordinates: number[][]) => ({ geometry: { type: 'LineString', coordinates } });
+const legs = [{ distance: 1510, steps: [step([[76, 8], [76.02, 8.01]]), step([[76.02, 8.01], [76.01, 8.1]])] },
+  { distance: 2410, steps: [step([[76.01, 8.1], [76.12, 8.12], [76.1, 8.2]])] }];
+test('requests driving directions in visit order and keeps the road bends for each leg', async () => {
+  let requests = 0;
+  const shapes = await proposedRoadShapes(points, async url => {
+    requests++;
+    const path = new URL(String(url));
+    assert.match(path.pathname, /\/route\/v1\/driving\/76.000000,8.000000;76.010000,8.100000;76.100000,8.200000$/);
+    assert.equal(path.searchParams.get('continue_straight'), 'false');
+    return Response.json({ code: 'Ok', routes: [{ legs }] });
+  });
+  assert.equal(requests, 1);
+  assert.deepEqual(shapes?.[0], { km: 1.5, coordinates: [[76, 8], [76.02, 8.01], [76.01, 8.1]] });
+  assert.equal(shapes?.[1].coordinates.length, 3);
+});
+test('missing points, incomplete legs and invalid road shapes cannot create invented geometry', async () => {
+  let calls = 0;
+  assert.equal(await proposedRoadShapes([points[0], null, points[2]], async () => { calls++; throw Error(); }), null);
+  assert.equal(calls, 0);
+  for (const result of [[], [legs[0]], [legs[0], { distance: 7, steps: [step([[181, 20]])] }]]) {
+    assert.equal(await proposedRoadShapes(points, async () => Response.json({ code: 'Ok', routes: [{ legs: result }] })), null);
+  }
+});
