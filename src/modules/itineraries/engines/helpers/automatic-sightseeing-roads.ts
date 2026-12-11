@@ -15,7 +15,7 @@ export async function loadSightseeingLegs(points: Point[], load = tripAdvisorRoa
     indexes.set(key(point), coordinates.length);
     coordinates.push(point);
   }
-  const matrix = coordinates.length > 1 ? await load(coordinates, undefined, 2_000) : null;
+  const matrix = coordinates.length > 1 ? await load(coordinates, undefined, 2_000, true) : null;
   return (from: Point, to: Point) => {
     if (!from || !to || !matrix) return undefined;
     const i = indexes.get(key(from)), j = indexes.get(key(to));

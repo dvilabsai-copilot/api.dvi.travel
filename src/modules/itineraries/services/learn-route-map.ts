@@ -52,6 +52,11 @@ export function savedRouteStops(day: SavedDay, timeline: Row[]): Stop[] {
   return stops;
 }
 
+export function matchSavedRoadLegs(stops: Stop[], roads: RoutedLeg[] | null): (RoutedLeg | null)[] | null {
+  if (!roads || roads.length !== stops.length - 1) return null;
+  return roads.map((road, index) => road.km === stops[index + 1].incoming?.km ? road : null);
+}
+
 async function historicalDay(db: PrismaService, quote: string, planId: number, day: number, draft: ApprovalDraft) {
   if (draft.kind === 'daily') {
     const where = { quote_id: quote, plan_id: planId };
@@ -89,6 +94,6 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
     const rows = await db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId, itinerary_route_ID: day.routeId, deleted: 0, status: 1 } });
     stops = savedRouteStops(day, rows);
   }
-  const legs = savedRoads?.length === stops.length - 1 ? savedRoads : await proposedRoadShapes(stops.map(stop => stop.point));
-  return { stops, legs };
+  const legs = savedRoads?.length === stops.length - 1 ? savedRoads : await proposedRoadShapes(stops.map(stop => stop.point), undefined, true);
+  return { stops, legs: matchSavedRoadLegs(stops, legs) };
 }

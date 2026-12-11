@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { savedRouteStops } from '../src/modules/itineraries/services/learn-route-map';
+import { matchSavedRoadLegs, savedRouteStops } from '../src/modules/itineraries/services/learn-route-map';
 
 test('matches drives by scheduled time even with repeated order numbers and lunch before a manual visit', () => {
   const day = { routeId: 1, route: { from: 'Airport', to: 'Hotel' }, points: [{ ref: 'h3', name: 'Beach', point: null }], vias: [] } as any;
@@ -16,5 +16,9 @@ test('matches drives by scheduled time even with repeated order numbers and lunc
   assert.equal(stops[1].manual, true);
   assert.deepEqual(stops[1].incoming, { start: 740, end: 760, km: 0.9 });
   assert.equal(stops[1].point, null);
+  const verified = { km: 0.9, minutes: 3, coordinates: [] };
+  const wrongGraph = { ...verified, km: 0 };
+  assert.deepEqual(matchSavedRoadLegs(stops, [verified, verified]), [verified, null]);
+  assert.deepEqual(matchSavedRoadLegs(stops, [wrongGraph, verified]), [null, null]);
   assert.deepEqual(savedRouteStops(day, []), []);
 });

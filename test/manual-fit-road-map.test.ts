@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { proposedRoadShapes } from '../src/modules/itineraries/services/trip-advisor-road';
+import { proposedRoadShapes, tripAdvisorRoadTable } from '../src/modules/itineraries/services/trip-advisor-road';
 
 const points = [{ lon: 76, lat: 8 }, { lon: 76.01, lat: 8.1 }, { lon: 76.1, lat: 8.2 }];
 const step = (coordinates: number[][]) => ({ geometry: { type: 'LineString', coordinates } });
@@ -19,6 +19,31 @@ test('requests driving directions in visit order and keeps the road bends for ea
   assert.deepEqual(shapes?.[0], { km: 1.5, minutes: 2, coordinates: [[76, 8], [76.02, 8.01], [76.01, 8.1]] });
   assert.equal(shapes?.[1].coordinates.length, 3);
 });
+test('automatic scheduling and Learn use the same configured OSRM graph', async () => {
+  const previous = process.env.ROUTE_OPT_OSRM_ROUTE_URL;
+  process.env.ROUTE_OPT_OSRM_ROUTE_URL = 'http://dedicated.invalid/route/v1/driving/';
+  try {
+    const paths: string[] = [];
+    const request: typeof fetch = async url => {
+      const path = new URL(String(url));
+      assert.equal(path.host, 'dedicated.invalid');
+      paths.push(path.pathname.split('/')[1]);
+      return path.pathname.startsWith('/table')
+        ? Response.json({ code: 'Ok', distances: [[0, 906], [906, 0]], durations: [[0, 168], [170, 0]] })
+        : Response.json({ code: 'Ok', routes: [{ legs: [{ ...legs[0], distance: 906, duration: 168 }] }] });
+    };
+    const pair = points.slice(0, 2);
+    const matrix = await tripAdvisorRoadTable(pair, request, 2000, true);
+    const route = await proposedRoadShapes(pair, request, true);
+    assert.deepEqual(paths, ['table', 'route']);
+    assert.deepEqual(matrix?.[0][1], [route?.[0].minutes, route?.[0].km]);
+    assert.equal(route?.[0].km, 0.9);
+  } finally {
+    if (previous === undefined) delete process.env.ROUTE_OPT_OSRM_ROUTE_URL;
+    else process.env.ROUTE_OPT_OSRM_ROUTE_URL = previous;
+  }
+});
+
 test('missing points, incomplete legs and invalid road shapes cannot create invented geometry', async () => {
   let calls = 0;
   assert.equal(await proposedRoadShapes([points[0], null, points[2]], async () => { calls++; throw Error(); }), null);
