@@ -1,3 +1,4 @@
+import { restoreApprovedRouteParking, syncApprovedRouteParking, type ParkingPriceSnapshot } from '../engines/helpers/approved-route-parking';
 import type { ManualFitSnapshot } from './manual-ai-fit.service';
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -28,7 +29,7 @@ type ApplyOutcome = { state: 'applied' | 'blocked' | 'no-change'; id: number; du
   baseline?: string; source?: AutomaticApplyEvidence['source']; reason?: string; templateIds?: number[] };
 export type ApprovalDraft = { kind: 'manual-fit'; id: number; day: number } | { kind: 'daily'; id: number; day: number } | { kind: 'stay'; id: number };
 type ReviewTicket = { draft: ApprovalDraft; planId: number; fingerprint: string };
-type ApplicationSnapshot = { before: RebuildRows; after: RebuildRows; afterHash: string; protectedHash: string; routeIds: number[] };
+type ApplicationSnapshot = { before: RebuildRows; after: RebuildRows; afterHash: string; protectedHash: string; routeIds: number[]; parkingPrices?: ParkingPriceSnapshot };
 const REVIEW_MINUTES = 15;
 const operation = { review: 'apply-review', applied: 'apply', rolledBack: 'apply-rollback' };
 const stale = (message: string) => new ConflictException(message);
@@ -387,9 +388,12 @@ export class ItineraryApprovalService {
       if (approvalHash(selectRebuildRows(afterAll, loaded.routeIds, false)) !== loaded.untouchedHash) {
         throw stale('The rebuild changed a day outside the approved scope. The rebuild was rolled back.');
       }
+      const parkingPrices = loaded.manualFit ? await syncApprovedRouteParking(tx, planId, loaded.routeIds) : undefined;
+      const protectedHash = parkingPrices && (parkingPrices.days.length || parkingPrices.vendors.length)
+        ? (await protectedItineraryState(tx, planId)).hash : state.hash;
       const revision = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.applied, scope: quote, actor_id: actor,
         context_hash: approvalHash(draft), request: destinationJson({ draft, reviewId: review?.id, planId, automatic: winningEvidence ?? (loaded.manualFit ? { source: 'manual', trigger: 'manual', requested: [loaded.manualFit.selected], apiRequests: 1 } : undefined) }),
-        snapshot: destinationJson({ before: loaded.before, after: saved, afterHash: approvalHash(afterAll), protectedHash: state.hash, routeIds: loaded.routeIds }),
+        snapshot: destinationJson({ before: loaded.before, after: saved, afterHash: approvalHash(afterAll), protectedHash, routeIds: loaded.routeIds, parkingPrices }),
         result: destinationJson({ days: days.map(({ day, policy, proposed }) => ({
           day: day.day, routeId: day.routeId, date: day.date, policy, proposed, roadKm: proposed.road!.km,
           timelineHash: approvedTimelineHash(saved.timeline.filter(row => row.itinerary_route_ID === day.routeId)),
@@ -441,6 +445,7 @@ export class ItineraryApprovalService {
       }
       const { saved } = await this.engine.rebuildApprovedHotspots(tx, planId, snapshot.routeIds, snapshot.before);
       if (approvalHash(saved) !== approvalHash(snapshot.before)) throw stale('The original rows could not be restored. The transaction was rolled back.');
+      if (snapshot.parkingPrices) await restoreApprovedRouteParking(tx, snapshot.parkingPrices);
       const undo = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.rolledBack, scope: quote,
         actor_id: actor, context_hash: approvalHash(id), request: destinationJson({ applicationId: id, planId }),
         snapshot: destinationJson({ before: snapshot.after, after: saved }), result: destinationJson({ apiRequests: 0 }) } });

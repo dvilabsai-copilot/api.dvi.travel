@@ -1083,7 +1083,7 @@ export async function calculateHotspotParkingCharges(
 ): Promise<number> {
   try {
     const result = await prisma.$queryRaw<any[]>`
-      SELECT COALESCE(SUM(parking_charges_amt), 0) as total_parking
+      SELECT COALESCE(SUM(parking_charges_amt / GREATEST(vehicle_qty, 1)), 0) as total_parking
       FROM dvi_itinerary_route_hotspot_parking_charge
       WHERE itinerary_plan_ID = ${itinerary_plan_ID}
       AND itinerary_route_ID = ${itinerary_route_ID}
