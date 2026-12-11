@@ -1,6 +1,7 @@
 import { sightseeingDriveMinutes } from '../../services/arrival-time-policy';
 import { tripAdvisorRoadTable, tripPoint, type TripPoint } from '../../services/trip-advisor-road';
 import { secondsToTime } from './time.helper';
+import { MIN_TRAVEL_MINUTES } from './distance.helper';
 
 type Point = TripPoint | undefined;
 const key = (point: TripPoint) => `${point.lat.toFixed(6)},${point.lon.toFixed(6)}`;
@@ -16,11 +17,15 @@ export async function loadSightseeingLegs(points: Point[], load = tripAdvisorRoa
     coordinates.push(point);
   }
   const matrix = coordinates.length > 1 ? await load(coordinates, undefined, 2_000, true) : null;
-  return (from: Point, to: Point) => {
+  return (from: Point, to: Point, hotelBuffer?: string) => {
     if (!from || !to || !matrix) return undefined;
     const i = indexes.get(key(from)), j = indexes.get(key(to));
     const leg = i === undefined || j === undefined ? null : matrix[i]?.[j];
     if (!leg) return undefined;
+    if (hotelBuffer !== undefined) {
+      return leg[1] > 0 ? { distanceKm: leg[1],
+        travelTime: secondsToTime(Math.max(leg[0], MIN_TRAVEL_MINUTES) * 60), bufferTime: hotelBuffer } : undefined;
+    }
     return { distanceKm: leg[1], travelTime: secondsToTime(sightseeingDriveMinutes(...leg) * 60), bufferTime: '00:00:00' };
   };
 }
