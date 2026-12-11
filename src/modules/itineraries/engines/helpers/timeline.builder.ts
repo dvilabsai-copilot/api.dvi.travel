@@ -52,7 +52,8 @@ import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasib
 import { TimelineCandidatePolicyService } from './timeline-candidate-policy.service';
 import { TimelineDay1SourceFallbackService } from './timeline-day1-source-fallback.service';
 import { TimelineRouteHotspotSelectionService } from './timeline-route-hotspot-selection.service';
-import { TimelineArrivalHotelDecisionService, shouldKeepDestinationCandidatesBeforeMorningAirport } from './timeline-arrival-hotel-decision.service';
+import { TimelineArrivalHotelDecisionService, isMorningAirportReportWindow, isPlanAirportDepartureRoute, readMorningRouteClock, shouldKeepDestinationCandidatesBeforeMorningAirport } from './timeline-arrival-hotel-decision.service';
+import { buildDirectAirportTransfer } from './direct-airport-transfer';
 import { TimelineHotelFirstInsertionService } from './timeline-hotel-first-insertion.service';
 import { TimelineNonHotelCutoffService } from './timeline-non-hotel-cutoff.service';
 import { TimelineRouteHotspotPlanningService } from './timeline-route-hotspot-planning.service';
@@ -8447,6 +8448,39 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
         const departureCityName = String((plan.departure_location as string) || destinationCity || currentLocationName)
           .split('|')[0]
           .trim();
+
+        const pickupSeconds = readMorningRouteClock(route.route_start_time);
+        const previousRoute = previousRouteByRouteId.get(Number(route.itinerary_route_ID));
+        if (
+          pickupSeconds !== null && previousRoute && isPlanAirportDepartureRoute(route, plan) &&
+          isMorningAirportReportWindow(pickupSeconds, lastRouteArrivalDeadlineSeconds,
+            this.extractPlanTimeOfDaySeconds(plan.trip_end_date_and_time)) &&
+          this.isSameCity(previousRoute.next_visiting_location || '', sourceCity) &&
+          !this.isSameCity(sourceCity, departureCityName) &&
+          !viaSelectedIds.length &&
+          !hotspotRows.some(row => Number(row.itinerary_route_ID) === route.itinerary_route_ID)
+        ) {
+          const hasVia = await tx.dvi_itinerary_via_route_details.count({
+            where: { itinerary_route_ID: route.itinerary_route_ID, itinerary_plan_ID: planId, deleted: 0, status: 1 },
+          });
+          const pickupHotel = hasVia ? null : await this.getHotelDetailsForRoute(tx, planId, previousRoute.itinerary_route_ID);
+          if (pickupHotel?.hotelId) {
+            // A direct transfer starts at the booked pickup, leaving any slack at the airport.
+            hotspotRows.push(await buildDirectAirportTransfer(tx, {
+              planId,
+              routeId: route.itinerary_route_ID,
+              locationId: route.location_id,
+              hotelId: pickupHotel.hotelId,
+              source: sourceCity,
+              destination: departureCityName,
+              pickupSeconds,
+              reportDeadlineSeconds: Math.min(lastRouteArrivalDeadlineSeconds, timeToSeconds(routeEndTime)),
+              order,
+              userId: createdByUserId,
+            }));
+            continue;
+          }
+        }
 
         let returnTrimGuard = 0;
         while (returnTrimGuard < 12) {

@@ -1,3 +1,4 @@
+import { arrivalMarginMinutes, bufferedRoadMinutes } from './arrival-time-policy';
 import { LUNCH_END_SECONDS, LUNCH_START_SECONDS, overlapsLunch } from '../engines/helpers/timeline-lunch-policy';
 import { TimelineOperatingHoursService, type TimingMap } from '../engines/helpers/timeline-operating-hours.service';
 import { TimelineSlotPolicyService } from '../engines/helpers/timeline-slot-policy.service';
@@ -44,9 +45,7 @@ export function arrivalPolicy(day: SavedDay) {
   const terminal = day.points.find(point => point.ref === END)?.name ?? day.route.to;
   const kind = day.departureKind === 'flight' ? (/\bdomestic\b/i.test(terminal) ? 'domestic' : 'international') :
     day.departureKind === 'train' ? 'rail' : day.departureKind === 'road' ? 'road' : 'hotel';
-  const defaults = { hotel: 20, rail: 30, domestic: 30, international: 45, road: 0 };
-  const value = process.env[`DVI_DAILY_${kind.toUpperCase()}_MARGIN_MIN`];
-  const minutes = value && /^\d{1,3}$/.test(value) && Number(value) <= 180 ? Number(value) : defaults[kind];
+  const minutes = arrivalMarginMinutes(kind);
   return { kind, minutes, target: day.deadline - minutes };
 }
 
@@ -140,7 +139,7 @@ function timedLeg(leg: RoadLeg, at: number, final: boolean, lunch: boolean) {
   const [roadMinutes, km] = leg;
   // Match the buffered planning allowance and protected lunch used by DVi's hotspot preview.
   const bufferedDriveMinutes = roadMinutes === 0 && km === 0 && !final
-    ? 0 : Math.ceil(roadMinutes * 1.35) + (final ? 15 : 5);
+    ? 0 : bufferedRoadMinutes(roadMinutes, final);
   const departPrevious = lunch && overlapsLunch(at * 60, (at + bufferedDriveMinutes) * 60)
     ? LUNCH_END_SECONDS / 60 : at;
   return { departPrevious, arrive: departPrevious + bufferedDriveMinutes, roadMinutes, bufferedDriveMinutes, km };
