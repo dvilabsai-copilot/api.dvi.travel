@@ -22,5 +22,5 @@ jobs:
       - run: node node_modules/prisma/build/index.js generate
         env:
           DATABASE_URL: mysql://dvi_ci:dvi_ci@127.0.0.1:1/dvi_ci
-      - run: node --import tsx --test test/via-selected-hotspot-mode.test.ts test/via-selected-hotspot-order.test.ts
+      - run: node --import tsx --test test/via-selected-hotspot-mode.test.ts test/via-selected-hotspot-order.test.ts test/transport-trip-type.test.ts test/transport-trip-type-db.integration.test.ts
       - run: npm run build --ignore-scripts
