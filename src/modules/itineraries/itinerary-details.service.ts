@@ -30,6 +30,7 @@ import { getFinalTerminalDepartureText } from './utils/final-terminal-departure-
 import { shouldOmitSyntheticDepartureStart } from './utils/departure-timeline-display.util';
 import { canOfferAirportLeisureFitHere } from './utils/departure-fit-here-policy.util';
 import { getTransportEarlyArrivalMessage } from './transport-early-arrival';
+import { readTransportTripType, type TransportTripType } from './transport-trip-type';
 import { ItineraryHotelDetailsTboService } from './itinerary-hotel-details-tbo.service';
 import {
   SystemRole,
@@ -498,6 +499,7 @@ export interface ItineraryDetailsResponseDto {
   }> | null;
  confirmed_itinerary_plan_ID?: number; // ID needed for /confirmed/:id endpoint
   special_instructions?: string | null;
+  transport_trip_type?: TransportTripType;
   specialInstructions?: string | null;
   special_instruction?: string | null;
   specialInstruction?: string | null;
@@ -8366,6 +8368,7 @@ const response: ItineraryDetailsResponseDto = {
 confirmedVehiclePreviewRows,
 confirmed_itinerary_plan_ID: confirmedPlan?.confirmed_itinerary_plan_ID,
       special_instructions: specialInstructions,
+      transport_trip_type: readTransportTripType((plan as any).transport_trip_type),
       specialInstructions,
       special_instruction: specialInstructions,
       specialInstruction: specialInstructions,
