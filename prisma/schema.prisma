@@ -4003,6 +4003,7 @@ model dvi_itinerary_plan_details {
   guide_for_itinerary                  Int       @default(0)
   food_type                            Int       @default(0)
   special_instructions                 String?   @db.Text
+  transport_trip_type                   String    @default("outstation") @db.VarChar(20)
   transport_early_arrival_option       String?   @db.VarChar(50)
 transport_early_arrival_hotel_name    String? @db.VarChar(255)
 transport_overnight_location_name    String? @db.VarChar(255)
