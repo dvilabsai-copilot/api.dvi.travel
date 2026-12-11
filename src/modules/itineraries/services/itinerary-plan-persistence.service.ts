@@ -41,6 +41,7 @@ export async function finalizeRebuiltHotspotVisits(
   tx: Prisma.TransactionClient,
   planId: number,
   resetManualHotspots: boolean,
+  retainedManualRouteIds: readonly number[] = [],
 ): Promise<number | undefined> {
   const selectedDays = (await tx.dvi_itinerary_route_details.findMany({
     where: { itinerary_plan_ID: planId, deleted: 0, status: 1 },
@@ -63,6 +64,7 @@ export async function finalizeRebuiltHotspotVisits(
         item_type: 4,
         hotspot_plan_own_way: 1,
         deleted: 0,
+        ...(retainedManualRouteIds.length ? { itinerary_route_ID: { notIn: [...retainedManualRouteIds] } } : {}),
         ...(selectedVisits.length > 0 ? { NOT: { OR: selectedVisits } } : {}),
       },
       data: { deleted: 1, status: 0, updatedon: new Date() },
@@ -269,6 +271,36 @@ function routeShapeSignature(route: any): string {
     normalizeRouteText(route?.via_route ?? route?.via),
     viaRoutes,
   ].join('|');
+}
+
+type ManualDay = Pick<Prisma.dvi_itinerary_route_detailsGetPayload<{}>,
+  'itinerary_route_ID' | 'no_of_days' | 'itinerary_route_date' | 'location_name' |
+  'next_visiting_location' | 'direct_to_next_visiting_place' | 'route_start_time' |
+  'route_end_time' | 'vehicle_usage' | 'prefer_houseboats' | 'via_selected_hotspot_ids'>;
+
+type ViaStop = { itinerary_via_location_ID: number; itinerary_via_location_name: string | null };
+
+export function unchangedManualDayMap(
+  before: readonly ManualDay[], after: readonly ManualDay[],
+  oldVia: ReadonlyMap<number, readonly ViaStop[]>, newVia: ReadonlyMap<number, readonly ViaStop[]>,
+): Map<number, number> {
+  function eligible(day: ManualDay) {
+    return day.vehicle_usage === 'ACTIVE' && !day.prefer_houseboats &&
+      !normaliseViaSelectedHotspotIds(day.via_selected_hotspot_ids).length;
+  }
+  function signature(day: ManualDay, via: ReadonlyMap<number, readonly ViaStop[]>) {
+    return JSON.stringify([day.no_of_days, routeShapeSignature({ ...day, via_routes: via.get(day.itinerary_route_ID) || [] }),
+      normalizeWallClockTime(day.route_start_time), normalizeWallClockTime(day.route_end_time)]);
+  }
+  const mapping = new Map<number, number>();
+  for (const day of before.filter(eligible)) {
+    const key = signature(day, oldVia);
+    const matches = after.filter(candidate => eligible(candidate) && signature(candidate, newVia) === key);
+    if (matches.length === 1 && before.filter(other => signature(other, oldVia) === key).length === 1) {
+      mapping.set(day.itinerary_route_ID, matches[0].itinerary_route_ID);
+    }
+  }
+  return mapping;
 }
 
 function planRouteShapeSignature(plan: any): string {
@@ -978,6 +1010,9 @@ const previousEndTime =
         select: {
           itinerary_route_ID: true,
           itinerary_route_date: true,
+          no_of_days: true,
+          route_start_time: true,
+          route_end_time: true,
           location_name: true,
           next_visiting_location: true,
           no_of_km: true,
@@ -1325,44 +1360,22 @@ const shouldRebuildTimeline =
         });
       }
 
-      if (shouldResetManualHotspotsForFullRebuild && shouldRebuildRouteData) {
-        const manualCleanupResult = await (tx as any).dvi_itinerary_route_hotspot_details.updateMany({
-          where: {
-            itinerary_plan_ID: planId,
-            item_type: 4,
-            hotspot_plan_own_way: 1,
-            deleted: 0,
-          },
-          data: {
-            deleted: 1,
-            status: 0,
-            updatedon: new Date(),
-          },
-        });
-
- console.log('[RebuildManualCleanup][beforeRebuild]', {
-          planId,
-          requestType: normalizedRequestType,
-          updatedRows: Number((manualCleanupResult as any)?.count || 0),
-        });
-      }
-
-      // A service-only edit rebuilds the timeline for every day, but must carry
-      // forward manual visits on unaffected Active days with stable route IDs.
-      // A full geometry rebuild keeps the existing generated-only policy.
-      const preserveManualRouteIds = !shouldRebuildRouteData && vehicleUsageRouteIds.length > 0
-        ? oldRoutes.filter(route => route.vehicle_usage === 'ACTIVE' &&
-            !route.prefer_houseboats && !houseboatPreferenceRouteIds.includes(route.itinerary_route_ID))
-          .map(route => route.itinerary_route_ID)
-        : [];
+      const rebuildingManualDays = shouldResetManualHotspotsForFullRebuild && shouldRebuildRouteData;
+      let preserveManualRouteIds = rebuildingManualDays
+        ? oldRoutes.map(route => route.itinerary_route_ID)
+        : vehicleUsageRouteIds.length > 0 && !shouldRebuildRouteData
+          ? oldRoutes.filter(route => route.vehicle_usage === 'ACTIVE' &&
+              !route.prefer_houseboats && !houseboatPreferenceRouteIds.includes(route.itinerary_route_ID))
+            .map(route => route.itinerary_route_ID)
+          : [];
       const oldHotspots = await loadBasicInfoHotspotSnapshot(tx, planId, preserveManualRouteIds);
       // Other itinerary edits may legitimately change the schedule or hotel stay.
       // For usage-only saves, require the original manual selections to survive.
-      const expectedManualHotspots = !itineraryStartTimeChanged && !itineraryEndTimeChanged &&
+      let expectedManualHotspots = !itineraryStartTimeChanged && !itineraryEndTimeChanged &&
         !shouldRebuildHotelRows && !earlyArrivalChanged && houseboatPreferenceRouteIds.length === 0
         ? manualHotspotKeys(oldHotspots, preserveManualRouteIds) : [];
 
-      const existingHotspotsWithDates = oldHotspots.map((h: any) => ({
+      let existingHotspotsWithDates = oldHotspots.map((h: any) => ({
         ...h,
         route_date: oldRouteDateMap.get(h.itinerary_route_ID)
       }));
@@ -1561,6 +1574,34 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
           planId,
         });
  console.log('[PERF] rebuildViaRoutes:', Date.now() - opStart2, 'ms');
+
+        if (rebuildingManualDays && oldHotspots.some(row => row.hotspot_plan_own_way === 1)) {
+          // The revision copy and the geometry rebuild each allocate new route IDs.
+          // Match the persisted day and its ordered vias across both transitions.
+          const beforeVia = new Map(oldRoutes.map((route, index) =>
+            [route.itinerary_route_ID, oldRoutesWithViaRoutes[index].via_routes] as const));
+          const newViaRows = await tx.dvi_itinerary_via_route_details.findMany({
+            where: { itinerary_plan_ID: planId, deleted: 0, status: 1 },
+            orderBy: { itinerary_via_route_ID: 'asc' },
+            select: { itinerary_route_ID: true, itinerary_via_location_ID: true, itinerary_via_location_name: true },
+          });
+          const afterVia = new Map<number, ViaStop[]>();
+          for (const via of newViaRows) {
+            const group = afterVia.get(via.itinerary_route_ID) || [];
+            group.push(via);
+            afterVia.set(via.itinerary_route_ID, group);
+          }
+          const remap = unchangedManualDayMap(oldRoutes, routes, beforeVia, afterVia);
+          existingHotspotsWithDates = existingHotspotsWithDates.flatMap(row => {
+            if (row.hotspot_plan_own_way !== 1) return [row];
+            const newId = remap.get(row.itinerary_route_ID);
+            return newId ? [{ ...row, itinerary_route_ID: newId }] : [];
+          });
+          preserveManualRouteIds = [...remap.values()];
+          expectedManualHotspots = manualHotspotKeys(existingHotspotsWithDates, preserveManualRouteIds);
+        } else if (rebuildingManualDays) {
+          preserveManualRouteIds = [];
+        }
 
         // Via routes are part of the permit location chain, so permits must
         // be rebuilt after the via-route rows have been persisted.
@@ -1960,12 +2001,13 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
           existingHotspotsWithDates,
           { osrmRouteCache: hotspotBuild.osrmRouteCache },
         );
-        await assertManualHotspotsPreserved(tx, planId, preserveManualRouteIds, expectedManualHotspots);
         const cleanedManualVisitCount = await finalizeRebuiltHotspotVisits(
           tx,
           planId,
-          shouldResetManualHotspotsForFullRebuild && shouldRebuildRouteData,
+          rebuildingManualDays,
+          preserveManualRouteIds,
         );
+        await assertManualHotspotsPreserved(tx, planId, preserveManualRouteIds, expectedManualHotspots);
         if (cleanedManualVisitCount !== undefined) {
           console.log('[RebuildManualCleanup][afterRebuild]', {
             planId,
