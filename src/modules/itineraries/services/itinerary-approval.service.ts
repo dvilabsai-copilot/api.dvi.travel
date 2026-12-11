@@ -1,3 +1,4 @@
+import type { ManualFitSnapshot } from './manual-ai-fit.service';
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service';
@@ -25,7 +26,7 @@ type Tx = Prisma.TransactionClient;
 type Validation = ReturnType<typeof validateDailyDraft>;
 type ApplyOutcome = { state: 'applied' | 'blocked' | 'no-change'; id: number; duplicate: boolean; apiRequests: number;
   baseline?: string; source?: AutomaticApplyEvidence['source']; reason?: string; templateIds?: number[] };
-export type ApprovalDraft = { kind: 'daily'; id: number; day: number } | { kind: 'stay'; id: number };
+export type ApprovalDraft = { kind: 'manual-fit'; id: number; day: number } | { kind: 'daily'; id: number; day: number } | { kind: 'stay'; id: number };
 type ReviewTicket = { draft: ApprovalDraft; planId: number; fingerprint: string };
 type ApplicationSnapshot = { before: RebuildRows; after: RebuildRows; afterHash: string; protectedHash: string; routeIds: number[] };
 const REVIEW_MINUTES = 15;
@@ -96,6 +97,15 @@ export class ItineraryApprovalService {
   }
 
   private async savedDraft(db: Tx, quote: string, draft: ApprovalDraft, planId: number) {
+    if (draft.kind === 'manual-fit') {
+      const run = await db.dvi_destination_planning_runs.findFirst({ where: { id: draft.id, scope: quote, kind: 'manual-ai-fit' } });
+      const fit = run?.snapshot as unknown as ManualFitSnapshot | null;
+      if (!fit?.context.approval || fit.planId !== planId || fit.context.day.day !== draft.day ||
+          !valid(fit.validation) || !fit.validation.placed.some(stop => stop.id === fit.selected)) throw stale('Open a valid manual fit preview.');
+      return { days: [{ context: fit.context, validation: fit.validation }], approval: { ...fit.context.approval, anchorDay: draft.day },
+        required: [fit.selected], requested: [fit.selected], mustVisit: [] as number[], singleDay: true, destination: null,
+        intelligenceVersion: null, ai: false, preference: 'general' as const, fit };
+    }
     if (draft.kind === 'daily') {
       const row = await db.dvi_daily_optimization_drafts.findFirst({ where: {
         id: draft.id, quote_id: quote, plan_id: planId, status: 'complete',
@@ -202,7 +212,7 @@ export class ItineraryApprovalService {
     const routeIds = freshDays.map(({ day }) => day.routeId);
     const before = selectRebuildRows(all, routeIds, true);
     const fingerprint = approvalHash([baseline, prices, freshDays.map(({ day, validation }) => ({ day, validation })), requiredIds, intelligence.current?.id]);
-    return { plan, stateHash: state.hash, quote, draft, before, routeIds, allIds, freshDays, fingerprint, baseline,
+    return { manualFit: 'fit' in saved ? saved.fit : undefined, plan, stateHash: state.hash, quote, draft, before, routeIds, allIds, freshDays, fingerprint, baseline,
       untouchedHash: approvalHash(selectRebuildRows(all, routeIds, false)),
       reserve: draft.kind === 'stay' ? new Set(requiredIds) : undefined,
       requiredInScope, must, required, preference: saved.preference, ratings: intelligence.approved,
@@ -278,6 +288,9 @@ export class ItineraryApprovalService {
     const loaded = await this.load(this.db, quote, draft);
     const days = await this.refresh(loaded);
     const planned = await planApprovedHotspotRebuild(this.db, loaded.plan, actor, days, loaded.before);
+    if (loaded.manualFit) {
+      for (const row of planned.timeline) if (row.item_type === 4 && row.hotspot_ID === loaded.manualFit.selected) row.hotspot_plan_own_way = 1;
+    }
     const names = new Map(days.flatMap(({ day }) => day.candidates.map(stop => [stop.id, stop.name] as const)));
     const fingerprint = approvalHash([loaded.fingerprint, approvedRowsEvidence(planned)]);
     const review = await this.db.dvi_destination_planning_runs.create({ data: { kind: operation.review, scope: quote, actor_id: actor,
@@ -286,13 +299,14 @@ export class ItineraryApprovalService {
       before: previewRows(loaded.before, days, names), after: previewRows(planned, days, names), apiRequests: 0 };
   }
 
-  async apply(quote: string, reviewId: number, actor: number) {
+  async apply(quote: string, reviewId: number, actor: number, manualFitConfirmed = false) {
     this.guard();
     const review = await this.db.dvi_destination_planning_runs.findFirst({ where: {
       id: reviewId, scope: quote, actor_id: actor, kind: operation.review,
     } });
     if (!review?.request) throw new NotFoundException('Approval review not found.');
     const ticket = review.request as unknown as ReviewTicket;
+    if (ticket.draft.kind === 'manual-fit' && !manualFitConfirmed) throw stale('Confirm from the manual fit review.');
     const previous = await this.applied(this.db, quote, ticket.draft);
     if (previous) return { state: 'applied', id: previous.id, duplicate: true, apiRequests: 0 };
     if (Date.now() - review.created_at.getTime() >= REVIEW_MINUTES * 60000) throw stale('The approval review expired. Review the draft again.');
@@ -350,11 +364,12 @@ export class ItineraryApprovalService {
           reason: decision.selection.reason, apiRequests: 0, baseline: loaded.baseline };
       }
       const planned = await planApprovedHotspotRebuild(tx, loaded.plan, actor, days, loaded.before);
-      if (automatic?.requested.length) {
+      const manualRequested = loaded.manualFit ? [loaded.manualFit.selected] : automatic?.requested;
+      if (manualRequested?.length) {
         const alreadySaved = new Set(loaded.before.timeline.filter(row => row.status === 1 && row.deleted === 0 && row.item_type === 4)
           .map(row => row.hotspot_ID));
         for (const row of planned.timeline) {
-          if (row.status === 1 && row.deleted === 0 && row.item_type === 4 && row.hotspot_ID && automatic.requested.includes(row.hotspot_ID) &&
+          if (row.status === 1 && row.deleted === 0 && row.item_type === 4 && row.hotspot_ID && manualRequested.includes(row.hotspot_ID) &&
               !alreadySaved.has(row.hotspot_ID)) row.hotspot_plan_own_way = 1;
         }
       }
@@ -373,7 +388,7 @@ export class ItineraryApprovalService {
         throw stale('The rebuild changed a day outside the approved scope. The rebuild was rolled back.');
       }
       const revision = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.applied, scope: quote, actor_id: actor,
-        context_hash: approvalHash(draft), request: destinationJson({ draft, reviewId: review?.id, planId, automatic: winningEvidence }),
+        context_hash: approvalHash(draft), request: destinationJson({ draft, reviewId: review?.id, planId, automatic: winningEvidence ?? (loaded.manualFit ? { source: 'manual', trigger: 'manual', requested: [loaded.manualFit.selected], apiRequests: 1 } : undefined) }),
         snapshot: destinationJson({ before: loaded.before, after: saved, afterHash: approvalHash(afterAll), protectedHash: state.hash, routeIds: loaded.routeIds }),
         result: destinationJson({ days: days.map(({ day, policy, proposed }) => ({
           day: day.day, routeId: day.routeId, date: day.date, policy, proposed, roadKm: proposed.road!.km,
@@ -381,12 +396,14 @@ export class ItineraryApprovalService {
           opening: day.candidates.filter(candidate => candidate.hours === 'official' && proposed.stops.some(stop => stop.id === candidate.id))
             .map(({ id, windows }) => ({ id, windows })),
         })), ...(automatic && { learn: automaticDecisionDays(loaded.before, saved, days, true, automatic.requested) }),
-          apiRequests: automatic?.apiRequests ?? 0, ...(learnComparison && { comparison: learnComparison }) }) } });
-      if (winningEvidence && !winningEvidence.requested.length) {
+          ...(loaded.manualFit && { learn: automaticDecisionDays(loaded.before, saved, days, true, [loaded.manualFit.selected]).map(day => ({
+            ...day, warnings: ['Find fit with AI. ' + loaded.manualFit!.reason, ...day.warnings],
+          })) }), apiRequests: loaded.manualFit ? 1 : automatic?.apiRequests ?? 0, ...(learnComparison && { comparison: learnComparison }) }) } });
+      if (draft.kind !== 'manual-fit' && winningEvidence && !winningEvidence.requested.length) {
         await saveAutomaticSequence(tx, draft.kind, days.map(day => day.roads), Array.from(loaded.reserve ?? []),
           days.map(day => day.validation.placed), winningEvidence.source, winningEvidence.runId, actor);
       }
-      const templateIds = itineraryAiTemplatePublishingEnabled() && loaded.reusableAi &&
+      const templateIds = draft.kind !== 'manual-fit' && itineraryAiTemplatePublishingEnabled() && loaded.reusableAi &&
         (winningEvidence ? winningEvidence.source === 'ai' && !winningEvidence.requested.length : compareSavedSightseeing(days).improved)
         ? await this.templates.saveApprovedAi(tx, { applicationId: revision.id, draft, actor, days }) : [];
       return { state: 'applied', id: revision.id, duplicate: false, apiRequests: 0, source: winningEvidence?.source,
