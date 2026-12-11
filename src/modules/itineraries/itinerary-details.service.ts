@@ -27,7 +27,7 @@ import {
 } from './utils/entry-ticket-breakdown.util';
 import { ItineraryDetailsVehicleKmService } from './services/itinerary-details-vehicle-km.service';
 import { getFinalTerminalDepartureText } from './utils/final-terminal-departure-text.util';
-import { shouldOmitSyntheticDepartureStart } from './utils/departure-timeline-display.util';
+import { resolveDirectAirportHotelPickup, shouldOmitSyntheticDepartureStart } from './utils/departure-timeline-display.util';
 import { canOfferAirportLeisureFitHere } from './utils/departure-fit-here-policy.util';
 import { getTransportEarlyArrivalMessage } from './transport-early-arrival';
 import { readTransportTripType, type TransportTripType } from './transport-trip-type';
@@ -65,6 +65,7 @@ import {
   resolveHouseboatSightseeingDay,
 } from './engines/helpers/timeline-travel-data.service';
 import { TimelineRoutePolicyService } from './engines/helpers/timeline-route-policy.service';
+import { isPlanAirportDepartureRoute } from './engines/helpers/timeline-arrival-hotel-decision.service';
 import { TimeConverter } from './engines/helpers/time-converter';
 
 // ---------------------------------------------------------------------------
@@ -4572,14 +4573,26 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             if (!airportDeadlineConflict) continue;
           }
 
+          const previousRoute = routes[index - 1];
+          const isEstimatedPickup = conflictReason.includes('Airport pickup estimate from saved route location');
+          const hotelPickup = previousRoute && !isVehicleOnly && index === routes.length - 1 &&
+            isPlanAirportDepartureRoute(route, plan) &&
+            timelineRoutePolicy.isSameCity(previousRoute.next_visiting_location ?? '', route.location_name ?? '')
+            ? resolveDirectAirportHotelPickup(
+                routeHotspots,
+                routeHotelMap.get(previousRoute.itinerary_route_ID)?.hotel_name,
+                isEstimatedPickup,
+              )
+            : null;
+
           segments.push({
             type: 'travel' as const,
-            from: previousStopName,
+            from: hotelPickup ?? previousStopName,
             to: toName,
             timeRange: this.getTravelTimeRangeWithDuration(startTimeText, endTimeText, travelDuration),
             distance: travelDistance,
             duration: this.formatDuration(travelDuration),
-            note: String((rh as any).conflict_reason ?? (rh as any).conflictReason ?? '').includes('Airport pickup estimate from saved route location')
+            note: isEstimatedPickup
               ? 'Estimated pickup from saved route location. Verify hotel pickup before booking.' : 'This may vary due to traffic conditions',
             departureText: finalTerminalDepartureText,
             isConflict: airportDeadlineConflict || (rh as any).isConflict === true,
