@@ -60,6 +60,7 @@ function assertEditable(state: Awaited<ReturnType<typeof protectedItineraryState
 
 function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<number, string>) {
   return days.map(({ day, policy, proposed, warnings }) => {
+    const venues = new Map(day.candidates.map(venue => [venue.id, venue]));
     const timeline = rows.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
       .sort((a, b) => a.hotspot_order! - b.hotspot_order!);
     const departure = day.departureKind !== null;
@@ -69,6 +70,8 @@ function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<numbe
       destination: day.points.at(-1)?.name, pickup: day.points[0]?.name, warnings,
       arrival: arrival ? approvedWallClock(arrival.hotspot_end_time!) : null, plannedArrival: proposed.arrival,
       timeline: timeline.map(row => {
+        const visit = row.item_type === 4;
+        const venue = visit ? venues.get(row.hotspot_ID) : undefined;
         const isTravel = [3, 5, 7].includes(row.item_type!) && row.allow_break_hours !== 1;
         const name = row.via_location_name || names.get(row.hotspot_ID ?? 0) ||
           (row.item_type === 4 ? `Hotspot #${row.hotspot_ID}` : row.item_type === 6 ? 'Hotel arrival' :
@@ -76,6 +79,7 @@ function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<numbe
               isTravel ? 'Travel' : row.item_type === 1 ? 'Arrival / rest' : row.allow_break_hours === 1 ? 'Waiting' : 'Transfer');
         return { kind: row.item_type === 4 ? 'Visit' : row.allow_via_route ? 'Required via' : isTravel ? 'Drive' :
           row.item_type === 6 ? 'Arrival' : 'Break', name,
+        ...(visit && { hotspotId: row.hotspot_ID, openingWindows: venue?.windows ?? [], hoursStatus: venue?.hours ?? 'unknown' }),
         start: approvedWallClock(row.hotspot_start_time!), end: approvedWallClock(row.hotspot_end_time!),
         km: isTravel ? Number.parseFloat(row.hotspot_travelling_distance ?? '') || 0 : null,
         road: isTravel && row.hotspot_traveling_time ? approvedWallClock(row.hotspot_traveling_time) : null };
