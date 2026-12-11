@@ -35,3 +35,17 @@ export async function shouldSwapForClosingTime<T, S>(
   const afterNext = await project(next, state);
   return !!afterNext && !!(await project(first, afterNext));
 }
+
+/** Both legs must validate and the visit we're waiting for must keep its original end time. */
+export async function visitDuringOpeningWait<T extends { hotspot_priority?: number }, S extends { time: string }>(
+  candidates: T[], anchor: T, cursor: S, anchorEnd: string,
+  project: (stop: T, from: S) => Promise<S | undefined>,
+) {
+  const rank = (stop: T) => Number(stop.hotspot_priority) > 0 ? Number(stop.hotspot_priority) : Infinity;
+  for (const stop of [...candidates].sort((a, b) => rank(a) - rank(b))) {
+    const afterStop = await project(stop, cursor);
+    if (!afterStop) continue;
+    const afterAnchor = await project(anchor, afterStop);
+    if (afterAnchor?.time === anchorEnd) return stop;
+  }
+}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadSightseeingLegs, shouldSwapForClosingTime } from '../src/modules/itineraries/engines/helpers/automatic-sightseeing-roads';
+import { loadSightseeingLegs, shouldSwapForClosingTime, visitDuringOpeningWait } from '../src/modules/itineraries/engines/helpers/automatic-sightseeing-roads';
 
 test('the selector uses the directional buffered road time once and skips missing legs', async () => {
   const airport = { lat: 8.49, lon: 76.91 }, temple = { lat: 8.48, lon: 76.94 };
@@ -24,4 +24,19 @@ test('change priority order only when reversing the pair saves both full visits'
   assert.equal(await shouldSwapForClosingTime(990, 750, { time: 676 }, project, missesPalaceClosing), true);
   assert.equal(await shouldSwapForClosingTime(990, 750, { time: 600 }, project, missesPalaceClosing), false);
   assert.equal(await shouldSwapForClosingTime(780, 750, { time: 676 }, project, missesPalaceClosing), false);
+});
+
+test('fill an opening wait only when the onward leg preserves the full anchor visit', async () => {
+  const beach = { hotspot_priority: 4 }, museum = { hotspot_priority: 5 }, temple = { hotspot_priority: 232 };
+  const start = { time: '14:45:00' };
+  const project = async (stop: typeof temple, from: typeof start) => {
+    if (stop === beach) return { time: '16:09:00' };
+    if (stop === museum) return { time: '16:55:00' };
+    return { time: from.time === '16:09:00' ? '18:30:00' : '18:31:00' };
+  };
+  const end = '18:30:00';
+  assert.equal(await visitDuringOpeningWait([museum, beach], temple, start, end, project), beach);
+  assert.equal(await visitDuringOpeningWait([museum], temple, start, end, project), undefined);
+  assert.equal(await visitDuringOpeningWait([beach], temple, start, end, async () => undefined), undefined);
+  assert.equal(await visitDuringOpeningWait([], temple, start, end, project), undefined);
 });

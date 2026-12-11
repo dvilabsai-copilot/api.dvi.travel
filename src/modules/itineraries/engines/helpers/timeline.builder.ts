@@ -48,7 +48,7 @@ import { DayTimeSlot, TimelineSlotPolicyService } from './timeline-slot-policy.s
 import { TimelineRejectionPolicyService } from './timeline-rejection-policy.service';
 import { ArrivalPolicyDecisionState, TimelineDataAccessService } from './timeline-data-access.service';
 import { TimelineTravelDataService } from './timeline-travel-data.service';
-import { loadSightseeingLegs, shouldSwapForClosingTime } from './automatic-sightseeing-roads';
+import { loadSightseeingLegs, shouldSwapForClosingTime, visitDuringOpeningWait } from './automatic-sightseeing-roads';
 import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasibility.service';
 import { TimelineCandidatePolicyService } from './timeline-candidate-policy.service';
 import { TimelineDay1SourceFallbackService } from './timeline-day1-source-fallback.service';
@@ -5773,6 +5773,32 @@ if (!sharedFeasibility.feasible) {
           }
         }
 
+        if (isFillerPass && scheduledRoadLeg && sharedFeasibility.usedWaitUntilOpen &&
+            this.canonicalCityKey(sourceCity) === this.canonicalCityKey(destinationCity) &&
+            !protectedStrictSlots.length && !this.isShoppingHotspotType(hotspotType)) {
+          const later = hotspotsToTry.slice(hsIdx + 1).filter(candidate => {
+            const id = candidate.hotspot_ID;
+            if (id === hotspotId || isHotspotAlreadyPlanned(id) || directionBucket(candidate) !== directionBucket(sh) ||
+                reservedExplicitViaIdToRoute.has(id) || automaticVenueConflict(id, candidate) ||
+                findReviewedSightseeingAlias(id, [hotspotId]) ||
+                this.isShoppingHotspotType(String(hotspotMap.get(id)?.hotspot_type || ''))) return false;
+            return !shouldDeferSameCityAutomaticCandidate({ candidate: sh, context: sameCityRoutePolicyContext,
+              config: sameCityHotspotPolicyConfig, scheduledCount: sameCityScheduledCount + Number(isSameCityAutomaticCandidate(candidate)),
+              softTarget: sameCityDailySoftTarget, isLocalCandidate: isSameCityAutomaticCandidate(sh) });
+          });
+          const extra = await visitDuringOpeningWait(later, sh,
+            { time: currentTime, location: currentLocationName, coords: currentCoords }, timeAfterSightseeing, projectRoadVisit);
+          if (extra) {
+            // Re-enter the normal admission and persistence path for both visits.
+            hotspotsToTry = [...hotspotsToTry];
+            hotspotsToTry.splice(hotspotsToTry.indexOf(extra, hsIdx + 1), 1);
+            hotspotsToTry.splice(hsIdx, 0, extra);
+            this.logBookingRule({ rule: 'TRY_VISIT_DURING_OPENING_WAIT', planId, routeId: route.itinerary_route_ID,
+              hotspotId: extra.hotspot_ID, waitingForId: hotspotId, preservedStart: timeAfterTravel, preservedEnd: timeAfterSightseeing });
+            hsIdx--;
+            continue;
+          }
+        }
         distanceCalcCount++;
 
         if (tracePhpIncludeFlow) {
