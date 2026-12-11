@@ -250,7 +250,7 @@ function enforceEarlyMorningDirectFirstRoute(
   );
 }
 
-function routeShapeSignature(route: any): string {
+function routeShapeSignature(route: any, includeExploreDestination = true): string {
   const viaRoutes = Array.isArray(route?.via_routes)
     ? route.via_routes.map((viaRoute: any) => [
       normalizeRouteNumber(viaRoute?.itinerary_via_location_ID ?? viaRoute?.locationId ?? viaRoute?.id),
@@ -267,7 +267,7 @@ function routeShapeSignature(route: any): string {
     normalizeRouteDate(route?.itinerary_route_date ?? route?.date),
     normalizeRouteText(route?.location_name ?? route?.source),
     normalizeRouteText(route?.next_visiting_location ?? route?.destination ?? route?.next),
-    normalizeRouteNumber(route?.direct_to_next_visiting_place ?? route?.directVisit),
+    includeExploreDestination ? normalizeRouteNumber(route?.direct_to_next_visiting_place ?? route?.directVisit) : null,
     normalizeRouteText(route?.via_route ?? route?.via),
     viaRoutes,
   ].join('|');
@@ -337,13 +337,42 @@ export function hasItineraryRouteChanged(
       ? { ...previous, via_route: '', via: '', via_routes: [], direct_to_next_visiting_place: 0, directVisit: 'No' }
       : previous);
   });
-  const nextShape = nextRoutes.map(routeShapeSignature);
+  const nextShape = nextRoutes.map(route => routeShapeSignature(route));
 
   if (previousShape.length !== nextShape.length) return true;
   if (previousShape.some((value, index) => value !== nextShape[index])) return true;
 
   return Boolean(previousPlan && nextPlan) &&
     planRouteShapeSignature(previousPlan) !== planRouteShapeSignature(nextPlan);
+}
+
+/** A sightseeing-only toggle keeps the stay and the other days' timelines intact. */
+export function getExploreDestinationEdit(
+  previousRoutes: any[],
+  nextRoutes: CreateItineraryDto['routes'],
+  previousPlan: any,
+  nextPlan: CreateItineraryDto['plan'],
+): { routeId: number; directVisit: number } | undefined {
+  if (previousRoutes.length !== nextRoutes.length ||
+      planRouteShapeSignature(previousPlan) !== planRouteShapeSignature(nextPlan)) return;
+
+  let edit: { routeId: number; directVisit: number } | undefined;
+  for (const [index, previous] of previousRoutes.entries()) {
+    const next = nextRoutes[index];
+    if (previous.no_of_days !== next.no_of_days ||
+        routeShapeSignature(previous, false) !== routeShapeSignature(next, false) ||
+        hasDailyVehicleUsageChanged(previous, next) ||
+        (typeof next.prefer_houseboats === 'boolean' && next.prefer_houseboats !== Boolean(previous.prefer_houseboats)) ||
+        (next.route_start_time && normalizeWallClockTime(next.route_start_time) !== normalizeWallClockTime(previous.route_start_time)) ||
+        (next.route_end_time && normalizeWallClockTime(next.route_end_time) !== normalizeWallClockTime(previous.route_end_time))) return;
+
+    const directVisit = next.direct_to_next_visiting_place;
+    if (Number(previous.direct_to_next_visiting_place || 0) === directVisit) continue;
+    if (edit || previous.vehicle_usage === 'STANDBY' || previous.prefer_houseboats ||
+        (directVisit !== 0 && directVisit !== 1)) return;
+    edit = { routeId: previous.itinerary_route_ID, directVisit };
+  }
+  return edit;
 }
 
 /**
@@ -1102,6 +1131,16 @@ const previousEndTime =
         earlyArrivalChanged = !marker || previousStartTime !== requestedStart;
       }
 
+      const exploreDestinationEdit = routeChanged && !shouldOptimizeRoute &&
+        !vehicleSelectionChanged && !roomCountChanged && !occupancyChanged && !mealPlanChanged &&
+        !hotelCategoryChanged && !earlyArrivalChanged &&
+        Number(previousRoutePlan?.itinerary_preference) === Number(dto.plan.itinerary_preference) &&
+        previousStartTime === requestedStart &&
+        previousEndTime === normalizeWallClockTime(dto.plan.trip_end_date)
+        ? getExploreDestinationEdit(oldRoutesWithViaRoutes, dto.routes, previousRoutePlan, dto.plan)
+        : undefined;
+      if (exploreDestinationEdit) routeChanged = false;
+
       const changeFlags = { routeChanged, vehicleSelectionChanged, roomCountChanged, occupancyChanged, mealPlanChanged, hotelCategoryChanged, earlyArrivalChanged };
       const reasons = getHotelAvailabilityResetReasons(changeFlags);
       // Linked draft usage edits must not create a new quote revision or rebuild its stay geometry.
@@ -1258,6 +1297,12 @@ stepStartedAt = this.logItineraryApiTiming({
           }
         }
       }
+      if (exploreDestinationEdit) {
+        await tx.dvi_itinerary_route_details.update({
+          where: { itinerary_route_ID: exploreDestinationEdit.routeId },
+          data: { direct_to_next_visiting_place: exploreDestinationEdit.directVisit, updatedon: new Date() },
+        });
+      }
       const houseboatPreferenceRouteIds: number[] = [];
       const vehicleUsageRouteIds: number[] = [];
       if (!shouldRebuildRouteData) {
@@ -1291,10 +1336,15 @@ stepStartedAt = this.logItineraryApiTiming({
         }
       }
 
+      const scopedExploreRouteId = !viaSelectionChanged && !itineraryStartTimeChanged && !itineraryEndTimeChanged
+        ? exploreDestinationEdit?.routeId
+        : undefined;
+
 // A time-only edit must preserve the existing route structure/IDs,
 // but its persisted travel/hotspot timeline must be regenerated.
 const shouldRebuildTimeline =
   shouldRebuildRouteData ||
+  Boolean(exploreDestinationEdit) ||
   viaSelectionChanged ||
   itineraryStartTimeChanged ||
   itineraryEndTimeChanged ||
@@ -1361,7 +1411,9 @@ const shouldRebuildTimeline =
       }
 
       const rebuildingManualDays = shouldResetManualHotspotsForFullRebuild && shouldRebuildRouteData;
-      let preserveManualRouteIds = rebuildingManualDays
+      let preserveManualRouteIds = exploreDestinationEdit
+        ? oldRoutes.map(route => route.itinerary_route_ID)
+        : rebuildingManualDays
         ? oldRoutes.map(route => route.itinerary_route_ID)
         : vehicleUsageRouteIds.length > 0 && !shouldRebuildRouteData
           ? oldRoutes.filter(route => route.vehicle_usage === 'ACTIVE' &&
@@ -1998,8 +2050,16 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
         await this.hotspotEngine.rebuildRouteHotspots(
           tx,
           planId,
-          existingHotspotsWithDates,
-          { osrmRouteCache: hotspotBuild.osrmRouteCache },
+          scopedExploreRouteId ? existingHotspotsWithDates.filter(row =>
+            row.itinerary_route_ID !== scopedExploreRouteId || row.hotspot_plan_own_way === 1,
+          ) : existingHotspotsWithDates,
+          {
+            osrmRouteCache: hotspotBuild.osrmRouteCache,
+            ...(scopedExploreRouteId ? {
+              scopeToRouteId: scopedExploreRouteId,
+              preserveExistingHotspots: false,
+            } : {}),
+          },
         );
         const cleanedManualVisitCount = await finalizeRebuiltHotspotVisits(
           tx,
@@ -2051,6 +2111,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
   houseboatPreferenceRouteIds,
   vehicleUsageRouteIds,
   viaSelectionChanged,
+  exploreDestinationChanged: Boolean(exploreDestinationEdit),
   vehicleSelectionChanged,
   roomCountChanged,
   occupancyChanged,
@@ -2105,7 +2166,8 @@ const shouldRebuildVehicleRates = shouldBuildVehicles && (
   result.vehicleSelectionChanged ||
   (result.houseboatPreferenceRouteIds?.length ?? 0) > 0 ||
   (result.vehicleUsageRouteIds?.length ?? 0) > 0 ||
-  result.viaSelectionChanged
+  result.viaSelectionChanged ||
+  result.exploreDestinationChanged
 );
 
     if (shouldRebuildVehicleRates) {

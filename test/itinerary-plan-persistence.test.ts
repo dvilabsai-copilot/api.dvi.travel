@@ -5,6 +5,7 @@ import {
   finalizeRebuiltHotspotVisits,
   unchangedManualDayMap,
   getHotelAvailabilityResetReason,
+  getExploreDestinationEdit,
   hasItineraryHotelCategoryChanged,
   hasItineraryMealPlanChanged,
   hasItineraryOccupancyChanged,
@@ -119,6 +120,48 @@ test('manual visits follow regenerated route IDs only on matching active days', 
   }
   assert.equal(unchangedManualDayMap([day], [], new Map(), new Map()).size, 0);
   assert.equal(unchangedManualDayMap([day], [copy, { ...copy, itinerary_route_ID: 22 }], new Map(), new Map()).size, 0);
+});
+
+test('a Day 3 Explore Destination edit preserves the stay and targets the saved route', () => {
+  const plan = {
+    trip_start_date: '2026-08-02T08:00:00+05:30',
+    trip_end_date: '2026-08-05T11:00:00+05:30',
+    arrival_point: 'Chennai Airport', departure_point: 'Pondicherry Airport',
+    no_of_days: 4, no_of_nights: 3,
+  };
+  const cities = ['Chennai Airport', 'Chennai', 'Mahabalipuram', 'Pondicherry', 'Pondicherry Airport'];
+  const saved = cities.slice(0, -1).map((city, index) => ({
+    itinerary_route_ID: 40 + index, no_of_days: index + 1,
+    itinerary_route_date: new Date(Date.UTC(2026, 7, 2 + index)),
+    location_name: city, next_visiting_location: cities[index + 1],
+    direct_to_next_visiting_place: index === 2 ? 1 : 0,
+    route_start_time: new Date('1970-01-01T08:00:00Z'),
+    vehicle_usage: 'ACTIVE',
+  }));
+  const requested = saved.map((row, index) => ({
+    ...row,
+    itinerary_route_date: row.itinerary_route_date.toISOString(),
+    vehicle_usage: undefined,
+    route_start_time: undefined,
+    direct_to_next_visiting_place: 0,
+    via_routes: [],
+  }));
+  const check = (routes: typeof requested, nextPlan = plan) =>
+    getExploreDestinationEdit(saved, routes, plan, nextPlan as any);
+
+  assert.deepEqual(check(requested), { routeId: 42, directVisit: 0 });
+  assert.equal(check(requested.map((route, index) =>
+    index === 2 ? { ...route, direct_to_next_visiting_place: 1 } : route)), undefined);
+  assert.equal(check([]), undefined);
+  assert.equal(check(requested, { ...plan, no_of_nights: 4 }), undefined);
+  for (const change of [
+    { next_visiting_location: 'Cuddalore' }, { no_of_days: 5 },
+    { route_start_time: '09:00:00' }, { prefer_houseboats: true }, { vehicle_usage: 'STANDBY' },
+    { direct_to_next_visiting_place: 1 }, { via_route: 'Kalpakkam' },
+  ]) {
+    assert.equal(check(requested.map((route, index) =>
+      index === 1 ? { ...route, ...change } as typeof route : route)), undefined);
+  }
 });
 
 test('route reset detection ignores regenerated route IDs when the stay shape is unchanged', () => {
