@@ -1,0 +1,94 @@
+import { NotFoundException } from '@nestjs/common';
+import type { PrismaService } from '../../../prisma.service';
+import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
+import type { DailyOptimizationContextService } from './daily-optimization-context';
+import type { DraftRoadContext, SavedDay } from './daily-optimization.types';
+import type { ApprovalDraft } from './itinerary-approval.service';
+import { proposedRoadShapes, type RoutedLeg } from './trip-advisor-road';
+
+type Row = RebuildRows['timeline'][number];
+type Stop = { kind: 'start' | 'end' | 'visit' | 'via'; name: string; point: SavedDay['points'][number]['point'];
+  hotspotId: number | null; start: number | null; end: number | null; manual?: boolean;
+  incoming: { start: number | null; end: number | null; km: number | null } | null };
+const minutes = (value: Date | string | null) => value == null ? null : Math.floor(approvedWallClock(value));
+
+export function savedRouteStops(day: SavedDay, timeline: Row[]): Stop[] {
+  const rows = timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
+    .sort((a, b) => (minutes(a.hotspot_start_time) ?? Infinity) - (minutes(b.hotspot_start_time) ?? Infinity)
+      || (minutes(a.hotspot_end_time) ?? Infinity) - (minutes(b.hotspot_end_time) ?? Infinity)
+      || a.route_hotspot_ID - b.route_hotspot_ID);
+  if (!rows.length) return [];
+  const points = new Map(day.points.map(p => [p.ref, p]));
+  const pickup = minutes(rows[0].hotspot_start_time);
+  const stops: Stop[] = [{ kind: 'start', name: points.get('start')?.name || day.route.from,
+    point: points.get('start')?.point ?? null, hotspotId: null, start: pickup, end: pickup, incoming: null }];
+  let drive: Row | undefined;
+  const incoming = (r?: Row) => r ? { start: minutes(r.hotspot_start_time), end: minutes(r.hotspot_end_time),
+    km: r.hotspot_travelling_distance == null ? null : Number(r.hotspot_travelling_distance) } : null;
+  for (const row of rows) {
+    const end = minutes(row.hotspot_end_time);
+    if (row.allow_via_route && !row.allow_break_hours) {
+      const via = day.vias.find(p => p.name.toLowerCase() === row.via_location_name?.trim().toLowerCase());
+      stops.push({ kind: 'via', name: row.via_location_name || 'Via', point: via?.point ?? null,
+        hotspotId: null, start: end, end, incoming: incoming(row) });
+      drive = undefined;
+    } else if (row.item_type === 3 && !row.allow_break_hours) {
+      drive = row;
+    } else if (row.item_type === 4 && row.hotspot_ID > 0) {
+      const place = points.get('h' + row.hotspot_ID);
+      stops.push({ kind: 'visit', name: place?.name || 'Hotspot #' + row.hotspot_ID, point: place?.point ?? null,
+        hotspotId: row.hotspot_ID, manual: row.hotspot_plan_own_way === 1, start: minutes(row.hotspot_start_time),
+        end, incoming: drive && (!drive.hotspot_ID || drive.hotspot_ID === row.hotspot_ID) ? incoming(drive) : null });
+      drive = undefined;
+    } else if ([5, 7].includes(row.item_type) && !row.allow_break_hours) {
+      stops.push({ kind: 'end', name: points.get('end')?.name || day.route.to, point: points.get('end')?.point ?? null,
+        hotspotId: null, start: end, end, incoming: incoming(row) });
+      drive = undefined;
+    } else if (row.item_type === 6 && stops.at(-1)?.kind !== 'end') {
+      stops.push({ kind: 'end', name: points.get('end')?.name || day.route.to, point: points.get('end')?.point ?? null,
+        hotspotId: null, start: end, end, incoming: null });
+    }
+  }
+  return stops;
+}
+
+async function historicalDay(db: PrismaService, quote: string, planId: number, day: number, draft: ApprovalDraft) {
+  if (draft.kind === 'daily') {
+    const where = { quote_id: quote, plan_id: planId };
+    const row = await db.dvi_daily_optimization_drafts.findFirst({ where: { ...where, id: draft.id }, select: { root_id: true, road_context: true } });
+    const root = row?.root_id ? await db.dvi_daily_optimization_drafts.findFirst({ where: { ...where, id: row.root_id }, select: { road_context: true } }) : row;
+    return (root?.road_context as unknown as DraftRoadContext | null)?.day;
+  }
+  const row = await db.dvi_destination_planning_runs.findFirst({ where: { scope: quote, id: draft.id,
+    kind: draft.kind === 'manual-fit' ? 'manual-ai-fit' : 'stay' }, select: { snapshot: true } });
+  const snapshot = row?.snapshot as unknown as { context?: DraftRoadContext; days?: DraftRoadContext[] } | null;
+  return snapshot?.context?.day ?? snapshot?.days?.find(d => d.day.day === day)?.day;
+}
+
+export async function readLearnRouteMap(db: PrismaService, context: DailyOptimizationContextService, quote: string, number: number,
+  revision?: { id: number; side: 'before' | 'after' }) {
+  let stops: Stop[];
+  let savedRoads: RoutedLeg[] | undefined;
+  if (revision) {
+    const plan = await db.dvi_itinerary_plan_details.findFirst({ where: { itinerary_quote_ID: quote, deleted: 0 },
+      orderBy: { itinerary_plan_ID: 'desc' }, select: { itinerary_plan_ID: true } });
+    if (!plan) throw new NotFoundException();
+    const run = await db.dvi_destination_planning_runs.findFirst({ where: { id: revision.id, scope: quote, kind: 'apply',
+      request: { path: '$.planId', equals: plan.itinerary_plan_ID } }, select: { request: true, snapshot: true } });
+    const request = run?.request as unknown as { draft?: ApprovalDraft; reviewId?: number } | null;
+    const snapshot = run?.snapshot as unknown as { before: RebuildRows; after: RebuildRows } | null;
+    const day = request?.draft && await historicalDay(db, quote, plan.itinerary_plan_ID, number, request.draft);
+    if (!day || day.day !== number || !snapshot?.[revision.side]?.timeline) throw new NotFoundException('Saved route history unavailable.');
+    stops = savedRouteStops(day, snapshot[revision.side].timeline);
+    if (revision.side === 'after' && request?.draft?.kind === 'manual-fit' && request.reviewId) {
+      const review = await db.dvi_destination_planning_runs.findFirst({ where: { id: request.reviewId, scope: quote, kind: 'apply-review' }, select: { snapshot: true } });
+      savedRoads = (review?.snapshot as unknown as { mappedLegs?: RoutedLeg[] } | null)?.mappedLegs;
+    }
+  } else {
+    const { planId, day } = await context.load(quote, number);
+    const rows = await db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId, itinerary_route_ID: day.routeId, deleted: 0, status: 1 } });
+    stops = savedRouteStops(day, rows);
+  }
+  const legs = savedRoads?.length === stops.length - 1 ? savedRoads : await proposedRoadShapes(stops.map(stop => stop.point));
+  return { stops, legs };
+}

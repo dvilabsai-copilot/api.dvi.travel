@@ -3,6 +3,9 @@ import { ApiBearerAuth, ApiOperation, ApiParam, ApiQuery, ApiTags } from '@nestj
 import { ItineraryScenarioSourceService } from './itinerary-scenario-source.service';
 import { ItineraryAccessService, type ItineraryViewer } from './services/itinerary-access.service';
 import { AutomaticHotspotPreviewService } from './services/automatic-hotspot-preview.service';
+import { PrismaService } from '../../prisma.service';
+import { DailyOptimizationContextService } from './services/daily-optimization-context';
+import { readLearnRouteMap } from './services/learn-route-map';
 import type { VisitPreference } from './services/automatic-hotspot-preview.optimizer';
 import { isPreviewDate } from './services/automatic-hotspot-reuse';
 
@@ -13,7 +16,7 @@ type PreviewRequest = { hostname: string; user?: ItineraryViewer & { isImpersona
 @Controller('itineraries')
 export class ItineraryScenarioSourceController {
   constructor(private readonly sourceService: ItineraryScenarioSourceService, private readonly autoPreview: AutomaticHotspotPreviewService,
-    private readonly access: ItineraryAccessService) {}
+    private readonly access: ItineraryAccessService, private readonly db: PrismaService, private readonly dayContext: DailyOptimizationContextService) {}
 
   private checkPreviewAccess(req: PreviewRequest, quoteId: string, day: number) {
     const stagingHosts = ['staging.dvi.travel', 'sb.dvi.travel'];
@@ -59,6 +62,24 @@ export class ItineraryScenarioSourceController {
     return this.autoPreview.preview(quoteId, day, preferences, testKey, body?.previewDate);
   }
 
+  private async assertLearnAccess(quoteId: string, req: PreviewRequest) {
+    if (!/^[a-z0-9-]{1,60}$/i.test(quoteId)) throw new BadRequestException('Invalid quotation.');
+    if (!req.user) throw new ForbiddenException();
+    const access = await this.access.getQuoteAccessDecision(quoteId, req.user);
+    if (!access.exists || !access.allowed) throw new NotFoundException();
+  }
+
+  @Get('hotspot-scenario-md/:quoteId/map/:day')
+  @Header('Cache-Control', 'no-store')
+  async getLearnMap(@Param('quoteId') quoteId: string, @Param('day', ParseIntPipe) day: number,
+    @Query('version') version: string | undefined, @Req() req: PreviewRequest) {
+    await this.assertLearnAccess(quoteId, req);
+    if (day < 1 || day > 60) throw new BadRequestException('Invalid itinerary day.');
+    const match = version?.match(/^([1-9]\d{0,9})-(before|after)$/);
+    if (version !== undefined && !match) throw new BadRequestException('Invalid route version.');
+    return readLearnRouteMap(this.db, this.dayContext, quoteId, day, match ? { id: Number(match[1]), side: match[2] as 'before' | 'after' } : undefined);
+  }
+
   @Get('hotspot-scenario-md/:quoteId')
   @Header('Cache-Control', 'no-store')
   @ApiOperation({
@@ -71,10 +92,7 @@ export class ItineraryScenarioSourceController {
     @Req() req: PreviewRequest,
     @Query('day') day?: string,
   ) {
-    if (!/^[a-z0-9-]{1,60}$/i.test(quoteId)) throw new BadRequestException('Invalid quotation.');
-    if (!req.user) throw new ForbiddenException();
-    const access = await this.access.getQuoteAccessDecision(quoteId, req.user);
-    if (!access.exists || !access.allowed) throw new NotFoundException();
+    await this.assertLearnAccess(quoteId, req);
     const dayNo = day == null || String(day).trim() === '' ? undefined : Number(day);
     if (dayNo !== undefined && (!Number.isInteger(dayNo) || dayNo < 1 || dayNo > 60)) throw new BadRequestException('Invalid itinerary day.');
     return this.sourceService.getScenarioMarkdown(quoteId, dayNo);

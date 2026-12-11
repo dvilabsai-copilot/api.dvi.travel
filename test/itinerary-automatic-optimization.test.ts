@@ -100,11 +100,12 @@ test('requires independent opt-in for AI template publishing and supports bounde
 test('Learn requires authentication and quote access before reading any decision', async () => {
   let reads = 0;
   const controller = new ItineraryScenarioSourceController({ getScenarioMarkdown: async () => ++reads } as any, {} as any,
-    { getQuoteAccessDecision: async (_quote: string, user: any) => ({ exists: true, allowed: user.role === 1 }) } as any);
+    { getQuoteAccessDecision: async (_quote: string, user: any) => ({ exists: true, allowed: user.role === 1 }) } as any, {} as any, {} as any);
   const request = { hostname: 'staging.dvi.travel', headers: {} };
   assert.notEqual(Reflect.getMetadata('isPublic', controller.getScenarioMarkdown), true);
   await assert.rejects(controller.getScenarioMarkdown('DVI-TEST', request), /Forbidden/);
   await assert.rejects(controller.getScenarioMarkdown('DVI-TEST', { ...request, user: { role: 2 } }), /Not Found/);
+  await assert.rejects(controller.getLearnMap('DVI-TEST', 1, '434-after', { ...request, user: { role: 2 } }), /Not Found/);
   assert.equal(reads, 0);
   assert.equal(await controller.getScenarioMarkdown('DVI-TEST', { ...request, user: { role: 1 } }, '2'), 1);
 });
