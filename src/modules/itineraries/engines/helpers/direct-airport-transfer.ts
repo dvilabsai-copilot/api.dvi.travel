@@ -19,6 +19,7 @@ export async function buildDirectAirportTransfer(
     /** Only a transport-only route may use its exact stored source endpoint. */
     allowStoredSource?: boolean;
     reserveLeisure?: boolean;
+    minimumReportingMarginSeconds?: number;
     verifiedSupplierPickup?: { lat: number; lon: number } | null;
     source: string;
     destination: string;
@@ -43,7 +44,7 @@ export async function buildDirectAirportTransfer(
   const terminal = plannedPair?.to ?? (stored?.destination_location?.trim().toLowerCase() === destination.trim().toLowerCase()
     ? tripPoint(stored?.destination_location_lattitude, stored?.destination_location_longitude) : null);
   const pickup = hotelPickup ?? supplierPoint ?? plannedPair?.from ?? null;
-  const roads = pickup && terminal ? await readRoads([pickup, terminal], undefined, 2000) : null;
+  const roads = pickup && terminal ? await readRoads([pickup, terminal], undefined, 2000, true) : null;
   const leg = roads?.[0]?.[1];
   if (!leg || leg[0] <= 0 || leg[1] <= 0) {
     throw new BadRequestException('Cannot verify the road transfer from the selected hotel to ' + destination + '. Check the hotel and airport route coordinates.');
@@ -52,7 +53,8 @@ export async function buildDirectAirportTransfer(
   const [roadMinutes, km] = leg;
   const tripMinutes = bufferedRoadMinutes(roadMinutes, true);
   const arrivalSeconds = pickupSeconds + tripMinutes * 60;
-  const margin = arrivalMarginMinutes(/\bdomestic\b/i.test(destination) ? 'domestic' : 'international');
+  const margin = Math.max(arrivalMarginMinutes(/\bdomestic\b/i.test(destination) ? 'domestic' : 'international'),
+    Math.ceil((input.minimumReportingMarginSeconds ?? 0) / 60));
   const arrivalTarget = reportDeadlineSeconds - margin * 60;
   const slot = airportTransferSlot({ pickup: pickupSeconds, deadline: reportDeadlineSeconds,
     travel: roadMinutes * 60, buffer: (tripMinutes - roadMinutes) * 60, margin: margin * 60,

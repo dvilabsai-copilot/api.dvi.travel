@@ -3742,8 +3742,8 @@ const strictHotspots = (
         });
 
         // Explicit selections and saved placements keep their own timing and order contracts.
-        const automaticHotels = !isFirstRoute && !isLastRoute && !isHouseboatDay &&
-          Number(plan.itinerary_preference) === 3 && this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity);
+        const automaticHotels = !isLastRoute && !isHouseboatDay && Number(plan.itinerary_preference) === 3 &&
+          (isFirstRoute ? !didHotelFirstCheckin : this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity));
         const automaticDay = (!options?.scopeToRouteId || (automaticHotels && options.preserveExistingHotspots === false)) &&
           !hasExplicitViaRouteOnCurrentRoute &&
           !viaSelectedIds.length && !routeDesiredMovableSet.size &&
@@ -6215,14 +6215,10 @@ if (!sharedFeasibility.feasible) {
             lon: Number((hotspotData as any).hotspot_longitude ?? 0),
           };
 
-          const travelTime = await this.calculateTravelTimeWithCoords(
-            tx,
-            currentLocationName,
-            hotspotLocationName,
-            currentCoords,
-            destCoords,
+          const strictSlotRoadLeg = roadLeg?.(currentCoords, destCoords);
+          const travelTime = strictSlotRoadLeg?.travelTime ?? await this.calculateTravelTimeWithCoords(
+            tx, currentLocationName, hotspotLocationName, currentCoords, destCoords,
           );
-
           const travelSeconds = timeToSeconds(travelTime);
           const currentAbsSeconds = this.toAbsoluteSecondsForRoute(currentTime, routeStartSeconds);
           const lunchSafeTravelStart = reserveLunch && overlapsLunch(currentAbsSeconds, currentAbsSeconds + travelSeconds)
@@ -6294,6 +6290,7 @@ if (!sharedFeasibility.feasible) {
             sourceLocationName: currentLocationName,
             destinationLocationName: hotspotLocationName,
             hotspotId: slot.hotspotId,
+            scheduledRoadLeg: strictSlotRoadLeg,
             fromHotspotId: lastAddedHotspotId ?? undefined,
             sourceCoords: currentCoords,
             destCoords,
@@ -6593,8 +6590,10 @@ if (!sharedFeasibility.feasible) {
                 )
               : currentTime;
 
+ const cycle4RoadLeg = roadLeg?.(currentCoords, destCoords);
  const sharedCycle4Feasibility =
   await this.evaluateCandidateInsertion({
+    scheduledTravelTime: cycle4RoadLeg?.travelTime,
     reserveLunch,
     canFinishLunchHotelTransfer,
     tx,
@@ -6814,6 +6813,7 @@ if (!sharedCycle4Feasibility.feasible) {
               item_type: 3,
               travelLocationType,
               startTime: sharedCycle4Feasibility.lunchTravelStartTime || cycle4ShoppingSchedulingStartTime,
+              scheduledRoadLeg: cycle4RoadLeg,
               userId: createdByUserId,
               sourceLocationName: currentLocationName,
               destinationLocationName: hotspotLocationName,
@@ -8641,33 +8641,51 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
 
         const pickupSeconds = readMorningRouteClock(route.route_start_time);
         const previousRoute = previousRouteByRouteId.get(Number(route.itinerary_route_ID));
+        const dayHasMovement = hotspotRows.some(row => Number(row.itinerary_route_ID) === route.itinerary_route_ID &&
+          ([4, 5, 7].includes(row.item_type) || row.item_type === 3 && !row.allow_break_hours));
+        const verifiedHotelTransferOnly = !isFirstRoute && !isHouseboatDay && Number(plan.itinerary_preference) === 3 &&
+          isTransferOnlyLastRouteByReportDeadline && !dayHasMovement &&
+          (!options?.scopeToRouteId || options.preserveExistingHotspots === false);
         if (
           pickupSeconds !== null && previousRoute && isPlanAirportDepartureRoute(route, plan) &&
           isMorningAirportReportWindow(pickupSeconds, lastRouteArrivalDeadlineSeconds,
             this.extractPlanTimeOfDaySeconds(plan.trip_end_date_and_time)) &&
           this.isSameCity(previousRoute.next_visiting_location || '', sourceCity) &&
-          !this.isSameCity(sourceCity, departureCityName) &&
           !viaSelectedIds.length &&
-          !hotspotRows.some(row => Number(row.itinerary_route_ID) === route.itinerary_route_ID)
+          (verifiedHotelTransferOnly || (!this.isSameCity(sourceCity, departureCityName) &&
+            !hotspotRows.some(row => Number(row.itinerary_route_ID) === route.itinerary_route_ID)))
         ) {
           const hasVia = await tx.dvi_itinerary_via_route_details.count({
             where: { itinerary_route_ID: route.itinerary_route_ID, itinerary_plan_ID: planId, deleted: 0, status: 1 },
           });
           const pickupHotel = hasVia ? null : await this.getHotelDetailsForRoute(tx, planId, previousRoute.itinerary_route_ID);
-          if (pickupHotel?.hotelId) {
-            // A direct transfer starts at the booked pickup, leaving any slack at the airport.
-            hotspotRows.push(await buildDirectAirportTransfer(tx, {
+          const supplierPickup = !hasVia && verifiedHotelTransferOnly && !pickupHotel?.hotelId
+            ? await this.verifiedRouteHotelPoint(tx, planId, previousRoute.itinerary_route_ID, sourceCity) : undefined;
+          if (pickupHotel?.hotelId || supplierPickup) {
+            const transfer = await buildDirectAirportTransfer(tx, {
               planId,
               routeId: route.itinerary_route_ID,
               locationId: route.location_id,
-              hotelId: pickupHotel.hotelId,
+              hotelId: pickupHotel?.hotelId ?? null,
+              verifiedSupplierPickup: supplierPickup,
+              reserveLeisure: verifiedHotelTransferOnly,
+              minimumReportingMarginSeconds: verifiedHotelTransferOnly ? timeToSeconds(await this.distanceHelper.getBufferTime(tx, 2)) : undefined,
               source: sourceCity,
               destination: departureCityName,
               pickupSeconds,
               reportDeadlineSeconds: Math.min(lastRouteArrivalDeadlineSeconds, timeToSeconds(routeEndTime)),
               order,
               userId: createdByUserId,
-            }));
+            });
+            const transferStart = timeToSeconds(TimeConverter.toTimeString(transfer.hotspot_start_time));
+            if (verifiedHotelTransferOnly && transferStart > timeToSeconds(currentTime)) {
+              const leisure = this.buildFreeTimeBreakRow({ planId, routeId: route.itinerary_route_ID, order: order++,
+                startTime: currentTime, endTime: secondsToTime(transferStart), userId: createdByUserId });
+              leisure.via_location_name = 'Leisure / Shopping Time';
+              hotspotRows.push(leisure);
+              transfer.hotspot_order = order;
+            }
+            hotspotRows.push(transfer);
             continue;
           }
         }

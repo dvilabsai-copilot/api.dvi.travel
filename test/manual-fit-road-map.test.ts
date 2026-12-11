@@ -44,6 +44,26 @@ test('automatic scheduling and Learn use the same configured OSRM graph', async 
   }
 });
 
+test('one unsnappable point does not invalidate the dedicated scheduling matrix', async () => {
+  const previous = process.env.ROUTE_OPT_OSRM_ROUTE_URL;
+  process.env.ROUTE_OPT_OSRM_ROUTE_URL = 'http://dedicated.invalid/route/v1/driving';
+  try {
+    let calls = 0;
+    const matrix = await tripAdvisorRoadTable(points, async url => {
+      calls++;
+      if (calls === 1) return Response.json({
+        code: 'NoSegment', message: 'Could not find a matching segment for coordinate 1',
+      }, { status: 400 });
+      assert.doesNotMatch(String(url), /76\.010000/);
+      return Response.json({ code: 'Ok', distances: [[0, 4100], [3900, 0]], durations: [[0, 300], [305, 0]] });
+    }, 2000, true);
+    assert.deepEqual(matrix, [[[0, 0], null, [5, 4.1]], [null, null, null], [[6, 3.9], null, [0, 0]]]);
+  } finally {
+    if (previous === undefined) delete process.env.ROUTE_OPT_OSRM_ROUTE_URL;
+    else process.env.ROUTE_OPT_OSRM_ROUTE_URL = previous;
+  }
+});
+
 test('missing points, incomplete legs and invalid road shapes cannot create invented geometry', async () => {
   let calls = 0;
   assert.equal(await proposedRoadShapes([points[0], null, points[2]], async () => { calls++; throw Error(); }), null);
