@@ -4553,6 +4553,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
  // FIX #2: Validate that DROP_OFF doesn't exceed route end time
           const dropOffEndMins = endTimeText ? this.timeToMinutes(endTimeText) : 0;
 
+          const airportDeadlineConflict = dropOffEndMins > routeEndMins && Number(plan.departure_type) === 1 && /\bairport\b/i.test(String(toName));
           if (dropOffEndMins > routeEndMins) {
  // DROP_OFF row exceeds route end time - suppress it from normal segments
             if (proofQuoteEnabled) {
@@ -4567,8 +4568,8 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
                 reason: 'DROP_OFF exceeds route end time - segment suppressed',
               });
             }
- // Skip this segment - do not emit
-            continue;
+ // Keep late airport travel visible as a conflict, not a synthetic full-day transfer.
+            if (!airportDeadlineConflict) continue;
           }
 
           segments.push({
@@ -4578,10 +4579,11 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             timeRange: this.getTravelTimeRangeWithDuration(startTimeText, endTimeText, travelDuration),
             distance: travelDistance,
             duration: this.formatDuration(travelDuration),
-            note: 'This may vary due to traffic conditions',
+            note: String((rh as any).conflict_reason ?? (rh as any).conflictReason ?? '').includes('Airport pickup estimate from saved route location')
+              ? 'Estimated pickup from saved route location. Verify hotel pickup before booking.' : 'This may vary due to traffic conditions',
             departureText: finalTerminalDepartureText,
-            isConflict: (rh as any).isConflict === true,
-            conflictReason: (rh as any).conflictReason ?? null,
+            isConflict: airportDeadlineConflict || (rh as any).isConflict === true,
+            conflictReason: airportDeadlineConflict ? 'Airport reporting deadline exceeded' : ((rh as any).conflictReason ?? null),
           });
           emittedTerminalSegment = true;
 

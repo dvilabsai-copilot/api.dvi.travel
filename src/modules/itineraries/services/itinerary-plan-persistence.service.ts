@@ -76,7 +76,7 @@ export async function finalizeRebuiltHotspotVisits(
       select: { hotspot_ID: true },
     });
     try {
-      assertSelectedOnlyVisits(day.dayNumber, day.hotspotIds, savedVisits.map(visit => Number(visit.hotspot_ID)));
+      assertSelectedOnlyVisits(day.dayNumber, day.hotspotIds, savedVisits.map(visit => Number(visit.hotspot_ID)), { allowMissing: true });
     } catch (error: any) {
       throw new BadRequestException(String(error?.message || 'Selected Via Route visits did not survive the route rebuild.'));
     }

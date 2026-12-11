@@ -30,6 +30,7 @@ export function assertSelectedOnlyVisits(
   routeDay: number,
   selected: readonly number[],
   scheduled: readonly number[],
+  options: { allowMissing?: boolean } = {},
 ): void {
   if (selected.length === 0) return; // AUTO remains completely unchanged.
   const intended = new Set(normaliseViaSelectedHotspotIds([...selected]));
@@ -37,7 +38,7 @@ export function assertSelectedOnlyVisits(
   const missing = [...intended].filter(id => !actual.has(id));
   const extras = [...actual].filter(id => !intended.has(id));
   const duplicateVisits = scheduled.length !== actual.size;
-  if (missing.length || extras.length || duplicateVisits) {
+  if ((!options.allowMissing && missing.length) || extras.length || duplicateVisits) {
     throw new Error(`Day ${routeDay}: selected-only sightseeing cannot be saved. ` +
       `${missing.length} selected hotspot(s) could not be scheduled and ` +
       `${extras.length} unselected hotspot(s) were generated; ` +

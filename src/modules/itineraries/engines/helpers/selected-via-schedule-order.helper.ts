@@ -17,6 +17,8 @@ export async function chooseFeasibleViaSelectedOrder<
   evaluate: (candidate: Candidate, current: State) => Promise<ViaSelectedCheck<State>>;
   score?: (state: State) => number;
   maxEvaluations?: number;
+  preferFeasiblePrefix?: boolean;
+  priority?: (candidate: Candidate) => number;
 }): Promise<{
   complete: boolean;
   ordered: Candidate[];
@@ -43,9 +45,37 @@ export async function chooseFeasibleViaSelectedOrder<
   let evaluations = 0;
   let completed: Candidate[] | null = null;
   const score = input.score ?? (() => 0);
+  let best: Candidate[] = [];
+  let bestCost = Number.POSITIVE_INFINITY;
+  const priorityOf = (candidate: Candidate): number => {
+    const value = Number(input.priority?.(candidate));
+    return Number.isFinite(value) && value > 0 ? value : Number.MAX_SAFE_INTEGER;
+  };
+  // Count first, then prefer the subset with the stronger master priorities,
+  // then earlier completion. Compare sorted priority vectors, not sums.
+  const comparePriorities = (a: Candidate[], b: Candidate[]): number => {
+    if (!input.preferFeasiblePrefix || !input.priority) return 0;
+    const aa = a.map(priorityOf).sort((x, y) => x - y);
+    const bb = b.map(priorityOf).sort((x, y) => x - y);
+    for (let i = 0; i < Math.min(aa.length, bb.length); i++) {
+      if (aa[i] !== bb[i]) return aa[i] - bb[i];
+    }
+    return 0;
+  };
+  const consider = (chosen: Candidate[], state: State): void => {
+    const cost = score(state);
+    const priorityOrder = comparePriorities(chosen, best);
+    if (chosen.length > best.length || (chosen.length === best.length &&
+        (priorityOrder < 0 || (priorityOrder === 0 && cost < bestCost)))) {
+      best = chosen.slice();
+      bestCost = cost;
+    }
+  };
 
   async function search(state: State, remaining: Candidate[], chosen: Candidate[]): Promise<void> {
     if (completed) return;
+    // Record verified progress, including the exact evaluation limit.
+    consider(chosen, state);
     // A complete path that uses the last allowed evaluation is still valid.
     if (remaining.length === 0) {
       completed = chosen.slice();
@@ -58,6 +88,7 @@ export async function chooseFeasibleViaSelectedOrder<
       evaluations++;
       const result = await input.evaluate(candidate, state);
       if (result.feasible && result.nextState !== undefined) {
+        if (input.preferFeasiblePrefix) consider([...chosen, candidate], result.nextState);
         feasible.push({ candidate, next: result.nextState, cost: score(result.nextState), index: i });
       } else if (errors.size < 12) {
         errors.add(`Hotspot ${candidate.hotspot_ID}: ${String(result.reason || 'cannot fit the available window')}`);
@@ -65,7 +96,9 @@ export async function chooseFeasibleViaSelectedOrder<
     }
     // Explore earlier completion first. A closing-time-sensitive visit can be
     // considered first even when its master priority number is larger.
-    feasible.sort((a, b) => a.cost - b.cost || a.index - b.index);
+    feasible.sort((a, b) =>
+      a.cost - b.cost ||
+      (input.preferFeasiblePrefix && input.priority ? priorityOf(a.candidate) - priorityOf(b.candidate) : 0) || a.index - b.index);
     for (const option of feasible) {
       await search(
         option.next,
@@ -80,7 +113,9 @@ export async function chooseFeasibleViaSelectedOrder<
   if (exhausted) errors.add('Visit-order search budget exhausted; a feasible order has not been ruled out.');
   return {
     complete: completed !== null,
-    ordered: completed ?? candidates,
+    ordered: completed ?? (input.preferFeasiblePrefix
+      ? [...best, ...candidates.filter(candidate => !best.some(item => item.hotspot_ID === candidate.hotspot_ID))]
+      : candidates),
     evaluations,
     exhausted,
     rejectionReasons: [...errors],

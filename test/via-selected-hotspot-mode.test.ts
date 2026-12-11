@@ -63,3 +63,14 @@ test('selected visit deletion removes its per-Via checkbox and day union', () =>
   assert.deepEqual(removeSelectedVisitFromGroups([15,453], {'91':[453],'92':[15]}, 15, vias),
     {ids:[453],groups:{'91':[453]}});
 });
+
+// SCRUM: selected Via visits that cannot fit may be skipped, not replaced.
+test('best-effort selected-only accepts a feasible subset or zero visits, never extras or duplicates', () => {
+  const requested = [15, 20, 30, 40, 50, 60, 70, 80];
+  const before = requested.slice();
+  assert.doesNotThrow(() => assertSelectedOnlyVisits(1, requested, [20, 40, 60, 80], { allowMissing: true }));
+  assert.doesNotThrow(() => assertSelectedOnlyVisits(1, requested, [], { allowMissing: true }));
+  assert.throws(() => assertSelectedOnlyVisits(1, requested, [99], { allowMissing: true }), /unselected hotspot/);
+  assert.throws(() => assertSelectedOnlyVisits(1, requested, [20, 20], { allowMissing: true }), /duplicate visits/);
+  assert.deepEqual(requested, before);
+});
