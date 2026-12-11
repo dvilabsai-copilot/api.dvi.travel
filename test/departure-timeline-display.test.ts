@@ -34,3 +34,20 @@ test('generated hotel leisure followed by airport transfer displays the selected
     assert.equal(resolveDirectAirportHotelPickup(otherRows, 'Devis Grand Hotel', false), null);
   }
 });
+
+test('a single direct airport transfer displays the selected hotel when the saved airport buffer matches', () => {
+  const transfer = {
+    item_type: 7,
+    hotspot_traveling_time: '02:24:00',
+    itinerary_travel_type_buffer_time: '01:06:00',
+  };
+  assert.equal(resolveDirectAirportHotelPickup([transfer], 'THE PATIO', false), 'THE PATIO');
+  assert.equal(resolveDirectAirportHotelPickup([transfer], 'THE PATIO', true), null);
+  assert.equal(resolveDirectAirportHotelPickup([transfer], null, false), null);
+  assert.equal(resolveDirectAirportHotelPickup([
+    { ...transfer, itinerary_travel_type_buffer_time: '00:00:00' },
+  ], 'THE PATIO', false), null);
+  assert.equal(resolveDirectAirportHotelPickup([
+    { item_type: 4 }, transfer,
+  ], 'THE PATIO', false), null);
+});
