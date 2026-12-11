@@ -1,3 +1,4 @@
+import { evaluateManualFits } from '../src/modules/itineraries/services/manual-ai-fit.service';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PrismaService } from '../src/prisma.service';
@@ -284,4 +285,17 @@ test('the automatic cache separates weekdays even when the opening windows are i
   assert.equal(await findAutomaticSequence(db, 'stay', [sunday], []), null);
   await invalidateAutomaticSequence(db, 25, 87);
   assert.equal(await findAutomaticSequence(db, 'stay', [nextMonday], []), null);
+});
+
+test('manual AI fit rejects invented, duplicate, missing and unapproved removed stops and checks every insertion gap', () => {
+  const { day, roads } = fixture();
+  const context = dailyRoadEligibility(day, roads);
+  const plans = evaluateManualFits(context, [2], 1, [[2, 1], [1, 99], [1, 1], [1]].map(order => ({ order, reason: 'proposal' })), []);
+  assert.deepEqual(plans.map(plan => plan.order), [[2, 1], [1, 2]]);
+  assert.equal(plans[0].aiProposed, true);
+  assert.equal(plans[1].aiProposed, false);
+  assert.equal(plans[0].fits, true);
+  assert.equal(plans[1].fits, true);
+  const blocked = evaluateManualFits(dailyRoadEligibility(day, null), [2], 1, [], []);
+  assert.ok(blocked.every(plan => !plan.fits && plan.validation.blockers.length));
 });
