@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { airportTransferSlot } from '../src/modules/itineraries/engines/helpers/airport-departure-window.helper';
+const at=(h:number,m=0)=>h*3600+m*60;
+const base={pickup:at(6),deadline:at(12),travel:15*60,buffer:21*60,margin:30*60,reserveLeisure:true};
+test('extended airport day reserves full drive, buffer and reporting margin before exposing leisure',()=>{assert.deepEqual(airportTransferSlot(base),{start:at(10,54),end:at(11,30),leisureSeconds:294*60});});
+test('ordinary direct pickup keeps its original start',()=>{assert.deepEqual(airportTransferSlot({...base,reserveLeisure:false}),{start:at(6),end:at(6,36),leisureSeconds:0});});
+test('exactly feasible travel-only route exposes no invented sightseeing window',()=>{assert.deepEqual(airportTransferSlot({...base,pickup:at(10,54)}),{start:at(10,54),end:at(11,30),leisureSeconds:0});});
+test('cannot meet mandatory deadline even without sightseeing',()=>{assert.equal(airportTransferSlot({...base,pickup:at(10,55)}),null);});
+test('afternoon deadline uses same calculation',()=>{assert.equal(airportTransferSlot({...base,deadline:at(16)})?.end,at(15,30));});
+test('invalid or overnight values fail closed',()=>{for(const overrides of [{travel:0},{travel:NaN},{buffer:-1},{deadline:86400},{pickup:-1},{margin:-1},{deadline:at(5)}])assert.equal(airportTransferSlot({...base,...overrides}),null);});

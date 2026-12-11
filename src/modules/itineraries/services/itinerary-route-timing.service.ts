@@ -115,6 +115,7 @@ transportEarlyArrivalLocationName?: string | null,
           no_of_days: true,
           next_visiting_location: true,
           location_name: true,
+          vehicle_usage: true,
         },
       });
 
@@ -192,6 +193,7 @@ transportEarlyArrivalLocationName?: string | null,
         currentPlanDepartureTime === currentLastRouteEndTime;
 
       const shouldAutoExpandFinalDay =
+        departureType !== 1 &&
         changeType === 'ROUTE_START' &&
         isLastRouteUpdated &&
         (
@@ -202,6 +204,14 @@ transportEarlyArrivalLocationName?: string | null,
  // The actual departure and the route scheduling cutoff are different values.
  // A final-day start edit expands an untouched/default departure to 23:00.
       let effectiveEndTime = normalizedEndTime;
+      // A pickup-only edit must not rewrite the saved flight time or expand the reporting cutoff.
+      if (departureType === 1 && isLastRouteUpdated && changeType === 'ROUTE_START') {
+        if (!hhmmss.test(currentPlanDepartureTime) || !hhmmss.test(currentLastRouteEndTime)) throw new BadRequestException('Set a valid final flight departure before editing pickup.');
+        const sec = (s: string) => s.split(':').reduce((a, b) => a * 60 + Number(b), 0);
+        const cutoff = Math.min(sec(currentLastRouteEndTime), sec(currentPlanDepartureTime) - 7200);
+        if (cutoff <= startTimeSeconds) throw new BadRequestException('Pickup must be before the airport reporting deadline.');
+        effectiveEndTime = [Math.floor(cutoff / 3600), Math.floor(cutoff / 60) % 60, cutoff % 60].map(n => String(n).padStart(2, '0')).join(':');
+      }
       let departureTimeForPlan: string | null = null;
       let autoExpandedFinalDayDeparture = false;
 
@@ -569,7 +579,27 @@ planUpdateData.transport_early_arrival_location_name =
  // 4) Rebuild itinerary timeline rows (same core build as createPlan hotspot stage)
       const rebuildResult = isDay1RouteUpdated
         ? await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId)
-        : await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId, undefined, { scopeToRouteId: normalizedRouteId });
+        : await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId, undefined, { scopeToRouteId: normalizedRouteId, prepareAirportSightseeingWindow: isLastRouteUpdated && departureType === 1 && (changeType === 'ROUTE_START' || changeType === 'FINAL_DAY_DEPARTURE' || changeType === 'ROUTE_END') });
+      if (isLastRouteUpdated && departureType === 1 && String(targetRoute.vehicle_usage || '') !== 'STANDBY' && /\bairport\b/i.test(String(targetRoute.next_visiting_location || ''))) {
+        const terminalRows = await tx.dvi_itinerary_route_hotspot_details.findMany({ where: {
+          itinerary_plan_ID: normalizedPlanId, itinerary_route_ID: normalizedRouteId, item_type: 7, status: 1, deleted: 0,
+        }});
+        const flight = departureTimeForPlan || currentPlanDepartureTime;
+        const seconds = (value: unknown) => {
+          if (value == null || (value instanceof Date && !Number.isFinite(value.getTime()))) return NaN;
+          const time = toTimeString(value);
+          return hhmmss.test(time) ? time.split(':').reduce((a, b) => a * 60 + Number(b), 0) : NaN;
+        };
+        const deadline = Math.min(seconds(effectiveEndTime), seconds(flight) - 7200);
+        const terminal = terminalRows[0];
+        const start = seconds(terminal?.hotspot_start_time), end = seconds(terminal?.hotspot_end_time);
+        const travel = seconds(terminal?.hotspot_traveling_time);
+        const buffer = terminal?.itinerary_travel_type_buffer_time == null ? 0 : seconds(terminal.itinerary_travel_type_buffer_time);
+        if (terminalRows.length !== 1 || ![deadline,start,end,travel,buffer].every(Number.isFinite) ||
+            start < startTimeSeconds || travel <= 0 || buffer < 0 || end - start < travel + buffer || end > deadline) {
+          throw new BadRequestException('The airport transfer cannot be verified within the reporting deadline. Adjust the pickup or remove sightseeing. No timing change was saved.');
+        }
+      }
       await this.routeVehicleRestrictions.assertPersistedPlan(
         normalizedPlanId,
         `route-time:${normalizedPlanId}:${normalizedRouteId}`,

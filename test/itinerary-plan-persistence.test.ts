@@ -87,7 +87,12 @@ test('full route rebuild keeps selected visits while removing stale manual visit
     [[30, 15], [30, 16], [32, 24]]);
   assert.equal(await finalizeRebuiltHotspotVisits(tx, 81, true), 0);
   visits[0].status = 0;
-  await assert.rejects(() => finalizeRebuiltHotspotVisits(tx, 81, false), /Day 1: selected-only sightseeing cannot be saved/);
+  assert.equal(await finalizeRebuiltHotspotVisits(tx, 81, false), undefined);
+  assert.deepEqual(visits.filter(visit => visit.status === 1).map(visit => [visit.itinerary_route_ID, visit.hotspot_ID]), [[30, 16], [32, 24]]);
+  // Skipping a visit is allowed, but adding an unselected visit is still invalid.
+  visits[2].deleted = 0;
+  visits[2].status = 1;
+  await assert.rejects(() => finalizeRebuiltHotspotVisits(tx, 81, false), /unselected hotspot/);
 });
 
 test('route reset detection ignores regenerated route IDs when the stay shape is unchanged', () => {

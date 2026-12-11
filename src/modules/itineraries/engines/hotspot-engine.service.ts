@@ -6,7 +6,9 @@ import { Prisma } from "@prisma/client";
 import { normaliseViaSelectedHotspotIds, assertSelectedOnlyVisits } from "../utils/via-selected-hotspot-mode";
 import { BadRequestException } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
-import { TimelineBuilder } from "./helpers/timeline.builder";
+import { TimelineBuilder, OptionalDirectTransferRetry } from "./helpers/timeline.builder";
+import { rebuildWithOptionalDirectTransferRetry } from "./helpers/optional-direct-transfer-retry.helper";
+import { dailyKmLimit, dailyViolations, dailyLimitMessage, matchingMasterDistance, chooseOptionalKmRemoval, type DailyViolation } from './helpers/strict-daily-km.helper';
 import type { TimelineOsrmRouteCache } from "./helpers/timeline-osrm-route-cache";
 import { TimelineEnricher } from "./helpers/timeline.enricher";
 import { OperatingHoursChecker } from "./helpers/timeline.operating-hours";
@@ -67,6 +69,7 @@ export class HotspotEngineService {
       osrmRouteCache?: TimelineOsrmRouteCache;
  /** Scope delete + rebuild to a single route. Used by preview simulations to avoid rebuilding every day. */
       scopeToRouteId?: number;
+      prepareAirportSightseeingWindow?: boolean;
  /** Skip parking charge rebuild (safe for preview since it rolls back). */
       skipParking?: boolean;
     },
@@ -78,6 +81,30 @@ export class HotspotEngineService {
     routeRejectionSummaryByRoute: Record<number, RouteRejectionSummary>;
   }> {
     await lockItineraryForRebuild(tx, planId);
+    // Source of truth: server-side master route and configured hard ceiling, never the browser's submitted KM.
+    const kmSettings = await tx.dvi_global_settings.findFirst({ where: { status: 1, deleted: 0 }, select: { itinerary_distance_limit: true } });
+    const maxDailyKm = dailyKmLimit(kmSettings?.itinerary_distance_limit);
+    const dailyKmRoutes = await tx.dvi_itinerary_route_details.findMany({
+      where: { itinerary_plan_ID: planId, status: 1, deleted: 0 },
+      select: { itinerary_route_ID: true, no_of_days: true, location_name: true, next_visiting_location: true, location_id: true, vehicle_usage: true },
+    });
+    const kmScopeDays = new Set(dailyKmRoutes.filter(r => !options?.scopeToRouteId || Number(r.itinerary_route_ID) === Number(options.scopeToRouteId)).map(r => Number(r.no_of_days)));
+    const kmCheckedRoutes = dailyKmRoutes.filter(r => kmScopeDays.has(Number(r.no_of_days)));
+    const baseKmTotals = new Map<number, {cents:number;ids:number[]}>();
+    for (const r of kmCheckedRoutes) {
+      if (r.vehicle_usage === 'STANDBY' || !r.location_id) continue;
+      const master = await tx.dvi_stored_locations.findFirst({ where: { location_ID: BigInt(r.location_id), status: 1, deleted: 0 }, select: { source_location: true, destination_location: true, distance: true } });
+      const cents = matchingMasterDistance(r, master);
+      if (cents === null) continue; // actual built roads are always checked below
+      const day = Number(r.no_of_days), total = baseKmTotals.get(day) ?? {cents:0,ids:[]};
+      total.cents += cents; total.ids.push(Number(r.itinerary_route_ID)); baseKmTotals.set(day,total);
+    }
+    const baseKmViolations: DailyViolation[] = [...baseKmTotals].filter(([,v]) => v.cents > Math.round(maxDailyKm * 100)).map(([day,v])=>({day,km:v.cents/100,limit:maxDailyKm,routeIds:v.ids}));
+    if (baseKmViolations.length) throw new BadRequestException(dailyLimitMessage(baseKmViolations) + ' Stored mandatory base route distance exceeds the limit.');
+    const checkDailyKm = (rows: Parameters<typeof dailyViolations>[1]) => {
+      try { return dailyViolations(kmCheckedRoutes, rows, maxDailyKm); }
+      catch (error: any) { throw new BadRequestException(String(error?.message || error)); }
+    };
  // 1) Fetch current hotspots for the rebuild context. Full route reset callers
  // may intentionally provide active-only rows so cleared user exclusions can
  // be reconsidered by the automatic candidate selector.
@@ -136,7 +163,17 @@ if (manualCandidateRouteIds.length > 0) {
     }
   }
 }
+    const strictDays = await (tx as any).dvi_itinerary_route_details.findMany({
+      where: { itinerary_plan_ID: planId, status: 1, deleted: 0 },
+      select: { itinerary_route_ID: true, no_of_days: true, via_selected_hotspot_ids: true },
+    });
+    const explicitViaRouteIds = new Set<number>(strictDays
+      .filter((day: any) => normaliseViaSelectedHotspotIds(day.via_selected_hotspot_ids).length > 0)
+      .map((day: any) => Number(day.itinerary_route_ID)));
 const manualHotspots = existingHotspots.filter((h: any) => {
+  // Selected-only routes are rebuilt by the feasibility scheduler, not by
+  // the legacy manual-force-insertion path (which could restore skipped visits).
+  if (explicitViaRouteIds.has(Number(h.itinerary_route_ID || 0))) return false;
   if (houseboatManualRouteIds.has(Number(h.itinerary_route_ID || 0))) return false;
   if (
     houseboatRouteIds.has(
@@ -289,20 +326,69 @@ const manualHotspots = existingHotspots.filter((h: any) => {
       }
     }
 
-   const { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions } =
-  await new TimelineBuilder().buildTimelineForPlan(tx, planId, existingHotspots, {
-    manualPlacementByRoute,
-    sameCityAllocationPlan: options?.sameCityAllocationPlan || null,
-    osrmRouteCache: options?.osrmRouteCache,
-    scopeToRouteId: options?.scopeToRouteId,
-    preserveExistingHotspots: options?.preserveExistingHotspots !== false,
-
-    // IMPORTANT:
-    // During a preservation rebuild, these are the sightseeing hotspots
-    // that already existed and must not disappear just because another
-    // hotspot was deleted.
-    protectedHotspotIds: options?.protectedHotspotIds || [],
-  });
+    // Rebuild rather than deleting rows: every accepted result has freshly calculated travel and parking.
+    const omittedKmVisits = new Map<number, Set<number>>();
+    const fixedKmRows = options?.scopeToRouteId ? await tx.dvi_itinerary_route_hotspot_details.findMany({
+      where: { itinerary_plan_ID: planId, itinerary_route_ID: { in: kmCheckedRoutes.filter(r=>Number(r.itinerary_route_ID)!==Number(options.scopeToRouteId)).map(r=>r.itinerary_route_ID) }, status: 1, deleted: 0 },
+      select: { itinerary_route_ID:true,item_type:true,hotspot_ID:true,allow_break_hours:true,allow_via_route:true,hotspot_travelling_distance:true,hotspot_traveling_time:true },
+    }) : [];
+    const buildWithinTiming = () => rebuildWithOptionalDirectTransferRetry({
+      build: suppressOptionalSightseeingRouteIds => new TimelineBuilder().buildTimelineForPlan(tx, planId, existingHotspots, {
+        manualPlacementByRoute,
+        sameCityAllocationPlan: options?.sameCityAllocationPlan || null,
+        osrmRouteCache: options?.osrmRouteCache,
+        scopeToRouteId: options?.scopeToRouteId,
+        prepareAirportSightseeingWindow: options?.prepareAirportSightseeingWindow,
+        preserveExistingHotspots: options?.preserveExistingHotspots !== false,
+        protectedHotspotIds: options?.protectedHotspotIds || [],
+        suppressOptionalSightseeingRouteIds,
+        omitOptionalViaHotspotsByRoute: omittedKmVisits,
+      }),
+      retryRouteId: error => error instanceof OptionalDirectTransferRetry ? error.routeId : null,
+      canSuppress: async routeId => {
+        if (options?.scopeToRouteId || options?.protectedHotspotIds?.length ||
+            options?.protectedRouteHotspotIds?.length || options?.sameCityAllocationPlan ||
+            options?.skipParking || explicitViaRouteIds.has(routeId) ||
+            manualHotspots.some(h => Number(h.itinerary_route_ID) === routeId)) return false;
+        const mandatoryViaCount = await tx.dvi_itinerary_via_route_details.count({
+          where: { itinerary_plan_ID: planId, itinerary_route_ID: routeId, deleted: 0, status: 1 },
+        });
+        return mandatoryViaCount === 0;
+      },
+      onRetry: (routeId, attempt) => console.warn('[RouteLunch] RETRY_DIRECT_ROUTE_WITHOUT_OPTIONAL_VISITS', { planId, routeId, attempt }),
+    });
+    let built = await buildWithinTiming();
+    for (let attempt=0;;attempt++) {
+      const violations=checkDailyKm([...built.result.hotspotRows,...fixedKmRows]);
+      if (!violations.length) break;
+      // Never drop manually inserted or protected visits, or change another day in a scoped rebuild.
+      if (options?.scopeToRouteId || options?.protectedHotspotIds?.length || options?.protectedRouteHotspotIds?.length || options?.sameCityAllocationPlan || options?.skipParking || attempt>=9) throw new BadRequestException(dailyLimitMessage(violations));
+      const badIds=new Set(violations.flatMap(v=>v.routeIds));
+      const eligibleDays=(strictDays as {itinerary_route_ID:number;via_selected_hotspot_ids:unknown}[]).filter(d=>badIds.has(Number(d.itinerary_route_ID)) && normaliseViaSelectedHotspotIds(d.via_selected_hotspot_ids).length &&
+        !(existingHotspots ?? []).some((h:any)=>Number(h.itinerary_route_ID)===Number(d.itinerary_route_ID)&&Number(h.hotspot_plan_own_way||0)===1&&Number(h.deleted||0)===0));
+      const allowed=new Map<number,Set<number>>(eligibleDays.map(d=>[Number(d.itinerary_route_ID),new Set(normaliseViaSelectedHotspotIds(d.via_selected_hotspot_ids))] as const));
+      const visits=built.result.hotspotRows.filter(r=>Number(r.item_type)===4&&allowed.get(Number(r.itinerary_route_ID))?.has(Number(r.hotspot_ID)));
+      const ids=[...new Set(visits.map(r=>Number(r.hotspot_ID)))];
+      if(!ids.length) throw new BadRequestException(dailyLimitMessage(violations));
+      const masters=await tx.dvi_hotspot_place.findMany({where:{hotspot_ID:{in:ids}},select:{hotspot_ID:true,hotspot_priority:true}});
+      const priority=new Map(masters.map(m=>[Number(m.hotspot_ID),Number(m.hotspot_priority)]));
+      const eligible=visits.map(r=>({routeId:Number(r.itinerary_route_ID),id:Number(r.hotspot_ID),priority:priority.get(Number(r.hotspot_ID))??0}));
+      const remove=chooseOptionalKmRemoval(eligible,omittedKmVisits);
+      if(!remove) throw new BadRequestException(dailyLimitMessage(violations));
+      // At the retry budget boundary, test a mandatory-only day rather than force a partial invalid result.
+      const removals=attempt===8 ? [...allowed].flatMap(([routeId,ids])=>[...ids].map(id=>({routeId,id}))) : [remove];
+      for(const {routeId,id} of removals){const set=omittedKmVisits.get(routeId)??new Set<number>();set.add(id);omittedKmVisits.set(routeId,set);}
+      console.warn('[DailyKm] OPTIONAL_VIA_VISITS_SKIPPED',{planId,removals,violations});
+      built=await buildWithinTiming();
+      if(built.result.hotspotRows.some(r=>Number(r.item_type)===4&&omittedKmVisits.get(Number(r.itinerary_route_ID))?.has(Number(r.hotspot_ID)))) throw new BadRequestException('Daily Travel Limit Exceeded. Optional sightseeing could not be safely removed. Adjust the affected route.');
+    }
+    const {result:rebuiltTimeline,suppressedRouteIds}=built;
+    const { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions } = rebuiltTimeline;
+    // No persisted manual/selected visit may be force-restored for a suppressed day.
+    if (hotspotRows.some(row => suppressedRouteIds.includes(Number(row.itinerary_route_ID)) && Number(row.item_type) === 4) ||
+        parkingRows.some(row => suppressedRouteIds.includes(Number(row.itinerary_route_ID)))) {
+      throw new Error('Optional transfer recovery unexpectedly generated sightseeing or parking charges.');
+    }
 
  console.log('[ManualHotspot][rebuildRouteHotspots] start', {
       planId,
@@ -2516,12 +2602,15 @@ if (missingTravelLegRows.length > 0) {
       });
     }
 
-    // Final post-persistence assertion runs inside the SAME transaction.
-    // If scheduling dropped a chosen visit or added any automatic one, roll back.
-    const strictDays = await (tx as any).dvi_itinerary_route_details.findMany({
-      where: { itinerary_plan_ID: planId, status: 1, deleted: 0 },
-      select: { itinerary_route_ID: true, no_of_days: true, via_selected_hotspot_ids: true },
+    const savedKmRows = await tx.dvi_itinerary_route_hotspot_details.findMany({
+      where: { itinerary_plan_ID: planId, itinerary_route_ID: { in: kmCheckedRoutes.map(r=>r.itinerary_route_ID) }, status: 1, deleted: 0 },
+      select: { itinerary_route_ID:true,item_type:true,hotspot_ID:true,allow_break_hours:true,allow_via_route:true,hotspot_travelling_distance:true,hotspot_traveling_time:true },
     });
+    const savedKmViolations=checkDailyKm(savedKmRows);
+    if(savedKmViolations.length) throw new BadRequestException(dailyLimitMessage(savedKmViolations));
+    if(savedKmRows.some(r=>Number(r.item_type)===4&&omittedKmVisits.get(Number(r.itinerary_route_ID))?.has(Number(r.hotspot_ID)))) throw new BadRequestException('Daily Travel Limit Exceeded. An omitted optional hotspot was restored. Rebuild rolled back.');
+    // Final post-persistence assertion: omitted selected visits are permitted;
+    // unexpected or duplicate visits still roll back the transaction.
     for (const strictDay of strictDays) {
       const requested = normaliseViaSelectedHotspotIds(strictDay.via_selected_hotspot_ids);
       if (!requested.length) continue;
@@ -2532,7 +2621,7 @@ if (missingTravelLegRows.length > 0) {
       });
       try {
         assertSelectedOnlyVisits(Number(strictDay.no_of_days || 0), requested,
-          visits.map((v: any) => Number(v.hotspot_ID)));
+          visits.map((v: any) => Number(v.hotspot_ID)), { allowMissing: true });
       } catch (error: any) {
         throw new BadRequestException(String(error?.message || error));
       }

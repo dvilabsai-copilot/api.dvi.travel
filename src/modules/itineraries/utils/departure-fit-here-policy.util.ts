@@ -105,9 +105,9 @@ export function resolveAirportLeisureWindow(rows: any[], ctx: AirportFitContext 
   if (!ctx || !isEmptyDepartureLeisureTimeline(rows)) return null;
   const start = airportRowMinutes(rows[0]);
   const oldArrival = airportRowMinutes(rows[1], true);
-  if (start == null || oldArrival == null || start < ctx.start || oldArrival > 13 * 60) return null;
+  if (start == null || oldArrival == null || start < ctx.start || oldArrival > ctx.deadline) return null;
   const deadline = Math.min(ctx.deadline, oldArrival);
-  return deadline > start && deadline <= 13 * 60 ? { start, deadline } : null;
+  return deadline > start ? { start, deadline } : null;
 }
 
 export async function canOfferAirportLeisureFitHere(tx: any, planId: number, routeId: number, savedRows: any[]): Promise<boolean> {

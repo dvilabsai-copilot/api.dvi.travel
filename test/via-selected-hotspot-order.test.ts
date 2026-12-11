@@ -102,3 +102,53 @@ test('reports search exhaustion distinctly from proven infeasibility', async () 
   assert.equal(found.exhausted,true);
   assert.ok(found.rejectionReasons.some(reason=>reason.includes('budget exhausted')));
 });
+
+test('best-effort search prioritises the longest verified prefix without losing requested IDs', async () => {
+  const candidates = [A, B, { hotspot_ID: 100 }];
+  const found = await chooseFeasibleViaSelectedOrder({ candidates, initialState: { at: 0 },
+    preferFeasiblePrefix: true, score: state => state.at,
+    evaluate: async (candidate, state) => candidate.hotspot_ID === 15
+      ? { feasible: false, reason: 'closed' }
+      : { feasible: true, nextState: { at: state.at + 1 } },
+  });
+  assert.equal(found.complete, false);
+  assert.deepEqual(found.ordered.map(x => x.hotspot_ID), [453, 100, 15]);
+  assert.deepEqual(candidates.map(x => x.hotspot_ID), [15, 453, 100]);
+});
+test('best-effort search keeps verified progress when the evaluation budget runs out', async () => {
+  const found = await chooseFeasibleViaSelectedOrder({ candidates: [A, B], initialState: 0,
+    preferFeasiblePrefix: true, maxEvaluations: 2,
+    evaluate: async (candidate, state) => candidate.hotspot_ID === 15
+      ? { feasible: false, reason: 'lunch' } : { feasible: true, nextState: state + 1 },
+  });
+  assert.equal(found.exhausted, true);
+  assert.deepEqual(found.ordered.map(x => x.hotspot_ID), [453, 15]);
+});
+
+// Phase 2: stronger priority wins among equally sized verified prefixes.
+test('best effort prefers priority 1 even if priority 2 finishes earlier', async () => {
+  const low = { hotspot_ID: 10, hotspot_priority: 2 };
+  const high = { hotspot_ID: 20, hotspot_priority: 1 };
+  const result = await chooseFeasibleViaSelectedOrder({ candidates: [low, high], initialState: 0,
+    preferFeasiblePrefix: true, priority: candidate => candidate.hotspot_priority,
+    score: state => state, evaluate: async (candidate, state) => state === 0
+      ? { feasible: true, nextState: candidate.hotspot_ID === low.hotspot_ID ? 1 : 2 }
+      : { feasible: false, reason: 'deadline' },
+  });
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.ordered.map(c => c.hotspot_ID), [20, 10]);
+});
+for (const capacity of [0, 1, 2, 4]) {
+  test(`bounded search with eight choices and capacity ${capacity} preserves priority and all requested IDs`, async () => {
+    const candidates = Array.from({length: 8}, (_, i) => ({ hotspot_ID: i + 1, hotspot_priority: i + 1 })).reverse();
+    const result = await chooseFeasibleViaSelectedOrder({ candidates, initialState: 0,
+      preferFeasiblePrefix: true, priority: candidate => candidate.hotspot_priority,
+      score: state => state, evaluate: async (_candidate, state) => state < capacity
+        ? { feasible: true, nextState: state + 1 } : { feasible: false, reason: 'deadline' },
+    });
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.ordered.slice(0, capacity).map(c => c.hotspot_ID), Array.from({length: capacity}, (_, i) => i+1));
+    assert.equal(new Set(result.ordered.map(c => c.hotspot_ID)).size, 8);
+    assert.deepEqual(candidates.map(c => c.hotspot_ID), [8,7,6,5,4,3,2,1]);
+  });
+}
