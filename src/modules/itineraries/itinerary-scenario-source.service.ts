@@ -10,6 +10,7 @@ type ScenarioSourceResult = {
   markdown: string;
   sourceFile: string;
   heading: string;
+  mapVersions?: { id: number; label: string }[];
   comparison?: Awaited<ReturnType<typeof readLearnComparison>>;
 };
 
@@ -153,6 +154,12 @@ export class ItineraryScenarioSourceService {
       id: latestComparison.id, saved: latestComparison.kind === 'apply', rolledBack: rolledBack.has(latestComparison.id),
       draft: request?.draft, days: result.learn ?? result.days ?? [], comparison: result.comparison,
     }, dayNo) : null;
-    return { markdown: sections.join('\n\n'), ...(comparison && { comparison }) };
+    const mapVersions = rows.flatMap(row => {
+      const request = row.request as RunView;
+      const result = row.result as RunView;
+      if (row.kind !== 'apply' || !request.draft || !result.learn?.some(d => d.day === dayNo)) return [];
+      return [{ id: row.id, label: (sources[request.automatic?.source] || 'Saved change') + ' #' + row.id + (rolledBack.has(row.id) ? ' (rolled back)' : '') }];
+    });
+    return { mapVersions, markdown: sections.join('\n\n'), ...(comparison && { comparison }) };
   }
 }
