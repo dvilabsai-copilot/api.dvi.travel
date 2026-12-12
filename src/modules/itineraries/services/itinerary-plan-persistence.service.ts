@@ -11,7 +11,8 @@ import { HotspotEngineService } from '../engines/hotspot-engine.service';
 import { HotelEngineService } from '../engines/hotel-engine.service';
 import { TravellersEngineService } from '../engines/travellers-engine.service';
 import { ViaRoutesEngine } from '../engines/via-routes.engine';
-import { RouteValidationService } from '../validation/route-validation.service';
+import { MissingOvernightHotels, RouteValidationService } from '../validation/route-validation.service';
+import { ItineraryLunchConflict } from '../engines/helpers/itinerary-lunch-conflict';
 import { ItineraryVehicleBuildService } from './itinerary-vehicle-build.service';
 import { TransportEarlyArrivalValidationService } from '../validation/transport-early-arrival-validation.service';
 import { isIntercityHotelArrival } from './arrival-hotel-policy.service';
@@ -758,6 +759,7 @@ if (!preserveSharedDraftOwner) {
 
     let createPlanStage = 'route_optimization';
     let pendingRevisionPlanId: number | undefined;
+    const itineraryReviewWarnings: string[] = [];
     try {
 
      // ROUTE OPTIMIZATION: If requested, optimize route order before saving.
@@ -890,7 +892,7 @@ if (!preserveSharedDraftOwner) {
     this.transportEarlyArrivalValidation.validate(dto.plan, dto.routes);
     await this.routeVehicleRestrictions.assertCreateRequest(dto);
 
- // Validate hotel availability BEFORE starting the transaction
+ // Check local inventory before saving the draft.
  // Only validate if hotels are needed (itinerary_preference 1 or 3)
     if (
       shouldCheckLocalDbHotels &&
@@ -912,15 +914,16 @@ if (!preserveSharedDraftOwner) {
  // Log successful validation
  console.log('[ItinerariesService] Hotel validation passed:', validations.length, 'routes checked');
       } catch (error) {
- // Re-throw BadRequestException with hotel availability details
-        if (error instanceof BadRequestException) {
+        if (error instanceof MissingOvernightHotels) {
+          itineraryReviewWarnings.push(error.message + '. Review the overnight hotel options in Itinerary Details before confirming.');
+        } else if (error instanceof BadRequestException) {
           throw error;
+        } else {
+          throw new BadRequestException({
+            message: 'Failed to validate hotel availability',
+            error: error instanceof Error ? error.message : String(error),
+          });
         }
- // Handle unexpected validation errors
-        throw new BadRequestException({
-          message: 'Failed to validate hotel availability',
-          error: error instanceof Error ? error.message : String(error),
-        });
       }
     } else if (!shouldCheckLocalDbHotels) {
  console.log('[ItinerariesService] LOCAL_DB_HOTEL_CHECK disabled, skipping local hotel availability validation');
@@ -1175,6 +1178,8 @@ const previousEndTime =
         return {
           planId: revision.planId, quoteId: revision.quoteId, revisionCreated: true,
           routeIds: savedRoutes.map((route) => route.itinerary_route_ID), ...changeFlags,
+          itineraryReviewWarnings,
+          airportPickupWarnings: undefined,
           houseboatPreferenceRouteIds: [],
           vehicleUsageRouteIds: [],
           viaSelectionChanged: false,
@@ -2066,7 +2071,14 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
               preserveExistingHotspots: false,
             } : {}),
           },
-        );
+        ).catch((error: unknown) => {
+          const lastSavedQuoteId = String(previousRoutePlan?.itinerary_quote_ID ?? '').trim();
+          if (!(error instanceof ItineraryLunchConflict) || !isPlanUpdate || !lastSavedQuoteId ||
+            previousRoutePlan.deleted !== 0 || previousRoutePlan.status !== 1 || previousRoutePlan.quotation_status !== 0) {
+            throw error;
+          }
+          throw new ItineraryLunchConflict(error.message, { planId: existingPlanId, quoteId: lastSavedQuoteId });
+        });
         airportPickupWarnings = rebuild.warnings
           .filter(warning => warning.code === 'AIRPORT_PICKUP_WARNING')
           .map(warning => warning.message);
@@ -2114,6 +2126,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
  return {
   planId,
   quoteId: planRow?.itinerary_quote_ID,
+  itineraryReviewWarnings,
   ...(airportPickupWarnings.length > 0 ? { airportPickupWarnings } : {}),
    revisionCreated: Boolean(revision),
   routeIds: routes.map((r: any) => r.itinerary_route_ID),
@@ -2205,6 +2218,8 @@ const shouldRebuildVehicleRates = shouldBuildVehicles && (
           quoteId,
           creationStatus: 'PARTIAL',
           code: 'VEHICLE_BUILD_FAILED',
+          itineraryReviewWarnings: result.itineraryReviewWarnings,
+          airportPickupWarnings: result.airportPickupWarnings,
           vehicleBuild: { status: 'FAILED', message: 'Vehicle pricing could not be completed. Review availability and retry pricing on the saved itinerary.', buildRunId },
         });
       }

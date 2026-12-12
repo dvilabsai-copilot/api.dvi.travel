@@ -88,6 +88,7 @@ import {
   type SameCityPriorityDecision,
 } from './same-city-hotspot-priority-policy';
 import { LUNCH_START_SECONDS, LUNCH_END_SECONDS, LUNCH_LABEL, requiresLunch, overlapsLunch, lunchSafeDeparture, outsideLunch, planLunchFinalTransfer, splitLunchFinalTransfer } from './timeline-lunch-policy';
+import { ItineraryLunchConflict } from './itinerary-lunch-conflict';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -222,7 +223,7 @@ const MIN_DESTINATION_HOTSPOTS_FOR_RESERVATION = 4;
 const MAX_SCHEDULER_OPTIMIZATION_CYCLES = 4;
 const MAX_MUST_VISIT_REPAIR_ATTEMPTS = 2;
 /** Only a measured deadline failure on an eligible direct route may trigger a fresh rebuild. */
-export class OptionalDirectTransferRetry extends BadRequestException {
+export class OptionalDirectTransferRetry extends ItineraryLunchConflict {
   constructor(public readonly routeId: number, message: string) { super(message); }
 }
 
@@ -5985,7 +5986,7 @@ if (!sharedFeasibility.feasible) {
                 Number(sharedFeasibility.startSeconds), measured, 0,
                 Number(normalizedTravelRow.hotspot_travelling_distance)) : null;
           if (!parts) {
-            throw new BadRequestException(`Unable to verify lunch-split sightseeing travel on route ${route.itinerary_route_ID}. Rebuild the route.`);
+            throw new ItineraryLunchConflict(`Unable to verify lunch-split sightseeing travel on route ${route.itinerary_route_ID}. Rebuild the route.`);
           }
           normalizedTravelRow.hotspot_end_time = TimeConverter.toDate(secondsToTime(wrapToDay(parts[1].end)));
           lunchSplitSightseeingRows.set(normalizedTravelRow, parts);
@@ -7897,7 +7898,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
                 // Retry even when a logical clock advance, not a visit, caused the failure.
                 throw new OptionalDirectTransferRetry(Number(route.itinerary_route_ID), message);
               }
-              throw new BadRequestException(message);
+              throw new ItineraryLunchConflict(message);
             }
             const start = scheduled.start;
             const end = scheduled.end;
@@ -8913,7 +8914,7 @@ if (
           read(row.hotspot_traveling_time) !== parts[0].travelSeconds + parts[1].travelSeconds ||
           Math.round(Number(row.hotspot_travelling_distance) * 100) !==
             Math.round(Number(parts[0].distanceKm) * 100) + Math.round(Number(parts[1].distanceKm) * 100)) {
-        throw new BadRequestException(`Lunch-split sightseeing travel changed during optimisation on route ${row.itinerary_route_ID}. Rebuild the route.`);
+        throw new ItineraryLunchConflict(`Lunch-split sightseeing travel changed during optimisation on route ${row.itinerary_route_ID}. Rebuild the route.`);
       }
       hotspotRows.splice(index, 1, ...parts.map(part => ({
         ...row,
@@ -8950,7 +8951,8 @@ if (
             end: TimeConverter.toTimeString(row.hotspot_end_time),
           })),
         });
-        throw new Error(`Lunch Break 01:00 PM–01:45 PM conflicts with fixed itinerary movement/visit on route ${routeId}. Adjust the route timing and rebuild.`);
+        const day = routes.findIndex(route => Number(route.itinerary_route_ID) === routeId) + 1;
+        throw new ItineraryLunchConflict(`${day ? 'Day ' + day + '. ' : ''}The 1:00–1:45 PM lunch break overlaps with scheduled travel or a visit. Adjust the day's timing before saving.`);
       }
       const lunchOrder = overlapping[0]?.hotspot_order ?? rows.find(row => readSeconds(row.hotspot_start_time) >= LUNCH_END_SECONDS)?.hotspot_order ?? Math.max(...rows.map(row => Number(row.hotspot_order))) + 1;
       for (const row of overlapping) {

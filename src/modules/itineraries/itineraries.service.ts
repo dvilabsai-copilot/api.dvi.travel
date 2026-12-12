@@ -1785,6 +1785,8 @@ timingStepStartedAt =
           quoteId: result.quoteId,
           creationStatus: 'PARTIAL',
           code: 'HOTEL_SELECTION_CLEAR_FAILED',
+          itineraryReviewWarnings: result.itineraryReviewWarnings,
+          airportPickupWarnings: result.airportPickupWarnings,
           hotelSearch: {
             status: 'FAILED',
           },
@@ -1943,7 +1945,9 @@ timingStepStartedAt =
         ...result,
         hotelDetails: hotelSearch.response,
         hotelChangeSummary: hotelSearch.changeSummary,
-        hotelSearch: {
+          itineraryReviewWarnings: result.itineraryReviewWarnings,
+          airportPickupWarnings: result.airportPickupWarnings,
+          hotelSearch: {
           status: Number(hotelSearch.response.hotelAvailability?.emptySearchRoutes || 0) > 0 ||
             hotelSearch.response.hotelAvailability?.availabilityState === 'PARTIAL' ? 'PARTIAL' : 'COMPLETE',
           searchRunId: hotelSearch.searchRunId,
@@ -1960,6 +1964,8 @@ timingStepStartedAt =
         quoteId: result.quoteId,
         creationStatus: 'PARTIAL',
         code: 'HOTEL_AVAILABILITY_FAILED',
+        itineraryReviewWarnings: result.itineraryReviewWarnings,
+        airportPickupWarnings: result.airportPickupWarnings,
         hotelSearch: { status: 'FAILED' },
         cause: String((error as any)?.response?.message || (error as any)?.message || 'Hotel search failed'),
       });

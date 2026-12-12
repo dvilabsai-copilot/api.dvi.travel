@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Prisma } from '@prisma/client';
+import { MissingOvernightHotels, RouteValidationService } from '../src/modules/itineraries/validation/route-validation.service';
 import {
   finalizeRebuiltHotspotVisits,
   unchangedManualDayMap,
@@ -31,6 +32,22 @@ function createService() {
     null as any,
   );
 }
+
+test('empty local inventory is identified separately from hotel lookup failures', async () => {
+  const prisma = {
+    dvi_cities: { findMany: async () => [{ id: 100, name: 'Kanyakumari' }] },
+    dvi_hotel: { findMany: async () => [] },
+    $queryRaw: async () => [{ count: 0n }],
+  };
+  const routes = [
+    { location_name: 'Trivandrum', next_visiting_location: 'Kanyakumari' },
+    { location_name: 'Kanyakumari', next_visiting_location: 'Trivandrum' },
+  ];
+  const check = () => new RouteValidationService(prisma as any).validateHotelAvailability(routes, 5);
+  await assert.rejects(check, MissingOvernightHotels);
+  prisma.dvi_hotel.findMany = async () => { throw new Error('Local hotel lookup failed'); };
+  await assert.rejects(check, error => error instanceof Error && !(error instanceof MissingOvernightHotels));
+});
 
 test('reusable template save preserves required plan validation', async () => {
   await assert.rejects(
