@@ -1268,7 +1268,8 @@ if (manualHotspotIds.size > 0) {
 
       const distanceText = String(row?.hotspot_travelling_distance ?? '').trim();
       const distanceKm = Number(distanceText);
-      if (!Number.isFinite(distanceKm) || distanceKm > 0.01) return row;
+      // Keep an explicit zero from the road calculation. A blank still uses the legacy fallback.
+      if ((distanceText && distanceKm === 0) || !Number.isFinite(distanceKm) || distanceKm > 0.01) return row;
 
       return {
         ...row,
