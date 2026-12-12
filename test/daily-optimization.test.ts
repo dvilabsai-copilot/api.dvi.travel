@@ -103,6 +103,15 @@ test('manual fit checks only the next saved day and reviews that day when the vi
   assert.equal(review.mock.callCount(), 1);
   const lastDay = await service.preview(23, 16, 218, 7);
   assert.equal('nextDay' in lastDay, false);
+
+  first.day.candidates[0] = { ...park, hours: 'official', bookedAdmission: true };
+  first.day.deadline = first.day.start + 10;
+  second.day.candidates[0] = { ...park, hours: 'official', bookedAdmission: true };
+  const lateDay = await service.preview(23, 15, 218, 7);
+  assert.ok('nextDay' in lateDay);
+  assert.equal(lateDay.apiRequests, 0);
+  assert.match(lateDay.reasons[0], /required transfer and fixed commitments/i);
+  assert.equal(lateDay.nextDay.fits, true);
 });
 
 test('keeps required vias and fixed commitments, and compares actual ordered journeys', () => {

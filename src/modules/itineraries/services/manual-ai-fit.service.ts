@@ -122,6 +122,11 @@ export class ManualAiFitService {
       return { ...date, fits: false, status: cannotVerify ? 'cannot_verify' as const : 'does_not_fit' as const,
         apiRequests: 0, reasons: [...day.blockers, reason].filter(Boolean) };
     }
+    const baseline = validateDailyDraft(context, []);
+    if (baseline.status !== 'verified' && baseline.status !== 'provisional') {
+      return { ...date, fits: false, status: baseline.status === 'unavailable' ? 'cannot_verify' as const : 'does_not_fit' as const,
+        apiRequests: 0, reasons: [...baseline.blockers, ...baseline.warnings] };
+    }
     const exact = strategy === 'keep-order' ? evaluateManualFits(context, saved, selected, [], [])[0] : undefined;
     if (strategy === 'keep-order' && !exact?.fits) return { ...date, apiRequests: 0,
       ...fitOutcome(context, exact, 'DVi found no slot that can keep the next day’s scheduled visits in order.') };
