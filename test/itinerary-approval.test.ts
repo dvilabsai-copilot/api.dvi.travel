@@ -79,21 +79,34 @@ test('approval display fingerprint expires on a visit-time or saved-leg change',
   assert.notEqual(saved, approvedTimelineHash([{ ...row, hotspot_travelling_distance: '5.20' }]));
 });
 
-test('rejects approvals outside the staging database and requires a staging administrator and confirmation', () => {
-  const prior = process.env.DATABASE_URL;
+test('enables approvals for staging and loopback development without using the database name', () => {
+  const prior = Object.fromEntries(['BASE_URL', 'DATABASE_URL', 'NODE_ENV', 'LISTEN_HOST'].map(key => [key, process.env[key]]));
   try {
     const controller = new ItineraryApprovalController({ apply: () => 'stub' } as unknown as ItineraryApprovalService);
-    process.env.DATABASE_URL = 'mysql://test@localhost/production';
+    process.env.BASE_URL = 'https://api.dvi.travel';
+    process.env.DATABASE_URL = 'mysql://test@localhost/dvi_staging_preview';
+    process.env.NODE_ENV = 'production';
+    process.env.LISTEN_HOST = '127.0.0.1';
     const admin = { hostname: 'staging.dvi.travel', user: { roleID: 1, userId: 12 } };
     assert.equal(itineraryApprovalEnabled(), false);
     assert.throws(() => controller.apply(admin, 'DVI-QA', 42, { confirmed: true }), /Not Found/);
-    process.env.DATABASE_URL = 'mysql://test@localhost/dvi_staging_preview';
+
+    process.env.BASE_URL = 'https://staging.dvi.travel';
+    process.env.DATABASE_URL = 'mysql://test@localhost/dvi_main';
     assert.equal(itineraryApprovalEnabled(), true);
     assert.throws(() => controller.apply({ ...admin, user: { ...admin.user, isImpersonating: true } }, 'DVI-QA', 42, { confirmed: true }), /Forbidden/);
     assert.throws(() => controller.apply(admin, 'DVI-QA', 42), /Confirm/);
     assert.equal(controller.apply(admin, 'DVI-QA', 42, { confirmed: true }), 'stub');
+
+    process.env.BASE_URL = 'http://localhost:4006';
+    process.env.NODE_ENV = 'development';
+    assert.equal(itineraryApprovalEnabled(), true);
+    process.env.LISTEN_HOST = '0.0.0.0';
+    assert.equal(itineraryApprovalEnabled(), false);
   } finally {
-    if (prior === undefined) delete process.env.DATABASE_URL;
-    else process.env.DATABASE_URL = prior;
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
