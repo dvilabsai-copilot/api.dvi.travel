@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import { arrivalPolicy, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
@@ -11,6 +11,11 @@ import { visitsRepeatVenue } from './sightseeing-venue-identity';
 import { proposedRoadShapes, type RoutedLeg } from './trip-advisor-road';
 
 type Proposal = { order: number[]; reason: string };
+type FitStatus = 'fits' | 'does_not_fit' | 'cannot_verify' | 'already_scheduled';
+type FitOutcome = {
+  fits: boolean; status: FitStatus; reasons: string[]; reason?: string;
+  order?: { id: number; name: string }[]; removed?: string[]; aiProposed?: boolean;
+};
 export type ManualFitSnapshot = {
   planId: number; selected: number; context: DraftRoadContext;
   validation: ReturnType<typeof validateDailyDraft>; reason: string; removed: number[]; aiProposed: boolean;
@@ -45,8 +50,25 @@ export function evaluateManualFits(context: DraftRoadContext, saved: number[], s
   return evaluated.sort((a, b) => Number(b.fits) - Number(a.fits) || a.removed.length - b.removed.length);
 }
 
+type EvaluatedFit = ReturnType<typeof evaluateManualFits>[number];
+
+function fitOutcome(context: DraftRoadContext, best: EvaluatedFit | undefined, fallback: string): FitOutcome {
+  const name = (id: number) => context.day.candidates.find(item => item.id === id)?.name ?? '#' + id;
+  const fits = best?.fits ?? false;
+  return {
+    fits,
+    status: fits ? 'fits' : best?.validation.status === 'unavailable' ? 'cannot_verify' : 'does_not_fit',
+    reasons: best ? [...best.validation.blockers, ...best.validation.skipped.map(item => name(item.id) + ': ' + item.reason),
+      ...best.validation.warnings] : [fallback],
+    reason: best?.reason, aiProposed: best?.aiProposed ?? false,
+    order: best?.order.map(id => ({ id, name: name(id) })) ?? [],
+    removed: best?.removed.map(name) ?? [],
+  };
+}
+
 @Injectable()
 export class ManualAiFitService {
+  private readonly logger = new Logger(ManualAiFitService.name);
   private readonly pending = new Map<string, Promise<number>>();
   constructor(private readonly db: PrismaService, private readonly contexts: DailyOptimizationContextService,
     private readonly approvals: ItineraryApprovalService) {}
@@ -57,23 +79,60 @@ export class ManualAiFitService {
     const quote = state.plan?.itinerary_quote_ID;
     if (!quote || state.confirmed || state.plan?.quotation_status !== 0) throw new ConflictException('Open an editable quotation.');
     const ordered = await this.db.dvi_itinerary_route_details.findMany({ where: { itinerary_plan_ID: planId, status: 1, deleted: 0 },
-      orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_ID: 'asc' }], select: { itinerary_route_ID: true } });
+      orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_ID: 'asc' }],
+      select: { itinerary_route_ID: true, itinerary_route_date: true } });
     const number = ordered.findIndex(row => row.itinerary_route_ID === routeId) + 1;
     if (!number) throw new NotFoundException('Day not found on this quote.');
+    const result = await this.previewDay(quote, planId, routeId, number, selected, actor, 'allow-reorder');
+    const nextRoute = ordered[number];
+    if (result.fits || !nextRoute) return result;
+    const nextDay = await this.previewDay(quote, planId, nextRoute.itinerary_route_ID, number + 1, selected, actor, 'keep-order')
+      .catch((error: unknown) => {
+        const expected = error instanceof HttpException && error.getStatus() < 500;
+        if (!expected) this.logger.warn(`Could not check the next day for manual fit on plan ${planId}`);
+        return { day: number + 1, date: nextRoute.itinerary_route_date?.toISOString().slice(0, 10),
+          fits: false, status: 'cannot_verify' as const, apiRequests: 0,
+          reasons: [expected ? error.message : 'DVi could not check the next day. Try the preview again.'] };
+      });
+    return { ...result, nextDay };
+  }
+
+  private async previewDay(quote: string, planId: number, routeId: number, number: number, selected: number, actor: number,
+    strategy: 'allow-reorder' | 'keep-order') {
     const { day, planId: current } = await this.contexts.load(quote, number, undefined, [selected]);
     if (current !== planId || day.routeId !== routeId) throw new ConflictException('Reopen the current quotation.');
-    if (day.saved.stops.some(stop => stop.ref === 'h' + selected)) throw new ConflictException('This hotspot is already scheduled.');
+    const date = { day: number, date: day.date };
+    if (day.saved.stops.some(stop => stop.ref === 'h' + selected)) {
+      if (strategy === 'keep-order') return { ...date, fits: false, status: 'already_scheduled' as const,
+        apiRequests: 0, reasons: ['This hotspot is already scheduled on the next day.'] };
+      throw new ConflictException('This hotspot is already scheduled.');
+    }
     const saved = day.saved.stops.filter(stop => stop.kind === 'visit' && !day.fixed.some(fixed => fixed.ref === stop.ref))
       .map(stop => Number(stop.ref.slice(1)));
     if (saved.length >= MAX_DRAFT_STOPS || new Set(saved).size !== saved.length) throw new ConflictException('Use exact Preview for this day with repeated visits or a long sightseeing list.');
     const context = await loadDailyRoadContext(day, false, { explainDetoursFor: selected });
     const venue = day.candidates.find(item => item.id === selected);
     const rejected = context.ineligible.find(item => item.id === selected);
-    if (!venue || rejected || !context.roads || day.blockers.length) return { fits: false, apiRequests: 0,
-      reasons: [...day.blockers, rejected?.reason ?? (!venue ? 'The selected hotspot is unavailable for this route.' : !context.roads ? 'Road estimates are unavailable.' : '')].filter(Boolean) };
+    if (!venue || rejected || !context.roads || day.blockers.length) {
+      const cannotVerify = !context.roads || day.blockers.length || rejected?.missingRoadLeg ||
+        rejected?.admissionUnconfirmed || venue?.routingHold || venue?.hours === 'unknown';
+      const reason = rejected?.admissionUnconfirmed
+        ? 'Admission needs confirmation before DVi can verify a visit here.'
+        : rejected?.reason ?? (!venue ? 'The selected hotspot is unavailable for this route.' : !context.roads ? 'Road estimates are unavailable.' : '');
+      return { ...date, fits: false, status: cannotVerify ? 'cannot_verify' as const : 'does_not_fit' as const,
+        apiRequests: 0, reasons: [...day.blockers, reason].filter(Boolean) };
+    }
+    const baseline = validateDailyDraft(context, []);
+    if (baseline.status !== 'verified' && baseline.status !== 'provisional') {
+      return { ...date, fits: false, status: baseline.status === 'unavailable' ? 'cannot_verify' as const : 'does_not_fit' as const,
+        apiRequests: 0, reasons: [...baseline.blockers, ...baseline.warnings] };
+    }
+    const exact = strategy === 'keep-order' ? evaluateManualFits(context, saved, selected, [], [])[0] : undefined;
+    if (strategy === 'keep-order' && !exact?.fits) return { ...date, apiRequests: 0,
+      ...fitOutcome(context, exact, 'DVi found no slot that can keep the next day’s scheduled visits in order.') };
     context.approval = { baseline: await itineraryApprovalBaseline(this.db, planId), preferredIds: [selected],
       prices: await quoteVenuePrices(this.db, day.candidates.map(stop => stop.id)) };
-    const model = itineraryAiModel();
+    const model = exact ? null : itineraryAiModel();
     const hash = approvalHash([prompt, model, selected, context]);
     const lookup = { kind: 'manual-ai-fit', scope: quote, context_hash: hash };
     const prior = await this.db.dvi_destination_planning_runs.findFirst({ where: { ...lookup, created_at: { gt: new Date(Date.now() - 3600000) } }, orderBy: { id: 'desc' } });
@@ -82,17 +141,20 @@ export class ManualAiFitService {
     if (!id) {
       let pending = this.pending.get(hash);
       if (!pending) {
-        pending = this.generate(context, selected, saved, planId, actor, model, lookup);
+        pending = model === null
+          ? this.saveOutcome(context, selected, planId, actor, lookup, null, exact)
+          : this.generate(context, selected, saved, planId, actor, model, lookup);
         this.pending.set(hash, pending);
-        apiRequests = 1;
+        apiRequests = model === null ? 0 : 1;
       }
       try { id = await pending; } finally { if (this.pending.get(hash) === pending) this.pending.delete(hash); }
     }
     const row = await this.db.dvi_destination_planning_runs.findUniqueOrThrow({ where: { id } });
-    const outcome = row.result as unknown as { fits: boolean; reasons: string[]; order: { id: number; name: string }[]; removed: string[]; reason: string; aiProposed: boolean };
-    if (!outcome.fits) return { ...outcome, apiRequests };
+    const outcome = row.result as unknown as Omit<FitOutcome, 'status'> & { status?: FitStatus };
+    const result = { ...date, ...outcome, status: outcome.status ?? (outcome.fits ? 'fits' as const : 'does_not_fit' as const), apiRequests };
+    if (!outcome.fits) return result;
     const review = await this.approvals.review(quote, { kind: 'manual-fit', id, day: number }, actor);
-    return { ...outcome, apiRequests, review };
+    return { ...result, review };
   }
 
   private async generate(context: DraftRoadContext, selected: number, saved: number[], planId: number, actor: number,
@@ -122,15 +184,17 @@ export class ManualAiFitService {
       if (!Array.isArray(proposals)) throw new Error('Missing routes');
     } catch { throw new ServiceUnavailableException('AI could not return a route. Use exact Preview or try again.'); }
     const best = evaluateManualFits(context, saved, selected, proposals, replaceable)[0];
-    const name = (id: number) => day.candidates.find(item => item.id === id)?.name ?? '#' + id;
-    const reasons = best ? [...best.validation.blockers, ...best.validation.skipped.map(item => name(item.id) + ': ' + item.reason),
-      ...best.validation.warnings] : ['The routes would repeat a physical attraction or violate the saved visit requirements.'];
+    return this.saveOutcome(context, selected, planId, actor, lookup, model, best);
+  }
+
+  private async saveOutcome(context: DraftRoadContext, selected: number, planId: number, actor: number,
+    lookup: { kind: string; scope: string; context_hash: string }, model: string | null, best: EvaluatedFit | undefined) {
+    const outcome = fitOutcome(context, best, 'The proposed routes could not keep the saved visit requirements.');
     const row = await this.db.dvi_destination_planning_runs.create({ data: { ...lookup, actor_id: actor,
-      request: destinationJson({ planId, routeId: day.routeId, selected, model, apiRequests: 1 }),
+      request: destinationJson({ planId, routeId: context.day.routeId, selected, model, apiRequests: model === null ? 0 : 1 }),
       snapshot: best?.fits ? destinationJson({ planId, context, selected, validation: best.validation, reason: best.reason,
         removed: best.removed, aiProposed: best.aiProposed } satisfies ManualFitSnapshot) : undefined,
-      result: destinationJson({ fits: best?.fits ?? false, reasons, reason: best?.reason, aiProposed: best?.aiProposed ?? false,
-        order: best?.order.map(id => ({ id, name: name(id) })) ?? [], removed: best?.removed.map(name) ?? [] }) } });
+      result: destinationJson(outcome) } });
     return row.id;
   }
 
