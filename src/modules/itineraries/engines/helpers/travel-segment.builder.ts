@@ -210,6 +210,9 @@ if (item_type === 5 && namesDiffer) {
     const endTime = addTimes(startTime, totalSegmentTime);
 
     const now = new Date();
+    const distanceKm = Number(distanceResult.distanceKm);
+    // A verified zero-length road leg can still have scheduled travel time.
+    const hasVerifiedZeroDistance = opts.scheduledRoadLeg?.distanceKm === 0;
 
     const row: HotspotDetailRow = {
       itinerary_plan_ID: planId,
@@ -228,11 +231,8 @@ if (item_type === 5 && namesDiffer) {
 
       hotspot_traveling_time: TimeConverter.toDate(distanceResult.travelTime),
       itinerary_travel_type_buffer_time: TimeConverter.toDate(effectiveBufferTime),
-     hotspot_travelling_distance:
-  Number.isFinite(Number(distanceResult.distanceKm)) &&
-  Number(distanceResult.distanceKm) > 0
-    ? Number(distanceResult.distanceKm).toFixed(2)
-    : null,
+      hotspot_travelling_distance: Number.isFinite(distanceKm) &&
+        (distanceKm > 0 || hasVerifiedZeroDistance) ? distanceKm.toFixed(2) : null,
 
       hotspot_start_time: TimeConverter.toDate(startTime),
       hotspot_end_time: TimeConverter.toDate(endTime),
