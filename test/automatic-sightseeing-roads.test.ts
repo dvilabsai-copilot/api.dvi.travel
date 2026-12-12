@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadSightseeingLegs, shouldSwapForClosingTime, visitDuringOpeningWait } from '../src/modules/itineraries/engines/helpers/automatic-sightseeing-roads';
+import { TravelSegmentBuilder } from '../src/modules/itineraries/engines/helpers/travel-segment.builder';
+import { dailyViolations } from '../src/modules/itineraries/engines/helpers/strict-daily-km.helper';
+
 
 test('the selector uses the directional buffered road time once and skips missing legs', async () => {
   const airport = { lat: 8.49, lon: 76.91 }, temple = { lat: 8.48, lon: 76.94 };
@@ -15,6 +18,23 @@ test('the selector uses the directional buffered road time once and skips missin
   assert.equal(lookup(temple, airport), undefined);
   assert.equal(lookup(undefined, temple), undefined);
   assert.equal(lookup(temple, temple)?.travelTime, '00:00:00');
+});
+
+test('a verified zero-kilometre sightseeing leg retains its timed slot and passes the distance check', async () => {
+  const from = { lat: 9.604986, lon: 77.166842 };
+  const to = { lat: 9.604987, lon: 77.166860 };
+  const lookup = await loadSightseeingLegs([from, to], async () => [
+    [[0, 0], [1, 0]], [[1, 0], [0, 0]],
+  ]);
+  const scheduledRoadLeg = lookup(from, to);
+  assert.ok(scheduledRoadLeg);
+  const { row, nextTime } = await new TravelSegmentBuilder().buildTravelSegment({} as any, {
+    planId: 1, routeId: 4, order: 2, item_type: 3, hotspotId: 670, startTime: '17:26:00',
+    travelLocationType: 1, userId: 1, scheduledRoadLeg,
+  });
+  assert.equal(row.hotspot_travelling_distance, '0.00');
+  assert.equal(nextTime, '17:33:00');
+  assert.deepEqual(dailyViolations([{ itinerary_route_ID: 4, no_of_days: 3 }], [row], 450), []);
 });
 
 test('change priority order only when reversing the pair saves both full visits', async () => {
