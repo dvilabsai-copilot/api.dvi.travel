@@ -411,6 +411,7 @@ export class TimelineBuilder {
   /** When set, only process/rebuild this route instead of the entire plan. */
   scopeToRouteId?: number;
   prepareAirportSightseeingWindow?: boolean;
+  allowAirportPickupWarnings?: boolean;
   /** Internal bounded retry; never change saved Via checkbox selections. */
   suppressOptionalSightseeingRouteIds?: readonly number[];
   /** Internal retry exclusions; never change persisted checkbox selections. */
@@ -8668,6 +8669,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
               locationId: route.location_id,
               hotelId: pickupHotel?.hotelId ?? null,
               verifiedSupplierPickup: supplierPickup,
+              allowAirportPickupWarnings: options?.allowAirportPickupWarnings,
               reserveLeisure: verifiedHotelTransferOnly,
               minimumReportingMarginSeconds: verifiedHotelTransferOnly ? timeToSeconds(await this.distanceHelper.getBufferTime(tx, 2)) : undefined,
               source: sourceCity,
@@ -8678,7 +8680,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
               userId: createdByUserId,
             });
             const transferStart = timeToSeconds(TimeConverter.toTimeString(transfer.hotspot_start_time));
-            if (verifiedHotelTransferOnly && transferStart > timeToSeconds(currentTime)) {
+            if (verifiedHotelTransferOnly && !transfer.airportPickupWarning && transferStart > timeToSeconds(currentTime)) {
               const leisure = this.buildFreeTimeBreakRow({ planId, routeId: route.itinerary_route_ID, order: order++,
                 startTime: currentTime, endTime: secondsToTime(transferStart), userId: createdByUserId });
               leisure.via_location_name = 'Leisure / Shopping Time';

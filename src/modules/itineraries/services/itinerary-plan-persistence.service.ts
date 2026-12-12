@@ -1175,6 +1175,10 @@ const previousEndTime =
         return {
           planId: revision.planId, quoteId: revision.quoteId, revisionCreated: true,
           routeIds: savedRoutes.map((route) => route.itinerary_route_ID), ...changeFlags,
+          houseboatPreferenceRouteIds: [],
+          vehicleUsageRouteIds: [],
+          viaSelectionChanged: false,
+          exploreDestinationChanged: false,
           message: 'Retrying hotel availability for the saved revision.',
         };
       }
@@ -2045,9 +2049,10 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
 
       opStart2 = Date.now();
 
+      let airportPickupWarnings: string[] = [];
       if (shouldRebuildTimeline) {
         hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
-        await this.hotspotEngine.rebuildRouteHotspots(
+        const rebuild = await this.hotspotEngine.rebuildRouteHotspots(
           tx,
           planId,
           scopedExploreRouteId ? existingHotspotsWithDates.filter(row =>
@@ -2055,12 +2060,16 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
           ) : existingHotspotsWithDates,
           {
             osrmRouteCache: hotspotBuild.osrmRouteCache,
+            allowAirportPickupWarnings: true,
             ...(scopedExploreRouteId ? {
               scopeToRouteId: scopedExploreRouteId,
               preserveExistingHotspots: false,
             } : {}),
           },
         );
+        airportPickupWarnings = rebuild.warnings
+          .filter(warning => warning.code === 'AIRPORT_PICKUP_WARNING')
+          .map(warning => warning.message);
         const cleanedManualVisitCount = await finalizeRebuiltHotspotVisits(
           tx,
           planId,
@@ -2105,6 +2114,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
  return {
   planId,
   quoteId: planRow?.itinerary_quote_ID,
+  ...(airportPickupWarnings.length > 0 ? { airportPickupWarnings } : {}),
    revisionCreated: Boolean(revision),
   routeIds: routes.map((r: any) => r.itinerary_route_ID),
   routeChanged,

@@ -4575,6 +4575,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
 
           const previousRoute = routes[index - 1];
           const isEstimatedPickup = conflictReason.includes('Airport pickup estimate from saved route location');
+          const isUnscheduledPickup = isConflictMarked && rh.hotspot_travelling_distance == null;
           const hotelPickup = previousRoute && !isVehicleOnly && index === routes.length - 1 &&
             isPlanAirportDepartureRoute(route, plan) &&
             timelineRoutePolicy.isSameCity(previousRoute.next_visiting_location ?? '', route.location_name ?? '')
@@ -4589,14 +4590,14 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             type: 'travel' as const,
             from: hotelPickup ?? previousStopName,
             to: toName,
-            timeRange: this.getTravelTimeRangeWithDuration(startTimeText, endTimeText, travelDuration),
-            distance: travelDistance,
-            duration: this.formatDuration(travelDuration),
-            note: isEstimatedPickup
+            timeRange: isUnscheduledPickup ? null : this.getTravelTimeRangeWithDuration(startTimeText, endTimeText, travelDuration),
+            distance: isUnscheduledPickup ? null : travelDistance,
+            duration: isUnscheduledPickup ? null : this.formatDuration(travelDuration),
+            note: isUnscheduledPickup ? 'Airport transfer is unscheduled.' : isEstimatedPickup
               ? 'Estimated pickup from saved route location. Verify hotel pickup before booking.' : 'This may vary due to traffic conditions',
             departureText: finalTerminalDepartureText,
-            isConflict: airportDeadlineConflict || (rh as any).isConflict === true,
-            conflictReason: airportDeadlineConflict ? 'Airport reporting deadline exceeded' : ((rh as any).conflictReason ?? null),
+            isConflict: airportDeadlineConflict || isConflictMarked,
+            conflictReason: conflictReason || (airportDeadlineConflict ? 'Airport reporting deadline exceeded' : null),
           });
           emittedTerminalSegment = true;
 
