@@ -22,8 +22,12 @@ export function itineraryAiTemplatePublishingEnabled() {
 }
 
 export function itineraryApprovalEnabled() {
+  const localDevelopment = process.env.NODE_ENV === 'development'
+    && ['localhost', '127.0.0.1', '::1'].includes(process.env.LISTEN_HOST ?? '');
+  if (localDevelopment) return true;
+
   try {
-    return new URL(process.env.DATABASE_URL ?? '').pathname === '/dvi_staging_preview';
+    return new URL(process.env.BASE_URL ?? '').origin === 'https://staging.dvi.travel';
   } catch {
     return false;
   }
