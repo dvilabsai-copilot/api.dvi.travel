@@ -262,7 +262,16 @@ test('split CP and MAP searches request WithMeal and retain room-only fallback a
       return [{ HotelCode: hotelCode, Currency: 'INR', Rooms: rates }];
     },
   });
-  const search = Object.assign(Object.create(HotelSearchService.prototype), { tboProvider: provider });
+  const search = Object.assign(Object.create(HotelSearchService.prototype), {
+    tboProvider: provider,
+    prisma: {
+      dvi_global_settings: {
+        findFirst: async () => ({
+          block_oyo_hotels: false,
+        }),
+      },
+    },
+  });
   const details = Object.create(ItineraryHotelDetailsTboService.prototype);
   const criteria = {
     hotelCodes: hotelCode, cityCode: '123456', checkInDate: '2026-12-17', checkOutDate: '2026-12-19',
