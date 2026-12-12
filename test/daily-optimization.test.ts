@@ -1,5 +1,5 @@
-import { evaluateManualFits } from '../src/modules/itineraries/services/manual-ai-fit.service';
-import { validateMappedFit } from '../src/modules/itineraries/services/itinerary-approval.service';
+import { evaluateManualFits, ManualAiFitService } from '../src/modules/itineraries/services/manual-ai-fit.service';
+import { validateMappedFit, type ItineraryApprovalService } from '../src/modules/itineraries/services/itinerary-approval.service';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PrismaService } from '../src/prisma.service';
@@ -47,6 +47,63 @@ function fixture(candidates: Candidate[] = [candidate(1), candidate(2)], extra: 
     matrix: points.map((_, i) => points.map((__, j) => i === j ? [0, 0] : [12 + j, 5 + j])) };
   return { day, roads };
 }
+
+test('manual fit checks only the next saved day and reviews that day when the visit fits', async t => {
+  const park = candidate(218, { name: 'Eravikulam National Park', hours: 'admission-unverified', duration: 180 });
+  const first = fixture([park], { day: 1 });
+  const second = fixture([{ ...park, hours: 'official', bookedAdmission: true }, candidate(2)],
+    { day: 2, routeId: 16, date: '2026-12-15' });
+  const routes = [first.day, second.day].map(day => ({
+    itinerary_route_ID: day.routeId, itinerary_route_date: new Date(day.date),
+  }));
+  const contextDays: number[] = [];
+  const contexts = { load: async (_quote: string, day: number) => {
+    contextDays.push(day);
+    return { planId: 23, day: day === 1 ? first.day : second.day };
+  } } as unknown as DailyOptimizationContextService;
+  const runs: { snapshot?: unknown; result: unknown }[] = [];
+  const empty = { findMany: async () => [], findUnique: async () => null };
+  const db = new Proxy({
+    dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_quote_ID: first.day.quoteId, quotation_status: 0 }) },
+    dvi_itinerary_route_details: { findMany: async () => routes },
+    dvi_confirmed_itinerary_plan_details: { count: async () => 0 },
+    dvi_destination_planning_runs: {
+      findFirst: async () => null,
+      create: async ({ data }: { data: typeof runs[number] }) => ({ id: runs.push(data) }),
+      findUniqueOrThrow: async ({ where }: { where: { id: number } }) => runs[where.id - 1],
+    },
+  }, { get: (tables, key) => Reflect.get(tables, key) ?? empty }) as unknown as PrismaService;
+  const review = t.mock.fn(async (_quote, draft, _actor) => ({
+    id: 42, state: 'review', after: [{ day: draft.day, timeline: [{ hotspotId: 218 }] }],
+  }));
+  const service = new ManualAiFitService(db, contexts, { review } as unknown as ItineraryApprovalService);
+  const routing = t.mock.method(globalThis, 'fetch', async (input) => {
+    assert.match(String(input), /table\/v1\//);
+    const count = new URL(String(input)).pathname.split('/').at(-1)!.split(';').length;
+    const matrix = (value: number) => Array.from({ length: count }, (_, from) =>
+      Array.from({ length: count }, (_, to) => from === to ? 0 : value));
+    return Response.json({ code: 'Ok', durations: matrix(300), distances: matrix(2000) });
+  });
+  const result = await service.preview(23, 15, 218, 7);
+  assert.ok('nextDay' in result && 'review' in result.nextDay);
+  assert.equal(result.status, 'cannot_verify');
+  assert.match(result.reasons[0], /admission needs confirmation/i);
+  assert.equal(result.nextDay.fits, true);
+  assert.equal(result.nextDay.apiRequests, 0);
+  assert.deepEqual(result.nextDay.review.after, [{ day: 2, timeline: [{ hotspotId: 218 }] }]);
+  assert.deepEqual(review.mock.calls[0].arguments, [first.day.quoteId, { kind: 'manual-fit', id: 1, day: 2 }, 7]);
+  assert.deepEqual(runs[0].result['removed'], []);
+  assert.deepEqual(contextDays, [1, 2]);
+  assert.equal(routing.mock.callCount(), 2);
+
+  second.day.candidates[0] = park;
+  const rejected = await service.preview(23, 15, 218, 7);
+  assert.ok('nextDay' in rejected);
+  assert.equal(rejected.nextDay.status, 'cannot_verify');
+  assert.equal(review.mock.callCount(), 1);
+  const lastDay = await service.preview(23, 16, 218, 7);
+  assert.equal('nextDay' in lastDay, false);
+});
 
 test('keeps required vias and fixed commitments, and compares actual ordered journeys', () => {
   const { day, roads } = fixture([candidate(1), candidate(2, { windows: [{ start: 960, end: 1200 }] }), candidate(3)], { fixed: [

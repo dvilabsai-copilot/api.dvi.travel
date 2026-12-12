@@ -146,7 +146,8 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
           ? explainDetourRejection(day, measuredDetours, limits, missingRoadLeg)
           : 'There is no routed insertion within the day’s detour limits.';
       }
-      ineligible.push({ id: candidate.id, name: candidate.name, reason });
+      ineligible.push({ id: candidate.id, name: candidate.name, reason,
+        ...(roads && candidate.id === explainDetoursFor && missingRoadLeg && { missingRoadLeg: true }) });
       continue;
     }
     const earliest = Math.round(shopping.schedulingStartSeconds / 60);
