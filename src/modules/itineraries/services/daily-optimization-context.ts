@@ -6,6 +6,7 @@ import { resolveHouseboatSightseeingDay } from '../engines/helpers/timeline-trav
 import { approvedStops, hotspotRouteKey } from './automatic-hotspot-reuse';
 import { TripAdvisorContextService } from './trip-advisor-context';
 import { matchingHotelPoint } from './matching-hotel-point';
+import { appliedAdmissionIds } from './manual-fit-admission';
 import { distanceFromRoute, tripPoint } from './trip-advisor-road';
 import { approvedVenueRestrictions, type VenueRestrictions } from './destination-intelligence.service';
 import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
@@ -212,6 +213,12 @@ export class DailyOptimizationContextService {
       this.db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } } }),
       stay?.restrictions ?? approvedVenueRestrictions(this.db),
     ]);
+    const recordedAdmissions = await appliedAdmissionIds(this.db, quoteId, planId, evidence.routeId, date,
+      date === facts.date ? fixed.filter(stop => {
+        const row = master.get(stop.id);
+        return savedIds.has(stop.id) && (restrictions.get(stop.id)?.reservation ||
+          needsAdmission.test(`${row?.hotspot_name ?? ''} ${row?.hotspot_type ?? ''}`));
+      }) : []);
     const verifiedById = new Map(verified.map(row => [row.hotspot_id, row]));
     const candidates: Candidate[] = ids.flatMap(id => {
       const row = master.get(id);
@@ -221,8 +228,8 @@ export class DailyOptimizationContextService {
       const needsBooking = needsAdmission.test(`${row.hotspot_name ?? ''} ${row.hotspot_type ?? ''}`);
       const bookings = facts.savedActivities.filter(activity => activity.hotspotId === id &&
         wallClock(activity.start) !== null && wallClock(activity.end) !== null);
-      const bookedAdmission = date === facts.date && bookings.length > 0 && fixed.filter(stop => stop.id === id)
-        .every(stop => bookings.some(activity => wallClock(activity.start)! <= stop.start && wallClock(activity.end)! >= stop.end));
+      const bookedAdmission = recordedAdmissions.has(id) || (date === facts.date && bookings.length > 0 && fixed.filter(stop => stop.id === id)
+        .every(stop => bookings.some(activity => wallClock(activity.start)! <= stop.start && wallClock(activity.end)! >= stop.end)));
       const option = shortlist.find(item => item.candidate.hotspotId === id);
       const preference = approvedPreferences.get(id) ??
         (windows.length && windows.every(w => w.end <= 720) ? 'morning' :
