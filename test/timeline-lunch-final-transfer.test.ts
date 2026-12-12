@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { lunchSafeFinalTransfer, overlapsLunch, requiresLunch, planLunchFinalTransfer } from '../src/modules/itineraries/engines/helpers/timeline-lunch-policy';
+import { ItineraryLunchConflict } from '../src/modules/itineraries/engines/helpers/itinerary-lunch-conflict';
 const at = (h: number, m = 0) => h * 3600 + m * 60;
+
+test('lunch conflicts report a bad request and only describe a saved quote when one is available', () => {
+  const message = 'The lunch break overlaps with scheduled travel.';
+  assert.deepEqual(new ItineraryLunchConflict(message).getResponse(), { code: 'ITINERARY_LUNCH_CONFLICT', message });
+  const savedItinerary = { planId: 15, quoteId: 'QA-15' };
+  const conflict = new ItineraryLunchConflict(message, savedItinerary);
+  assert.equal(conflict.getStatus(), 400);
+  assert.deepEqual(conflict.getResponse(), { code: 'ITINERARY_LUNCH_CONFLICT', message, savedItinerary });
+});
 test('final transfer crossing lunch moves after lunch, preserving its entire duration', () => {
   const result = lunchSafeFinalTransfer(at(10,30), at(13,30), at(18));
   assert.deepEqual(result, { start: at(13,45), end: at(16,45) });
