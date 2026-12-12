@@ -18,6 +18,7 @@ import {
   RebuildSummary,
   RouteRejectionSummary,
   RebuildWarning,
+  RebuildWarningSeverity,
 } from "./helpers/types";
 import { buildRebuildReport } from "./helpers/rebuild-report.helper";
 import { findTerminalTravelAndOvernightRows } from "./helpers/terminal-route-pair.helper";
@@ -70,6 +71,7 @@ export class HotspotEngineService {
  /** Scope delete + rebuild to a single route. Used by preview simulations to avoid rebuilding every day. */
       scopeToRouteId?: number;
       prepareAirportSightseeingWindow?: boolean;
+      allowAirportPickupWarnings?: boolean;
  /** Skip parking charge rebuild (safe for preview since it rolls back). */
       skipParking?: boolean;
     },
@@ -339,6 +341,7 @@ const manualHotspots = existingHotspots.filter((h: any) => {
         osrmRouteCache: options?.osrmRouteCache,
         scopeToRouteId: options?.scopeToRouteId,
         prepareAirportSightseeingWindow: options?.prepareAirportSightseeingWindow,
+        allowAirportPickupWarnings: options?.allowAirportPickupWarnings,
         preserveExistingHotspots: options?.preserveExistingHotspots !== false,
         protectedHotspotIds: options?.protectedHotspotIds || [],
         suppressOptionalSightseeingRouteIds,
@@ -2158,12 +2161,14 @@ const sortedRowsAfterTravelRepair = [...travelRepairRows].sort((a: any, b: any) 
     });
 
  // 6) Insert hotspot details (using the final sorted, deduped, normalized rows)
+    const airportPickupWarnings: RebuildWarning[] = [];
     const dbHotspotRows = sortedRowsAfterTravelRepair.filter((row: any) => !noVehicleIds.has(Number(row.itinerary_route_ID)) || (Number(row.item_type) === 3 && Number(row.allow_break_hours) === 1 && String(row.via_location_name ?? '').startsWith('No Vehicle'))).map(row => {
       const normalizedRow = normalizePersistedTravelDistance(row);
  // Strip out UI-only fields before saving to DB
       const {
         isConflict,
         conflictReason,
+        airportPickupWarning,
         isManual,
         type,
         text,
@@ -2172,6 +2177,17 @@ const sortedRowsAfterTravelRepair = [...travelRepairRows].sort((a: any, b: any) 
         route_date,
         ...dbRow
       } = normalizedRow as any;
+
+      if (airportPickupWarning) {
+        const routeId = Number(dbRow.itinerary_route_ID);
+        const day = dailyKmRoutes.find(route => Number(route.itinerary_route_ID) === routeId)?.no_of_days;
+        airportPickupWarnings.push({
+          code: 'AIRPORT_PICKUP_WARNING',
+          severity: RebuildWarningSeverity.ORANGE,
+          routeId,
+          message: day ? `Day ${day}. ${airportPickupWarning}` : airportPickupWarning,
+        });
+      }
 
       return {
         ...dbRow,
@@ -2654,7 +2670,7 @@ if (missingTravelLegRows.length > 0) {
       shiftedItems,
       droppedItems,
       rebuildSummary,
-      warnings,
+      warnings: [...warnings, ...airportPickupWarnings],
       routeRejectionSummaryByRoute,
     };
   }

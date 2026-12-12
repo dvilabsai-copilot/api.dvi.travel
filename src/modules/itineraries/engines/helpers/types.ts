@@ -30,6 +30,7 @@ export interface HotspotDetailRow {
  // Conflict tracking (not in DB, used for UI/Preview)
   isConflict?: boolean;
   conflictReason?: string;
+  airportPickupWarning?: string;
   isManual?: boolean;
 
   createdby: number;

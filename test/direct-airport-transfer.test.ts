@@ -6,9 +6,10 @@ import { TimeConverter } from '../src/modules/itineraries/engines/helpers/time-c
 import type { RoadLeg } from '../src/modules/itineraries/services/trip-advisor-road';
 
 const destination = 'Cochin International Airport';
-const db = (storedDestination = destination) => ({
+const db = (storedDestination = destination, storedEstimate: { source_location?: string; distance?: number; duration?: string } = {}) => ({
   dvi_hotel: { findUnique: async () => ({ hotel_latitude: 9.606293, hotel_longitude: 77.167325 }) },
   dvi_stored_locations: { findFirst: async () => ({
+    ...storedEstimate,
     destination_location: storedDestination,
     destination_location_lattitude: 10.169122,
     destination_location_longitude: 76.393187,
@@ -51,10 +52,51 @@ test('a pickup that would miss the operational margin is rejected with the lates
     /saved pickup at 08:00 reaches Cochin International Airport at 11:30.*Pick up by 07:45/);
 });
 
+test('itinerary save keeps the booked pickup and the full late airport transfer as a conflict', async () => {
+  const transfer = await buildDirectAirportTransfer(db('Madurai Airport'), {
+    ...base, destination: 'Madurai Airport', pickupSeconds: 8 * 3600,
+    reserveLeisure: true, minimumReportingMarginSeconds: 3600, allowAirportPickupWarnings: true,
+  }, async () => [[null, [168, 160]], [null, null]]);
+  assert.equal(TimeConverter.toTimeString(transfer.hotspot_start_time), '08:00:00');
+  assert.equal(TimeConverter.toTimeString(transfer.hotspot_end_time), '12:02:00');
+  assert.equal(TimeConverter.toTimeString(transfer.hotspot_traveling_time), '02:48:00');
+  assert.equal(transfer.hotspot_travelling_distance, '160');
+  assert.equal(transfer.isConflict, true);
+  assert.equal(transfer.conflictReason, transfer.airportPickupWarning);
+  assert.match(transfer.airportPickupWarning ?? '', /08:00.*Madurai Airport.*12:02.*11:00.*06:58/);
+});
+
 test('an unverified endpoint or missing road leg cannot produce a confirmed transfer', async () => {
   await assert.rejects(buildDirectAirportTransfer(db('Kochi'), { ...base, pickupSeconds: 7.5 * 3600 }, async () => {
     throw new Error('A mismatched airport should not be routed');
   }), /Cannot verify the road transfer/);
   await assert.rejects(buildDirectAirportTransfer(db(), { ...base, pickupSeconds: 7.5 * 3600 }, async () => null),
     /Cannot verify the road transfer/);
+});
+
+test('quote save can keep an exact city-to-airport estimate when the selected hotel road is unavailable', async () => {
+  const transfer = await buildDirectAirportTransfer(db('Madurai Airport', {
+    source_location: 'Madurai', distance: 14, duration: '20 mins',
+  }), {
+    ...base, source: 'Madurai', destination: 'Madurai Airport',
+    pickupSeconds: 8 * 3600, allowAirportPickupWarnings: true, reserveLeisure: true,
+  }, async () => null);
+  assert.equal(transfer.hotspot_travelling_distance, '14');
+  assert.equal(TimeConverter.toTimeString(transfer.hotspot_start_time), '08:00:00');
+  assert.equal(TimeConverter.toTimeString(transfer.hotspot_end_time), '08:42:00');
+  assert.match(transfer.airportPickupWarning ?? '', /could not be verified.*saved city-to-airport estimate/);
+  assert.equal(transfer.isConflict, true);
+});
+
+test('quote save keeps the transfer unscheduled when the stored route does not match the airport', async () => {
+  const transfer = await buildDirectAirportTransfer(db('Kochi', {
+    source_location: 'Thekkady', distance: 120, duration: '3 hours',
+  }), {
+    ...base, pickupSeconds: 8 * 3600, allowAirportPickupWarnings: true,
+  }, async () => { throw new Error('A mismatched airport must not be routed'); });
+  assert.equal(transfer.hotspot_travelling_distance, null);
+  assert.equal(TimeConverter.toTimeString(transfer.hotspot_traveling_time), '00:00:00');
+  assert.equal(TimeConverter.toTimeString(transfer.hotspot_start_time), TimeConverter.toTimeString(transfer.hotspot_end_time));
+  assert.match(transfer.airportPickupWarning ?? '', /airport transfer is unscheduled/);
+  assert.equal(transfer.isConflict, true);
 });
