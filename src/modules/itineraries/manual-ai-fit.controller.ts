@@ -17,8 +17,8 @@ export class ManualAiFitController {
   @Post('routes/:routeId/preview')
   @Header('Cache-Control', 'no-store')
   async preview(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
-    @Body() body: { selectedHotspotId?: number }) {
-    return this.fit.preview(plan, route, Number(body?.selectedHotspotId), await this.actor(req, plan));
+    @Body() body: { selectedHotspotId?: number; admission?: unknown }) {
+    return this.fit.preview(plan, route, Number(body?.selectedHotspotId), await this.actor(req, plan), body?.admission);
   }
 
   @Get('reviews/:id/road-map')

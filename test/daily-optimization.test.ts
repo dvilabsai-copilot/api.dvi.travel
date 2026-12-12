@@ -9,6 +9,7 @@ import { dailyRoadEligibility, optimizeDailyDraft, validateDailyDraft } from '..
 import { DailyOptimizationService } from '../src/modules/itineraries/services/daily-optimization.service';
 import { adaptTemplate, resolveTemplateOrder, reusableProfileKey, SightseeingTemplatesService } from '../src/modules/itineraries/services/sightseeing-templates.service';
 import { findAutomaticSequence, invalidateAutomaticSequence, saveAutomaticSequence } from '../src/modules/itineraries/services/itinerary-automatic-reuse';
+import { appliedAdmissionIds, parseAdmissionConfirmation, withManualFitAdmission } from '../src/modules/itineraries/services/manual-fit-admission';
 import type { Candidate, DraftRoads, ReuseProfile, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 
 const candidate = (id: number, extra: Partial<Candidate> = {}): Candidate => ({
@@ -29,6 +30,39 @@ test('a manual review uses the mapped distance and drive time and still rejects 
   assert.equal(JSON.stringify(roads), prior);
   legs[0].minutes = 1500;
   assert.throws(() => validateMappedFit(context, original, legs), /does not fit/);
+});
+
+test('a confirmed entry pins the visit to that exact time and still respects roads, hours, and lunch', () => {
+  const park = candidate(218, { hours: 'admission-unverified', type: 'park', priority: 5, duration: 180 });
+  const { day, roads } = fixture([park], { vias: [], lunch: true });
+  const slot = { date: day.date, startTime: '09:42', reference: ' QA-SLOT ' };
+  const input = parseAdmissionConfirmation(slot)!;
+  const confirmed = withManualFitAdmission(day, park.id, input);
+  const fit = (scenario: SavedDay) => evaluateManualFits(dailyRoadEligibility(scenario, roads), [], park.id, [], [])[0];
+  assert.equal(input.reference, 'QA-SLOT');
+  assert.equal(fit(day).fits, false);
+  assert.equal(fit(confirmed).fits, true);
+  assert.deepEqual(fit(confirmed).validation.proposed?.stops.slice(0, 1).map(stop => [stop.start, stop.end]), [[582, 762]]);
+  assert.equal(fit({ ...confirmed, start: 580 }).fits, false);
+  assert.equal(fit(withManualFitAdmission(day, park.id, { ...input, start: 780 })).fits, false);
+  assert.equal(fit(withManualFitAdmission(day, park.id, { ...input, start: 1021 })).fits, false);
+  assert.throws(() => withManualFitAdmission(day, park.id, { ...input, date: '2026-12-15' }), /reservation date/);
+  assert.throws(() => parseAdmissionConfirmation({ ...slot, reference: '  ' }), /reservation reference/);
+  assert.throws(() => parseAdmissionConfirmation({ ...slot, startTime: '24:01' }), /entry time/);
+});
+
+test('saved admission requires an applied, matching visit and survives refresh only if it was not undone', async () => {
+  const admission = { hotspotId: 218, routeId: 15, date: '2026-12-14', start: 582, reference: 'QA-SLOT' };
+  const fixed = [{ ref: 'h218', id: 218, name: 'Park', start: 582, end: 762 }];
+  const records = [{ id: 7, kind: 'apply', request: { admission } }];
+  const db = { dvi_destination_planning_runs: { findMany: async () => records } } as unknown as PrismaService;
+  assert.deepEqual(await appliedAdmissionIds(db, 'DVI-TEST', 23, 15, admission.date, fixed), new Set([218]));
+  assert.deepEqual(await appliedAdmissionIds(db, 'DVI-TEST', 23, 15, admission.date, [{ ...fixed[0], start: 600 }]), new Set());
+  assert.deepEqual(await appliedAdmissionIds(db, 'DVI-TEST', 23, 15, '2026-12-15', fixed), new Set());
+  assert.deepEqual(await appliedAdmissionIds(db, 'DVI-TEST', 23, 16, admission.date, fixed), new Set());
+  const undone = { dvi_destination_planning_runs: { findMany: async () =>
+    [...records, { id: 8, kind: 'apply-rollback', request: { applicationId: 7 } }] } } as unknown as PrismaService;
+  assert.deepEqual(await appliedAdmissionIds(undone, 'DVI-TEST', 23, 15, admission.date, fixed), new Set());
 });
 function fixture(candidates: Candidate[] = [candidate(1), candidate(2)], extra: Partial<SavedDay> = {}) {
   const vias = [routePoint('via1', 1)];
@@ -52,7 +86,7 @@ test('manual fit checks only the next saved day and reviews that day when the vi
   const park = candidate(218, { name: 'Eravikulam National Park', hours: 'admission-unverified', duration: 180 });
   const first = fixture([park], { day: 1 });
   const second = fixture([{ ...park, hours: 'official', bookedAdmission: true }, candidate(2)],
-    { day: 2, routeId: 16, date: '2026-12-15' });
+    { day: 2, routeId: 16, date: '2026-12-15', savedDate: '2026-12-15' });
   const routes = [first.day, second.day].map(day => ({
     itinerary_route_ID: day.routeId, itinerary_route_date: new Date(day.date),
   }));
@@ -103,6 +137,15 @@ test('manual fit checks only the next saved day and reviews that day when the vi
   assert.equal(review.mock.callCount(), 1);
   const lastDay = await service.preview(23, 16, 218, 7);
   assert.equal('nextDay' in lastDay, false);
+  assert.ok('admissionRequired' in lastDay);
+  assert.deepEqual(lastDay.admissionRequired, { routeId: 16, date: '2026-12-15' });
+  const checked = await service.preview(23, 16, 218, 7, { date: '2026-12-15', startTime: '09:42', reference: 'QA-SLOT' });
+  assert.equal('nextDay' in checked, false);
+  assert.ok('admissionConfirmed' in checked && checked.admissionConfirmed);
+  assert.equal(checked.apiRequests, 0);
+  assert.deepEqual((runs.at(-1)?.snapshot as { admission: unknown }).admission,
+    { date: '2026-12-15', start: 582, reference: 'QA-SLOT' });
+  assert.equal(review.mock.calls.at(-1)?.arguments[1].day, 2);
 
   first.day.candidates[0] = { ...park, hours: 'official', bookedAdmission: true };
   first.day.deadline = first.day.start + 10;

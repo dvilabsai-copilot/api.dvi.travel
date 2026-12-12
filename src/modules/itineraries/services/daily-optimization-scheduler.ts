@@ -151,11 +151,16 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
       continue;
     }
     const earliest = Math.round(shopping.schedulingStartSeconds / 60);
-    const windows = candidate.windows.map(window => ({ ...window, start: Math.max(window.start, earliest) }))
+    const windows = candidate.windows.filter(window => !window.fixed || candidate.admissionStart === undefined ||
+      window.start === candidate.admissionStart).map(window => ({
+        ...window, start: Math.max(window.start, earliest, candidate.admissionStart ?? 0),
+        ...(candidate.admissionStart !== undefined && { lastEntry: Math.min(window.lastEntry ?? window.end, candidate.admissionStart) }),
+      }))
       .filter(window => window.end > window.start && (window.lastEntry === undefined || window.lastEntry >= window.start));
     if (!windows.some(window => window.end - window.start >= candidate.duration!)) {
       ineligible.push({ id: candidate.id, name: candidate.name,
-        reason: 'No opening window fits the full visit duration.' });
+        reason: candidate.admissionStart === undefined ? 'No opening window fits the full visit duration.' :
+          'The confirmed entry time is outside an opening window that can hold the full visit.' });
       continue;
     }
     const best = quickestDetour(detours);
@@ -285,9 +290,10 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
       const preference = selected.preference ?? undefined;
       const options = visitOptions({ ...candidate, duration: candidate.duration, preference, phase: state.via }, leg.arrive, day.lunch);
       for (const visit of options) {
+        if (candidate.admissionStart !== undefined && visit.start !== candidate.admissionStart) continue;
         const lunchWait = day.lunch && visit.start === LUNCH_END_SECONDS / 60 &&
           overlapsLunch(leg.arrive * 60, (leg.arrive + candidate.duration) * 60);
-        if (visit.start !== leg.arrive && !reserve?.has(candidate.id) && !slots.shouldAllowWaitUntilOpenForCandidate(candidate.priority, candidate.type) &&
+        if (visit.start !== leg.arrive && candidate.admissionStart === undefined && !reserve?.has(candidate.id) && !slots.shouldAllowWaitUntilOpenForCandidate(candidate.priority, candidate.type) &&
             !lunchWait && !(preference === 'evening' && visit.start === 960)) continue;
         if (!hours.checkHotspotOperatingHoursFromMap(timing, candidate.id, weekday, visit.start * 60, visit.end * 60).canVisitNow) continue;
         add(state, { ...leg, ...visit, ref, name: candidate.name, kind: 'visit', id: candidate.id }, state.next + 1, state.anchor, state.via);

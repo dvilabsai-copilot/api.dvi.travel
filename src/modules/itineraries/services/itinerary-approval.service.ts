@@ -1,5 +1,6 @@
 import { restoreApprovedRouteParking, syncApprovedRouteParking, type ParkingPriceSnapshot } from '../engines/helpers/approved-route-parking';
 import type { ManualFitSnapshot } from './manual-ai-fit.service';
+import { withManualFitAdmission } from './manual-fit-admission';
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service';
@@ -215,7 +216,9 @@ export class ItineraryApprovalService {
       if (old.date !== old.savedDate) throw stale('Only drafts for the saved travel dates can be applied.');
       const input = draft.kind === 'stay' ? stay : undefined;
       const { day, profile } = await contexts.load(quote, old.day, undefined, approval.preferredIds, input);
-      const fresh = draft.kind === 'stay' ? useReviewedHours(day, reviewed) : day;
+      const manual = 'fit' in saved ? saved.fit : undefined;
+      const fresh = manual?.admission ? withManualFitAdmission(day, manual.selected, manual.admission) :
+        draft.kind === 'stay' ? useReviewedHours(day, reviewed) : day;
       if (approvalHash(comparableDay(old)) !== approvalHash(comparableDay(fresh))) {
         throw stale(`Day ${old.day} quotation, coordinates or opening windows changed. Generate a fresh draft.`);
       }
@@ -446,8 +449,12 @@ export class ItineraryApprovalService {
       const parkingPrices = loaded.manualFit ? await syncApprovedRouteParking(tx, planId, loaded.routeIds) : undefined;
       const protectedHash = parkingPrices && (parkingPrices.days.length || parkingPrices.vendors.length)
         ? (await protectedItineraryState(tx, planId)).hash : state.hash;
+      const admission = loaded.manualFit?.admission && { ...loaded.manualFit.admission, hotspotId: loaded.manualFit.selected,
+        routeId: days[0].day.routeId };
+      const manualApiRequests = loaded.manualFit ? Number(!admission) : undefined;
       const revision = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.applied, scope: quote, actor_id: actor,
-        context_hash: approvalHash(draft), request: destinationJson({ draft, reviewId: review?.id, planId, automatic: winningEvidence ?? (loaded.manualFit ? { source: 'manual', trigger: 'manual', requested: [loaded.manualFit.selected], apiRequests: 1 } : undefined) }),
+        context_hash: approvalHash(draft), request: destinationJson({ draft, reviewId: review?.id, planId, ...(admission && { admission }),
+          automatic: winningEvidence ?? (loaded.manualFit ? { source: 'manual', trigger: 'manual', requested: [loaded.manualFit.selected], apiRequests: manualApiRequests } : undefined) }),
         snapshot: destinationJson({ before: loaded.before, after: saved, afterHash: approvalHash(afterAll), protectedHash, routeIds: loaded.routeIds, parkingPrices }),
         result: destinationJson({ days: days.map(({ day, policy, proposed }) => ({
           day: day.day, routeId: day.routeId, date: day.date, policy, proposed, roadKm: proposed.road!.km,
@@ -457,7 +464,7 @@ export class ItineraryApprovalService {
         })), ...(automatic && { learn: automaticDecisionDays(loaded.before, saved, days, true, automatic.requested) }),
           ...(loaded.manualFit && { learn: automaticDecisionDays(loaded.before, saved, days, true, [loaded.manualFit.selected]).map(day => ({
             ...day, warnings: ['Find fit with AI. ' + loaded.manualFit!.reason, ...day.warnings],
-          })) }), apiRequests: loaded.manualFit ? 1 : automatic?.apiRequests ?? 0, ...(learnComparison && { comparison: learnComparison }) }) } });
+          })) }), apiRequests: manualApiRequests ?? automatic?.apiRequests ?? 0, ...(learnComparison && { comparison: learnComparison }) }) } });
       if (draft.kind !== 'manual-fit' && winningEvidence && !winningEvidence.requested.length) {
         await saveAutomaticSequence(tx, draft.kind, days.map(day => day.roads), Array.from(loaded.reserve ?? []),
           days.map(day => day.validation.placed), winningEvidence.source, winningEvidence.runId, actor);
