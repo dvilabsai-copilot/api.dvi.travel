@@ -94,6 +94,50 @@ test('does not convert unknown hours or published admission windows into an elig
   ]);
 });
 
+test('explains the Fort Kochi detour against the transfer limits for the selected hotspot', () => {
+  const { day, roads } = fixture([candidate(1, { name: 'Fort Kochi' })], { vias: [] });
+  const [start, , fortKochi, end] = day.points;
+  start.name = 'Cochin International Airport';
+  fortKochi.name = 'Fort Kochi';
+  end.name = 'Casa Montana';
+  roads.matrix[0][3] = [130, 110.4];
+  roads.matrix[0][2] = [52, 37.1];
+  roads.matrix[2][3] = [145, 125.9];
+
+  const rejected = dailyRoadEligibility(day, roads, 1);
+  assert.equal(rejected.ineligible[0]?.reason,
+    'The quickest measured detour adds 67 min (limit 40 min) and 52.6 km (limit 25 km).');
+  assert.deepEqual(dailyRoadEligibility(day, roads, 1), rejected);
+
+  roads.matrix[2][3] = null;
+  assert.equal(dailyRoadEligibility(day, roads, 1).ineligible[0]?.reason,
+    'Road data is missing for the leg from Fort Kochi to Casa Montana.');
+  assert.equal(dailyRoadEligibility(day, null, 1).ineligible[0]?.reason, 'Road travel is unavailable.');
+
+  roads.matrix[2][3] = [118, 98.3];
+  const eligible = dailyRoadEligibility(day, roads, 1);
+  assert.deepEqual(eligible, dailyRoadEligibility(day, roads));
+  assert.deepEqual(eligible.eligible.map(stop => [stop.detourMinutes, stop.detourKm]), [[40, 25]]);
+});
+
+test('reports an over-limit measurement and a missing leg when both prevent an insertion', () => {
+  const { day, roads } = fixture();
+  const [start, via, first] = day.points;
+  start.name = 'Pickup';
+  via.name = 'Required stop';
+  first.name = 'Attraction 1';
+  roads.matrix[0][2] = [114, 7];
+  roads.matrix[1][2] = null;
+
+  const withDetails = dailyRoadEligibility(day, roads, 1);
+  assert.equal(withDetails.ineligible[0]?.reason,
+    'The quickest measured detour adds 114 min (limit 70 min) and 7 km (limit 45 km). ' +
+    'Road data is missing for the leg from Required stop to Attraction 1.');
+  assert.equal(dailyRoadEligibility(day, roads).ineligible[0]?.reason,
+    'There is no routed insertion within the day’s detour limits.');
+  assert.deepEqual(withDetails.eligible.map(stop => stop.id), [2]);
+});
+
 test('does not invent a route when running late, standby, or the road estimate is unavailable', () => {
   const fixtureDay = fixture([candidate(1)], { departureKind: 'flight', departure: 1140, deadline: 1020, start: 1000, lunch: false });
   const result = validateDailyDraft(dailyRoadEligibility(fixtureDay.day, fixtureDay.roads), [{ id: 1, preference: null }]);
