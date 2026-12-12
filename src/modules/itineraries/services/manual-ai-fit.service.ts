@@ -66,7 +66,7 @@ export class ManualAiFitService {
     const saved = day.saved.stops.filter(stop => stop.kind === 'visit' && !day.fixed.some(fixed => fixed.ref === stop.ref))
       .map(stop => Number(stop.ref.slice(1)));
     if (saved.length >= MAX_DRAFT_STOPS || new Set(saved).size !== saved.length) throw new ConflictException('Use exact Preview for this day with repeated visits or a long sightseeing list.');
-    const context = await loadDailyRoadContext(day);
+    const context = await loadDailyRoadContext(day, false, { explainDetoursFor: selected });
     const venue = day.candidates.find(item => item.id === selected);
     const rejected = context.ineligible.find(item => item.id === selected);
     if (!venue || rejected || !context.roads || day.blockers.length) return { fits: false, apiRequests: 0,

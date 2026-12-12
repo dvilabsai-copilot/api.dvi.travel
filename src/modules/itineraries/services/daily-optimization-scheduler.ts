@@ -15,7 +15,7 @@ const lunchEnd = LUNCH_END_SECONDS / 60;
 const roadCache = new Map<string, { expires: number; matrix: (RoadLeg | null)[][] }>();
 const pendingRoads = new Map<string, ReturnType<typeof tripAdvisorRoadTable>>();
 
-export async function loadDailyRoadContext(day: SavedDay, fresh = false) {
+export async function loadDailyRoadContext(day: SavedDay, fresh = false, options?: { explainDetoursFor: number }) {
   const heldRefs = new Set(day.candidates.filter(candidate => candidate.routingHold).map(candidate => venueRef(candidate.id)));
   const points = day.points.flatMap(item => item.point && !heldRefs.has(item.ref) ? [{ ref: item.ref, point: item.point }] : []);
   const coordinates = points.map(item => item.point);
@@ -38,7 +38,7 @@ export async function loadDailyRoadContext(day: SavedDay, fresh = false) {
       if (!pending && !fresh) pendingRoads.delete(key);
     }
   }
-  return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null);
+  return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null, options?.explainDetoursFor);
 }
 
 export function arrivalPolicy(day: SavedDay) {
@@ -75,14 +75,37 @@ function roadTotal(travel: ReturnType<typeof lookup>, refs: string[]) {
   return { minutes, km: Math.round(km * 10) / 10 };
 }
 
-export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads): DraftRoadContext {
+type Detour = { index: number; minutes: number; km: number };
+type MissingRoadLeg = [from: string, to: string];
+
+function quickestDetour(detours: Detour[]) {
+  return [...detours].sort((a, b) => a.minutes - b.minutes || a.km - b.km)[0];
+}
+
+function explainDetourRejection(day: SavedDay, measured: Detour[], limits: { minutes: number; km: number },
+  missing: MissingRoadLeg | undefined) {
+  const reasons: string[] = [];
+  const best = quickestDetour(measured);
+  if (best) {
+    reasons.push(`The quickest measured detour adds ${best.minutes} min (limit ${limits.minutes} min) and ${best.km} km (limit ${limits.km} km).`);
+  }
+  if (missing) {
+    const [from, to] = missing.map(ref => day.points.find(point => point.ref === ref)?.name);
+    reasons.push(from && to
+      ? `Road data is missing for the leg from ${from} to ${to}.`
+      : 'Road data is missing for at least one leg needed to check this insertion.');
+  }
+  return reasons.join(' ');
+}
+
+export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDetoursFor?: number): DraftRoadContext {
   const travel = lookup(roads);
   const anchors = [START, ...day.vias.map(via => via.ref), END];
   const eligible: EligibleStop[] = [];
   const ineligible: DraftRoadContext['ineligible'] = [];
   const fixed = new Set(day.fixed.map(stop => stop.id));
   const roadWindow = roadTotal(travel, anchors);
-  const local = (roadWindow?.km ?? Infinity) <= 65;
+  const limits = (roadWindow?.km ?? Infinity) <= 65 ? { minutes: 70, km: 45 } : { minutes: 40, km: 25 };
   for (const candidate of day.candidates) {
     if (fixed.has(candidate.id)) continue;
     const needsAdmission = candidate.hours !== 'closed' && admissionUnconfirmed(candidate);
@@ -104,16 +127,26 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads): DraftRoa
       continue;
     }
     const ref = venueRef(candidate.id);
-    const detours = anchors.slice(1).flatMap((to, i) => {
+    let missingRoadLeg: MissingRoadLeg | undefined;
+    const measuredDetours = anchors.slice(1).flatMap((to, i) => {
       const from = anchors[i];
       const before = travel(from, ref), after = travel(ref, to), direct = travel(from, to);
-      if (!before || !after || !direct) return [];
+      if (!before || !after || !direct) {
+        missingRoadLeg ??= !before ? [from, ref] : !after ? [ref, to] : [from, to];
+        return [];
+      }
       return [{ index: i, minutes: Math.max(0, before[0] + after[0] - direct[0]),
         km: Math.max(0, Math.round((before[1] + after[1] - direct[1]) * 10) / 10) }];
-    }).filter(leg => leg.minutes <= (local ? 70 : 40) && leg.km <= (local ? 45 : 25));
+    });
+    const detours = measuredDetours.filter(leg => leg.minutes <= limits.minutes && leg.km <= limits.km);
     if (!detours.length) {
-      ineligible.push({ id: candidate.id, name: candidate.name,
-        reason: roads ? 'There is no routed insertion within the day’s detour limits.' : 'Road travel is unavailable.' });
+      let reason = 'Road travel is unavailable.';
+      if (roads) {
+        reason = candidate.id === explainDetoursFor
+          ? explainDetourRejection(day, measuredDetours, limits, missingRoadLeg)
+          : 'There is no routed insertion within the day’s detour limits.';
+      }
+      ineligible.push({ id: candidate.id, name: candidate.name, reason });
       continue;
     }
     const earliest = Math.round(shopping.schedulingStartSeconds / 60);
@@ -124,7 +157,7 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads): DraftRoa
         reason: 'No opening window fits the full visit duration.' });
       continue;
     }
-    const best = [...detours].sort((a, b) => a.minutes - b.minutes || a.km - b.km)[0];
+    const best = quickestDetour(detours);
     eligible.push({ ...candidate, windows, legs: detours.map(d => d.index), detourMinutes: best.minutes, detourKm: best.km });
   }
   return { day, roads, eligible, ineligible };
