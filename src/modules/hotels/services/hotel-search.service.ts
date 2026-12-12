@@ -12,6 +12,7 @@ import {
   distributeTboSearchOccupancies,
 } from '../utils/tbo-occupancy.util';
 import { matchTboBatchHotels } from '../utils/tbo-batch-hotel-matching.util';
+import { filterOyoHotels } from '../utils/oyo-hotel-policy.util';
 import { getTboMealTypeForCanonicalHotelRatePlan } from '../hotel-rate-plans';
 
 import {
@@ -128,8 +129,10 @@ export class HotelSearchService {
       } : criteria.preferences,
     );
 
+    const allowedRates = new Set(await filterOyoHotels(this.prisma, supplierBatches.flatMap(entry => entry.hotels)));
+    const allowedBatches = supplierBatches.map(entry => ({ ...entry, hotels: entry.hotels.filter(hotel => allowedRates.has(hotel)) }));
     return matchTboBatchHotels(savedBatches
-      ? supplierBatches.map(entry => {
+      ? allowedBatches.map(entry => {
           const saved = savedBatches[entry.batch.batchIndex];
           return {
             ...entry,
@@ -137,7 +140,7 @@ export class HotelSearchService {
               String(hotel.mealPlan || '').trim() === saved?.mealPlan),
           };
         })
-      : supplierBatches);
+      : allowedBatches);
   }
 
   private isAxisOnlyFetchEnabled(): boolean {
@@ -254,12 +257,13 @@ export class HotelSearchService {
     );
     this.validateOccupancies(criteria.roomCount, criteria.guestCount, occupancies);
     const tboMealType = getTboMealTypeForCanonicalHotelRatePlan(supplierMealPlanCode);
-    return this.tboProvider.search({ ...criteria, occupancies }, {
+    const hotels = await this.tboProvider.search({ ...criteria, occupancies }, {
       tboNoOfRooms: criteria.roomCount,
       ...(tboMealType === 'WithMeal' ? { tboMealType } : {}),
     }, {
       refreshSelectedRate: true,
     });
+    return filterOyoHotels(this.prisma, hotels);
   }
 
   async searchHotels(searchCriteria: InternalHotelSearch): Promise<HotelSearchResult[]> {
@@ -285,14 +289,14 @@ export class HotelSearchService {
           this.searchAxisRoomsHotels(searchCriteria),
         ]);
         return this.normalizeMealPlanRows(
-          [...axisRoomsHotels, ...offlineHotels],
+          await filterOyoHotels(this.prisma, [...axisRoomsHotels, ...offlineHotels]),
           searchCriteria,
           searchCriteria.preferences?.mealPlanCode,
         );
       }
 
       if ((searchCriteria.providers || []).some((provider) => String(provider).trim().toLowerCase() === 'axisrooms')) {
-        return this.searchAxisRoomsHotels(searchCriteria);
+        return filterOyoHotels(this.prisma, await this.searchAxisRoomsHotels(searchCriteria));
       }
 
       const {
@@ -567,7 +571,7 @@ if (activeProviders.length === 0 && !offlineOnlyRequested) {
         offlineSearchPromise,
       ]);
       const allHotels = await this.normalizeMealPlanRows(
-        [...providerResults.flat(), ...offlineHotels],
+        await filterOyoHotels(this.prisma, [...providerResults.flat(), ...offlineHotels]),
         searchCriteria,
         searchCriteria.preferences?.mealPlanCode,
         mealPlanFallbackConfig,

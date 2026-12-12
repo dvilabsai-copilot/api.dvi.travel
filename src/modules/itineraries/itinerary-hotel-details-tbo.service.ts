@@ -4,6 +4,7 @@ import { hotelDatesBetween, withEarlyArrivalHotelCheckIn } from './utils/early-a
 import { Injectable, NotFoundException, Logger, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service';
 import { HotelSearchService } from '../hotels/services/hotel-search.service';
+import { readOyoBlockSetting, filterOyoHotels, filterOyoHotelsByRoute } from '../hotels/utils/oyo-hotel-policy.util';
 import { HobseHotelProvider } from '../hotels/providers/hobse-hotel.provider';
 import { HotelSearchResult } from '../hotels/interfaces/hotel-provider.interface';
 import { loadSavedTboRooming } from '../hotels/utils/tbo-occupancy.util';
@@ -1679,7 +1680,7 @@ const selectedHotelRooming = normalizedProvider === 'tbo'
         .filter((hotel) => String(hotel.hotelCode || '').trim() === normalizedHotelCode);
     }
 
-    const hotels = normalizedProvider === 'staah'
+    const fetchedHotels = normalizedProvider === 'staah'
       ? (await this.fetchStaahHotelsForRoutes(
           [route], 1, undefined, null, false,
           { roomCount, adults: adultCount, children: childCount }, normalizedHotelCode,
@@ -1729,6 +1730,8 @@ const selectedHotelRooming = normalizedProvider === 'tbo'
               },
             } : {}),
           });
+
+    const hotels = await filterOyoHotels(this.prisma, fetchedHotels);
 
     // Scope the refresh to the requested properties and retain each genuine rate.
    const selectedHotelRows = normalizedProvider === 'tbo'
@@ -2426,7 +2429,7 @@ this.logger.log(
     const earlyArrivalBlock = hotelSearchRoutes[0]?.hotelCheckInDate ? this.buildStayBlocks(hotelSearchRoutes, noOfNights).find(
       block => hotelDatesBetween(block.checkInDate, block.checkOutDate) > block.routeIds.length,
     ) : undefined;
-    const restrictedHotelsByRoute = new Map<number, HotelSearchResult[]>();
+    let restrictedHotelsByRoute = new Map<number, HotelSearchResult[]>();
     const houseboatRouteIds = await getHouseboatCityRouteIds(this.prisma, routes, houseboatCities);
     const houseboatPreferenceByRoute = new Map(routes
       .filter(route => houseboatRouteIds.has(route.itinerary_route_ID))
@@ -2741,6 +2744,19 @@ this.logger.log(
  this.logger.log(` Route ${routeId}: STAAH before filter = ${staahCount}`);
     });
 
+      const blockOyoHotels = await readOyoBlockSetting(this.prisma);
+      if (blockOyoHotels) {
+        const allowed = new Set(await filterOyoHotels(this.prisma, [
+          ...Array.from(hotelsByRoute.values()).flatMap(rows => rows ?? []),
+          ...Array.from(restrictedHotelsByRoute.values()).flat(),
+          ...Array.from(offlineHotelsByRouteForSnapshot?.values() ?? []).flat(),
+        ], true));
+        hotelsByRoute = new Map(Array.from(hotelsByRoute, ([id, rows]) => [id, rows === null ? null : rows.filter(row => allowed.has(row))]));
+        restrictedHotelsByRoute = new Map(Array.from(restrictedHotelsByRoute, ([id, rows]) => [id, rows.filter(row => allowed.has(row))]));
+        if (offlineHotelsByRouteForSnapshot) {
+          offlineHotelsByRouteForSnapshot = new Map(Array.from(offlineHotelsByRouteForSnapshot, ([id, rows]) => [id, rows.filter(row => allowed.has(row))]));
+        }
+      }
       const mergedMapRulesConfig = await this.getTboMapFallbackConfig();
       hotelsByRoute = this.applyTboMapFallback(
         hotelsByRoute,
@@ -5657,13 +5673,14 @@ this.logger.log(
     if (provider === 'hobse') {
       const cityCodeMap = await this.batchMapDestinationsToHobseCityCodes([firstRoute]);
       const cityCode = cityCodeMap[city] || city;
-      return this.hobseProvider.search({
+      const hotels = await this.hobseProvider.search({
         cityCode,
         checkInDate: params.checkInDate,
         checkOutDate: params.checkOutDate,
         roomCount,
         guestCount: adultCount + childCount,
       });
+      return filterOyoHotels(this.prisma, hotels);
     }
 
     if (provider === 'axisrooms' || provider === 'staah') {
@@ -5697,9 +5714,10 @@ this.logger.log(
             params.hotelCode,
           );
 
+      const allowedByRoute = await filterOyoHotelsByRoute(this.prisma, byRoute);
       const allRows: HotelSearchResult[] = [];
       for (const routeId of params.routeIds.map(Number)) {
-        const rows = byRoute.get(routeId) || [];
+        const rows = allowedByRoute.get(routeId) || [];
         // ARI/restriction providers expose nightly availability rather than a
         // single multi-night search response. Every night is therefore
         // required before the selection is allowed to continue.
@@ -8439,6 +8457,7 @@ this.logger.log(
         });
       }
 
+      hotelsByRoute = await filterOyoHotelsByRoute(this.prisma, hotelsByRoute);
       const refreshedMapRulesConfig = await this.getTboMapFallbackConfig();
       hotelsByRoute = this.applyTboMapFallback(
         hotelsByRoute,

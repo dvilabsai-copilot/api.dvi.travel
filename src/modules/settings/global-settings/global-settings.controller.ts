@@ -43,17 +43,37 @@ export class GlobalSettingsController {
    * Body = all fields from the React GlobalSettings form.
    * Mirrors __ajax_manage_global_setting.php for saving config.
  */
-  @Put()
-  updateGlobalSettings(
-    @Body() dto: UpdateGlobalSettingsDto,
-    @Req() req: { user?: { roleID?: number; role?: number; isImpersonating?: boolean } },
+@Put()
+updateGlobalSettings(
+  @Body() dto: UpdateGlobalSettingsDto,
+  @Req() req: { user?: { roleID?: number; role?: number; isImpersonating?: boolean } },
+) {
+  if (
+    dto.automatic_hotspot_ai_enabled !== undefined &&
+    (
+      getRoleId(req.user) !== SystemRole.ADMIN ||
+      req.user?.isImpersonating
+    )
   ) {
-    if (dto.automatic_hotspot_ai_enabled !== undefined &&
-        (getRoleId(req.user) !== SystemRole.ADMIN || req.user?.isImpersonating)) {
-      throw new ForbiddenException("Only an administrator can change automatic hotspot AI improvement.");
-    }
-    return this.service.updateGlobalSettings(dto);
+    throw new ForbiddenException(
+      "Only an administrator can change automatic hotspot AI improvement."
+    );
   }
+
+  if (
+    dto.block_oyo_hotels !== undefined &&
+    (
+      getRoleId(req.user) !== SystemRole.ADMIN ||
+      req.user?.isImpersonating
+    )
+  ) {
+    throw new ForbiddenException(
+      "Only an administrator can change OYO hotel blocking."
+    );
+  }
+
+  return this.service.updateGlobalSettings(dto);
+}
 
  /**
    * GET /global-settings/state-config?stateId=XX
