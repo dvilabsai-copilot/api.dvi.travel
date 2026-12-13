@@ -596,6 +596,7 @@ async function getExactStoredLocationId(
     const row = await getCachedStoredLocationPair<{
       location_ID: number | bigint;
     }>({
+      kind: 'id',
       planId: debugContext?.planId,
       routeId: debugContext?.routeId,
       source: source_location,
@@ -637,6 +638,10 @@ export async function getLegDistanceAndDuration(
   debugContext?: { planId?: number; routeId?: number },
   preferCoordinates = false,
 ): Promise<{ distance: string; duration: string }> {
+  if (fromLat === toLat && fromLng === toLng && normalizeCacheKey(fromName) === normalizeCacheKey(toName) &&
+      hasUsableCoordinates(fromLat, fromLng)) {
+    return { distance: '0.00', duration: '00:00:00' };
+  }
   if (preferCoordinates && hasUsableCoordinates(fromLat, fromLng) && hasUsableCoordinates(toLat, toLng)) {
     const direct = calculateDistanceAndDuration(fromLat, fromLng, toLat, toLng,
       travelLocationType === 1 ? localSpeed : outstationSpeed, 1.5);
@@ -652,6 +657,7 @@ export async function getLegDistanceAndDuration(
           distance: number | string | null;
           duration: string | null;
         }>({
+          kind: 'metrics',
           planId: debugContext?.planId,
           routeId: debugContext?.routeId,
           source: source_location,
@@ -854,6 +860,7 @@ export async function getLocationIdFromSourceDest(
     const exact = await getCachedStoredLocationPair<{
       location_ID: number | bigint;
     }>({
+      kind: 'id',
       planId: debugContext?.planId,
       routeId: debugContext?.routeId,
       source: source_location,
@@ -2747,6 +2754,7 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
         distance: number | string | null;
         duration: string | null;
       }>({
+        kind: 'metrics',
         planId: itinerary_plan_ID,
         routeId: route.itinerary_route_ID,
         source: route.location_name,
@@ -2924,6 +2932,7 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
         distance: number | string | null;
         duration: string | null;
       }>({
+        kind: 'metrics',
         planId: itinerary_plan_ID,
         routeId: route.itinerary_route_ID,
         source: route.next_visiting_location,
