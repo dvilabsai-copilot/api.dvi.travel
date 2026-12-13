@@ -28,6 +28,7 @@ import {
 import { ItineraryDetailsVehicleKmService } from './services/itinerary-details-vehicle-km.service';
 import { getFinalTerminalDepartureText } from './utils/final-terminal-departure-text.util';
 import { resolveDirectAirportHotelPickup, shouldOmitSyntheticDepartureStart } from './utils/departure-timeline-display.util';
+import { isUnresolvedSupplierPickup, resolveSupplierAirportPickup } from './engines/helpers/airport-supplier-pickup.helper';
 import { canOfferAirportLeisureFitHere } from './utils/departure-fit-here-policy.util';
 import { getTransportEarlyArrivalMessage } from './transport-early-arrival';
 import { readTransportTripType, type TransportTripType } from './transport-trip-type';
@@ -4576,15 +4577,19 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
           const previousRoute = routes[index - 1];
           const isEstimatedPickup = conflictReason.includes('Airport pickup estimate from saved route location');
           const isUnscheduledPickup = isConflictMarked && rh.hotspot_travelling_distance == null;
-          const hotelPickup = previousRoute && !isVehicleOnly && index === routes.length - 1 &&
+          const pickupRoute = previousRoute && !isVehicleOnly && index === routes.length - 1 &&
             isPlanAirportDepartureRoute(route, plan) &&
             timelineRoutePolicy.isSameCity(previousRoute.next_visiting_location ?? '', route.location_name ?? '')
-            ? resolveDirectAirportHotelPickup(
-                routeHotspots,
-                routeHotelMap.get(previousRoute.itinerary_route_ID)?.hotel_name,
-                isEstimatedPickup,
-              )
-            : null;
+            ? previousRoute : null;
+          let pickupName = pickupRoute ? routeHotelMap.get(pickupRoute.itinerary_route_ID)?.hotel_name : null;
+          if (pickupRoute && !pickupName && !confirmedPlan && !isEstimatedPickup && !isConflictMarked) {
+            try {
+              pickupName = (await resolveSupplierAirportPickup(this.prisma, planId, pickupRoute.itinerary_route_ID)).name;
+            } catch (error) {
+              if (!isUnresolvedSupplierPickup(error)) throw error;
+            }
+          }
+          const hotelPickup = resolveDirectAirportHotelPickup(routeHotspots, pickupName, isEstimatedPickup);
 
           segments.push({
             type: 'travel' as const,

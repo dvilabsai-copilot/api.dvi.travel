@@ -1,23 +1,30 @@
+import { parseHotelSelectionSnapshot } from '../../utils/hotel-selection-identity.util';
+
 /** Resolve only the selected previous-night supplier property. Never substitute city coordinates for a verified hotel. */
 export type SupplierPickup = { point: { lat: number; lon: number }; code: string; name: string };
 const clean = (v: unknown) => String(v ?? '').trim();
 const nameKey = (v: unknown) => clean(v).toLowerCase().replace(/\s+/g, ' ');
-function snapshotOf(row: any): any {
-  try { return typeof row.selected_price_snapshot === 'string' ? JSON.parse(row.selected_price_snapshot) || {} : row.selected_price_snapshot || {}; }
-  catch { return {}; }
-}
 export async function resolveSupplierAirportPickup(tx: any, planId: number, previousRouteId: number): Promise<SupplierPickup> {
   const plan = await tx.dvi_itinerary_plan_details.findUnique({ where: { itinerary_plan_ID: planId }, select: { selected_hotel_group_type: true } });
   if (!plan) throw new Error('Airport pickup: itinerary plan is unavailable.');
   const group = plan.selected_hotel_group_type ?? 1;
   if (!Number.isInteger(group) || group <= 0) throw new Error('Airport pickup: select a valid hotel recommendation group.');
-  const rows = await tx.dvi_itinerary_plan_hotel_details.findMany({
-    where: { itinerary_plan_id: planId, itinerary_route_id: previousRouteId, group_type: group, deleted: 0, status: 1 },
-    select: { hotel_id: true, hotel_code: true, hotel_provider: true, selected_price_snapshot: true },
+  const activeGroup = { itinerary_plan_id: planId, group_type: group, deleted: 0, status: 1 };
+  const select = { hotel_id: true, hotel_code: true, hotel_provider: true, selected_price_snapshot: true };
+  const exact = await tx.dvi_itinerary_plan_hotel_details.findMany({
+    where: { ...activeGroup, itinerary_route_id: previousRouteId }, select,
+  });
+  // A continuous supplier stay is saved on its anchor route and covers the
+  // other nights through the route IDs in its selection snapshot.
+  const rows = exact.length ? exact : (await tx.dvi_itinerary_plan_hotel_details.findMany({
+    where: { ...activeGroup, hotel_required: 1 }, select,
+  })).filter((row: any) => {
+    const covered = parseHotelSelectionSnapshot(row).authoritativeRouteIds;
+    return Array.isArray(covered) && covered.some(id => Number(id) === previousRouteId);
   });
   if (!rows.length || rows.some((row: any) => Number(row.hotel_id || 0) > 0)) throw new Error('Airport pickup: no unique supplier-only hotel selection in group ' + group + '.');
   const identities = rows.map((row: any) => {
-    const snap = snapshotOf(row);
+    const snap = parseHotelSelectionSnapshot(row);
     const providers = [row.hotel_provider, snap.provider].map(v => clean(v).toLowerCase()).filter(Boolean);
     if (providers.some(p => p !== 'tbo')) throw new Error('Airport pickup: this supplier is not supported by the verified TBO master lookup.');
     const storedCode = clean(row.hotel_code), providerCode = clean(snap.providerHotelCode);
