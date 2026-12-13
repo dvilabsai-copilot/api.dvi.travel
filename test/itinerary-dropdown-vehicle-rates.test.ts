@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ItineraryDropdownsService } from '../src/modules/itinerary-dropdowns/itinerary-dropdowns.service';
+import { VehicleUpgradePricingService } from '../src/modules/itinerary-dropdowns/vehicle-upgrade-pricing.service';
 
 const routes = [
   { date: '2026-12-16', source: 'Chennai', destination: 'Mahabalipuram' },
@@ -56,6 +57,24 @@ const request = {
   nextVisitingLocation: ['Mahabalipuram', 'Chennai'],
   routes,
 };
+
+test('vehicle upgrade accepts exactly one paisa of difference and rejects two paise', async () => {
+  const assigned = { vehicle_type_id: 23, vehicle_grand_total: 9069.67, total_vehicle_qty: 1 };
+  const empty = { findFirst: async () => null, findMany: async () => [] };
+  const present = { findFirst: async () => ({}) };
+  const db = new Proxy({
+    dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_plan_ID: 1 }) },
+    dvi_itinerary_plan_vendor_eligible_list: { findFirst: async () => assigned, findMany: async () => [assigned] },
+    dvi_itinerary_route_details: { findMany: async () => [{ location_name: 'Chennai', next_visiting_location: 'Chennai' }] },
+    dvi_vendor_vehicle_types: present, dvi_vehicle: present, dvi_vendor_details: present, dvi_vendor_branches: present,
+  }, { get: (tables, key) => Reflect.get(tables, key) ?? empty });
+  const service = new VehicleUpgradePricingService(db as never);
+  let recalculated = 9069.68;
+  Object.assign(service, { quoteVehicle: async () => ({ price: recalculated }) });
+  assert.equal((await service.preview(1, 23)).parityValidated, true);
+  recalculated = 9069.69;
+  assert.equal((await service.preview(1, 23)).parityValidated, false);
+});
 
 test('requires the same candidate to cover both outstation dates', async () => {
   const service = dropdown([candidate(52, 41), candidate(52, 42), candidate(1, 12)], {

@@ -12,9 +12,11 @@ import {
 } from '../itineraries/engines/vehicle-calculation.helpers';
 import { resolveVehicleOriginCoordinates } from '../itineraries/utils/vehicle-origin-coordinates.util';
 import { buildPermitLocationChain } from '../itineraries/engines/route-engine.service';
+import { vehicleAmounts } from '../itineraries/engines/helpers/approved-route-parking';
 import type { DraftVehicleQuoteDto } from './dto/eligible-vehicle-types.dto';
 
 const money = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
+const toPaise = (value: number): number => Math.round(value * 100);
 const numberOf = (value: unknown): number => {
   const n = Number(value ?? 0);
   return Number.isFinite(n) ? n : 0;
@@ -460,11 +462,16 @@ if (process.env.DEBUG_VEHICLE_UPGRADE_PRICES === '1') {
     );
 
     const base = rental + toll + parking + driver + permit + extraKm + earlyLateCharges;
-    const gst = branch.vendor_branch_gst_type === 2 ? money(base * branch.vendor_branch_gst / 100) : 0;
-    const vendorMargin = money((base + gst) * vendor.vendor_margin / 100);
-    const vendorMarginGst = vendor.vendor_margin_gst_type === 2
-      ? money(vendorMargin * vendor.vendor_margin_gst_percentage / 100) : 0;
-    const unitPrice = money(base + gst + vendorMargin + vendorMarginGst);
+    const {
+      vehicle_gst_amount: gst, vendor_margin_amount: vendorMargin,
+      vendor_margin_gst_amount: vendorMarginGst, vehicle_grand_total: unitPrice,
+    } = vehicleAmounts(base, {
+      vehicle_gst_type: branch.vendor_branch_gst_type,
+      vehicle_gst_percentage: branch.vendor_branch_gst,
+      vendor_margin_percentage: vendor.vendor_margin,
+      vendor_margin_gst_type: vendor.vendor_margin_gst_type,
+      vendor_margin_gst_percentage: vendor.vendor_margin_gst_percentage,
+    });
     if (!(unitPrice > 0) || !Number.isFinite(unitPrice)) return null;
 
     return {
@@ -743,7 +750,7 @@ if (selectedMapping && selectedVehicle && selectedVendor && selectedBranch) {
 
     parityValidated = Boolean(
       recalculatedPrice !== null &&
-      Math.abs(recalculatedPrice - currentTotal) <= 0.01
+      Math.abs(toPaise(recalculatedPrice) - toPaise(currentTotal)) <= 1
     );
   } catch (error) {
     parityError =
