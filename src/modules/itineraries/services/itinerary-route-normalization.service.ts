@@ -42,11 +42,17 @@ export class ItineraryRouteNormalizationService {
       .trim();
   }
 
-  isTerminalAnchorLocation(locationName: string): boolean {
-    return /(airport|air\s*port|railway|station|stn|junction|terminal|bus\s*stand|terminus)/i.test(
-      String(locationName || '').toLowerCase(),
-    );
-  }
+isTerminalAnchorLocation(locationName: string): boolean {
+  const name = String(locationName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+
+  return (
+    name === 'chennai central' ||
+    /(airport|air\s*port|railway|station|stn|junction|terminal|bus\s*stand|terminus)/i.test(name)
+  );
+}
 
   extractRouteOptimizationContext(routes: any[]): RouteOptimizationContext {
     const sourceLocations = routes.map((r) =>
