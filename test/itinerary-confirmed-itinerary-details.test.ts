@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { SystemRole } from '../src/modules/auth/constants/system-role.constants';
 import { ItineraryConfirmedItineraryDetailsService } from '../src/modules/itineraries/services/itinerary-confirmed-itinerary-details.service';
 
 test('confirmed itinerary details preserves missing-plan validation', async () => {
@@ -86,4 +87,37 @@ test('confirmed details recover the legacy offline property rating and prefer a 
     [roomType, mealPlan, totalHotelCost]), Array(2).fill(['Grande Studio', 'CP', 12285]));
   assert.deepEqual(result.hotels.map(({ category }) => category), [4, 4, 3, 0, 0, 0, 4, 4, 5, 2]);
   assert.deepEqual(await service.getConfirmedItineraryDetails(214), result);
+});
+
+test('confirmed amount comes from the saved booking and stays out of partner and internal hotel responses', async () => {
+  const plan = {
+    itinerary_plan_ID: 10359, itinerary_total_net_payable_amount: 4238 as number | null,
+    itinerary_sub_total: 3852.68, total_adult: 2, arrival_location: 'Chennai',
+  };
+  const service = new ItineraryConfirmedItineraryDetailsService(new Proxy({
+    dvi_confirmed_itinerary_plan_details: { findUnique: async () => plan },
+    dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_plan_ID: 10359, itinerary_quote_ID: 'Q-201' }) },
+  }, {
+    get: (db, key) => Reflect.get(db, key) ?? { findMany: async () => [] },
+  }) as any);
+  service.setCallbacks({ listConfirmedGuideAssignments: async () => [] });
+
+  for (const role of [SystemRole.ADMIN, SystemRole.ACCOUNTS]) {
+    const result = await service.getConfirmedItineraryDetails(201, role);
+    assert.equal(result.totalCost, 4238);
+    assert.equal(result.adults, 2);
+    assert.equal(result.arrivalLocation, 'Chennai');
+    assert.equal(result.hotelTabs[0].totalAmount, 0);
+    assert.equal(result.plan.confirmed_itinerary_plan_ID, 201);
+  }
+  for (const role of [undefined, SystemRole.VENDOR, SystemRole.GUIDE, SystemRole.AGENT, SystemRole.VEHICLE_AGENT]) {
+    const result = await service.getConfirmedItineraryDetails(201, role);
+    assert.equal('totalCost' in result, false);
+    assert.equal('adults' in result, false);
+  }
+  for (const amount of [0, null]) {
+    plan.itinerary_total_net_payable_amount = amount;
+    const result = await service.getConfirmedItineraryDetails(201, SystemRole.ADMIN);
+    assert.equal(result.totalCost, amount);
+  }
 });

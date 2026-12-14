@@ -1,6 +1,7 @@
 // FILE: src/modules/itineraries/services/itinerary-confirmed-itinerary-details.service.ts
 
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { SystemRole } from '../../auth/constants/system-role.constants';
 import { PrismaService } from '../../../prisma.service';
 import { getTransportEarlyArrivalMessage } from '../transport-early-arrival';
 import { getConfirmedHotelCatalogId, getConfirmedOfflinePropertyCategory } from '../utils/confirmed-hotel-catalog-id.util';
@@ -17,7 +18,7 @@ export class ItineraryConfirmedItineraryDetailsService {
     this.callbacks = { ...this.callbacks, ...callbacks };
   }
 
-  public async getConfirmedItineraryDetails(confirmedPlanId: number) {
+  public async getConfirmedItineraryDetails(confirmedPlanId: number, viewerRole?: number) {
  console.log(' getConfirmedItineraryDetails called with confirmedPlanId:', confirmedPlanId);
  console.log(' this.prisma exists?', !!this.prisma);
 
@@ -643,7 +644,25 @@ export class ItineraryConfirmedItineraryDetailsService {
       0,
     );
 
+    // This endpoint also supplies hotel data for vouchers and external partners.
+    // Only the back-office booking view needs the stored net payable amount.
+    const showSummary = viewerRole === SystemRole.ADMIN || viewerRole === SystemRole.ACCOUNTS;
     return {
+      ...(showSummary && {
+        totalCost: plan.itinerary_total_net_payable_amount ?? null,
+        startDate: plan.trip_start_date_and_time,
+        endDate: plan.trip_end_date_and_time,
+        nights: plan.no_of_nights,
+        days: plan.no_of_days,
+        adults: plan.total_adult,
+        children: plan.total_children,
+        infants: plan.total_infants,
+        rooms: plan.preferred_room_count,
+        arrivalLocation: plan.arrival_location,
+        departureLocation: plan.departure_location,
+        guide: plan.guide_for_itinerary === 1,
+        entryTicket: plan.entry_ticket_required === 1,
+      }),
       quoteId: String(originalPlan.itinerary_quote_ID || ''),
       planId: Number(originalPlan.itinerary_plan_ID || 0),
       hotelRatesVisible: Number((originalPlan as any)?.hotel_rates_visibility || 0) === 1,
