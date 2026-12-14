@@ -2537,7 +2537,7 @@ const clientIp = String(
       );
     if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.redirectTo || '/latest-itinerary');
 
-    return this.svc.getConfirmedItineraryDetails(confirmedId);
+    return this.svc.getConfirmedItineraryDetails(confirmedId, getSavedLegRole((req as any).user));
   }
 
   @Get('confirmed/:confirmedId/guides')

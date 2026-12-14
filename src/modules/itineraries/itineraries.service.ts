@@ -8696,8 +8696,8 @@ transportEarlyArrivalLocationName,
   }
 
  /** Compatibility facade for confirmed itinerary hotel projection. */
-  async getConfirmedItineraryDetails(confirmedPlanId: number) {
-    return this.confirmedItineraryDetailsService.getConfirmedItineraryDetails(confirmedPlanId);
+  async getConfirmedItineraryDetails(confirmedPlanId: number, viewerRole?: number) {
+    return this.confirmedItineraryDetailsService.getConfirmedItineraryDetails(confirmedPlanId, viewerRole);
   }
 
   private mapHotelGroupTypeToCategory(groupType: number): string {
