@@ -9,6 +9,8 @@ import {
 import {
   parseDurationToMinutes,
 } from '../engines/helpers/distance.helper';
+import { approvalHash, itineraryAutomaticOptimizationEnabled } from './itinerary-approval-state';
+import { destinationJson } from './destination-intelligence.service';
 
 // The road catalogue uses Trichy for the city and separate labels for its terminals.
 const TRICHY_CITY_ALIASES = new Set([
@@ -304,8 +306,20 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       }`,
     );
 
+    const baselineChain = this.buildRawRouteLocations(optimizerRoutes);
+    const circuitKey = roadScope && itineraryAutomaticOptimizationEnabled() ? approvalHash([
+      1, context.start, context.end, [...middleLocations].sort(),
+      optimizerRoutes.map((route, index) => this.hasProtectedRouteSelection(route) ||
+        this.sameLiteralLocation(route.location_name, route.next_visiting_location)
+        ? [index, route.location_name, route.next_visiting_location] : null),
+    ]) : null;
+    let preferred = circuitKey ? await this.preferredCircuit(context, middleLocations, baselineChain, circuitKey) : null;
+    if (preferred && this.routeLocationsKey(this.expandStayDays([context.start, ...preferred, context.end], context)) ===
+        this.routeLocationsKey(baselineChain)) {
+      return this.buildFallbackPreview(safeRoutes, plan, 'The selected route already follows a saved DVi circuit.');
+    }
     if (roadScope) {
-      const literalChain = this.buildRawRouteLocations(optimizerRoutes);
+      const literalChain = baselineChain;
       if (literalChain.length !== optimizerRoutes.length + 1 ||
           optimizerRoutes.some((route, index) =>
             !this.sameLiteralLocation(route?.location_name, literalChain[index])) ||
@@ -332,14 +346,16 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       await this.preloadRouteMetrics([context.start, ...middleLocations, context.end]);
     }
 
-    const baselineChain = this.buildRawRouteLocations(optimizerRoutes);
     const originalMetrics = baselineChain.length === optimizerRoutes.length + 1
       ? await this.getChainSegmentDistances(baselineChain) : null;
     if (!originalMetrics) {
       return this.buildFallbackPreview(safeRoutes, plan,
         'Original road distance unavailable. Your route remains unchanged.');
     }
-    const originalDistanceKm = this.round(originalMetrics.reduce((sum, km) => sum + km, 0));
+    let originalDistanceKm = this.round(originalMetrics.reduce((sum, km) => sum + km, 0));
+    const preferredCandidates = preferred
+      ? await this.evaluateMovableOrders(optimizerRoutes, plan, context, [preferred], logDebug) : [];
+    if (!preferredCandidates.length || preferredCandidates[0].metrics.totalDistanceKm >= originalDistanceKm) preferred = null;
 
     let movableOrders: string[][];
 
@@ -349,7 +365,9 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
         exhaustivePermutationBudget,
       );
 
-    if (useExhaustiveSearch) {
+    if (preferred) {
+      movableOrders = [preferred];
+    } else if (useExhaustiveSearch) {
       movableOrders =
         this.generatePermutations_PHP(
           [...middleLocations],
@@ -395,8 +413,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       );
     }
 
-    const evaluated =
-      await this.evaluateMovableOrders(
+    const evaluated = preferred ? preferredCandidates : await this.evaluateMovableOrders(
         optimizerRoutes,
         plan,
         context,
@@ -413,6 +430,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
     }
 
     let selected = this.selectDisplayCandidates(evaluated);
+    const verifiedSegments = new Map<EvaluatedCandidate, number[]>();
     if (roadScope?.matrix) {
       // Do not replace equal-distance or longer journeys. Matrix distances are
       // compared at the same displayed precision as the existing scorer.
@@ -433,10 +451,27 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       const verified = await Promise.all(selected.map(({ candidate }) =>
         this.routeLocationsKey(candidate.routeLocations) === baselineKey
           ? Promise.resolve(verifiedOriginal) : matrix.verifyJourney(candidate.routeLocations)));
-      if (!verified[0] || verified[0].distanceKm >= verifiedOriginal.distanceKm) {
+      if (!verified[0]) {
         return this.buildFallbackPreview(safeRoutes, plan, 'Optimized road journey could not be verified. Your route remains unchanged.');
       }
-      selected = selected.filter((_, index) => verified[index]);
+      originalDistanceKm = this.round(verifiedOriginal.distanceKm);
+      selected = selected.filter(({ candidate }, index) => {
+        const journey = verified[index];
+        if (!journey) return false;
+        candidate.metrics.totalDistanceKm = this.round(journey.distanceKm);
+        verifiedSegments.set(candidate, journey.segmentDistancesKm);
+        return true;
+      });
+      const first = selected[0];
+      selected.sort((a, b) => a.candidate.metrics.totalDistanceKm - b.candidate.metrics.totalDistanceKm);
+      const bestVerified = selected[0];
+      if (bestVerified.candidate.metrics.totalDistanceKm >= originalDistanceKm) {
+        return {
+          ...await this.buildFallbackPreview(safeRoutes, plan, 'No shorter valid route was found. Your route remains unchanged.'),
+          originalDistanceKm, searchExhaustive: useExhaustiveSearch, distanceSource: 'osrm',
+        };
+      }
+      [first.label, bestVerified.label] = [bestVerified.label, first.label];
     }
 
     const bestCost =
@@ -457,7 +492,8 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
               log,
             );
 
-          const segmentDistancesKm = (await this.getChainSegmentDistances(selection.candidate.routeLocations)) ?? undefined;
+          const segmentDistancesKm = verifiedSegments.get(selection.candidate) ??
+            (await this.getChainSegmentDistances(selection.candidate.routeLocations)) ?? undefined;
           if (roadScope?.matrix && segmentDistancesKm) {
             optimizedRoutes.forEach((route, i) => {
               // Do not turn a local/stay-day billing allowance into zero km.
@@ -508,6 +544,15 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
     );
 
     const best = candidates[0];
+    if (circuitKey && best && !preferred) {
+      const existing = await this.prisma.dvi_destination_planning_runs.findFirst({ where: {
+        kind: 'auto-circuit', scope: 'city-route', context_hash: circuitKey,
+      }, select: { id: true } });
+      if (!existing) await this.prisma.dvi_destination_planning_runs.create({ data: {
+        kind: 'auto-circuit', scope: 'city-route', context_hash: circuitKey, actor_id: 0,
+        result: destinationJson({ order: this.routeNormalization.extractRouteOptimizationContext(best.routes).movableStops.map(stop => stop.name) }),
+      } });
+    }
 
     log(
       `[RouteOptimization] OK Smart optimization completed. ` +
@@ -540,6 +585,30 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
 
       fallbackReason: null,
     };
+  }
+
+  private async preferredCircuit(context: RouteOptimizationContext, middle: string[], original: string[], key: string) {
+    const admins = await this.prisma.dvi_users.findMany({ where: { roleID: 1, status: 1, deleted: 0 }, select: { userID: true } });
+    const templates = await this.prisma.dvi_itinerary_reusable_templates.findMany({ where: {
+      source_location: context.start, destination_location: context.end, day_count: original.length - 1,
+      status: 1, deleted: 0, createdby: { in: admins.map(admin => Number(admin.userID)).filter(Number.isSafeInteger) },
+    }, select: { template_payload: true }, orderBy: { template_id: 'desc' }, take: 30 });
+    for (const template of templates) {
+      let routes: unknown;
+      try { routes = JSON.parse(template.template_payload)?.routes; } catch { continue; }
+      if (!Array.isArray(routes)) continue;
+      const chain = this.buildRawRouteLocations(routes);
+      if (!this.sameLiteralLocation(context.start, chain[0]) || !this.sameLiteralLocation(context.end, chain.at(-1)) ||
+          !this.hasSameLocationMultiset(original, chain)) continue;
+      const order = this.routeNormalization.extractRouteOptimizationContext(routes).movableStops.map(stop => stop.name);
+      const expanded = this.expandStayDays([context.start, ...order, context.end], context);
+      if (this.hasSameLocationMultiset(middle, order) && this.routeLocationsKey(expanded) === this.routeLocationsKey(chain)) return order;
+    }
+    const prior = await this.prisma.dvi_destination_planning_runs.findFirst({ where: {
+      kind: 'auto-circuit', scope: 'city-route', context_hash: key,
+    }, select: { result: true }, orderBy: { id: 'desc' } });
+    const order = (prior?.result as { order?: string[] } | null)?.order;
+    return Array.isArray(order) && this.hasSameLocationMultiset(middle, order) ? order : null;
   }
 
   private validateOptimizationInputs(
@@ -3053,6 +3122,11 @@ const metrics =
     coolingRate: number,
     log: (msg: string) => void
   ): Promise<string[]> {
+    let seed = Number.parseInt(approvalHash(initialRoute).slice(0, 8), 16);
+    const random = this.roadMatrixScope.getStore()?.matrix ? () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 2 ** 32;
+    } : Math.random;
     let currentRoute = [...initialRoute];
     let currentDistance = await this.calculateChainDistance_PHP(currentRoute, log);
     let bestRoute = [...currentRoute];
@@ -3073,8 +3147,8 @@ const metrics =
 
  if (middleEnd <= middleStart) break; // Not enough locations to swap
 
-      const i = middleStart + Math.floor(Math.random() * (middleEnd - middleStart + 1));
-      const j = middleStart + Math.floor(Math.random() * (middleEnd - middleStart + 1));
+      const i = middleStart + Math.floor(random() * (middleEnd - middleStart + 1));
+      const j = middleStart + Math.floor(random() * (middleEnd - middleStart + 1));
 
       if (i === j) {
         temperature *= (1 - coolingRate);
@@ -3089,7 +3163,7 @@ const metrics =
       const delta = newDistance - currentDistance;
 
  // Acceptance rule: accept if better OR accept with probability based on temperature
-      if (delta < 0 || Math.random() < Math.exp(-delta / temperature)) {
+      if (delta < 0 || random() < Math.exp(-delta / temperature)) {
         currentRoute = newRoute;
         currentDistance = newDistance;
 

@@ -7,22 +7,35 @@ import {
   ArrayNotEmpty,
   ArrayUnique,
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsNumber,
   IsOptional,
   Max,
   Min,
+  ValidateIf,
 } from "class-validator";
 
 
 export class UpdateGlobalSettingsDto {
-  @IsOptional()
-  @IsArray()
-  @ArrayUnique()
-  @IsInt({ each: true })
-  @Min(1, { each: true })
-  houseboat_only_city_ids?: number[];
+  // Keep false as a JSON boolean when the global validation pipe enables coercion.
+@Type(() => Object)
+@ValidateIf((_dto, value) => value !== undefined)
+@IsBoolean()
+automatic_hotspot_ai_enabled?: boolean;
+
+@Type(() => Object)
+@ValidateIf((_dto, value) => value !== undefined)
+@IsBoolean()
+block_oyo_hotels?: boolean;
+
+@IsOptional()
+@IsArray()
+@ArrayUnique()
+@IsInt({ each: true })
+@Min(1, { each: true })
+houseboat_only_city_ids?: number[];
 
   // The application uses a global whitelist ValidationPipe. Keep every
   // legacy PHP setting explicitly allowed so the update payload is not

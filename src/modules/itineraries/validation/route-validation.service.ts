@@ -10,6 +10,8 @@ interface RouteValidation {
   hotelCount: number;
 }
 
+export class MissingOvernightHotels extends BadRequestException {}
+
 @Injectable()
 export class RouteValidationService {
   constructor(private readonly prisma: PrismaService) {}
@@ -138,7 +140,7 @@ export class RouteValidationService {
         `Day ${v.routeIndex + 1}: ${v.locationName} → ${v.nextVisitingLocation} (0 hotels found)`
       ).join('\n');
 
-      throw new BadRequestException({
+      throw new MissingOvernightHotels({
         message: `No hotels available in the following cities: ${cities}`,
         details: details,
         missingHotels: missingHotels.map(v => ({

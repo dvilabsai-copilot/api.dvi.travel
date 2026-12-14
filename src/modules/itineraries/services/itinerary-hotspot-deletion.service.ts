@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { normaliseViaSelectedHotspotIds, removeSelectedVisitFromGroups } from '../utils/via-selected-hotspot-mode';
 import { PrismaService } from '../../../prisma.service';
 import { HotspotEngineService } from '../engines/hotspot-engine.service';
 
@@ -28,7 +29,12 @@ export class ItineraryHotspotDeletionService {
     return this.forceRebuildVehiclePricingCallback(planId, routeId);
   }
 
-  private applySameCityCrossDayOptimizerAfterHotspotChange(planId: number) {
+  private async applySameCityCrossDayOptimizerAfterHotspotChange(planId: number) {
+    const protectedDays = await this.prisma.dvi_itinerary_route_details.findMany({
+      where: { itinerary_plan_ID: planId, deleted: 0, status: 1 },
+      select: { via_selected_hotspot_ids: true },
+    });
+    if (protectedDays.some(day => normaliseViaSelectedHotspotIds(day.via_selected_hotspot_ids).length > 0)) return;
     return this.applySameCityCrossDayOptimizerCallback?.(planId);
   }
   async deleteHotspot(planId: number, routeId: number, hotspotId: number) {
@@ -145,8 +151,26 @@ const deleted = await (tx as any).dvi_itinerary_route_hotspot_details.updateMany
       if (deleted.count === 0) {
         throw new BadRequestException('Hotspot not found');
       }
+      // Keep the saved checkbox contract in sync with the deleted visit.
+      // Updating the same transaction prevents a rebuild from resurrecting it.
+      let removedExplicitVia = false;
+      const selectedDay = await tx.dvi_itinerary_route_details.findFirst({
+        where: { itinerary_plan_ID: normalizedPlanId, itinerary_route_ID: normalizedRouteId, deleted: 0 },
+        select: { itinerary_route_ID: true, via_selected_hotspot_ids: true, via_selected_hotspot_groups: true },
+      });
+      if (selectedDay && normaliseViaSelectedHotspotIds(selectedDay.via_selected_hotspot_ids).includes(actualHotspotId)) {
+        removedExplicitVia = true;
+        const selectedViaRows = await tx.dvi_itinerary_via_route_details.findMany({
+          where: { itinerary_plan_ID: normalizedPlanId, itinerary_route_ID: normalizedRouteId, deleted: 0, status: 1 },
+          select: { itinerary_via_location_ID: true, itinerary_via_location_name: true },
+        });
+        const next = removeSelectedVisitFromGroups(selectedDay.via_selected_hotspot_ids,
+          selectedDay.via_selected_hotspot_groups, actualHotspotId, selectedViaRows);
+        await tx.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: selectedDay.itinerary_route_ID },
+          data: { via_selected_hotspot_ids: next.ids, ...(next.groups ? { via_selected_hotspot_groups: next.groups } : {}), updatedon: new Date() } });
+      }
 
-      if (actualHotspotId > 0 && !deletedHotspotWasManual && restoredHotspotIds.length === 0) {
+      if (actualHotspotId > 0 && (removedExplicitVia || (!deletedHotspotWasManual && restoredHotspotIds.length === 0))) {
  console.log(`[deleteHotspot] Excluding hotspotId ${actualHotspotId} only for route ${normalizedRouteId}`);
 
         const targetRoute = await (tx as any).dvi_itinerary_route_details.findFirst({
@@ -342,4 +366,3 @@ return {
    * Get available activities for a hotspot location
  */
 }
-

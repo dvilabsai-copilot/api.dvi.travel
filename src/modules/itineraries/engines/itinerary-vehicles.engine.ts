@@ -1,6 +1,7 @@
 // REPLACE-WHOLE-FILE
 // FILE: src/modules/itineraries/engines/itinerary-vehicles.engine.ts
 
+import { vehicleAmounts } from './helpers/approved-route-parking';
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
 import {
@@ -3263,24 +3264,9 @@ const hasRealTravelForDisplay = Number(result.TOTAL_KM || 0) > 0;
                                totalBefore6amDriver + totalBefore6amVehicle +
                                totalAfter8pmDriver + totalAfter8pmVehicle;
 
-      const vehicleGstType = Number(eligible.vehicle_gst_type ?? 2);
-      const vehicleGstPercentage = Number(eligible.vehicle_gst_percentage ?? 5);
-      const vehicleGstAmount = vehicleGstType === 2 ?
-        roundMoney((vehicleBaseTotal * vehicleGstPercentage) / 100) : 0;
-
-      const vehicleTotalAmount = vehicleBaseTotal;
-
-      const vendorMarginPercentage = Number(eligible.vendor_margin_percentage ?? 10);
-      const vendorMarginGstType = Number(eligible.vendor_margin_gst_type ?? 2);
-      const vendorMarginGstPercentage = Number(eligible.vendor_margin_gst_percentage ?? 5);
-      const vendorMarginBase = vehicleTotalAmount + vehicleGstAmount;
-      const vendorMarginAmount = roundMoney((vendorMarginBase * vendorMarginPercentage) / 100);
-      const vendorMarginGstAmount = vendorMarginGstType === 2 ?
-        roundMoney((vendorMarginAmount * vendorMarginGstPercentage) / 100) : 0;
-
-      const vehicleGrandTotalNum = roundMoney(
-        vehicleTotalAmount + vehicleGstAmount + vendorMarginAmount + vendorMarginGstAmount,
-      );
+      const { vehicle_total_amount: vehicleTotalAmount, vehicle_gst_amount: vehicleGstAmount,
+        vendor_margin_amount: vendorMarginAmount, vendor_margin_gst_amount: vendorMarginGstAmount,
+        vehicle_grand_total: vehicleGrandTotalNum } = vehicleAmounts(vehicleBaseTotal, eligible);
 
  // Update eligible_list record with correct toll/permit charges and recalculated totals
 

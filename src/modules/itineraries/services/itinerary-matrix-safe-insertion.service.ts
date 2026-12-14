@@ -2,7 +2,11 @@
 
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
+import { itineraryAutomaticOptimizationEnabled } from './itinerary-approval-state';
+import { isFitHereMeal } from './itinerary-fit-here-validation';
 import { TimeConverter } from '../engines/helpers/time-converter';
+import { airportClockMinutes, airportFitError, assertSingleAirportVisit, assertVerifiedAirportTerminalLeg, isGeneratedLeisure, isTerminalReturn, loadTransferOnlyAirportFitContext, resolveAirportLeisureWindow } from '../utils/departure-fit-here-policy.util';
+import { loadExistingAirportFitContext, assertExistingAirportFitTimeline, completeExistingAirportFitTimeline, persistExistingAirportFitRoads } from '../utils/departure-fit-here-policy.util';
 
 type ManualHotspotTimingPolicy = any;
 type MatrixSafeInsertionCallbacks = Record<string, (...args: any[]) => any>;
@@ -259,6 +263,12 @@ export class ItineraryMatrixSafeInsertionService {
         { route_hotspot_ID: 'asc' },
       ],
     });
+
+    const airportFit = await loadTransferOnlyAirportFitContext(tx, planId, routeId, beforeRouteRows);
+    const emptyAirportFit = airportFit !== null;
+    const airportWindow = resolveAirportLeisureWindow(beforeRouteRows, airportFit);
+    if (emptyAirportFit && !airportWindow) airportFitError('This departure schedule needs a verified morning leisure window.');
+    const airportDeadline = airportWindow?.deadline ?? null;
 
     const beforeAttractions = beforeRouteRows
       .filter((row: any) => Number(row?.item_type || 0) === 4)
@@ -659,7 +669,7 @@ export class ItineraryMatrixSafeInsertionService {
       manualTimingPolicy?.endTime,
     );
     if (overflowMinutes > 0) {
-      if (canTrustStablePreviewForDayEnd) {
+      if (canTrustStablePreviewForDayEnd && !airportFit) {
  console.warn('[FitHere][confirm_trusted_preview_day_end_bypass]', {
           planId: Number(planId),
           routeId: Number(routeId),
@@ -833,6 +843,21 @@ export class ItineraryMatrixSafeInsertionService {
 
     const appliedRemovedHotspotsList = Array.from(appliedRemovedHotspots.values());
 
+    if (airportFit) {
+      const context = { ...airportFit, deadline: Math.min(airportFit.deadline, airportDeadline!) };
+      assertSingleAirportVisit(adjustedTimeline, context, selectedHotspotId);
+      await assertVerifiedAirportTerminalLeg(tx, planId, routeId, selectedHotspotId, adjustedTimeline, context);
+    }
+
+    // Existing airport days use their ordinary multi-visit validation, plus
+    // a terminal/road invariant. Never apply the special single-visit guard.
+    const existingAirportFit = emptyAirportFit ? null : await loadExistingAirportFitContext(tx, planId, routeId, beforeRouteRows);
+    if (existingAirportFit) {
+      if (params.trustedPreviewConfirmation !== true) {
+        adjustedTimeline = await completeExistingAirportFitTimeline(tx, planId, routeId, adjustedTimeline, existingAirportFit, selectedHotspotId);
+      }
+      await assertExistingAirportFitTimeline(tx, planId, routeId, adjustedTimeline, existingAirportFit, selectedHotspotId);
+    }
     const strictTimingValidation = this.validateStrictMatrixTimeline(adjustedTimeline);
     if (!strictTimingValidation.passes) {
       throw new ConflictException({
@@ -964,8 +989,58 @@ export class ItineraryMatrixSafeInsertionService {
       });
     }
 
+    if (existingAirportFit) {
+      await persistExistingAirportFitRoads(tx, planId, routeId, userId, adjustedTimeline,
+        range => this.parsePreviewTimeRangeToUtcDates(range), minutes => this.minutesToUtcTimeDate(minutes));
+    } else if (emptyAirportFit) {
+      // Replace the original leisure and terminal rows in place, then create only
+      // the measured inbound leg. Do not reuse a break as a travel row.
+      const table = (tx as any).dvi_itinerary_route_hotspot_details;
+      const oldLeisure = beforeRouteRows[0], oldTerminal = beforeRouteRows[1];
+      const rows = adjustedTimeline as any[];
+      const selected = activeAttractionsAfterReorder.find((row: any) => Number(row.hotspot_ID) === selectedHotspotId);
+      if (!selected) airportFitError('Selected attraction was not persisted.');
+      if (!rows.some(isGeneratedLeisure)) await table.update({ where: { route_hotspot_ID: Number(oldLeisure.route_hotspot_ID) },
+        data: { deleted: 1, status: 0, updatedon: new Date() } });
+      for (let idx = 0; idx < rows.length; idx++) {
+        const row = rows[idx];
+        const parsed = this.parsePreviewTimeRangeToUtcDates(row.timeRange);
+        const start = airportClockMinutes(parsed.start), end = airportClockMinutes(parsed.end);
+        if (start === null || end === null || end <= start) airportFitError('Invalid airport segment time.');
+        const common = { hotspot_order: idx + 1, hotspot_start_time: parsed.start, hotspot_end_time: parsed.end,
+          hotspot_traveling_time: this.minutesToUtcTimeDate(end - start), updatedon: new Date() };
+        if (isGeneratedLeisure(row)) {
+          await table.update({ where: { route_hotspot_ID: Number(oldLeisure.route_hotspot_ID) }, data: common });
+        } else if (Number(row.item_type) === 4 || row.type === 'attraction') {
+          await table.update({ where: { route_hotspot_ID: Number(selected.route_hotspot_ID) }, data: common });
+        } else {
+          const km = Number(row.matrixDistanceKm ?? row.distanceKm ?? row.travelDistanceKm);
+          if (!Number.isFinite(km) || km <= 0) airportFitError('Unmeasured airport travel.');
+          const terminal = isTerminalReturn(row);
+          const data = { ...common, item_type: terminal ? 7 : 3, allow_break_hours: 0, allow_via_route: 0,
+            hotspot_ID: terminal ? 0 : selectedHotspotId, hotspot_travelling_distance: km.toFixed(2) };
+          if (terminal) await table.update({ where: { route_hotspot_ID: Number(oldTerminal.route_hotspot_ID) }, data });
+          else await table.create({ data: { itinerary_plan_ID: planId, itinerary_route_ID: routeId,
+            itinerary_travel_type_buffer_time: this.minutesToUtcTimeDate(0), createdby: userId,
+            createdon: new Date(), status: 1, deleted: 0, ...data } });
+        }
+      }
+      const persisted = await table.findMany({ where: { itinerary_plan_ID: planId, itinerary_route_ID: routeId, deleted: 0, status: 1 },
+        orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }] });
+      if (persisted.length !== rows.length || persisted.some((saved: any, idx: number) => {
+        const expected = rows[idx];
+        const times = this.parsePreviewTimeRangeToUtcDates(expected.timeRange);
+        const travel = expected.type === 'travel' || isTerminalReturn(expected);
+        const expectedKm = Number(expected.matrixDistanceKm ?? expected.distanceKm ?? expected.travelDistanceKm);
+        return Number(saved.item_type) !== Number(expected.item_type) ||
+          airportClockMinutes(saved.hotspot_start_time) !== airportClockMinutes(times.start) ||
+          airportClockMinutes(saved.hotspot_end_time) !== airportClockMinutes(times.end) ||
+          (travel && (Number(saved.allow_break_hours || 0) !== 0 || Math.abs(Number(saved.hotspot_travelling_distance) - expectedKm) > 0.0051)) ||
+          (Number(expected.item_type) === 4 && Number(saved.hotspot_ID) !== selectedHotspotId);
+      })) airportFitError('Saved airport timeline differs from the validated preview. Changes rolled back.');
+    } else {
  // Route-local travel persistence in timeline order (without global rebuild).
-    const travelRows = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
+    const routeTravelRows = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
       where: {
         itinerary_plan_ID: planId,
         itinerary_route_ID: routeId,
@@ -978,6 +1053,10 @@ export class ItineraryMatrixSafeInsertionService {
         { route_hotspot_ID: 'asc' },
       ],
     });
+
+    // A saved meal is a fixed break, even though travel and breaks share item type 3.
+    const strictMeals = itineraryAutomaticOptimizationEnabled() && params.trustedPreviewConfirmation === true;
+    const travelRows = strictMeals ? routeTravelRows.filter((row: any) => !isFitHereMeal(row)) : routeTravelRows;
 
     const timelineRows = Array.isArray(adjustedTimeline) ? adjustedTimeline : [];
     const isAttractionRowForApply = (row: any): boolean => {
@@ -1069,7 +1148,7 @@ export class ItineraryMatrixSafeInsertionService {
     };
 
     const finalTravelSegments = (adjustedTimeline || [])
-      .filter((row: any) => String(row?.type || '').toLowerCase() === 'travel');
+      .filter((row: any) => String(row?.type || '').toLowerCase() === 'travel' && (!strictMeals || !isFitHereMeal(row)));
 
     for (let idx = 0; idx < finalTravelSegments.length; idx += 1) {
       const seg = finalTravelSegments[idx];
@@ -1121,9 +1200,18 @@ export class ItineraryMatrixSafeInsertionService {
           ? resolvedDistanceKm
           : resolvedDistanceKm ?? distance;
 
+      const isTravelToHotel = Number(seg?.item_type || 0) === 5
+        || String(seg?.toName || seg?.displayToName || '').trim().toLowerCase() === 'hotel'
+        || String(seg?.text || seg?.name || '').toLowerCase().includes('travel to hotel');
+      const travelType = isTravelToHotel ? 5 : 3;
+      const via = Number(seg?.allow_via_route) === 1;
       const payload = {
         hotspot_order: idx + 1,
         hotspot_ID: 0,
+        // A reused type-3 row may have been a leisure break or a different road leg.
+        // Keep the validated segment's classification when writing it back.
+        ...(strictMeals && { item_type: travelType, allow_break_hours: 0,
+          allow_via_route: Number(via), via_location_name: via ? seg.via_location_name : null }),
         hotspot_traveling_time: this.minutesToUtcTimeDate(Math.max(0, duration)),
         hotspot_travelling_distance: Number.isFinite(normalizedDistance as number) && Number(normalizedDistance) > 0
           ? String(Number(normalizedDistance).toFixed(2))
@@ -1139,14 +1227,11 @@ export class ItineraryMatrixSafeInsertionService {
           data: payload,
         });
       } else {
-        const isTravelToHotel = Number(seg?.item_type || 0) === 5
-          || String(seg?.toName || seg?.displayToName || '').trim().toLowerCase() === 'hotel'
-          || String(seg?.text || seg?.name || '').toLowerCase().includes('travel to hotel');
         await (tx as any).dvi_itinerary_route_hotspot_details.create({
           data: {
             itinerary_plan_ID: planId,
             itinerary_route_ID: routeId,
-            item_type: isTravelToHotel ? 5 : 3,
+            item_type: travelType,
             hotspot_ID: 0,
             itinerary_travel_type_buffer_time: this.minutesToUtcTimeDate(0),
             createdby: userId,
@@ -1176,6 +1261,8 @@ export class ItineraryMatrixSafeInsertionService {
           },
         });
       }
+    }
+
     }
 
     const removedIdsForTravelCleanup = appliedRemovedHotspotsList

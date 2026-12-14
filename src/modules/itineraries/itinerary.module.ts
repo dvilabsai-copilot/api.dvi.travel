@@ -1,3 +1,5 @@
+import { ManualAiFitController } from './manual-ai-fit.controller';
+import { ManualAiFitService } from './services/manual-ai-fit.service';
 // REPLACE-WHOLE-FILE
 // FILE: src/itineraries/itineraries.module.ts (adjust path if different)
 
@@ -46,6 +48,21 @@ import { ItineraryClipboardService } from './itinerary-clipboard.service';
 import { ItineraryPdfService } from './itinerary-pdf.service';
 import { ItineraryScenarioSourceController } from './itinerary-scenario-source.controller';
 import { ItineraryScenarioSourceService } from './itinerary-scenario-source.service';
+import { TripAdvisorController } from './trip-advisor.controller';
+import { TripAdvisorContextService } from './services/trip-advisor-context';
+import { TripAdvisorService } from './services/trip-advisor.service';
+import { DailyOptimizationController } from './daily-optimization.controller';
+import { ItineraryApprovalController } from './itinerary-approval.controller';
+import { ItineraryApprovalService } from './services/itinerary-approval.service';
+import { ItineraryAutomaticOptimizationService } from './services/itinerary-automatic-optimization.service';
+import { DailyOptimizationContextService } from './services/daily-optimization-context';
+import { DailyOptimizationService } from './services/daily-optimization.service';
+import { SightseeingTemplatesController } from './sightseeing-templates.controller';
+import { SightseeingTemplatesService } from './services/sightseeing-templates.service';
+import { DestinationPlanningController } from './destination-planning.controller';
+import { DestinationIntelligenceService } from './services/destination-intelligence.service';
+import { DestinationStayService } from './services/destination-stay.service';
+import { AutomaticHotspotPreviewService } from './services/automatic-hotspot-preview.service';
 import { ItineraryGuideAssignmentService } from './services/itinerary-guide-assignment.service';
 import { ItineraryGuideAssignmentWriteService } from './services/itinerary-guide-assignment-write.service';
 import { ItineraryConfirmedGuideAssignmentService } from './services/itinerary-confirmed-guide-assignment.service';
@@ -137,8 +154,18 @@ import { TboVoucherRetryScheduler } from './services/tbo-voucher-retry.scheduler
     AccountsManagerModule,
     GlobalSettingsModule,
   ],
-  controllers: [ItinerariesController, ItineraryHotelApprovalController, HotelBlockingController, HotelBlockingPublicController, OfflineHotelBookingController, HotelVoucherConfirmationController, SupplierVoucherController, ResAvenueTestController, ItineraryScenarioSourceController],
+  controllers: [ManualAiFitController, ItinerariesController, ItineraryHotelApprovalController, HotelBlockingController, HotelBlockingPublicController, OfflineHotelBookingController, HotelVoucherConfirmationController, SupplierVoucherController, ResAvenueTestController, ItineraryScenarioSourceController, TripAdvisorController, DailyOptimizationController, SightseeingTemplatesController, DestinationPlanningController, ItineraryApprovalController],
   providers: [
+    TripAdvisorContextService,
+    TripAdvisorService,
+    DailyOptimizationContextService,
+    ManualAiFitService,
+    DailyOptimizationService,
+    SightseeingTemplatesService,
+    DestinationIntelligenceService,
+    DestinationStayService,
+    ItineraryApprovalService,
+    ItineraryAutomaticOptimizationService,
  // core services
     ItinerariesService,
     ItineraryDetailsService,
@@ -257,6 +284,7 @@ ItineraryRouteNormalizationService,
     HotelStayBlockValidationService,
     ItineraryPdfService,
     ItineraryScenarioSourceService,
+    AutomaticHotspotPreviewService,
   ],
   exports: [
     ItineraryAccessService,

@@ -1,3 +1,4 @@
+import { restoreExactViaHotspotGroups } from '../utils/via-selected-hotspot-mode';
 // FILE: src/modules/itineraries/services/itinerary-quote-context.service.ts
 
 import { Injectable, BadRequestException } from '@nestjs/common';
@@ -102,6 +103,11 @@ export class ItineraryQuoteContextService {
 
         return {
           ...route,
+          via_hotspot_selections: (() => {
+            try { return restoreExactViaHotspotGroups(route.via_selected_hotspot_ids, route.via_selected_hotspot_groups, viaRoutes); }
+            catch (error: any) { throw new BadRequestException(
+              'This older itinerary has ambiguous Via Route hotspot choices. Please reselect those hotspots using the updated editor.'); }
+          })(),
           via_routes: viaRoutes.map(v => ({
             itinerary_via_location_ID: v.itinerary_via_location_ID,
             itinerary_via_location_name: v.itinerary_via_location_name,
@@ -446,8 +452,8 @@ export class ItineraryQuoteContextService {
       return sum + amount;
     }, 0);
 
-    return { balance };
+    const currencyBalance = Number(balance.toFixed(2));
+    return { balance: currencyBalance === 0 ? 0 : currencyBalance };
   }
 
 }
-

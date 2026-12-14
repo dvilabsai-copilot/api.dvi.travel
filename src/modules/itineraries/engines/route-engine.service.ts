@@ -32,6 +32,7 @@ import { BadRequestException, Injectable } from "@nestjs/common";
 import { getDailyVehicleUsageBookingError, findNoVehicleRepositioning } from "../utils/daily-vehicle-usage.util";
 import { Prisma } from "@prisma/client";
 import { CreatePlanDto, CreateRouteDto } from "../dto/create-itinerary.dto";
+import { normaliseViaSelectedHotspotIds, normaliseViaHotspotGroups, hotspotBelongsToSelectedVia } from "../utils/via-selected-hotspot-mode";
 import { normalizeCityName } from "../utils/city-normalization.util";
 import { timeStringToPrismaTime } from "../utils/itinerary.utils";
 
@@ -883,6 +884,52 @@ const finalKm = pairChanged
       const noVehicleFields = r.vehicle_usage === "STANDBY"
         ? await this.resolveDailyUsageRouteFields(tx, sourceName, destName, true, dayNumber)
         : undefined;
+      // A selected-only day is persisted before the hotspot engine builds its timeline.
+      // Verify master IDs AND association with this day's chosen Via Route names.
+      let chosenIds: number[];
+      try {
+        chosenIds = normaliseViaSelectedHotspotIds(r.via_selected_hotspot_ids);
+      } catch (error: any) {
+        throw new BadRequestException(`Day ${dayNumber}: ${String(error?.message || error)}`);
+      }
+      if (chosenIds.length) {
+        if (r.prefer_houseboats === true || r.vehicle_usage === "STANDBY") {
+          throw new BadRequestException(`Day ${dayNumber}: sightseeing is unavailable for this route.`);
+        }
+        const viaNames = (Array.isArray(r.via_routes) ? r.via_routes : [])
+          .map((via: any) => String(via.itinerary_via_location_name || '').trim()).filter(Boolean);
+        if (!viaNames.length) throw new BadRequestException(`Day ${dayNumber}: select a Via Route before its hotspots.`);
+        const chosenMasters = await (tx as any).dvi_hotspot_place.findMany({
+          where: { hotspot_ID: { in: chosenIds }, status: 1, deleted: 0 },
+          select: { hotspot_ID: true, hotspot_location: true, hotspot_to_location: true },
+        });
+        if (chosenMasters.length !== chosenIds.length ||
+          chosenMasters.some((master: any) => !hotspotBelongsToSelectedVia(master, viaNames))) {
+          throw new BadRequestException(`Day ${dayNumber}: one or more selected hotspots are inactive or do not belong to the chosen Via Route.`);
+        }
+      }
+      // Validate the exact UI checkbox group and the master association for each Via Route.
+      let checkboxGroups: Record<string, number[]>;
+      try {
+        checkboxGroups = normaliseViaHotspotGroups(r.via_hotspot_selections,
+          Array.isArray(r.via_routes) ? r.via_routes : [], chosenIds);
+      } catch (error: any) {
+        throw new BadRequestException(`Day ${dayNumber}: ${String(error?.message || error)}`);
+      }
+      if (chosenIds.length > 0) {
+        const viaLookup = new Map<string, string>((r.via_routes || []).map((v: any) =>
+          [String(v.itinerary_via_location_ID), String(v.itinerary_via_location_name || '')] as const));
+        const chosenMasters = await (tx as any).dvi_hotspot_place.findMany({
+          where: { hotspot_ID: { in: chosenIds }, status: 1, deleted: 0 },
+          select: { hotspot_ID: true, hotspot_location: true, hotspot_to_location: true },
+        });
+        for (const [viaId, ids] of Object.entries(checkboxGroups)) {
+          const name = String(viaLookup.get(viaId) || '');
+          if (ids.some(id => !chosenMasters.some((master: any) => Number(master.hotspot_ID) === id && hotspotBelongsToSelectedVia(master, [name])))) {
+            throw new BadRequestException(`Day ${dayNumber}: a checked hotspot is not associated with Via Route ${name}.`);
+          }
+        }
+      }
       const prismaData = {
     itinerary_plan_ID: planId,
     location_id: noVehicleFields?.location_id ?? locationId,
@@ -903,6 +950,8 @@ const finalKm = pairChanged
     status: 1,
     deleted: 0,
     excluded_hotspot_ids: [],
+    via_selected_hotspot_ids: chosenIds,
+    via_selected_hotspot_groups: checkboxGroups,
       };
       if (process.env.DEBUG_DVI20260594_INSERT === 'true') {
  console.log('[ROUTE_PRISMA_DATA]', prismaData);

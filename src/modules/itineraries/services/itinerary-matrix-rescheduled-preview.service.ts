@@ -1,6 +1,7 @@
 // FILE: src/modules/itineraries/services/itinerary-matrix-rescheduled-preview.service.ts
 
 import { Injectable } from '@nestjs/common';
+import { isEmptyDepartureLeisureTimeline, loadAirportFitContext } from '../utils/departure-fit-here-policy.util';
 
 type MatrixRescheduledPreviewCallbacks = Record<string, (...args: any[]) => any>;
 
@@ -410,6 +411,17 @@ if (tx && Number(routeId || 0) > 0) {
     }
   }
 }
+
+    // The first hotspot on an airport-only morning must consume leisure, not append
+    // after the saved item-7 transfer or go through the synthetic hotel branch.
+    if (tx && planId > 0 && Number(selectedHotspotId) > 0 && manualInsertionFit &&
+        isEmptyDepartureLeisureTimeline(baselineTimeline) &&
+        await loadAirportFitContext(tx, planId, Number(routeId))) {
+      return this.callbacks.buildExactAnchorSequentialTimelineAfterRemoval(tx, baselineTimeline, {
+        planId, routeId: Number(routeId), targetHotspotId: Number(selectedHotspotId),
+        anchorIntent: 'AFTER_START', removedHotspotIds: [],
+      });
+    }
 
     const endpointSlot = manualInsertionFit?.bestSlot || manualInsertionFit?.chosenSlot;
     if (

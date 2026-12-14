@@ -286,6 +286,11 @@ if (Number(plan?.itinerary_preference) === 2) {
           this.callbacks.canonicalCityKey(String(nextLocation || ''));
 
       const hasExplicitViaRoutes = viaLocationNames.length > 0;
+      const localCity = this.callbacks.canonicalCityKey(targetLocation);
+      const isLocalDay = !hasExplicitViaRoutes && !!localCity &&
+        localCity === this.callbacks.canonicalCityKey(nextLocation);
+      const includesLocalCity = (locations: string) =>
+        locations.split('|').some(location => this.callbacks.canonicalCityKey(location) === localCity);
       const earliestViaLegIndex = hasExplicitViaRoutes ? 1 : -1;
 
       const isDirectDestinationRouteForBucket =
@@ -414,7 +419,8 @@ if (Number(plan?.itinerary_preference) === 2) {
           .trim();
 
         const isRouteSpecificHotspot =
-          hotspotFromLocation.toLowerCase() !== hotspotToLocation.toLowerCase();
+          hotspotFromLocation.toLowerCase() !== hotspotToLocation.toLowerCase() &&
+          !(isLocalDay && includesLocalCity(hotspotFromLocation) && includesLocalCity(hotspotToLocation));
 
 const isCheraiKochiLocalRoute =
   isTransportOnlyDay1 &&

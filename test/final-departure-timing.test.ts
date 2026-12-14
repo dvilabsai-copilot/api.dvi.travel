@@ -13,6 +13,7 @@ function harness(departureType = 1, singleDay = false, failRebuild = false) {
     transport_early_arrival_option: 'AIRPORT_LOUNGE', transport_early_arrival_rest_minutes: 60 };
   const writes: any[] = [];
   const events: string[] = [];
+  const rebuildScopes: (number | undefined)[] = [];
   const tx: any = {
     $queryRaw: async () => { events.push('lock'); return [{ itinerary_plan_ID: 1 }]; },
     dvi_itinerary_route_details: {
@@ -29,7 +30,8 @@ function harness(departureType = 1, singleDay = false, failRebuild = false) {
     } },
   };
   const engine: any = {
-    rebuildRouteHotspots: async () => {
+    rebuildRouteHotspots: async (_tx: unknown, _planId: number, _existing: unknown, options?: { scopeToRouteId?: number }) => {
+      rebuildScopes.push(options?.scopeToRouteId);
       events.push('rebuild'); if (failRebuild) throw Error('rebuild failed');
       return { rebuildSummary: {}, warnings: [] };
     },
@@ -44,7 +46,7 @@ function harness(departureType = 1, singleDay = false, failRebuild = false) {
   const update = (changeType: 'FINAL_DAY_DEPARTURE' | 'ROUTE_END', time = '21:00:00', routeId = 30) =>
     service.updateRouteTimes(1, routeId, '07:06:00', time, undefined, undefined,
       undefined, undefined, undefined, undefined, changeType);
-  return { update, writes, events, service, prisma };
+  return { update, writes, events, rebuildScopes, service, prisma };
 }
 
 test('actual departure and buffered cutoff save together before rebuild, parking and pricing', async () => {
@@ -56,6 +58,7 @@ test('actual departure and buffered cutoff save together before rebuild, parking
     assert.equal(h.writes.find(x => x.kind === 'plan').data.trip_end_date_and_time.toISOString(), '2026-11-24T21:00:00.000Z');
     assert.equal(h.writes.find(x => x.kind === 'route').data.route_end_time.toISOString().slice(11, 19), cutoff);
     assert.deepEqual(h.events, ['lock', 'rebuild', 'parking', 'pricing']);
+    assert.deepEqual(h.rebuildScopes, [30]);
     assert.equal('transport_early_arrival_option' in h.writes.find(x => x.kind === 'plan').data, false);
   }
 });
@@ -65,6 +68,7 @@ test('ordinary day-end edit preserves the actual departure', async () => {
   const result = await h.update('ROUTE_END', '20:00:00');
   assert.equal(result.routeTimes.endTime, '20:00:00');
   assert.equal('trip_end_date_and_time' in h.writes.find(x => x.kind === 'plan').data, false);
+  assert.deepEqual(h.rebuildScopes, [30]);
 });
 
 test('single-day departure edit leaves arrival and early-arrival preferences untouched', async () => {

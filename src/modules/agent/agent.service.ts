@@ -2,6 +2,7 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma.service';
+import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
 import { ListAgentQueryDto } from './dto/list-agent.dto';
 import { CreateAgentDto } from './dto/create-agent.dto';
 import { UpdateAgentDto } from './dto/update-agent.dto';
@@ -13,6 +14,12 @@ import {
   generateUniqueAgentCode,
   withAgentCodeGenerationLock,
 } from '../../common/utils/agent-code.util';
+
+type WalletActor = {
+  role?: number | string;
+  roleID?: number | string;
+  isImpersonating?: boolean;
+};
 
 type SubRow = {
   id: number;
@@ -1685,36 +1692,26 @@ async getCouponWalletHistory(agentId: number) {
   return this.getWalletHistory(agentId, 'coupon');
 }
 
-async addCashWallet(agentId: number, body: { amount: number; remark: string }, reqUser?: any) {
-  await this.ensureAgentExists(agentId);
-  
-  // Security: Verify the authenticated user owns this agent or is admin
-  if (reqUser) {
-    const userAgentId = Number(reqUser.agentId || 0);
-    const userRole = Number(reqUser.role || 0);
-    // Allow if user is the agent themselves (role 4), or admin/staff (role 1,2,3,8)
-    const isOwner = userAgentId === agentId && userRole === 4;
-    const isAdmin = [1, 2, 3, 8].includes(userRole);
-    if (!isOwner && !isAdmin) {
-      throw new ForbiddenException('You can only recharge your own wallet');
-    }
-  }
-  
-  const input = this.validateWalletInput(body);
-  return this.addWallet(agentId, 'cash', input);
+addCashWallet(agentId: number, body: { amount: number; remark: string }, actor: WalletActor) {
+  return this.addWallet(agentId, 'cash', body, actor);
 }
 
-async addCouponWallet(agentId: number, body: { amount: number; remark: string }) {
-  await this.ensureAgentExists(agentId);
-  const input = this.validateWalletInput(body);
-  return this.addWallet(agentId, 'coupon', input);
+addCouponWallet(agentId: number, body: { amount: number; remark: string }, actor: WalletActor) {
+  return this.addWallet(agentId, 'coupon', body, actor);
 }
 
 private async addWallet(
   agentId: number,
   type: 'cash' | 'coupon',
-  input: { amount: number; remark: string },
+  body: { amount: number; remark: string },
+  actor: WalletActor,
 ) {
+  if (getRoleId(actor) !== SystemRole.ADMIN || actor?.isImpersonating) {
+    throw new ForbiddenException('Only Super Admin can add manual wallet credits.');
+  }
+
+  await this.ensureAgentExists(agentId);
+  const input = this.validateWalletInput(body);
   const tableName = this.getWalletTable(type);
   const columns = await this.getTableColumns(tableName);
 

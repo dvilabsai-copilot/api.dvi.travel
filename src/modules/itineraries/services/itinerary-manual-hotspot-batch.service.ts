@@ -1268,7 +1268,7 @@ export class ItineraryManualHotspotBatchService {
         algorithm: exactAnchorRemovalPlan.algorithm,
         originalOverflowMinutes: exactAnchorOverflowMinutes,
         overflowMinutes: exactAnchorOverflowMinutes,
-        finalOverflowMinutes: Number(exactAnchorRemovalPlan.finalOverflowMinutes || exactAnchorOverflowMinutes),
+        finalOverflowMinutes: Number(exactAnchorRemovalPlan.finalOverflowMinutes ?? exactAnchorOverflowMinutes),
         plannedRemovals: exactAnchorRemovalPlan.resolved ? resolvedExactAnchorRemovals : [],
         candidates: exactAnchorRemovalPlan.candidateHotspots,
         candidateAudit: exactAnchorRemovalPlan.candidateAudit,
@@ -1387,7 +1387,7 @@ export class ItineraryManualHotspotBatchService {
         ...manualInsertionFit.lowPriorityRemovalPlanPreview,
         resolved: false,
         plannedRemovals: [],
-        finalOverflowMinutes: Number(exactAnchorRemovalPlan.finalOverflowMinutes || exactAnchorOverflowMinutes),
+        finalOverflowMinutes: Number(exactAnchorRemovalPlan.finalOverflowMinutes ?? exactAnchorOverflowMinutes),
         message: exactAnchorExhaustedMessage,
       };
       const attemptedRemovals = [

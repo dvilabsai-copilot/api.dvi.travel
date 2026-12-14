@@ -2,6 +2,7 @@
 
 import { Prisma } from "@prisma/client";
 import { HotspotDetailRow } from "./types";
+import type { DistanceResult } from './distance.helper';
 import { TravelSegmentBuilder } from "./travel-segment.builder";
 
 type Tx = Prisma.TransactionClient;
@@ -30,6 +31,7 @@ export class HotelTravelBuilder {
       sourceCoords?: { lat: number; lon: number };
       destCoords?: { lat: number; lon: number };
       preferStoredRouteDistance?: boolean;
+      scheduledRoadLeg?: DistanceResult;
     },
   ): Promise<{ row: HotspotDetailRow; nextTime: string }> {
     return this.travelBuilder.buildTravelSegment(tx, {
@@ -47,6 +49,7 @@ export class HotelTravelBuilder {
       sourceCoords: opts.sourceCoords,
       destCoords: opts.destCoords,
       preferStoredRouteDistance: opts.preferStoredRouteDistance,
+      scheduledRoadLeg: opts.scheduledRoadLeg,
     });
   }
 

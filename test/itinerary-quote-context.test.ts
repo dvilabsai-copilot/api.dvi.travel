@@ -27,3 +27,40 @@ test('wallet resolution preserves the zero balance for an unknown agent', async 
 
   assert.deepEqual(await service.getAgentWalletBalance(99), { balance: 0 });
 });
+
+test('checkout treats rounding residue in the cash wallet history as zero', async () => {
+  const service = createService({
+    dvi_agent: { findUnique: async () => ({ agent_ID: 8, total_cash_wallet: 0 }) },
+    dvi_cash_wallet: {
+      findMany: async () => [
+        { transaction_amount: 0.1, transaction_type: 1 },
+        { transaction_amount: 0.2, transaction_type: 1 },
+        { transaction_amount: 0.3, transaction_type: 2 },
+      ],
+    },
+  });
+
+  assert.deepEqual(await service.checkWalletBalance(8), {
+    balance: 0,
+    formatted_balance: '₹ 0.00',
+    is_sufficient: false,
+  });
+});
+
+test('checkout preserves a one-paisa cash balance from wallet history', async () => {
+  const service = createService({
+    dvi_agent: { findUnique: async () => ({ agent_ID: 8, total_cash_wallet: 0 }) },
+    dvi_cash_wallet: {
+      findMany: async () => [
+        { transaction_amount: 1, transaction_type: 1 },
+        { transaction_amount: 0.99, transaction_type: 2 },
+      ],
+    },
+  });
+
+  assert.deepEqual(await service.checkWalletBalance(8), {
+    balance: 0.01,
+    formatted_balance: '₹ 0.01',
+    is_sufficient: true,
+  });
+});

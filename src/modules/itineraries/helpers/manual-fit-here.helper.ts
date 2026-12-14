@@ -5,6 +5,12 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { randomUUID } from "crypto";
+import { readApprovedRebuildRows, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
+import { itineraryAutomaticOptimizationEnabled } from '../services/itinerary-approval-state';
+import { saveFitHereEvidence } from '../services/itinerary-fit-here-evidence';
+import { assertFitHereSchedule, readFitHereSchedule, restoreFitHereMeals } from '../services/itinerary-fit-here-validation';
+import { lockItineraryForRebuild } from '../utils/rebuild-transaction.util';
+import { finalizeExistingAirportPreviewResponse, loadExistingAirportFitContext, assertExistingAirportFitTimeline } from '../utils/departure-fit-here-policy.util';
 
 function resolveTrustedPreviewConfirmState(this: any, entry: any, options?: {
   sourceFingerprintChanged?: boolean;
@@ -311,6 +317,85 @@ export function extractManualFitPreferredSlotImpl(this: any, previewResult: any)
   };
 }
 
+// SCRUM-475: committed-route zero-removal airport preview
+// Called after the normal preview transaction returns. Never read the transient
+// simulation rows as the original route or skip the existing confirmation preflight.
+async function tryCommittedAirportDirectPreview(this: any, planId: number, data: any,
+  anchor: any, original: any): Promise<any> {
+  if (anchor?.exactSelectedGap !== true || !original?.manualInsertionFit ||
+      !(original.success === true || original.validation?.readyToApply === true || original.inserted === true)) return original;
+  const routeId = Number(data.routeId), selected = Number(data.selectedHotspotId);
+  const db = this.prisma;
+  const isVisit = (r: any) => Number(r?.item_type ?? r?.itemType) === 4 || String(r?.type || '').toLowerCase() === 'attraction';
+  const ids = (rows: any[]) => rows.filter(isVisit).map(r => Number(r?.hotspot_ID || r?.hotspotId || r?.locationId || r?.hotspot_id || 0));
+  try {
+    const saved = await db.dvi_itinerary_route_hotspot_details.findMany({
+      where: { itinerary_plan_ID: planId, itinerary_route_ID: routeId, deleted: 0, status: 1 },
+      orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }],
+    });
+    const ctx = await loadExistingAirportFitContext(db, planId, routeId, saved);
+    if (!ctx) return original;
+    // Fixed meals and Via Routes continue through the existing protected path.
+    if (saved.some((r: any) => Number(r.allow_via_route || 0) === 1 ||
+      (Number(r.allow_break_hours || 0) === 1 && /^(lunch|dinner) break$/i.test(String(r.via_location_name || r.name || r.text || '').trim())))) return original;
+    const expected = ids(saved);
+    if (!expected.length || expected.includes(selected) || expected.some(id => !(id > 0)) || new Set(expected).size !== expected.length) return original;
+    let at = 0;
+    if (anchor.anchorIntent === 'AFTER_ATTRACTION') {
+      const index = expected.indexOf(Number(anchor.afterHotspotId));
+      if (index < 0) return original;
+      at = index + 1;
+    } else if (anchor.anchorIntent !== 'AFTER_START') return original;
+    if (Number(anchor.beforeHotspotId || 0) > 0 && expected[at] !== Number(anchor.beforeHotspotId)) return original;
+    const savedIds = [...expected];
+    expected.splice(at, 0, selected);
+    const before = await this.buildManualFitSourceFingerprint(planId, routeId);
+    const baseline = await this.getRouteTimelineForScoring(db, planId, routeId);
+    if (!Array.isArray(baseline) || JSON.stringify(ids(baseline)) !== JSON.stringify(savedIds)) return original;
+    let rows = await this.buildExactAnchorSequentialTimelineAfterRemoval(db, baseline, {
+      planId, routeId, targetHotspotId: selected, removedHotspotIds: [],
+      anchorIntent: anchor.anchorIntent, afterHotspotId: anchor.afterHotspotId,
+      beforeHotspotId: anchor.beforeHotspotId, allowSelectedClosingAnchorBypass: false,
+    });
+    if (!Array.isArray(rows) || JSON.stringify(ids(rows)) !== JSON.stringify(expected)) return original;
+    rows = await this.enrichManualFitPreviewTimelineWithOperatingHours(planId, routeId, rows);
+    // Check every visit, not only the new hotspot. Never turn a closed visit into a valid one.
+    for (const id of expected) {
+      const check = this.markSelectedManualOperatingHourConflicts(rows, [id]);
+      if (!check || check.selectedOpeningConflict || !Array.isArray(check.timeline)) return original;
+      rows = check.timeline;
+    }
+    if (JSON.stringify(ids(rows)) !== JSON.stringify(expected) ||
+      !this.manualFitTimelinePreservesSelectedAnchor({timeline: rows, selectedHotspotId: selected,
+        anchorIntent: anchor.anchorIntent, afterHotspotId: anchor.afterHotspotId, beforeHotspotId: anchor.beforeHotspotId})) return original;
+    await assertExistingAirportFitTimeline(db, planId, routeId, rows, ctx, selected);
+    if (before !== await this.buildManualFitSourceFingerprint(planId, routeId)) return original;
+    const fit = { ...original.manualInsertionFit, removedLowPriorityHotspots: [],
+      lowPriorityRemovalPlanPreview: null, lowPriorityOpeningHoursRemovalPlanPreview: null,
+      selectedOpeningConflict: null, previewBlockReason: null, exactAnchorDrift: false,
+      selectedHotspotPreserved: true, dayOverflowMinutes: 0, exceedsDayEnd: false, rescheduleApplied: true,
+      finalArrivalTime: rows[rows.length - 1]?.timeRange || null };
+    const validation = { ...original.validation, readyToApply: true, passesScheduleRules: true,
+      requiresPriorityConfirmation: false, requiresForceConfirmation: false,
+      stillUnschedulable: false, routeEndOverflowMinutes: 0, selectedOpeningConflict: null,
+      selectedManualConflictCount: 0, openingHourConflictCount: 0, unscheduledManualCount: 0,
+      reason: null };
+    const resolution = { manualInsertionFit: fit, validation, removedHotspots: [],
+      removedOptionalHotspots: [], removedTopPriorityHotspots: [], p3HotspotsToRemove: [],
+      topPriorityAffected: [], unscheduledManualHotspots: [], canForceConflict: false,
+      requiresTimingRiskConfirmation: false, requiresPriorityRemovalConfirmation: false };
+    console.log('[FitHere][COMMITTED_AIRPORT_DIRECT_ACCEPTED]', {routeId, selected, visits: expected});
+    return { ...original, routeTimeline: rows, manualInsertionFit: fit, validation, resolution,
+      timingRisk: null, requiresTimingRiskConfirmation: false,
+      message: 'All existing sightseeing and the selected hotspot fit before the verified airport reporting time.' };
+  } catch (error: any) {
+    const body = error?.getResponse?.();
+    if (body?.code !== 'AIRPORT_FIT_HERE_INVALID') throw error;
+    console.warn('[FitHere][COMMITTED_AIRPORT_DIRECT_REJECTED]', {routeId, reason: body.message});
+    return original;
+  }
+}
+
 export async function previewManualHotspotFitHereImpl(
   this: any,
   planId: number,
@@ -348,7 +433,7 @@ export async function previewManualHotspotFitHereImpl(
           source: 'EXACT_ANCHOR' as const,
         }
       : undefined;
-  const previewResult = await this.previewManualHotspotsBatch(
+  const simulatedPreviewResult = await this.previewManualHotspotsBatch(
     Number(planId),
     Number(data.routeId),
     [Number(data.selectedHotspotId)],
@@ -369,6 +454,8 @@ export async function previewManualHotspotFitHereImpl(
       matrixPreferredSlot: exactAnchorPreferredSlot,
     },
   );
+
+  const previewResult = await tryCommittedAirportDirectPreview.call(this, Number(planId), data, resolvedAnchor, simulatedPreviewResult);
 
   const attemptId = randomUUID();
   const sourceFingerprint = await this.buildManualFitSourceFingerprint(Number(planId), Number(data.routeId));
@@ -591,6 +678,7 @@ let selectedHotspotPreservedInPreview =
 
 if (
   resolvedAnchor.exactSelectedGap === true &&
+  !(response as any).airportRouteError &&
   selectedAnchorPreserved === true &&
   (response as any).canConfirm !== true &&
   selectedHotspotPreservedInPreview === true &&
@@ -675,36 +763,6 @@ if (
     expiresAt,
   };
 
-  if ((response as any).canConfirm === true) {
-    const preflight = await this.preflightManualFitAttemptConfirmation(cacheEntry, 1);
-    if (!preflight.canConfirm) {
-      const preflightMessage = String(preflight.message || 'This Fit Here preview cannot be confirmed safely.').trim();
-      (response as any).canConfirm = false;
-      (response as any).resultType = 'CANNOT_FIT';
-      (response as any).acceptedReason = null;
-      (response as any).rejectedReasons = [preflightMessage];
-      (response as any).confirmButtonVariant = 'default';
-      (response as any).requiresTimingRiskConfirmation = false;
-      (response as any).requiresPriorityRemovalConfirmation = false;
-      (response as any).preflightFailure = {
-        message: preflightMessage,
-        body: preflight.body || null,
-      };
-
-      if ((response as any).resolution && typeof (response as any).resolution === 'object') {
-        (response as any).resolution.requiresTimingRiskConfirmation = false;
-        (response as any).resolution.requiresPriorityRemovalConfirmation = false;
-        (response as any).resolution.preflightFailure = {
-          message: preflightMessage,
-          body: preflight.body || null,
-        };
-      }
-
-      cacheEntry.canConfirm = false;
-      cacheEntry.requiresTimingRiskConfirmation = false;
-      cacheEntry.requiresPriorityRemovalConfirmation = false;
-    }
-  }
 
   if (
     resolvedAnchor.exactSelectedGap === true &&
@@ -745,6 +803,7 @@ if (
 
  if (
   resolvedAnchor.exactSelectedGap === true &&
+  !(response as any).airportRouteError &&
   selectedAnchorPreserved === true &&
   selectedHotspotPreservedInPreview === true &&
   (response as any).success === true &&
@@ -932,6 +991,65 @@ const planForTiming = await this.prisma.dvi_itinerary_plan_details.findFirst({
     }
   }
 }
+
+  if (itineraryAutomaticOptimizationEnabled() && resolvedAnchor.exactSelectedGap) {
+    response.canForceConflict = false;
+    const saved = await readFitHereSchedule(this.prisma, Number(planId), Number(data.routeId));
+    const parse = (range: string) => this.parsePreviewTimeRangeToUtcDates(range);
+    const finalized = response.finalizedTimeline?.length ? response.finalizedTimeline : response.proposedTimeline;
+    if (Array.isArray(finalized) && finalized.length) {
+      const schedule = restoreFitHereMeals(finalized, saved, parse);
+      response.finalizedTimeline = schedule;
+      response.proposedTimeline = schedule;
+      response.proposedTimelineFingerprint = this.buildManualFitTimelineFingerprint(schedule);
+      cacheEntry.proposedTimelineSnapshot = schedule;
+      cacheEntry.proposedTimelineFingerprint = response.proposedTimelineFingerprint;
+    }
+  }
+  if (resolvedAnchor.exactSelectedGap === true) {
+    await finalizeExistingAirportPreviewResponse(this.prisma, Number(planId), Number(data.routeId),
+      Number(data.selectedHotspotId), response, rows => this.buildManualFitTimelineFingerprint(rows));
+    cacheEntry.proposedTimelineSnapshot = response.proposedTimeline;
+    cacheEntry.proposedTimelineFingerprint = response.proposedTimelineFingerprint;
+  }
+  cacheEntry.canConfirm = response.canConfirm === true;
+  cacheEntry.selectedAnchorPreserved = response.selectedAnchorPreserved === true;
+  if ((response as any).canConfirm === true) {
+    const preflight = await this.preflightManualFitAttemptConfirmation(cacheEntry, 1);
+    if (!preflight.canConfirm) {
+      const preflightMessage = String(preflight.message || 'This Fit Here preview cannot be confirmed safely.').trim();
+      (response as any).canConfirm = false;
+      (response as any).resultType = 'CANNOT_FIT';
+      (response as any).acceptedReason = null;
+      (response as any).rejectedReasons = [preflightMessage];
+      (response as any).confirmButtonVariant = 'default';
+      (response as any).requiresTimingRiskConfirmation = false;
+      (response as any).requiresPriorityRemovalConfirmation = false;
+      (response as any).preflightFailure = {
+        message: preflightMessage,
+        body: preflight.body || null,
+      };
+
+      if ((response as any).resolution && typeof (response as any).resolution === 'object') {
+        (response as any).resolution.requiresTimingRiskConfirmation = false;
+        (response as any).resolution.requiresPriorityRemovalConfirmation = false;
+        (response as any).resolution.preflightFailure = {
+          message: preflightMessage,
+          body: preflight.body || null,
+        };
+      }
+
+      if (Array.isArray(response.attemptLog)) {
+        const earlierChecks = new Set(['timeline_loaded', 'anchor_resolved', 'travel_checked']);
+        response.attemptLog = [...response.attemptLog.filter((step: { id: string }) => earlierChecks.has(step.id)), {
+          id: 'final_preview', label: 'Final schedule validation', status: 'failed', message: preflightMessage,
+        }];
+      }
+      cacheEntry.canConfirm = false;
+      cacheEntry.requiresTimingRiskConfirmation = false;
+      cacheEntry.requiresPriorityRemovalConfirmation = false;
+    }
+  }
 
 cacheEntry.canConfirm = (response as any).canConfirm === true;
 cacheEntry.requiresTimingRiskConfirmation = (response as any).requiresTimingRiskConfirmation === true;
@@ -1329,7 +1447,19 @@ export async function applyManualFitAttemptWithinTransactionImpl(
       })()
     : null;
 
-  return shouldUseCachedExactFit
+  const planId = Number(params.planId);
+  const routeId = Number(entry.routeId);
+  const selected = Number(entry.selectedHotspotId);
+  const strict = itineraryAutomaticOptimizationEnabled() && entry.exactSelectedGap === true;
+  const parse = (range: string) => this.parsePreviewTimeRangeToUtcDates(range);
+  if (strict) await lockItineraryForRebuild(tx, planId);
+  const baseline = strict ? await readFitHereSchedule(tx, planId, routeId) : undefined;
+  if (baseline) {
+    await assertFitHereSchedule(tx, { planId, routeId, selected, saved: baseline,
+      proposed: entry.proposedTimelineSnapshot ?? [], parse });
+  }
+
+  const result = shouldUseCachedExactFit
     ? await this.applyMatrixSafeManualHotspotInsertionInTx(tx, {
         planId: Number(params.planId),
         routeId: Number(entry.routeId),
@@ -1377,6 +1507,57 @@ export async function applyManualFitAttemptWithinTransactionImpl(
           forceConflictPreferredTimesByHotspotId: params.forceConflictPreferredTimesByHotspotId,
         },
       );
+  if (result?.success === true && result?.inserted === true) {
+    const persistedTimeline = result.routeTimeline ?? result.fullTimeline ?? [];
+    // Fit Here can move the hotel travel/check-in to after the selected
+    // attraction in its finalized timeline. Persist that check-in time as
+    // well; otherwise the generated route rows keep the old hotel-first
+    // check-in timestamp even though the confirmed timeline places the
+    // visit first.
+    const timelineCheckins = persistedTimeline.filter((row: any) => {
+      const type = String(row?.type || '').toLowerCase();
+      return type === 'checkin' || type === 'hotel' || Number(row?.item_type || 0) === 6;
+    });
+    const finalCheckin = timelineCheckins[timelineCheckins.length - 1];
+    const checkinRange = finalCheckin?.timeRange || finalCheckin?.time || '';
+    const checkinTimes = checkinRange
+      ? this.parsePreviewTimeRangeToUtcDates(checkinRange)
+      : { start: null, end: null };
+    if (checkinTimes.start && checkinTimes.end) {
+      const routeCheckinRows = await tx.dvi_itinerary_route_hotspot_details.findMany({
+        where: {
+          itinerary_plan_ID: Number(planId),
+          itinerary_route_ID: Number(entry.routeId),
+          item_type: 6,
+          deleted: 0,
+          status: 1,
+        },
+        select: { route_hotspot_ID: true },
+      });
+      const timelineRouteHotspotId = Number(
+        finalCheckin?.route_hotspot_ID || finalCheckin?.routeHotspotId || 0,
+      );
+      const matchingCheckin = timelineRouteHotspotId > 0
+        ? routeCheckinRows.find((row: any) => Number(row?.route_hotspot_ID || 0) === timelineRouteHotspotId)
+        : (routeCheckinRows.length === 1 ? routeCheckinRows[0] : null);
+      if (matchingCheckin) {
+        await tx.dvi_itinerary_route_hotspot_details.update({
+          where: { route_hotspot_ID: Number(matchingCheckin.route_hotspot_ID) },
+          data: {
+            hotspot_start_time: checkinTimes.start,
+            hotspot_end_time: checkinTimes.end,
+            updatedon: new Date(),
+          },
+        });
+      }
+    }
+    if (baseline) {
+      const proposed = await readFitHereSchedule(tx, planId, routeId);
+      await assertFitHereSchedule(tx, { planId, routeId, selected, saved: baseline, proposed });
+    }
+  }
+  return result;
+
 }
 
 export async function preflightManualFitAttemptConfirmationImpl(
@@ -1457,6 +1638,7 @@ export async function confirmManualHotspotFitHereImpl(
     entry.manualInsertionFitSnapshot?.selectedOpeningConflict ||
     null;
   const canForceClosedHotspotConflict =
+    !(itineraryAutomaticOptimizationEnabled() && entry.exactSelectedGap) &&
     entry.canConfirm !== true &&
     allowClosedHotspotConflict === true &&
     !!selectedOpeningConflict;
@@ -1624,9 +1806,13 @@ const freshActiveRemovalEvidence = await this.getActiveRouteManualFitRemovalEvid
     beforeHotspotId: entry.beforeHotspotId,
   });
 
+  let learnBefore: RebuildRows | undefined;
   for (let attempt = 1; attempt <= maxConfirmAttempts; attempt += 1) {
     try {
       await this.prisma.$transaction(async (tx: any) => {
+        if (itineraryAutomaticOptimizationEnabled()) {
+          learnBefore = await readApprovedRebuildRows(tx, Number(planId), [Number(entry.routeId)]);
+        }
         applyResult = await this.applyManualFitAttemptWithinTransaction(tx, {
           planId: Number(planId),
           entry,
@@ -1683,48 +1869,7 @@ const freshActiveRemovalEvidence = await this.getActiveRouteManualFitRemovalEvid
           throw applyRollbackError;
         }
 
-        // Fit Here can move the hotel travel/check-in to after the selected
-        // attraction in its finalized timeline. Persist that check-in time as
-        // well; otherwise the generated route rows keep the old hotel-first
-        // check-in timestamp even though the confirmed timeline places the
-        // visit first.
-        const timelineCheckins = persistedTimeline.filter((row: any) => {
-          const type = String(row?.type || '').toLowerCase();
-          return type === 'checkin' || type === 'hotel' || Number(row?.item_type || 0) === 6;
-        });
-        const finalCheckin = timelineCheckins[timelineCheckins.length - 1];
-        const checkinRange = finalCheckin?.timeRange || finalCheckin?.time || '';
-        const checkinTimes = checkinRange
-          ? this.parsePreviewTimeRangeToUtcDates(checkinRange)
-          : { start: null, end: null };
-        if (checkinTimes.start && checkinTimes.end) {
-          const routeCheckinRows = await tx.dvi_itinerary_route_hotspot_details.findMany({
-            where: {
-              itinerary_plan_ID: Number(planId),
-              itinerary_route_ID: Number(entry.routeId),
-              item_type: 6,
-              deleted: 0,
-              status: 1,
-            },
-            select: { route_hotspot_ID: true },
-          });
-          const timelineRouteHotspotId = Number(
-            finalCheckin?.route_hotspot_ID || finalCheckin?.routeHotspotId || 0,
-          );
-          const matchingCheckin = timelineRouteHotspotId > 0
-            ? routeCheckinRows.find((row: any) => Number(row?.route_hotspot_ID || 0) === timelineRouteHotspotId)
-            : (routeCheckinRows.length === 1 ? routeCheckinRows[0] : null);
-          if (matchingCheckin) {
-            await tx.dvi_itinerary_route_hotspot_details.update({
-              where: { route_hotspot_ID: Number(matchingCheckin.route_hotspot_ID) },
-              data: {
-                hotspot_start_time: checkinTimes.start,
-                hotspot_end_time: checkinTimes.end,
-                updatedon: new Date(),
-              },
-            });
-          }
-        }
+
       }, { timeout: manualHotspotTxTimeoutMs });
       break;
     } catch (error: any) {
@@ -1917,9 +2062,9 @@ const freshActiveRemovalEvidence = await this.getActiveRouteManualFitRemovalEvid
       .map((id: any) => Number(id || 0))
       .filter((id: number) => Number.isFinite(id) && id > 0),
   ));
-  if (confirmedRemovedHotspotIds.length > 0) {
+  if (confirmedRemovedHotspotIds.length > 0 || (learnBefore && !applyAlreadyExists)) {
     await this.prisma.$transaction(async (tx: any) => {
-      await tx.dvi_itinerary_manual_hotspot_displacement.createMany({
+      if (confirmedRemovedHotspotIds.length) await tx.dvi_itinerary_manual_hotspot_displacement.createMany({
         data: confirmedRemovedHotspotIds.map((displacedHotspotId: number) => ({
           itinerary_plan_ID: Number(planId),
           itinerary_route_ID: Number(entry.routeId),
@@ -1932,6 +2077,10 @@ const freshActiveRemovalEvidence = await this.getActiveRouteManualFitRemovalEvid
           deleted: 0,
         })),
         skipDuplicates: true,
+      });
+      if (learnBefore && !applyAlreadyExists) await saveFitHereEvidence(tx, {
+        planId: Number(planId), routeId: Number(entry.routeId), attemptId: entry.attemptId, actor: Number(userId || 1),
+        requested: Number(entry.selectedHotspotId), displaced: confirmedRemovedHotspotIds as number[], before: learnBefore,
       });
     });
   }

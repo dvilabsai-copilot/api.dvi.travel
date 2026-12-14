@@ -151,6 +151,7 @@ import { ItineraryInvoiceReadService } from './services/itinerary-invoice-read.s
 import { ItinerarySmartActivityService } from './services/itinerary-smart-activity.service';
 import { ItineraryHotspotWorkflowService } from './services/itinerary-hotspot-workflow.service';
 import { ItineraryHotspotDeletionService } from './services/itinerary-hotspot-deletion.service';
+import { normaliseViaSelectedHotspotIds, removeSelectedVisitFromGroups } from './utils/via-selected-hotspot-mode';
 import { ItinerarySelectionWorkflowService, type AxisRoomsMealRoom } from './services/itinerary-selection-workflow.service';
 import { ItineraryQuoteContextService } from './services/itinerary-quote-context.service';
 import { ItineraryConfirmationService } from './services/itinerary-confirmation.service';
@@ -1784,6 +1785,8 @@ timingStepStartedAt =
           quoteId: result.quoteId,
           creationStatus: 'PARTIAL',
           code: 'HOTEL_SELECTION_CLEAR_FAILED',
+          itineraryReviewWarnings: result.itineraryReviewWarnings,
+          airportPickupWarnings: result.airportPickupWarnings,
           hotelSearch: {
             status: 'FAILED',
           },
@@ -1942,7 +1945,9 @@ timingStepStartedAt =
         ...result,
         hotelDetails: hotelSearch.response,
         hotelChangeSummary: hotelSearch.changeSummary,
-        hotelSearch: {
+          itineraryReviewWarnings: result.itineraryReviewWarnings,
+          airportPickupWarnings: result.airportPickupWarnings,
+          hotelSearch: {
           status: Number(hotelSearch.response.hotelAvailability?.emptySearchRoutes || 0) > 0 ||
             hotelSearch.response.hotelAvailability?.availabilityState === 'PARTIAL' ? 'PARTIAL' : 'COMPLETE',
           searchRunId: hotelSearch.searchRunId,
@@ -1959,6 +1964,8 @@ timingStepStartedAt =
         quoteId: result.quoteId,
         creationStatus: 'PARTIAL',
         code: 'HOTEL_AVAILABILITY_FAILED',
+        itineraryReviewWarnings: result.itineraryReviewWarnings,
+        airportPickupWarnings: result.airportPickupWarnings,
         hotelSearch: { status: 'FAILED' },
         cause: String((error as any)?.response?.message || (error as any)?.message || 'Hotel search failed'),
       });
@@ -8521,7 +8528,7 @@ async processConfirmationWithTboBookings(
       });
 
       const affectedRouteIds = Array.from(
-        new Set(
+        new Set<number>(
           (affectedRows || [])
             .map((row: any) => Number(row?.itinerary_route_ID || 0))
             .filter((id: number) => Number.isFinite(id) && id > 0),
@@ -8540,6 +8547,23 @@ async processConfirmationWithTboBookings(
         }
       });
 
+      for (const routeId of affectedRouteIds) {
+        const selectedDay = await tx.dvi_itinerary_route_details.findFirst({
+          where: { itinerary_plan_ID: normalizedPlanId, itinerary_route_ID: routeId, deleted: 0 },
+          select: { itinerary_route_ID: true, via_selected_hotspot_ids: true, via_selected_hotspot_groups: true, excluded_hotspot_ids: true },
+        });
+        if (!selectedDay || !normaliseViaSelectedHotspotIds(selectedDay.via_selected_hotspot_ids).includes(normalizedHotspotId)) continue;
+        const vias = await tx.dvi_itinerary_via_route_details.findMany({
+          where: { itinerary_plan_ID: normalizedPlanId, itinerary_route_ID: routeId, deleted: 0, status: 1 },
+          select: { itinerary_via_location_ID: true, itinerary_via_location_name: true },
+        });
+        const next = removeSelectedVisitFromGroups(selectedDay.via_selected_hotspot_ids, selectedDay.via_selected_hotspot_groups, normalizedHotspotId, vias);
+        await tx.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: routeId },
+          data: { via_selected_hotspot_ids: next.ids,
+            ...(next.groups ? { via_selected_hotspot_groups: next.groups } : {}),
+            excluded_hotspot_ids: [...new Set([...(Array.isArray(selectedDay.excluded_hotspot_ids) ? selectedDay.excluded_hotspot_ids.map(Number) : []), normalizedHotspotId])],
+            updatedon: new Date() } });
+      }
       const rebuildResult = await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId);
 
       return {
@@ -8550,7 +8574,14 @@ async processConfirmationWithTboBookings(
       };
        }, { timeout: 120000 });
 
-    await this.applySameCityCrossDayOptimizerAfterSave(normalizedPlanId);
+    // The generic cross-day optimizer must not move/delete an explicit Via choice.
+    const protectedChoiceDays = await this.prisma.dvi_itinerary_route_details.findMany({
+      where: { itinerary_plan_ID: normalizedPlanId, deleted: 0, status: 1 },
+      select: { via_selected_hotspot_ids: true },
+    });
+    if (!protectedChoiceDays.some(day => normaliseViaSelectedHotspotIds(day.via_selected_hotspot_ids).length > 0)) {
+      await this.applySameCityCrossDayOptimizerAfterSave(normalizedPlanId);
+    }
     await this.hotspotEngine.rebuildParkingCharges(normalizedPlanId, Number(userId || 1));
 
    await this.forceRebuildVehiclePricingAfterHotspotChange(
@@ -8580,6 +8611,18 @@ async processConfirmationWithTboBookings(
  */
   async rebuildRouteHotspotsForDay(planId: number, routeId: number, userId: number) {
     return this.routeHotspotRebuildService.rebuildRouteHotspotsForDay(planId, routeId, userId);
+  }
+
+  async updateDayViaRoutes(
+    planId: number,
+    routeId: number,
+    userId: number,
+    viaRouteIds: unknown,
+    expectedViaRouteIds: unknown,
+  ) {
+    return this.routeHotspotRebuildService.updateDayViaRoutes(
+      planId, routeId, userId, viaRouteIds, expectedViaRouteIds,
+    );
   }
 
  /** Compatibility facade for route timing persistence and rebuild. */

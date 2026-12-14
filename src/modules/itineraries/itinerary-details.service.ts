@@ -10,6 +10,7 @@ import {
 import { resolveItineraryPreference } from './utils/itinerary-preference.util';
 import { resolveIntercityDisplayDistanceKm } from './utils/itinerary-distance.util';
 import { resolveTimelineDistance } from './utils/itinerary-timeline-distance.util';
+import { approvedTimelineHash, loadAppliedItineraryDays } from './services/itinerary-approval-state';
 import { ItineraryPricingService, money } from './itinerary-pricing.service';
 import { PrismaService } from '../../prisma.service';
 import { LatestItineraryQueryDto } from './dto/latest-itinerary-query.dto';
@@ -26,8 +27,11 @@ import {
 } from './utils/entry-ticket-breakdown.util';
 import { ItineraryDetailsVehicleKmService } from './services/itinerary-details-vehicle-km.service';
 import { getFinalTerminalDepartureText } from './utils/final-terminal-departure-text.util';
-import { shouldOmitSyntheticDepartureStart } from './utils/departure-timeline-display.util';
+import { resolveDirectAirportHotelPickup, shouldOmitSyntheticDepartureStart } from './utils/departure-timeline-display.util';
+import { isUnresolvedSupplierPickup, resolveSupplierAirportPickup } from './engines/helpers/airport-supplier-pickup.helper';
+import { canOfferAirportLeisureFitHere } from './utils/departure-fit-here-policy.util';
 import { getTransportEarlyArrivalMessage } from './transport-early-arrival';
+import { readTransportTripType, type TransportTripType } from './transport-trip-type';
 import { ItineraryHotelDetailsTboService } from './itinerary-hotel-details-tbo.service';
 import {
   SystemRole,
@@ -62,6 +66,8 @@ import {
   resolveHouseboatSightseeingDay,
 } from './engines/helpers/timeline-travel-data.service';
 import { TimelineRoutePolicyService } from './engines/helpers/timeline-route-policy.service';
+import { isPlanAirportDepartureRoute } from './engines/helpers/timeline-arrival-hotel-decision.service';
+import { TimeConverter } from './engines/helpers/time-converter';
 
 // ---------------------------------------------------------------------------
 // DTOs for Itinerary Details response (shared shape with frontend)
@@ -495,6 +501,7 @@ export interface ItineraryDetailsResponseDto {
   }> | null;
  confirmed_itinerary_plan_ID?: number; // ID needed for /confirmed/:id endpoint
   special_instructions?: string | null;
+  transport_trip_type?: TransportTripType;
   specialInstructions?: string | null;
   special_instruction?: string | null;
   specialInstruction?: string | null;
@@ -548,6 +555,7 @@ days: {
   startTime: string;
   endTime: string;
   viaRoutes: { id: number; name: string }[];
+  viaSelectedHotspotIds?: number[];
   segments: any[];
 }[]; // already shaped for FE (Start/Travel/Attraction/Return)
 
@@ -2082,6 +2090,12 @@ const foodTypeMap: Record<string, string> = {
      * 02:13 PM - 06:22 PM
  */
     if (seg?.type === 'break') {
+      // Lunch is a fixed persisted reservation, not a flexible waiting gap.
+      if (seg.location === 'Lunch Break') {
+        previousEnd = previousEnd === null ? end : Math.max(previousEnd, end);
+        continue;
+      }
+
       if (previousEnd !== null && start < previousEnd) {
         start = previousEnd;
       }
@@ -2111,9 +2125,91 @@ const foodTypeMap: Record<string, string> = {
   }
 }
 
+  /** A final hotel transfer can be split into two persisted type-5 rows by lunch. */
+  private resolveFinalTransferDisplayParts(
+    rows: readonly any[],
+    sourceName: string,
+    destinationName: string,
+  ): Map<number, 'before-lunch' | 'after-lunch' | 'direct'> {
+    const parts = new Map<number, 'before-lunch' | 'after-lunch' | 'direct'>();
+    if (!sourceName.trim() || !destinationName.trim() ||
+        this.isGenericHotelLabel(sourceName) || this.isGenericHotelLabel(destinationName) ||
+        this.isSamePlaceLike(sourceName, destinationName)) return parts;
+
+    const type = (row: any) => Number(row?.item_type ?? 0);
+    const start = (row: any) => this.formatTime(row?.hotspot_start_time ?? null);
+    const end = (row: any) => this.formatTime(row?.hotspot_end_time ?? null);
+    const sameTime = (a: string | null, b: string | null) => !!a && a === b;
+    const sameOrder = (a: any, b: any) => Number(a?.hotspot_order) === Number(b?.hotspot_order);
+    const validTransfer = (row: any) => {
+      const km = this.parseStoredDistanceKm(row?.hotspot_travelling_distance);
+      const id = Number(row?.route_hotspot_ID);
+      const from = start(row);
+      const to = end(row);
+      return type(row) === 5 && Number(row?.is_conflict ?? 0) !== 1 &&
+        Number.isSafeInteger(id) && id > 0 && km !== null && km > 0 &&
+        !!from && !!to && this.timeToMinutes(from) < this.timeToMinutes(to);
+    };
+    const finalCheckin = (travel: any, checkin: any) => type(checkin) === 6 &&
+      sameOrder(travel, checkin) && sameTime(end(travel), start(checkin));
+
+    for (let i = 0; i + 3 < rows.length; i += 1) {
+      const [before, lunch, after, checkin] = rows.slice(i, i + 4);
+      if (i + 4 !== rows.length || !validTransfer(before) || !validTransfer(after) ||
+          type(lunch) !== 3 || Number(lunch.allow_break_hours) !== 1 ||
+          String(lunch.via_location_name ?? '').trim() !== 'Lunch Break' ||
+          !sameOrder(before, after) || !sameTime(end(before), start(lunch)) ||
+          !sameTime(end(lunch), start(after)) || !finalCheckin(after, checkin)) continue;
+      parts.set(Number(before.route_hotspot_ID), 'before-lunch');
+      parts.set(Number(after.route_hotspot_ID), 'after-lunch');
+      return parts;
+    }
+
+    // A direct city-to-city transfer must not disappear just because both
+    // accommodation labels are the generic string "Hotel".
+    const movements = rows.filter(row => [2, 3, 5, 7].includes(type(row)) &&
+      Number(row?.allow_break_hours ?? 0) !== 1);
+    if (!rows.some(row => type(row) === 4) && movements.length === 1 &&
+        validTransfer(movements[0]) && rows.length >= 2 &&
+        rows[rows.length - 2] === movements[0] && finalCheckin(movements[0], rows[rows.length - 1])) {
+      parts.set(Number(movements[0].route_hotspot_ID), 'direct');
+    }
+    return parts;
+  }
+
+  /** Recognise a persisted sightseeing journey split around the fixed lunch. */
+  private resolveSightseeingLunchParts(rows: readonly any[]): Map<number, 'before-lunch' | 'after-lunch'> {
+    const parts = new Map<number, 'before-lunch' | 'after-lunch'>();
+    const minutes = (value: any) => {
+      const text = this.formatTime(value ?? null);
+      return text ? this.timeToMinutes(text) : -1;
+    };
+    const travel = (row: any) => Number(row?.item_type) === 3 &&
+      Number(row?.allow_break_hours ?? 0) === 0 && Number(row?.allow_via_route ?? 0) === 0 &&
+      Number(row?.is_conflict ?? 0) !== 1 && Number(row?.hotspot_ID) > 0 &&
+      Number(row?.route_hotspot_ID) > 0 && (this.parseStoredDistanceKm(row?.hotspot_travelling_distance) ?? 0) > 0;
+    for (let i = 0; i + 2 < rows.length; i++) {
+      const [before, lunch, after] = rows.slice(i, i + 3);
+      if (!travel(before) || !travel(after) || Number(before.hotspot_ID) !== Number(after.hotspot_ID) ||
+          Number(lunch?.item_type) !== 3 || Number(lunch?.allow_break_hours) !== 1 ||
+          String(lunch?.via_location_name ?? '').trim() !== 'Lunch Break' ||
+          minutes(lunch.hotspot_start_time) !== 780 || minutes(lunch.hotspot_end_time) !== 825 ||
+          minutes(before.hotspot_start_time) < 0 || minutes(before.hotspot_start_time) >= 780 ||
+          minutes(before.hotspot_end_time) !== 780 || minutes(after.hotspot_start_time) !== 825 ||
+          minutes(after.hotspot_end_time) <= 825 ||
+          !rows.slice(i + 3).some(visit => Number(visit?.item_type) === 4 &&
+            Number(visit.hotspot_ID) === Number(after.hotspot_ID) &&
+            minutes(visit.hotspot_start_time) >= minutes(after.hotspot_end_time))) continue;
+      parts.set(Number(before.route_hotspot_ID), 'before-lunch');
+      parts.set(Number(after.route_hotspot_ID), 'after-lunch');
+    }
+    return parts;
+  }
+
   private normalizeConfirmedTravelLabelsFromSequence(
     segments: any[],
     fallbackHotelName?: string | null,
+    fixedTransferLabels?: { has(row: object): boolean },
   ): any[] {
     const rows = Array.isArray(segments) ? segments : [];
     if (rows.length === 0) return rows;
@@ -2204,6 +2300,14 @@ const foodTypeMap: Record<string, string> = {
       }
 
       if (!isTravel(row)) continue;
+
+      // A measured transfer interrupted by lunch has an intermediate stop,
+      // not two arrivals at the hotel. Its persisted display endpoints are
+      // already resolved below and must survive sequence normalization.
+      if (fixedTransferLabels?.has(row)) {
+        previousStopName = getTravelTo(row);
+        continue;
+      }
 
       const persistedFrom = getTravelFrom(row);
       const persistedTo = getTravelTo(row);
@@ -2355,6 +2459,7 @@ const siblingRouteOptions = await this.buildSiblingRouteOptions(
 });
 
 const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId);
+    const appliedDays = await loadAppliedItineraryDays(this.prisma, quoteId, planId);
     stepStartedAt = this.logItineraryApiTiming({
       api: 'itinerary_details',
       planId,
@@ -2713,6 +2818,10 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
           ORDER BY hotspot_order ASC
         `) as any[];
 
+      const appliedDay = appliedDays.get(route.itinerary_route_ID);
+      const approvedDay = appliedDay && route.itinerary_route_date?.toISOString().slice(0, 10) === appliedDay.date &&
+        approvedTimelineHash(routeHotspots) === appliedDay.timelineHash ? appliedDay : null;
+
  // Build response segments in actual chronological order.
  // hotspot_order is a persistence grouping key, not a reliable presentation order,
  // because travel rows are often stored after their attraction rows.
@@ -2808,6 +2917,13 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
       }
 
       const segments: any[] = [];
+      const fixedTransferLabels = new WeakSet<object>();
+      const transferSourceName = String(location?.source_location ?? route.location_name ?? plan.arrival_location ?? '').trim();
+      const transferDestinationName = String(location?.destination_location ?? route.next_visiting_location ?? plan.departure_location ?? '').trim();
+      const finalTransferParts = this.resolveFinalTransferDisplayParts(
+        routeHotspots, transferSourceName, transferDestinationName,
+      );
+      const sightseeingLunchParts = this.resolveSightseeingLunchParts(routeHotspots);
       let travelAnchorIndex = 0;
 
  // Push CTA immediately before the upcoming travel segment so it renders:
@@ -3205,13 +3321,15 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
         let distanceNum = this.parseStoredDistanceKm((rh as any).hotspot_travelling_distance) ?? 0;
         let travelDistance = this.formatTravelDistance(distanceNum);
 
-        const travelDuration = (rh as any).hotspot_traveling_time ?? null;
         const startTimeText = this.formatTime(
           (rh as any).hotspot_start_time ?? null,
         );
         const endTimeText = this.formatTime(
           (rh as any).hotspot_end_time ?? null,
         );
+        const travelDuration = approvedDay && [3, 5, 7].includes(itemType) && Number(rh.allow_break_hours) !== 1 &&
+          startTimeText && endTimeText ? TimeConverter.secondsToDate(60 * (this.timeToMinutes(endTimeText) - this.timeToMinutes(startTimeText))) :
+          (rh as any).hotspot_traveling_time ?? null;
 
  // ---------------- ITEM TYPE HANDLING (match PHP) ----------------
         if (itemType === 1) {
@@ -3353,10 +3471,46 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             });
           }
 
+          const sightseeingLunchPart = sightseeingLunchParts.get(Number(rh.route_hotspot_ID));
+          if (sightseeingLunchPart && master?.hotspot_name?.trim()) {
+            const semantic = travelSegmentSemantics.get(rh.route_hotspot_ID);
+            const target = master.hotspot_name.trim();
+            const lunchStop = `Lunch stop (en route to ${target})`;
+            const from = sightseeingLunchPart === 'after-lunch' ? lunchStop :
+              (semantic?.from || previousStopName || transferSourceName);
+            const to = sightseeingLunchPart === 'before-lunch' ? lunchStop : target;
+            const travelSegment = {
+              type: 'travel' as const, from, to, fromName: from, toName: to,
+              displayFromName: from, displayToName: to,
+              text: `Travelling from ${from} to ${to}`,
+              timeRange: this.orderedTimeRange(startTimeText, endTimeText),
+              distance: travelDistance, duration: this.formatDuration(travelDuration),
+              note: 'Split distance is a planning estimate; actual route may vary',
+              isConflict: false, conflictReason: null,
+            };
+            // Never remeasure either part as the full source-to-hotspot leg.
+            totalDistanceKm += distanceNum;
+            fixedTransferLabels.add(travelSegment);
+            segments.push(travelSegment);
+            if (!seenAttraction) emittedTravelBeforeFirstAttraction = true;
+            previousStopName = to;
+            continue;
+          }
           if (allowBreakHours === 1) {
  // BREAK HOURS (Lunch break, waiting time, etc.)
             const toName = master?.hotspot_name ?? viaLocationName ?? previousStopName;
             const breakRange = this.orderedTimeRange(startTimeText, endTimeText);
+
+            // A persisted lunch break is not an opening-hours waiting gap.
+            if (viaLocationName === 'Lunch Break') {
+              segments.push({
+                type: 'break' as const,
+                location: 'Lunch Break',
+                duration: this.formatDuration(travelDuration),
+                timeRange: breakRange,
+              });
+              continue;
+            }
 
  // If the guest is already travelling from the selected hotel to this hotspot,
  // leave the hotel late enough to arrive when the hotspot opens. Do not expose
@@ -3380,7 +3534,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
               normalizeTimelineName(precedingTravel.to) === normalizeTimelineName(toName),
             );
 
-            if (isTravelFromRouteHotel && breakRange) {
+            if (!approvedDay && isTravelFromRouteHotel && breakRange) {
               const travelRange = String(precedingTravel.timeRange || '').split(' - ');
               const travelStart = travelRange[0]?.trim() || null;
               const travelEnd = travelRange[1]?.trim() || null;
@@ -3919,12 +4073,13 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
  // Check if there's wait time due to opening hours
           const orderedVisitRange = this.orderedTimeRange(startTimeText, endTimeText);
           let visitTimeDisplay = orderedVisitRange;
+          const approvedOpening = approvedDay?.opening.find(entry => entry.id === rh.hotspot_ID);
 
           let timingValidationExecuted = false;
           let timingValidationPassed = false;
           let timingValidationSkippedReason: string | null = null;
 
-          if (visitTimeDisplay && rh.hotspot_ID && route.itinerary_route_date) {
+          if (!approvedOpening && visitTimeDisplay && rh.hotspot_ID && route.itinerary_route_date) {
             timingValidationExecuted = true;
             const timings = hotspotTimingMap.get(rh.hotspot_ID as number) || [];
  const dayOfWeek = (route.itinerary_route_date.getDay() + 6) % 7; // Mon=0 style
@@ -4009,7 +4164,10 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
           const dayTimings = timings.filter(t => Number(t.hotspot_timing_day) === dayOfWeek);
           const todayTimings = dayTimings.filter(t => t.hotspot_closed !== 1);
 
-          if (dayTimings.length > 0 && todayTimings.length === 0) {
+          if (approvedOpening) {
+            operatingHours = approvedOpening.windows.map(window =>
+              `${this.minutesToDisplayTime(window.start)} - ${this.minutesToDisplayTime(window.end)}`).join(', ');
+          } else if (dayTimings.length > 0 && todayTimings.length === 0) {
             operatingHours = 'Closed';
           } else if (todayTimings.length > 0) {
             if (todayTimings.some(t => t.hotspot_open_all_time === 1)) {
@@ -4089,6 +4247,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
  // Do NOT rely on row order; route rows are grouped by hotspot_order/item_type and can
  // place future attractions before this travel-to-hotel row in the array.
 
+          const transferPart = finalTransferParts.get(Number(rh.route_hotspot_ID));
           const hotelInfo = routeHotelMap.get(route.itinerary_route_ID);
           const toName =
             isVehicleOnly
@@ -4187,7 +4346,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             && Boolean(previousNightHotelInfo)
             && Boolean(nextAttraction);
 
-          if (isFirstSightseeingTransfer && nextAttraction) {
+          if (!transferPart && isFirstSightseeingTransfer && nextAttraction) {
             const resolvedDistanceKm = await this.resolveTravelDistanceKm({
               row: rh,
               itemType,
@@ -4288,10 +4447,19 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             }
           }
 
-          segments.push({
+          const lunchStopName = `Lunch stop (en route to ${transferDestinationName})`;
+          const displayOrigin = transferPart === 'after-lunch'
+            ? lunchStopName
+            : transferPart && (!fromName.trim() || this.isGenericHotelLabel(fromName))
+              ? transferSourceName : fromName;
+          const displayDestination = transferPart === 'before-lunch'
+            ? lunchStopName
+            : transferPart && this.isGenericHotelLabel(toName)
+              ? transferDestinationName : toName;
+          const travelSegment = {
             type: "travel" as const,
-            from: fromName,
-            to: toName,
+            from: displayOrigin,
+            to: displayDestination,
             timeRange: travelToHotelTimeRange,
             distance: travelDistance,
             duration:
@@ -4300,9 +4468,20 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             note: "This may vary due to traffic conditions",
             isConflict: (rh as any).is_conflict === 1,
             conflictReason: (rh as any).conflict_reason ?? null,
-          });
+          };
+          if (transferPart) {
+            Object.assign(travelSegment, {
+              fromName: displayOrigin,
+              toName: displayDestination,
+              displayFromName: displayOrigin,
+              displayToName: displayDestination,
+              text: `Travelling from ${displayOrigin} to ${displayDestination}`,
+            });
+            fixedTransferLabels.add(travelSegment);
+          }
+          segments.push(travelSegment);
 
-          previousStopName = toName;
+          previousStopName = displayDestination;
           continue;
         }
 
@@ -4376,6 +4555,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
  // FIX #2: Validate that DROP_OFF doesn't exceed route end time
           const dropOffEndMins = endTimeText ? this.timeToMinutes(endTimeText) : 0;
 
+          const airportDeadlineConflict = dropOffEndMins > routeEndMins && Number(plan.departure_type) === 1 && /\bairport\b/i.test(String(toName));
           if (dropOffEndMins > routeEndMins) {
  // DROP_OFF row exceeds route end time - suppress it from normal segments
             if (proofQuoteEnabled) {
@@ -4390,21 +4570,39 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
                 reason: 'DROP_OFF exceeds route end time - segment suppressed',
               });
             }
- // Skip this segment - do not emit
-            continue;
+ // Keep late airport travel visible as a conflict, not a synthetic full-day transfer.
+            if (!airportDeadlineConflict) continue;
           }
+
+          const previousRoute = routes[index - 1];
+          const isEstimatedPickup = conflictReason.includes('Airport pickup estimate from saved route location');
+          const isUnscheduledPickup = isConflictMarked && rh.hotspot_travelling_distance == null;
+          const pickupRoute = previousRoute && !isVehicleOnly && index === routes.length - 1 &&
+            isPlanAirportDepartureRoute(route, plan) &&
+            timelineRoutePolicy.isSameCity(previousRoute.next_visiting_location ?? '', route.location_name ?? '')
+            ? previousRoute : null;
+          let pickupName = pickupRoute ? routeHotelMap.get(pickupRoute.itinerary_route_ID)?.hotel_name : null;
+          if (pickupRoute && !pickupName && !confirmedPlan && !isEstimatedPickup && !isConflictMarked) {
+            try {
+              pickupName = (await resolveSupplierAirportPickup(this.prisma, planId, pickupRoute.itinerary_route_ID)).name;
+            } catch (error) {
+              if (!isUnresolvedSupplierPickup(error)) throw error;
+            }
+          }
+          const hotelPickup = resolveDirectAirportHotelPickup(routeHotspots, pickupName, isEstimatedPickup);
 
           segments.push({
             type: 'travel' as const,
-            from: previousStopName,
+            from: hotelPickup ?? previousStopName,
             to: toName,
-            timeRange: this.getTravelTimeRangeWithDuration(startTimeText, endTimeText, travelDuration),
-            distance: travelDistance,
-            duration: this.formatDuration(travelDuration),
-            note: 'This may vary due to traffic conditions',
+            timeRange: isUnscheduledPickup ? null : this.getTravelTimeRangeWithDuration(startTimeText, endTimeText, travelDuration),
+            distance: isUnscheduledPickup ? null : travelDistance,
+            duration: isUnscheduledPickup ? null : this.formatDuration(travelDuration),
+            note: isUnscheduledPickup ? 'Airport transfer is unscheduled.' : isEstimatedPickup
+              ? 'Estimated pickup from saved route location. Verify hotel pickup before booking.' : 'This may vary due to traffic conditions',
             departureText: finalTerminalDepartureText,
-            isConflict: (rh as any).isConflict === true,
-            conflictReason: (rh as any).conflictReason ?? null,
+            isConflict: airportDeadlineConflict || isConflictMarked,
+            conflictReason: conflictReason || (airportDeadlineConflict ? 'Airport reporting deadline exceeded' : null),
           });
           emittedTerminalSegment = true;
 
@@ -4851,6 +5049,7 @@ const dayDistance = this.formatKm(totalDistanceNum);
       this.normalizeConfirmedTravelLabelsFromSequence(
         segments,
         routeHotelNameForDay,
+        fixedTransferLabels,
       );
       segments.splice(0, segments.length, ...sanitizeSegments(segments));
 
@@ -4876,7 +5075,7 @@ const dayDistance = this.formatKm(totalDistanceNum);
 
       // Sum the final visible travel rows, not the city master or vehicle tariff KM.
       // Never add the persisted sightseeing subtotal to this already-inclusive sum.
-      const timelineDistance = route.vehicle_usage === 'STANDBY' ? '0.00 KM' : resolveTimelineDistance(
+      const timelineDistance = approvedDay ? this.formatKm(approvedDay.roadKm) : route.vehicle_usage === 'STANDBY' ? '0.00 KM' : resolveTimelineDistance(
         segments,
         viaRoutesList.length > 0 ||
           !this.isSamePlaceLike(sourceName, destinationName) ||
@@ -4916,14 +5115,20 @@ days.push({
     route.next_visiting_location ??
     plan.departure_location ??
     '',
-  distance: dayDistance,
+  // Scheduled road distance must not add the already-inclusive vehicle
+  // sightseeing subtotal to a city-master distance. Keep the legacy fallback
+  // only for no-movement days; do not conceal an incomplete travel timeline.
+  distance: timelineDistance ?? dayDistance,
   timelineDistance,
 intercityDistance,
 sightseeingDistance, // local sightseeing separately
       startTime: dayStartTimeText,
   endTime: dayEndTimeText,
   departureTime: this.formatTime(plan.trip_end_date_and_time as any),
+  airportLeisureFitHereEligible: await canOfferAirportLeisureFitHere(this.prisma, planId, Number(route.itinerary_route_ID), routeHotspots),
   viaRoutes: viaRoutesList,
+  viaSelectedHotspotIds: Array.isArray((route as any).via_selected_hotspot_ids)
+    ? (route as any).via_selected_hotspot_ids : [],
  needsRebuild: false,
   excludedHotspotIds: Array.from(excludedIds.values()),
   segments,
@@ -8184,6 +8389,7 @@ const response: ItineraryDetailsResponseDto = {
 confirmedVehiclePreviewRows,
 confirmed_itinerary_plan_ID: confirmedPlan?.confirmed_itinerary_plan_ID,
       special_instructions: specialInstructions,
+      transport_trip_type: readTransportTripType((plan as any).transport_trip_type),
       specialInstructions,
       special_instruction: specialInstructions,
       specialInstruction: specialInstructions,

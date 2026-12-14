@@ -5,11 +5,16 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
+  Header,
+  HttpCode,
   Param,
+  ParseIntPipe,
   Patch,
   Post,
   Query,
+  Req,
   Res,
   UploadedFile,
   UseInterceptors,
@@ -17,15 +22,18 @@ import {
 import type { Response } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { HotspotsService } from './hotspots.service';
+import { HotspotAiEnrichmentService } from './hotspot-ai-enrichment.service';
+import { HotspotAiPreviewDto } from './dto/hotspot-ai-preview.dto';
 import { HotspotListQueryDto } from './dto/hotspot-list.query.dto';
 import { HotspotListResponseDto } from './dto/hotspot-list.response.dto';
 
 // Create/Update DTOs
 import { HotspotCreateDto } from './dto/hotspot-create.dto';
-import { HotspotUpdateDto } from './dto/hotspot-update.dto';
+import { HotspotFormPatchDto, HotspotUpdateDto } from './dto/hotspot-update.dto';
 
 import { FileInterceptor } from '@nestjs/platform-express';
-import { diskStorage } from 'multer';
+import { diskStorage, memoryStorage } from 'multer';
+import { hotspotGalleryUploadLimit, storeCreditedHotspotPhoto } from './hotspot-gallery-attribution';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
@@ -38,11 +46,14 @@ function resolveBackendRoot(): string {
   return fs.existsSync(path.join(candidate, 'package.json')) ? candidate : process.cwd();
 }
 
-// Gallery images go to public/uploads/hotspot_gallery (unchanged)
+function galleryDirectory() {
+  return path.join(resolveBackendRoot(), 'public', 'uploads', 'hotspot_gallery');
+}
+
 function galleryStorage() {
   return diskStorage({
     destination: (_req, _file, cb) => {
-      const dest = path.join(resolveBackendRoot(), 'public', 'uploads', 'hotspot_gallery');
+      const dest = galleryDirectory();
       try {
         if (!fs.existsSync(dest)) {
           fs.mkdirSync(dest, { recursive: true });
@@ -99,7 +110,58 @@ function csvTempStorage() {
 @ApiBearerAuth()
 @Controller('hotspots')
 export class HotspotsController {
-  constructor(private readonly svc: HotspotsService) {}
+  constructor(
+    private readonly svc: HotspotsService,
+    private readonly enrichment: HotspotAiEnrichmentService,
+  ) {}
+
+  @Post('ai-enrichment/preview')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Preview sourced suggestions for a new hotspot master record' })
+  previewAiEnrichment(
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() input: HotspotAiPreviewDto,
+  ) {
+    return this.enrichment.preview(request.user, input);
+  }
+
+  @Post(':id/ai-enrichment/preview')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Preview sourced suggestions for an existing hotspot master record' })
+  previewEditAiEnrichment(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() input: HotspotAiPreviewDto,
+  ) {
+    if (id <= 0 || id > 2147483647) throw new BadRequestException('Invalid hotspot id');
+    return this.enrichment.preview(request.user, input, id);
+  }
+
+  @Post('ai-enrichment/gallery-video')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Find a sourced public gallery video for a new hotspot' })
+  galleryVideo(
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() input: HotspotAiPreviewDto,
+  ) {
+    return this.enrichment.galleryVideo(request.user, input);
+  }
+
+  @Post(':id/ai-enrichment/gallery-video')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Find a sourced public gallery video for an existing hotspot' })
+  editGalleryVideo(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() input: HotspotAiPreviewDto,
+  ) {
+    if (id <= 0 || id > 2147483647) throw new BadRequestException('Invalid hotspot id');
+    return this.enrichment.galleryVideo(request.user, input, id);
+  }
 
   @Patch(':id/opening-hours')
   saveOpeningHoursOnly(@Param('id') id: string, @Body() body: any) {
@@ -125,10 +187,20 @@ export class HotspotsController {
     return this.svc.getForm(Number(id));
   }
 
+  @Patch(':id/form')
+  async patchForm(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @Body() payload: HotspotFormPatchDto,
+  ) {
+    await this.enrichment.requireAccess(request.user, 'edit');
+    return this.svc.patchForm(id, payload);
+  }
+
  // Save form (create or update) accepts either DTO
   @Post('form')
-  saveForm(@Body() payload: HotspotCreateDto | HotspotUpdateDto) {
-    return this.svc.saveForm(payload as any);
+  saveForm(@Body() payload: HotspotCreateDto | HotspotUpdateDto, @Req() request: { user?: { userId?: unknown } }) {
+    return this.svc.saveForm(payload as any, Number(request.user?.userId));
   }
 
  // Inline priority update
@@ -176,7 +248,7 @@ export class HotspotsController {
   @UseInterceptors(
     FileInterceptor('file', {
       storage: galleryStorage(),
- limits: { fileSize: 8 * 1024 * 1024 }, // 8MB
+      limits: { fileSize: hotspotGalleryUploadLimit },
     }),
   )
   async uploadGallery(@Param('id') id: string, @UploadedFile() file: Express.Multer.File) {
@@ -188,6 +260,33 @@ export class HotspotsController {
       name: file.filename,
       url: `/uploads/hotspot_gallery/${file.filename}`,
     };
+  }
+
+  @Post(':id/gallery/credited-upload')
+  @ApiOperation({ summary: 'Upload a hotspot photo with a separate source and license caption' })
+  @UseInterceptors(FileInterceptor('file', {
+    storage: memoryStorage(),
+    limits: { fileSize: hotspotGalleryUploadLimit, fields: 1, fieldSize: 4096 },
+  }))
+  async uploadCreditedGallery(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] },
+    @UploadedFile() file: Express.Multer.File,
+    @Body('attribution') attribution: unknown,
+  ) {
+    if (id <= 0 || id > 2147483647) throw new BadRequestException('Invalid hotspot id');
+    let requiredCreatorId: number | undefined;
+    try {
+      await this.enrichment.requireAccess(request.user, 'edit');
+    } catch (error) {
+      if (!(error instanceof ForbiddenException)) throw error;
+      // Add Hotspot can upload after the master save even for create-only staff.
+      requiredCreatorId = await this.enrichment.requireAccess(request.user, 'create');
+    }
+    const { filename, row } = await storeCreditedHotspotPhoto(
+      galleryDirectory(), file, attribution, name => this.svc.createGalleryRow(id, name, requiredCreatorId),
+    );
+    return { ok: true, id: row.hotspot_gallery_details_id, name: filename, url: `/uploads/hotspot_gallery/${filename}` };
   }
 
 // -------------------- PARKING CHARGE CSV FLOW --------------------

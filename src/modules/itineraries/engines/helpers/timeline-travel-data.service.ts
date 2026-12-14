@@ -132,23 +132,14 @@ export class TimelineTravelDataService {
         : { hotelId, hotelName: null, hotelCity: null };
     }
 
-    let hotelCity: string | null = null;
-    const citySafe = Number(hotel.hotel_city) || 0;
-    if (citySafe > 0) {
-      try {
-        const location = await (tx as any).dvi_stored_locations?.findFirst({
-          // Prisma exposes this legacy column as location_ID (capital ID).
-          // Using location_id throws a validation error during itinerary creation;
-          // keep the lookup best-effort, but query the actual schema field.
-          where: { location_ID: citySafe },
-          select: { location_name: true },
-        });
-        hotelCity = (location?.location_name as string) ?? null;
-      } catch {
-        hotelCity = null;
-      }
-    } else {
-      hotelCity = (hotel.hotel_city as string) ?? null;
+    let hotelCity: string | null = hotel.hotel_city ?? null;
+    const cityId = Number(hotelCity);
+    if (Number.isSafeInteger(cityId) && cityId > 0) {
+      const city = await tx.dvi_cities.findUnique({
+        where: { id: cityId },
+        select: { name: true },
+      });
+      hotelCity = city?.name ?? null;
     }
 
     const lat = Number(hotel.hotel_latitude);

@@ -57,11 +57,15 @@ export class HotelPassengerDto {
   @IsBoolean()
   leadPassenger!: boolean;
 
-  @ApiProperty({ example: 30 })
-  @IsInt()
-  @Min(0)
-  @Max(120)
-  age!: number;
+ @ApiProperty({
+  example: 30,
+  required: false,
+})
+@IsOptional()
+@IsInt()
+@Min(0)
+@Max(120)
+age?: number;
 
   @ApiProperty({ example: '', required: false })
   @IsOptional()
@@ -463,9 +467,13 @@ export class ConfirmQuotationDto {
   @IsString()
   primary_guest_contact_no!: string;
 
-  @ApiProperty({ example: '34' })
-  @IsString()
-  primary_guest_age!: string;
+@ApiProperty({
+  example: '34',
+  required: false,
+})
+@IsOptional()
+@IsString()
+primary_guest_age?: string;
 
   @ApiProperty({ example: '', required: false })
   @IsOptional()

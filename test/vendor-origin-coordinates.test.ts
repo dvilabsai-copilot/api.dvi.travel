@@ -3,6 +3,7 @@ import test from 'node:test';
 import { resolveVehicleOriginCoordinates } from '../src/modules/itineraries/utils/vehicle-origin-coordinates.util';
 import { VendorsService } from '../src/modules/vendors/vendors.service';
 import { calculateDistanceAndDuration, getLegDistanceAndDuration } from '../src/modules/itineraries/engines/vehicle-calculation.helpers';
+import { clearStoredLocationCache, getCachedStoredLocationPair } from '../src/modules/locations/stored-location-cache.helper';
 
 const fallback = { latitude: 13.1, longitude: 80.1 };
 const vendor = { vendor_origin_latitude: 13.2, vendor_origin_longitude: 80.2 };
@@ -32,6 +33,32 @@ test('explicit origin coordinates bypass a stale named distance; legacy lookup s
   const legacy = await getLegDistanceAndDuration(prisma, 'Airport', 'City', 12.9826161, 80.1639177, 13.00697343, 80.19643533, 1);
   assert.equal(legacy.distance, '100.00');
   assert.equal(lookups, 1);
+});
+test('co-located pickup or drop-off at the same named airport is zero despite a stored self-leg', async () => {
+  const airport = 'Cochin International Airport';
+  let lookups = 0;
+  const prisma = { dvi_stored_locations: { findFirst: async () => { lookups++; return { distance: 10, duration: '00:24:00' }; } } };
+  const samePoint = await getLegDistanceAndDuration(prisma, airport, airport, 10.15, 76.39, 10.15, 76.39, 1);
+  assert.deepEqual(samePoint, { distance: '0.00', duration: '00:00:00' });
+  assert.equal(lookups, 0);
+  const otherPoint = await getLegDistanceAndDuration(prisma, airport, airport, 10.15, 76.39, 10.18, 76.39, 1);
+  assert.equal(otherPoint.distance, '10.00');
+  assert.equal(lookups, 1);
+});
+test('location IDs and distance lookups on the same pair remain independent in either order', async () => {
+  const route = { source: 'Cochin Airport Test', destination: 'Munnar Test' };
+  const metrics = { distance: 120, duration: '03:00:00' };
+  const lookupId = async () => getCachedStoredLocationPair({ ...route, kind: 'id', lookup: async () => ({ location_ID: 17 }) });
+  const lookupMetrics = async () => getCachedStoredLocationPair({ ...route, kind: 'metrics', lookup: async () => metrics });
+
+  assert.deepEqual(await lookupId(), { location_ID: 17 });
+  assert.deepEqual(await lookupMetrics(), metrics);
+  clearStoredLocationCache('test lookup order');
+  assert.deepEqual(await lookupMetrics(), metrics);
+  assert.deepEqual(await lookupId(), { location_ID: 17 });
+  clearStoredLocationCache('test cache misses');
+  assert.equal(await getCachedStoredLocationPair({ ...route, kind: 'id', lookup: async () => null }), null);
+  assert.deepEqual(await lookupMetrics(), metrics);
 });
 test('vendor basic payload validates pairs, permits clearing, and omits absent coordinates', () => {
   const service = Object.create(VendorsService.prototype) as any;

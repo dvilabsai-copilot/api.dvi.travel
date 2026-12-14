@@ -6,6 +6,7 @@ type StoredLocationLookupContext = {
 };
 
 type StoredLocationPairLookupOptions<T> = StoredLocationLookupContext & {
+  kind: 'id' | 'metrics';
   lookup: () => Promise<T | null>;
   serialize?: (value: T | null) => unknown;
 };
@@ -24,10 +25,11 @@ function normalizeStoredLocationText(value: string | null | undefined): string {
 }
 
 function buildStoredLocationCacheKey(
+  kind: StoredLocationPairLookupOptions<unknown>['kind'],
   source: string | null | undefined,
   destination: string | null | undefined,
 ): string {
-  return `${normalizeStoredLocationText(source)}::${normalizeStoredLocationText(destination)}`;
+  return `${kind}::${normalizeStoredLocationText(source)}::${normalizeStoredLocationText(destination)}`;
 }
 
 function buildStoredLocationLogPayload(context: StoredLocationLookupContext) {
@@ -55,14 +57,15 @@ export async function getCachedStoredLocationPair<T>(
   const {
     source,
     destination,
+    kind,
     lookup,
     serialize,
     planId = null,
     routeId = null,
   } = options;
 
-  const forwardKey = buildStoredLocationCacheKey(source, destination);
-  const reverseKey = buildStoredLocationCacheKey(destination, source);
+  const forwardKey = buildStoredLocationCacheKey(kind, source, destination);
+  const reverseKey = buildStoredLocationCacheKey(kind, destination, source);
   const logContext = buildStoredLocationLogPayload({ planId, routeId, source, destination });
 
   if (storedLocationPairCache.has(forwardKey)) {

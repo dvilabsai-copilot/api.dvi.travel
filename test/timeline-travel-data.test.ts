@@ -24,6 +24,33 @@ test('resolves hotspot and hotel location data with the original fallback fields
   assert.equal(await service.getHotelLocationNameForRoute(tx as any, 1, 2), 'Coorg');
 });
 
+test('resolves numeric hotel city IDs from the city master and retains named legacy cities', async () => {
+  let cityValue = '42';
+  let cityRecord: { name: string } | null = { name: 'Thekkady' };
+  let lookups = 0;
+  const hotel = { hotel_name: 'Fixture Hotel', hotel_category: 0, hotel_latitude: '9.6', hotel_longitude: '77.1' };
+  const tx = {
+    dvi_itinerary_plan_hotel_details: { findFirst: async () => ({ hotel_id: 55 }) },
+    dvi_hotel: { findFirst: async () => ({ ...hotel, hotel_city: cityValue }) },
+    dvi_cities: {
+      findUnique: async (query: unknown) => {
+        assert.deepEqual(query, { where: { id: 42 }, select: { name: true } });
+        lookups += 1;
+        return cityRecord;
+      },
+    },
+  } as any;
+  assert.deepEqual(await service.getHotelDetailsForRoute(tx, 1, 2, 1), {
+    hotelId: 55, hotelName: 'Fixture Hotel', hotelCity: 'Thekkady',
+    coords: { lat: 9.6, lon: 77.1 }, isHouseboat: false,
+  });
+  cityRecord = null;
+  assert.equal((await service.getHotelDetailsForRoute(tx, 1, 2, 1))?.hotelCity, null);
+  cityValue = 'Munnar';
+  assert.equal((await service.getHotelDetailsForRoute(tx, 1, 2, 1))?.hotelCity, 'Munnar');
+  assert.equal(lookups, 2);
+});
+
 test('resolves preferred stored-location coordinates and preserves destination fallback order', async () => {
   const tx = {
     $queryRaw: async () => [{

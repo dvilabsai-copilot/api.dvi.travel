@@ -2,7 +2,7 @@
 
 import { Prisma } from "@prisma/client";
 import { HotspotDetailRow } from "./types";
-import { DistanceHelper } from "./distance.helper";
+import { DistanceHelper, type DistanceResult } from "./distance.helper";
 import { addTimes, secondsToTime, timeToSeconds } from "./time.helper";
 import { TimeConverter } from "./time-converter";
 
@@ -35,6 +35,7 @@ export class TravelSegmentBuilder {
       sourceCoords?: { lat: number; lon: number };
       destCoords?: { lat: number; lon: number };
       preferStoredRouteDistance?: boolean;
+      scheduledRoadLeg?: DistanceResult;
       isConflict?: boolean;
       conflictReason?: string;
     },
@@ -64,7 +65,9 @@ export class TravelSegmentBuilder {
     let distanceResult;
 
  // ===== CACHE-FIRST FOR HOTSPOT-TO-HOTSPOT LEGS =====
-    if (
+    if (opts.scheduledRoadLeg) {
+      distanceResult = opts.scheduledRoadLeg;
+    } else if (
       fromHotspotId &&
       hotspotId &&
       sourceCoords &&
@@ -153,6 +156,7 @@ if (
 
     if (
       item_type === 3 &&
+      !opts.scheduledRoadLeg &&
       namesDiffer &&
       Number.isFinite(Number(distanceResult.distanceKm)) &&
       Number(distanceResult.distanceKm) <= 0.01
@@ -206,6 +210,9 @@ if (item_type === 5 && namesDiffer) {
     const endTime = addTimes(startTime, totalSegmentTime);
 
     const now = new Date();
+    const distanceKm = Number(distanceResult.distanceKm);
+    // A verified zero-length road leg can still have scheduled travel time.
+    const hasVerifiedZeroDistance = opts.scheduledRoadLeg?.distanceKm === 0;
 
     const row: HotspotDetailRow = {
       itinerary_plan_ID: planId,
@@ -224,11 +231,8 @@ if (item_type === 5 && namesDiffer) {
 
       hotspot_traveling_time: TimeConverter.toDate(distanceResult.travelTime),
       itinerary_travel_type_buffer_time: TimeConverter.toDate(effectiveBufferTime),
-     hotspot_travelling_distance:
-  Number.isFinite(Number(distanceResult.distanceKm)) &&
-  Number(distanceResult.distanceKm) > 0
-    ? Number(distanceResult.distanceKm).toFixed(2)
-    : null,
+      hotspot_travelling_distance: Number.isFinite(distanceKm) &&
+        (distanceKm > 0 || hasVerifiedZeroDistance) ? distanceKm.toFixed(2) : null,
 
       hotspot_start_time: TimeConverter.toDate(startTime),
       hotspot_end_time: TimeConverter.toDate(endTime),

@@ -69,6 +69,19 @@ test('real candidate selector admits both waterfalls from Cochin city and in aut
   }
 });
 
+test('a same-city airport day admits a shared master city as a local visit', async () => {
+  const temple = { ...masters[0], hotspot_ID: 208, hotspot_name: 'Sree Padmanabhaswamy Temple', hotspot_priority: 1,
+    hotspot_location: 'Kovalam|Trivandrum, Domestic Airport|Trivandrum',
+    hotspot_to_location: 'Trivandrum, Central Railway Station|Trivandrum' };
+  const airport = 'Trivandrum, Domestic Airport';
+  const local = await select(airport, 'Trivandrum', [temple]);
+  assert.deepEqual(local.map(h => h.hotspot_ID), [208]);
+  assert.notEqual(local[0].matched_bucket, 'en_route');
+  assert.deepEqual(await select(airport, 'Trivandrum', [temple], [208]), []);
+  assert.deepEqual(await select(airport, 'Trivandrum', [{ ...temple, hotspot_to_location: 'Kovalam' }]), []);
+  assert.deepEqual(await select('Kovalam', 'Kovalam', [temple]), []);
+});
+
 test('selector retains one-way defaults, exclusions and explicit via ownership', async () => {
   assert.deepEqual(await select('Munnar', 'Cochin', masters.map(x => ({ ...x, hotspot_allow_reverse_auto_route: 0 }))), []);
   assert.deepEqual((await select('Munnar', 'Cochin', masters, [357])).map(x => x.hotspot_ID), [228]);

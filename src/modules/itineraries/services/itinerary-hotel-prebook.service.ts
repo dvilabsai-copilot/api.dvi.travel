@@ -64,24 +64,24 @@ export class ItineraryHotelPrebookService {
         children: number;
         childrenAges?: number[];
       }>;
-      passengers: Array<{
-        title: string;
-        firstName: string;
-        middleName?: string;
-        lastName: string;
-        email?: string;
-        paxType: number;
-        leadPassenger: boolean;
-        age: number;
-        pan?: string;
-        panNo?: string;
-        passportNo?: string;
-        passportIssueDate?: string;
-        passportExpDate?: string;
-        phoneNo?: string;
-        gstNumber?: string;
-        gstCompanyName?: string;
-      }>;
+ passengers: Array<{
+  title: string;
+  firstName: string;
+  middleName?: string;
+  lastName: string;
+  email?: string;
+  paxType: number;
+  leadPassenger: boolean;
+  age?: number;
+  pan?: string;
+  panNo?: string;
+  passportNo?: string;
+  passportIssueDate?: string;
+  passportExpDate?: string;
+  phoneNo?: string;
+  gstNumber?: string;
+  gstCompanyName?: string;
+}>;
     }>;
     endUserIp?: string;
   }) {

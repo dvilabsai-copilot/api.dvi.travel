@@ -44,6 +44,7 @@ export class ParkingChargeBuilder {
       routeId: number;
       hotspotId: number;
       userId: number;
+      strict?: boolean;
     },
   ): Promise<ParkingChargeRow[]> {
     const { planId, routeId, hotspotId, userId } = opts;
@@ -139,6 +140,7 @@ export class ParkingChargeBuilder {
 
       return rows;
     } catch (err) {
+      if (opts.strict) throw err;
  console.error("[ParkingChargeBuilder] Error building parking charge:", err);
       return rows;
     }

@@ -5,6 +5,7 @@ export interface TimelineDay1CandidateGateInput {
   isRouteSourceTerminal: boolean;
   hasLaterOvernightInSourceCity: boolean;
   isShoppingHotspot?: boolean;
+  allowDestinationFallback?: boolean;
   isHotspotAlreadyPlanned: (hotspotId: number) => boolean;
   resolveTimelineBucket: (hotspot: any) => string;
   isRouteMovementBucket: (bucket: string) => boolean;
@@ -13,6 +14,22 @@ export interface TimelineDay1CandidateGateInput {
 }
 
 export class TimelineDay1CandidateGateService {
+  private isDestinationFallback(hotspot: any, bucket: string, movement: boolean): boolean {
+    const priority = Number(hotspot?.hotspot_priority ?? 0);
+    return !movement && (bucket === 'destination' || bucket === 'dest') &&
+      !hotspot?.isManualSelection && !hotspot?.isManual &&
+      Number.isSafeInteger(priority) && (priority === 0 || priority > 3);
+  }
+
+  destinationFallbackCandidates<T>(candidates: readonly T[], resolveBucket: (h: T) => string,
+    isMovement: (bucket: string) => boolean): T[] {
+    const priorityRank = (h: any) => Number(h?.hotspot_priority ?? 0) || Number.MAX_SAFE_INTEGER;
+    return candidates.filter(h => {
+      const bucket = resolveBucket(h);
+      return this.isDestinationFallback(h, bucket, isMovement(bucket));
+    }).sort((a, b) => priorityRank(a) - priorityRank(b));
+  }
+
   shouldSkip(input: TimelineDay1CandidateGateInput): boolean {
     const { route, hotspot, currentTime } = input;
     const bucket = input.resolveTimelineBucket(hotspot);
@@ -21,11 +38,14 @@ export class TimelineDay1CandidateGateService {
     const isRouteMovementBucket = input.isRouteMovementBucket(bucket);
     const isSourceBucket = input.isSourceBucket(bucket);
     const isShoppingHotspot = Boolean(input.isShoppingHotspot);
+    const destinationFallback = input.allowDestinationFallback === true &&
+      this.isDestinationFallback(hotspot, bucket, isRouteMovementBucket);
 
     if (
       !isManualSelection &&
       !isShoppingHotspot &&
       !isRouteMovementBucket &&
+      !destinationFallback &&
       priority === 0
     ) {
       this.logRejected(
@@ -43,6 +63,7 @@ export class TimelineDay1CandidateGateService {
       !isManualSelection &&
       !isShoppingHotspot &&
       !isRouteMovementBucket &&
+      !destinationFallback &&
       priority > 3
     ) {
       this.logRejected(

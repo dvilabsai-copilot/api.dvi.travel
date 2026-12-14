@@ -1,11 +1,13 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsArray,
+  IsObject,
   IsBoolean,
   IsInt,
   IsOptional,
   IsString,
   IsEnum,
+  IsIn,
   ValidateNested,
   ValidateIf,
   IsISO8601,
@@ -16,6 +18,7 @@ import {
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { TransportEarlyArrivalOption } from '../transport-early-arrival';
+import { TRANSPORT_TRIP_TYPES, type TransportTripType } from '../transport-trip-type';
 import { DailyVehicleUsage } from '../utils/daily-vehicle-usage.util';
 
 export { TransportEarlyArrivalOption } from '../transport-early-arrival';
@@ -146,6 +149,11 @@ agent_id!: number;
   @ApiProperty({ example: '' })
   @IsString()
   special_instructions!: string;
+
+  @ApiPropertyOptional({ enum: [...TRANSPORT_TRIP_TYPES], default: 'outstation', description: 'Cabs Trip Type: Local, Out Station, or One Way (transfer). Omitted on legacy clients.' })
+  @IsOptional()
+  @IsIn([...TRANSPORT_TRIP_TYPES])
+  transport_trip_type?: TransportTripType;
 
   @ApiProperty({ enum: TransportEarlyArrivalOption, required: false })
   @IsOptional()
@@ -305,6 +313,18 @@ export class CreateRouteDto {
   @ValidateNested({ each: true })
   @Type(() => CreateViaRouteDto)
   via_routes?: CreateViaRouteDto[];
+
+  @ApiPropertyOptional({ type: [Number], description: 'Opt-in per-day sightseeing. Empty means existing automatic mode.' })
+  @IsOptional()
+  @IsArray()
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  via_selected_hotspot_ids?: number[];
+
+  @ApiPropertyOptional({ description: "Original checkbox selections keyed by Via Route ID." })
+  @IsOptional()
+  @IsObject()
+  via_hotspot_selections?: Record<string, number[]>;
 }
 
 export class CreateViaRouteDto {

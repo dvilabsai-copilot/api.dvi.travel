@@ -16,10 +16,11 @@ const GLOBAL_SETTINGS_UPDATE_FIELDS = [
   "vsr_hotel_card_limit",
   "tbo_map_fallback_enabled",
   "tbo_map_breakfast_rate",
-  "hobse_search_enabled",
-  "show_ep_hotels",
-  "show_hobse_ep_hotels",
-  "tbo_map_dinner_rate_3_star",
+"hobse_search_enabled",
+"show_ep_hotels",
+"show_hobse_ep_hotels",
+"block_oyo_hotels",
+"tbo_map_dinner_rate_3_star",
   "tbo_map_dinner_rate_4_star",
   "tbo_map_dinner_rate_5_star",
   "tbo_map_lunch_rate_3_star",
@@ -42,6 +43,7 @@ const GLOBAL_SETTINGS_UPDATE_FIELDS = [
   "hotel_hold_final_reminder_minutes",
   "tbo_hold_lcd_buffer_days",
   "hotel_choose_rate_reuse_minutes",
+  "automatic_hotspot_ai_enabled",
   "same_city_hotspot_rank_enabled",
   "same_city_hotspot_max_rank",
   "same_city_hotspot_base_increment",
@@ -336,6 +338,7 @@ export class GlobalSettingsService {
  // If there is no row yet, create one first.
     const existing = await this.prisma.dvi_global_settings.findFirst({
       where: { deleted: 0 },
+      orderBy: { global_settings_ID: "asc" },
     });
 
     this.validateSameCityHotspotSettings(normalizedData, existing);

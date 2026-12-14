@@ -6,10 +6,12 @@ import {
   Post,
   Put,
   Delete,
+  ForbiddenException,
   Body,
   Query,
   Param,
   ParseIntPipe,
+  Req,
 } from "@nestjs/common";
 import { ApiBearerAuth, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { GlobalSettingsService } from "./global-settings.service";
@@ -19,6 +21,7 @@ import {
   UpdateGlobalSettingsDto,
 } from "./dto/update-global-settings.dto";
 import { StateConfigUpdateDto } from "./dto/state-config.dto";
+import { getRoleId, SystemRole } from "../../auth/constants/system-role.constants";
 
 @ApiTags("global-settings")
 @ApiBearerAuth()
@@ -40,13 +43,37 @@ export class GlobalSettingsController {
    * Body = all fields from the React GlobalSettings form.
    * Mirrors __ajax_manage_global_setting.php for saving config.
  */
-  @Put()
-  updateGlobalSettings(
-    @Body() dto: UpdateGlobalSettingsDto,
- // if you have auth, inject user from request and pass user.id into service
+@Put()
+updateGlobalSettings(
+  @Body() dto: UpdateGlobalSettingsDto,
+  @Req() req: { user?: { roleID?: number; role?: number; isImpersonating?: boolean } },
+) {
+  if (
+    dto.automatic_hotspot_ai_enabled !== undefined &&
+    (
+      getRoleId(req.user) !== SystemRole.ADMIN ||
+      req.user?.isImpersonating
+    )
   ) {
- return this.service.updateGlobalSettings(dto /*, userId */);
+    throw new ForbiddenException(
+      "Only an administrator can change automatic hotspot AI improvement."
+    );
   }
+
+  if (
+    dto.block_oyo_hotels !== undefined &&
+    (
+      getRoleId(req.user) !== SystemRole.ADMIN ||
+      req.user?.isImpersonating
+    )
+  ) {
+    throw new ForbiddenException(
+      "Only an administrator can change OYO hotel blocking."
+    );
+  }
+
+  return this.service.updateGlobalSettings(dto);
+}
 
  /**
    * GET /global-settings/state-config?stateId=XX

@@ -350,6 +350,49 @@ const main = (): void => {
   });
   assert.deepEqual(adjustedViolations.map(({ hotspotId }) => hotspotId), [6]);
 
+  const maduraiPool = [
+    [934, 1], [26, 1], [27, 2], [31, 3], [30, 4], [28, 5],
+    [34, 6], [32, 9], [53, 10], [894, 0], [99, 11],
+  ].map(([hotspot_ID, hotspot_priority]) => ({
+    hotspot_ID, hotspot_priority, hotspot_location: "Madurai", hotspot_to_location: "Madurai",
+  }));
+  const occupied = new Set([934, 27, 31]);
+  const maduraiDay = {
+    candidates: maduraiPool,
+    allHotspots: maduraiPool,
+    context: { ...localDay, cityKey: "madurai", cityDay: 2 },
+    config: localConfig,
+    unavailableHotspotIds: occupied,
+    hotspotLocationMatchesCity: matchesCity,
+  };
+  const beforeAliases = filterSameCityAutomaticCandidates(maduraiDay);
+  assert.equal(beforeAliases.limit, 8);
+  assert.equal(beforeAliases.candidates.some(candidate => candidate.hotspot_ID === 32), false);
+
+  const findBlockedVenueAlias = (id: number) => id === 26 ? 934 : undefined;
+  const afterAliases = filterSameCityAutomaticCandidates({ ...maduraiDay, findBlockedVenueAlias });
+  assert.equal(afterAliases.limit, 9);
+  assert.equal(afterAliases.candidates.some(candidate => candidate.hotspot_ID === 32), true);
+  assert.equal(afterAliases.candidates.some(candidate => candidate.hotspot_ID === 53), false);
+  assert.deepEqual(afterAliases.priorityDecision, {
+    limitBeforeAliases: 8,
+    limit: 9,
+    blockedAliases: [{ hotspotId: 26, matchingHotspotId: 934 }],
+    newlyEligible: [{ hotspotId: 32, priority: 9 }],
+  });
+
+  const withUnrelatedPriorityOne = maduraiPool.map(candidate => candidate.hotspot_ID === 99
+    ? { ...candidate, hotspot_priority: 1 }
+    : candidate);
+  const withAvailablePeer = filterSameCityAutomaticCandidates({
+    ...maduraiDay,
+    allHotspots: withUnrelatedPriorityOne,
+    candidates: withUnrelatedPriorityOne,
+    findBlockedVenueAlias,
+  });
+  assert.equal(withAvailablePeer.limit, 8, "an available distinct priority-1 attraction still holds the cutoff");
+  assert.equal(withAvailablePeer.priorityDecision, undefined);
+
   const routePolicy = new TimelineRoutePolicyService();
   assert.equal(
     routePolicy.estimateRouteHotspotCapacity({

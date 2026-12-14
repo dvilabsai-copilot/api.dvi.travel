@@ -3001,6 +3001,8 @@ model dvi_global_settings {
   hotel_hold_final_reminder_minutes      Int       @default(15)
   tbo_hold_lcd_buffer_days                Int       @default(1)
   hotel_choose_rate_reuse_minutes         Int       @default(30)
+  automatic_hotspot_ai_enabled           Boolean   @default(false)
+  block_oyo_hotels                       Boolean   @default(false)
   same_city_hotspot_rank_enabled         Int       @default(0) @db.TinyInt
   same_city_hotspot_max_rank             Int       @default(30)
   same_city_hotspot_base_increment       Int       @default(10)
@@ -3023,8 +3025,6 @@ model dvi_global_settings {
   @@index([custom_hotspot_or_activity(length: 768)], map: "idx_cnf_global_settings_custom_hotspot_or_activity")
   @@index([deleted], map: "idx_cnf_global_settings_deleted")
   @@index([facebook_link], map: "idx_cnf_global_settings_facebook_link")
-  @@index([hotel_terms_condition(length: 768)], map: "idx_cnf_global_settings_hotel_terms_condition")
-  @@index([hotel_voucher_terms_condition(length: 768)], map: "idx_cnf_global_settings_hotel_voucher_terms_condition")
   @@index([instagram_link], map: "idx_cnf_global_settings_instagram_link")
   @@index([itinerary_break_time(length: 768)], map: "idx_cnf_global_settings_itinerary_break_time")
   @@index([itinerary_common_buffer_time], map: "idx_cnf_global_settings_itinerary_common_buffer_time")
@@ -3040,8 +3040,6 @@ model dvi_global_settings {
   @@index([site_title], map: "idx_cnf_global_settings_site_title")
   @@index([status], map: "idx_cnf_global_settings_status")
   @@index([updatedon], map: "idx_cnf_global_settings_updatedon")
-  @@index([vehicle_terms_condition(length: 768)], map: "idx_cnf_global_settings_vehicle_terms_condition")
-  @@index([vehicle_voucher_terms_condition(length: 768)], map: "idx_cnf_global_settings_vehicle_voucher_terms_condition")
   @@index([youtube_link], map: "idx_cnf_global_settings_youtube_link")
   @@index([deleted], map: "idx_slcm_global_settings_deleted")
   @@index([global_settings_ID], map: "idx_slcm_global_settings_global_settings_ID")
@@ -4002,6 +4000,7 @@ model dvi_itinerary_plan_details {
   guide_for_itinerary                  Int       @default(0)
   food_type                            Int       @default(0)
   special_instructions                 String?   @db.Text
+  transport_trip_type                   String    @default("outstation") @db.VarChar(20)
   transport_early_arrival_option       String?   @db.VarChar(50)
 transport_early_arrival_hotel_name    String? @db.VarChar(255)
 transport_overnight_location_name    String? @db.VarChar(255)
@@ -4697,6 +4696,9 @@ model dvi_itinerary_route_details {
   status                        Int       @default(0)
   deleted                       Int       @default(0)
   excluded_hotspot_ids          Json
+  via_selected_hotspot_ids      Json? // Non-empty = selected-only; null/empty = automatic
+  via_selected_hotspot_groups   Json? // Exact per-Via checkbox choices; never infer from master matches
+  same_city_priority_decision   Json?
 
   @@index([createdby], map: "idx_dvi_itinerary_route_details_createdby")
   @@index([createdon], map: "idx_dvi_itinerary_route_details_createdon")
@@ -6655,6 +6657,139 @@ model staah_reservation {
   @@index([staah_property_id], map: "idx_staah_reservation_property")
   @@index([reservation_id], map: "idx_staah_reservation_id")
   @@index([received_at], map: "idx_staah_reservation_received")
+}
+
+model dvi_hotspot_verified_hours {
+  hotspot_id   Int      @id
+  venue_key    String   @db.VarChar(64)
+  rules        Json
+  verified_at  DateTime @db.DateTime(3)
+  recheck_at   DateTime @db.DateTime(3)
+}
+
+model dvi_itinerary_trip_advice_runs {
+  id                    Int       @id @default(autoincrement())
+  plan_id               Int
+  quote_id              String    @db.VarChar(60)
+  context_hash          String    @db.Char(64)
+  requested_by          Int
+  created_at            DateTime  @default(now()) @db.DateTime(3)
+  completed_at          DateTime? @db.DateTime(3)
+  status                String    @db.VarChar(16)
+  request_payload       String    @db.LongText
+  provider_response     String?   @db.LongText
+  response_markdown     String?   @db.LongText
+  provider_request_id   String?   @db.VarChar(128)
+  usage                 Json?
+  estimated_cost_usd    Decimal?  @db.Decimal(12, 6)
+
+  @@index([plan_id, context_hash, status, id], map: "idx_trip_advice_cache")
+  @@index([quote_id, id], map: "idx_trip_advice_quote")
+}
+
+model dvi_daily_optimization_drafts {
+  id                  Int      @id @default(autoincrement())
+  plan_id             Int
+  route_id            Int
+  quote_id            String   @db.VarChar(60)
+  context_hash        String   @db.Char(64)
+  requested_by        Int
+  created_at          DateTime @default(now()) @db.DateTime(3)
+  root_id             Int?
+  previous_id         Int?     @unique(map: "uq_daily_optimization_previous")
+  source              String   @db.VarChar(16)
+  status              String   @db.VarChar(16)
+  cacheable           Boolean  @default(true)
+  road_context        Json?
+  result              Json?
+  request_payload     String?  @db.LongText
+  provider_response   String?  @db.LongText
+  provider_request_id String?  @db.VarChar(128)
+  usage               Json?
+
+  @@index([plan_id, route_id, context_hash, status, id], map: "idx_daily_optimization_cache")
+  @@index([root_id, id], map: "idx_daily_optimization_root")
+}
+
+model dvi_approved_hotspot_day_plans {
+  route_key    String   @id @db.VarChar(64)
+  stops        Json
+  approved_by  Int
+  approved_at  DateTime @db.DateTime(3)
+  versions     dvi_hotspot_day_plan_versions[]
+}
+
+model dvi_hotspot_day_plan_versions {
+  id                Int      @id @default(autoincrement())
+  route_key         String   @db.VarChar(64)
+  profile_key       String   @db.Char(64)
+  template_key      String   @db.Char(64)
+  version           Int
+  active_key        String?  @unique(map: "uq_hotspot_template_active") @db.Char(64)
+  definition        Json
+  stops             Json
+  source_quote      String   @db.VarChar(60)
+  source_day        Int
+  source_date       String   @db.Char(10)
+  source_draft      Int?
+  created_by        Int
+  created_at        DateTime @default(now()) @db.DateTime(3)
+  approved_by       Int?
+  approved_at       DateTime? @db.DateTime(3)
+  disabled_at       DateTime? @db.DateTime(3)
+  verification      Json?
+  dependency_hash   String?  @db.Char(64)
+  plan              dvi_approved_hotspot_day_plans @relation(fields: [route_key], references: [route_key], onDelete: Restrict)
+  uses              dvi_hotspot_day_plan_uses[]
+
+  @@unique([template_key, version], map: "uq_hotspot_template_version")
+  @@index([route_key, profile_key, active_key], map: "idx_hotspot_template_match")
+}
+
+model dvi_hotspot_day_plan_uses {
+  version_id       Int
+  plan_id          Int
+  route_id         Int
+  visit_date       String   @db.Char(10)
+  draft_id         Int
+  cache_hits       Int      @default(0)
+  avoided_cost_usd Decimal? @db.Decimal(12, 6)
+  created_at       DateTime @default(now()) @db.DateTime(3)
+  template         dvi_hotspot_day_plan_versions @relation(fields: [version_id], references: [id], onDelete: Restrict)
+
+  @@id([version_id, plan_id, route_id, visit_date])
+}
+
+model dvi_destination_intelligence_versions {
+  id             Int       @id @default(autoincrement())
+  destination    String    @db.VarChar(120)
+  version        Int
+  active_key     String?   @unique(map: "uq_destination_intel_active") @db.VarChar(120)
+  master_hash    String    @db.Char(64)
+  entries        Json
+  source_run_id  Int?
+  created_by     Int
+  created_at     DateTime  @default(now()) @db.DateTime(3)
+  approved_by    Int?
+  approved_at    DateTime? @db.DateTime(3)
+
+  @@unique([destination, version], map: "uq_destination_intel_version")
+}
+
+model dvi_destination_planning_runs {
+  id             Int      @id @default(autoincrement())
+  kind           String   @db.VarChar(16)
+  scope          String   @db.VarChar(120)
+  context_hash   String   @db.Char(64)
+  actor_id       Int
+  created_at     DateTime @default(now()) @db.DateTime(3)
+  request        Json?
+  response       Json?
+  usage          Json?
+  snapshot       Json?
+  result         Json?
+
+  @@index([kind, scope, context_hash, id], map: "idx_destination_planning_lookup")
 }
 
 model dvi_itinerary_reusable_templates {

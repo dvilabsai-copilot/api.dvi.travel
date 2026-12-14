@@ -3,8 +3,7 @@ import type { Prisma } from '@prisma/client';
 type HotspotReader = Pick<Prisma.TransactionClient, 'dvi_itinerary_route_hotspot_details'>;
 type HotspotIdentity = { itinerary_route_ID: number; hotspot_ID: number; hotspot_plan_own_way: number };
 
-/** The route IDs stay stable on a vehicle-usage edit. Full geometry rebuilds
- * retain the legacy generated-only snapshot policy. */
+/** Read active visits before rebuilding. The caller identifies the routes whose manual visits are candidates for retention. */
 export function loadBasicInfoHotspotSnapshot(
   tx: HotspotReader,
   planId: number,
