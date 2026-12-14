@@ -432,8 +432,9 @@ addCashWallet(
 addCouponWallet(
   @Param('id', ParseIntPipe) id: number,
   @Body() body: { amount: number; remark: string },
+  @Req() req: any,
 ) {
-  return this.service.addCouponWallet(id, body);
+  return this.service.addCouponWallet(id, body, req.user);
 }
 
 /** Create */
