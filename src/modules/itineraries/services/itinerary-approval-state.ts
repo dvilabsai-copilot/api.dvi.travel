@@ -21,16 +21,22 @@ export function itineraryAiTemplatePublishingEnabled() {
   return process.env.ITINERARY_AI_TEMPLATE_PUBLISHING_ENABLED === 'true';
 }
 
+function runtimeOrigin() {
+  try {
+    return new URL(process.env.BASE_URL ?? '').origin;
+  } catch {
+    return undefined;
+  }
+}
+
 export function itineraryApprovalEnabled() {
   const localDevelopment = process.env.NODE_ENV === 'development'
     && ['localhost', '127.0.0.1', '::1'].includes(process.env.LISTEN_HOST ?? '');
-  if (localDevelopment) return true;
+  return localDevelopment || runtimeOrigin() === 'https://staging.dvi.travel';
+}
 
-  try {
-    return new URL(process.env.BASE_URL ?? '').origin === 'https://staging.dvi.travel';
-  } catch {
-    return false;
-  }
+export function manualAiFitEnabled() {
+  return itineraryApprovalEnabled() || runtimeOrigin() === 'https://dvi.travel';
 }
 
 export function approvalHash(value: unknown): string {
@@ -61,15 +67,17 @@ type AppliedDayView = { routeId: number; date: string; timelineHash: string; roa
 
 export async function loadAppliedItineraryDays(db: Db, quote: string, planId: number) {
   const days = new Map<number, AppliedDayView>();
-  if (!itineraryApprovalEnabled() && !itineraryAutomaticOptimizationEnabled()) return days;
+  const manualOnly = !itineraryApprovalEnabled() && !itineraryAutomaticOptimizationEnabled();
+  if (manualOnly && !manualAiFitEnabled()) return days;
   const rows = await db.dvi_destination_planning_runs.findMany({ where: { scope: quote, kind: { in: ['apply', 'apply-rollback'] } },
     orderBy: { id: 'desc' }, take: 40, select: { id: true, kind: true, result: true, request: true } });
   const restored = new Set<number>();
   for (const row of rows) {
-    const request = row.request as { planId?: number; applicationId?: number } | null;
+    const request = row.request as { planId?: number; applicationId?: number; draft?: { kind?: string } } | null;
     if (request?.planId !== planId) continue;
     if (row.kind === 'apply-rollback' && request.applicationId) restored.add(request.applicationId);
     if (row.kind !== 'apply' || restored.has(row.id)) continue;
+    if (manualOnly && request.draft?.kind !== 'manual-fit') continue;
     for (const day of (row.result as { days?: AppliedDayView[] } | null)?.days ?? []) {
       if (day.timelineHash && !days.has(day.routeId)) days.set(day.routeId, day);
     }
