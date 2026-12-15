@@ -6,12 +6,13 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service';
 import { RouteVehicleRestrictionService } from '../../route-vehicle-restrictions/route-vehicle-restriction.service';
 import { HotspotEngineService } from '../engines/hotspot-engine.service';
+import { VEHICLE_ONLY_PREFERENCE } from '../policies/vehicle-agent.policy';
 import { approvedRowsEvidence, approvedWallClock, planApprovedHotspotRebuild, readApprovedRebuildRows,
   type ApprovedDay, type PlannedRebuild, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { lockItineraryForRebuild, withRebuildTransactionRetry } from '../utils/rebuild-transaction.util';
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import { loadDailyRoadContext, optimizeDailyDraft, savedSightseeingConflict, validateDailyDraft } from './daily-optimization-scheduler';
-import type { DraftRoadContext, ReuseProfile } from './daily-optimization.types';
+import { END, START, type DraftRoadContext, type ReuseProfile } from './daily-optimization.types';
 import { approvedVenueRestrictions, cityKey, destinationJson, DestinationIntelligenceService } from './destination-intelligence.service';
 import { approvedMustVisits, destinationStayIndexes, useReviewedHours, type DestinationStaySnapshot } from './destination-stay.service';
 import { approvalHash, approvedTimelineHash, automaticHotspotAiDisabled, itineraryAiTemplatePublishingEnabled, itineraryApprovalEnabled, manualAiFitEnabled,
@@ -81,6 +82,22 @@ function assertEditable(state: Awaited<ReturnType<typeof protectedItineraryState
   return state.plan;
 }
 
+export function assertApprovalEndpoints(day: ApprovedDay['day'],
+  fact: { pickupHotel: string | null; selectedHotel: string | null; departureDay: boolean },
+  preference: number, kind: ApprovalDraft['kind'] | 'automatic') {
+  // The daily context already resolved the saved route and any airport/rail overrides.
+  const routeOnly = kind === 'manual-fit' && preference === VEHICLE_ONLY_PREFERENCE &&
+    !fact.pickupHotel && !fact.selectedHotel;
+  if (!routeOnly && ((day.day > 1 && !fact.pickupHotel) || (!fact.departureDay && !fact.selectedHotel))) {
+    throw stale(`Set the actual pickup and overnight hotels for Day ${day.day} before applying.`);
+  }
+  const start = day.points[0], end = day.points.at(-1);
+  if (start?.ref !== START || !start.point || end?.ref !== END || !end.point) {
+    throw stale(`Day ${day.day} needs verified start and end coordinates.`);
+  }
+  return routeOnly;
+}
+
 export function proposedMapStops(day: ApprovedDay['day'], proposed: ApprovedDay['proposed'], pickupTime: number) {
   const points = new Map(day.points.map(point => [point.ref, point]));
   return [
@@ -94,8 +111,8 @@ export function proposedMapStops(day: ApprovedDay['day'], proposed: ApprovedDay[
   ];
 }
 
-function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<number, string>, includeMap = false) {
-  return days.map(({ day, policy, proposed, warnings }) => {
+function previewRows(rows: PlannedRebuild, days: (ApprovedDay & { routeOnly: boolean })[], names: Map<number, string>, includeMap = false) {
+  return days.map(({ day, policy, proposed, warnings, routeOnly }) => {
     const venues = new Map(day.candidates.map(venue => [venue.id, venue]));
     const timeline = rows.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
       .sort((a, b) => a.hotspot_order! - b.hotspot_order!);
@@ -111,7 +128,9 @@ function previewRows(rows: PlannedRebuild, days: ApprovedDay[], names: Map<numbe
         const visit = row.item_type === 4;
         const venue = visit ? venues.get(row.hotspot_ID) : undefined;
         const isTravel = [3, 5, 7].includes(row.item_type!) && row.allow_break_hours !== 1;
-        const name = row.via_location_name || names.get(row.hotspot_ID ?? 0) ||
+        const routeLabel = routeOnly && row.item_type === 5 ? day.route.to :
+          routeOnly && row.item_type === 6 ? `Arrival at ${day.route.to}` : null;
+        const name = row.via_location_name || names.get(row.hotspot_ID ?? 0) || routeLabel ||
           (row.item_type === 4 ? `Hotspot #${row.hotspot_ID}` : row.item_type === 6 ? 'Hotel arrival' :
             row.item_type === 7 ? 'Departure transfer' : row.item_type === 5 ? 'Hotel transfer' :
               isTravel ? 'Travel' : row.item_type === 1 ? 'Arrival / rest' : row.allow_break_hours === 1 ? 'Waiting' : 'Transfer');
@@ -222,11 +241,7 @@ export class ItineraryApprovalService {
       if (approvalHash(comparableDay(old)) !== approvalHash(comparableDay(fresh))) {
         throw stale(`Day ${old.day} quotation, coordinates or opening windows changed. Generate a fresh draft.`);
       }
-      const fact = facts[old.day - 1];
-      if (fresh.warnings.some(warning => /hotel is not selected/.test(warning)) || (!fact.departureDay && !fact.selectedHotel)) {
-        throw stale(`Set the actual pickup and overnight hotels for Day ${old.day} before applying.`);
-      }
-      if (!fresh.points[0]?.point || !fresh.points.at(-1)?.point) throw stale(`Day ${old.day} needs verified start and end coordinates.`);
+      const routeOnly = assertApprovalEndpoints(fresh, facts[old.day - 1], plan.itinerary_preference, automatic ? 'automatic' : draft.kind);
       if (!automatic && !valid(validation)) {
         const reasons = [...validation.blockers, ...validation.skipped.map(stop => stop.reason), ...validation.warnings];
         throw stale(`Day ${old.day} has an unresolved schedule constraint. ${reasons.join(' ')}`.trim());
@@ -237,7 +252,7 @@ export class ItineraryApprovalService {
           throw stale(`The saved commitment ${stop.name} has no confirmed visit window. Resolve it before applying.`);
         }
       }
-      freshDays.push({ day: fresh, profile, validation });
+      freshDays.push({ day: fresh, profile, validation, routeOnly });
     }
     const requiredIds = [...new Set([...required, ...must])];
     const outsideScope = new Set<number>();
@@ -265,8 +280,8 @@ export class ItineraryApprovalService {
   }
 
   private async refresh(loaded: Awaited<ReturnType<ItineraryApprovalService['load']>>, automatic = false):
-    Promise<(ApprovedDay & { validation: Validation; roads: DraftRoadContext; profile: ReuseProfile; mappedLegs?: RoutedLeg[] | null })[]> {
-    return Promise.all(loaded.freshDays.map(async ({ day, profile, validation }) => {
+    Promise<(ApprovedDay & { routeOnly: boolean; validation: Validation; roads: DraftRoadContext; profile: ReuseProfile; mappedLegs?: RoutedLeg[] | null })[]> {
+    return Promise.all(loaded.freshDays.map(async ({ day, profile, validation, routeOnly }) => {
       const roads = await loadDailyRoadContext(day, true);
       const fresh = validateDailyDraft(roads, validation.placed, loaded.reserve);
       if (!valid(fresh)) throw stale(`Day ${day.day} failed fresh road validation. ${[...fresh.blockers, ...fresh.skipped.map(item => item.reason), ...fresh.warnings].join(' ')}`.trim());
@@ -283,7 +298,7 @@ export class ItineraryApprovalService {
           ...fresh.proposed!.stops.map(stop => points.get(stop.ref) ?? null)]);
       }
       const checked = mappedLegs ? validateMappedFit(roads, fresh, mappedLegs) : fresh;
-      return { day, proposed: checked.proposed!, policy: checked.policy, warnings: checked.warnings, validation: checked, roads, profile, mappedLegs };
+      return { day, routeOnly, proposed: checked.proposed!, policy: checked.policy, warnings: checked.warnings, validation: checked, roads, profile, mappedLegs };
     }));
   }
 
