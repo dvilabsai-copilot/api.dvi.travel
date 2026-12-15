@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ValidationPipe } from '@nestjs/common';
 import { HotspotAiEnrichmentService } from '../src/modules/hotspots/hotspot-ai-enrichment.service';
+import { HotspotOsmService } from '../src/modules/hotspots/hotspot-osm.service';
 import { HotspotsService } from '../src/modules/hotspots/hotspots.service';
 import { HotspotAiPreviewDto } from '../src/modules/hotspots/dto/hotspot-ai-preview.dto';
 
@@ -37,7 +38,7 @@ test('validates trimmed input without coercing non-string request fields', async
   }
 });
 
-function fixture(venues: unknown[] = [venue], existing: object[] = []) {
+function fixture(venues: unknown[] = [venue], existing: object[] = [], osm = new HotspotOsmService()) {
   const calls = { searches: 0, reads: 0 };
   const provider = {
     model: 'mock',
@@ -70,7 +71,7 @@ function fixture(venues: unknown[] = [venue], existing: object[] = []) {
         where.page_menu_id.in.includes(13) ? [{ page_name: 'newhotspot.php', page_title: 'New Hotspot' }] : [],
     },
   };
-  const service = new HotspotAiEnrichmentService(prisma as never, { formOptions: async () => options } as never, provider);
+  const service = new HotspotAiEnrichmentService(prisma as never, { formOptions: async () => options } as never, provider, osm);
   return { service, calls, provider };
 }
 
@@ -160,7 +161,8 @@ test('finds a same-name record near confirmed coordinates when its DVi route lab
   assert.equal(calls.searches, 1);
 });
 
-test('drops unsourced values, bad coordinates/times, unknown keys, date exceptions and conflicts', async () => {
+test('drops unsourced values, bad coordinates/times, unknown keys, date exceptions and conflicts', async t => {
+  t.mock.method(HotspotOsmService.prototype, 'lookup', async () => undefined);
   const { service } = fixture([{
     ...venue, priority: 9, adultCost: 0, parkingCharges: {}, toLocations: ['Hidden route'],
     hotspot_allow_reverse_auto_route: 1, city_boundaries: 'boundary', status: 1, deleted: 0, createdby: 1,
@@ -180,6 +182,46 @@ test('drops unsourced values, bad coordinates/times, unknown keys, date exceptio
   assert.equal(result.fieldEvidence.find(x => x.field === 'openingHours.friday')?.sources.length, 2);
   assert.ok(result.warnings.some(x => x.includes('crossed midnight')));
   assert.ok(result.warnings.some(x => x.includes('holiday')));
+});
+
+test('only a selected add venue without sourced coordinates uses OSM, without changing the shared edit cache', async t => {
+  const osm = new HotspotOsmService();
+  const lookup = t.mock.method(osm, 'lookup', async () => ({
+    latitude: '12.31', longitude: '76.61', sources: [{ title: 'OpenStreetMap', url: operator, retrievedAt: 'now' }],
+  }));
+  const { service } = fixture([{ ...venue, latitude: null, longitude: null }], [{ hotspot_ID: 95 }], osm);
+  const search = { name: input.name };
+  const ambiguous = await service.preview(admin, search);
+  assert.equal(ambiguous.status, 'ambiguous');
+  await fixture([venue], [], osm).service.preview(admin, input);
+  assert.equal(lookup.mock.callCount(), 0);
+  const selection = { ...search, candidateId: ambiguous.candidates[0].id };
+  const add = await service.preview(admin, selection);
+  assert.equal(add.suggestions.latitude, '12.31');
+  assert.equal(add.suggestions.longitude, '76.61');
+  assert.equal(add.suggestions.duration, '01:30');
+  for (const field of ['latitude', 'longitude']) {
+    const evidence = add.fieldEvidence.find(e => e.field === field);
+    assert.equal(evidence?.status, 'suggested');
+    assert.equal(evidence?.sources[0].title, 'OpenStreetMap');
+  }
+  const edit = await service.preview(admin, selection, 95);
+  assert.equal(edit.cached, true);
+  assert.equal(edit.suggestions.latitude, undefined);
+  assert.equal(lookup.mock.callCount(), 1);
+});
+
+test('OSM coordinates participate in nearby duplicate checks before offering suggestions', async t => {
+  const osm = new HotspotOsmService();
+  t.mock.method(osm, 'lookup', async () => ({ latitude: '12.3', longitude: '76.6', sources: [] }));
+  const { service } = fixture([{ ...venue, coordinatesUrl: null }], [
+    { hotspot_ID: 57, hotspot_name: venue.name, hotspot_location: 'Old route',
+      hotspot_latitude: '12.3001', hotspot_longitude: '76.6001' },
+  ], osm);
+  const result = await service.preview(admin, input);
+  assert.equal(result.status, 'duplicate');
+  assert.deepEqual(result.suggestions, {});
+  assert.equal(result.duplicates[0].id, 57);
 });
 
 test('coalesces concurrent identical searches and rechecks for duplicates on a cache hit', async () => {
