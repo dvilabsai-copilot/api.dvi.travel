@@ -261,3 +261,11 @@ test('does not treat terminal anchors as movable stops', () => {
   assert.deepEqual(context.movableStops.map((stop) => stop.name), ['Pondicherry']);
   assert.equal(context.movableStops.some((stop) => service.isTerminalAnchorLocation(stop.name)), false);
 });
+
+test('preserves Chennai Central as a distinct same-city transfer', () => {
+  const chain = ['Chennai International Airport', 'Mahabalipuram', 'Chennai', 'Chennai Central', 'Chennai Domestic Airport'];
+  const context = service.extractRouteOptimizationContext(routes(chain));
+  assert.deepEqual(context.cleanedFullPath, chain);
+  assert.deepEqual(context.movableStops.map(stop => stop.name), chain.slice(1, -1));
+  assert.equal(context.stayDays.length, 0);
+});

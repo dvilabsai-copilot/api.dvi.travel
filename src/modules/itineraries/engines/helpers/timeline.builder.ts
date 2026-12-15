@@ -31,6 +31,7 @@ import {
 } from "./parking-charge.builder";
 import { timeToSeconds, addSeconds, secondsToTime, wrapToDay, normalizeTimeRange } from "./time.helper";
 import { DistanceHelper } from "./distance.helper";
+import { MandatoryRoadTransferResolver, sharedMandatoryRoadEnabled } from "./mandatory-road-transfer.helper";
 import { TimeConverter } from "./time-converter";
 import { queueDeferredMustVisitHotspot } from "./deferred-retry.helper";
 import {
@@ -762,6 +763,7 @@ let routeIndex = 0;
 let carryForwardOrder = 0;
 let carryForwardHotspots: CarryForwardHotspot[] = [];
 
+const mandatoryRoadResolver = sharedMandatoryRoadEnabled() ? new MandatoryRoadTransferResolver(scopedRoutes.length) : null;
 for (const route of scopedRoutes) {
   const actualRouteIndex = routes.findIndex(
     (planRoute) =>
@@ -1536,6 +1538,8 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
         !!sourceCity && !!destinationCity &&
         this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity) &&
         (!didHotelFirstCheckin || shouldHotelLastByDistance);
+      const useMandatoryRoad = !!mandatoryRoadResolver && !isFirstRoute && !isLastRoute &&
+        !!sourceCity && !!destinationCity && this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity);
       let configuredLunchDeadline = timeToSeconds(routeEndTime);
       if (configuredLunchDeadline < routeStartSeconds) configuredLunchDeadline += 86400;
       const lunchHotelDeadline = Math.min(routeEndSeconds, configuredLunchDeadline);
@@ -1561,8 +1565,12 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
         if (!metrics) {
           // Match TravelSegmentBuilder item_type=5 (outstation travel + buffer).
           // A candidate is a sightseeing stop, so preferStoredRouteDistance is false.
-          const result = (automaticHotelPoint && roadLeg?.(fromCoords, automaticHotelPoint, hotelRoadBuffer)) ??
-            await this.distanceHelper.fromSourceAndDestination(tx, from, to, 2, fromCoords, toCoords, false);
+          const result = useMandatoryRoad && this.canonicalCityKey(from) !== this.canonicalCityKey(to)
+            ? await mandatoryRoadResolver!.resolve(fromCoords,toCoords,await this.distanceHelper.getBufferTime(tx,2),true)
+            : (automaticHotelPoint && roadLeg?.(fromCoords, automaticHotelPoint, hotelRoadBuffer)) ??
+              await this.distanceHelper.fromSourceAndDestination(tx, from, to, 2, fromCoords, toCoords, false);
+          // An optional visit is not admitted on an unverified mandatory onward drive.
+          if (!result) return false;
           metrics = { travel: timeToSeconds(result.travelTime), buffer: timeToSeconds(result.bufferTime),
             km: Number(Number(result.distanceKm).toFixed(2)) };
           lunchHotelTransferCache.set(key, metrics);
@@ -7774,6 +7782,27 @@ const preferStoredRouteDistance =
   this.normalizePlaceLookupKey(finalTravelDestinationName) ===
     this.normalizePlaceLookupKey(destinationCity);
 
+// Compute the final destination once and use the same coordinates for verification and persistence.
+const finalHotelCoords = automaticHotelPoint ?? (hasValidHotelCoords
+  ? {lat:Number(hotelDestinationCoords!.lat),lon:Number(hotelDestinationCoords!.lon)}
+  : this.hasUsableCoords(overnightDestinationCoords) ? overnightDestinationCoords
+  : hasValidDestinationCityCoords ? {lat:Number(destCityCoords!.lat),lon:Number(destCityCoords!.lon)} : undefined);
+const finalOriginCoords = hasValidCurrentCoords ? {lat:Number(currentCoords!.lat),lon:Number(currentCoords!.lon)} : undefined;
+let mandatoryFinalRoad = undefined as Awaited<ReturnType<MandatoryRoadTransferResolver['resolve']>> | undefined;
+if (useMandatoryRoad && this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(finalTravelDestinationName)) {
+  mandatoryFinalRoad = await mandatoryRoadResolver!.resolve(finalOriginCoords, finalHotelCoords,
+    await this.distanceHelper.getBufferTime(tx,2), false);
+  if (!mandatoryFinalRoad) {
+    const message = `Day ${routeIndex}: verified mandatory road transfer unavailable for ${sourceCity} to ${finalTravelDestinationName}. Recalculate with an available routing provider.`;
+    if (!skipOptionalSightseeingForTransfer && !options?.scopeToRouteId && !hasExplicitViaRouteOnCurrentRoute && viaSelectedIds.length === 0 && hasAttractionOnCurrentRoute) {
+      throw new OptionalDirectTransferRetry(Number(route.itinerary_route_ID),message);
+    }
+    throw new ItineraryLunchConflict(message);
+  }
+  this.logBookingRule({rule:'MANDATORY_ROAD_TRANSFER_VERIFIED',planId,routeId:route.itinerary_route_ID,day:routeIndex,
+    sourceCity,destination:finalTravelDestinationName,distanceKm:mandatoryFinalRoad.distanceKm,travelTime:mandatoryFinalRoad.travelTime,bufferTime:mandatoryFinalRoad.bufferTime});
+}
+
 const { row: toHotelRow, nextTime: tAfterHotel } =
   await this.hotelBuilder.buildToHotel(tx, {
     planId,
@@ -7797,20 +7826,8 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
 
     // Prefer actual selected-hotel coordinates, then a resolvable guest
     // overnight location. City coordinates are the legacy fallback.
-    scheduledRoadLeg: automaticHotelPoint ? roadLeg?.(currentCoords, automaticHotelPoint, hotelRoadBuffer) : undefined,
-    destCoords: automaticHotelPoint ?? (hasValidHotelCoords
-      ? {
-          lat: Number(hotelDestinationCoords!.lat),
-          lon: Number(hotelDestinationCoords!.lon),
-        }
-      : this.hasUsableCoords(overnightDestinationCoords)
-        ? overnightDestinationCoords
-        : hasValidDestinationCityCoords
-        ? {
-            lat: Number(destCityCoords!.lat),
-            lon: Number(destCityCoords!.lon),
-          }
-        : undefined),
+    scheduledRoadLeg: mandatoryFinalRoad ?? (automaticHotelPoint ? roadLeg?.(currentCoords, automaticHotelPoint, hotelRoadBuffer) : undefined),
+    destCoords: finalHotelCoords,
     preferStoredRouteDistance,
   });
 

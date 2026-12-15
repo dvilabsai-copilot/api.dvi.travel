@@ -216,26 +216,17 @@ FROM dvi_users
   firstAgentId > 0 &&
   rows.every(
     (row) =>
-      Number(row.roleID || 0) ===
-        SystemRole.AGENT &&
-      Number(row.agent_id || 0) ===
-        firstAgentId,
+      (Number(row.roleID || 0) === SystemRole.AGENT ||
+        Number(row.roleID || 0) === SystemRole.VEHICLE_AGENT) &&
+      Number(row.agent_id || 0) === firstAgentId,
   );
 
 if (sameAgentDuplicates) {
-  const usableRows =
-    rows.filter(
-      (row) =>
-        Number(
-          row.status ?? 1,
-        ) !== 0 &&
-        Number(
-          row.userbanned ?? 0,
-        ) !== 1 &&
-        Number(
-          row.userapproved ?? 0,
-        ) === 1,
-    );
+  const usableRows = rows.filter((row) =>
+    Number(row.status) === 1 &&
+    Number(row.userbanned) === 0 &&
+    Number(row.userapproved) === 1,
+  );
 
   const selectedRow =
     usableRows.length > 0
@@ -488,15 +479,14 @@ private async savePasswordForUser(
       throw new UnauthorizedException('This account is inactive. Please contact support.');
     }
 
-    const isStaffLogin = Number(user.staff_id || 0) > 0;
-
-    if (
-      !isStaffLogin &&
-      (Number(user.roleID || 0) === SystemRole.AGENT ||
-        Number(user.roleID || 0) === SystemRole.VEHICLE_AGENT) &&
-      Number(user.userapproved || 0) !== 1
-    ) {
-      throw new UnauthorizedException('Your partner account is pending approval.');
+    const role = Number(user.roleID || 0);
+    if (role === SystemRole.AGENT || role === SystemRole.VEHICLE_AGENT) {
+      if (Number(user.deleted) !== 0 || Number(user.status) !== 1 || Number(user.userbanned) !== 0) {
+        throw new UnauthorizedException('This account is inactive. Please contact support.');
+      }
+      if (Number(user.userapproved) !== 1) {
+        throw new UnauthorizedException('Your partner account is pending approval.');
+      }
     }
   }
 
@@ -2048,6 +2038,19 @@ return {
   }
 
 private async buildLoginResponse(user: any) {
+  // Login may have started before an Admin disabled/re-enabled this account.
+  // Never upgrade an in-flight login to a newer session generation.
+  const loginRole = Number(user.roleID || 0);
+  const isAgentLogin = loginRole === SystemRole.AGENT || loginRole === SystemRole.VEHICLE_AGENT;
+  if (isAgentLogin) {
+    const current = await this.prisma.dvi_users.findUnique({ where: { userID: user.userID } });
+    if (!current || current.roleID !== loginRole || current.agent_id !== user.agent_id ||
+        current.login_session_version !== user.login_session_version) {
+      throw new UnauthorizedException('Your login session has changed. Please sign in again.');
+    }
+    this.assertLoginAllowed(current);
+    user = current;
+  }
   const userId = user.userID.toString();
 
   const email = this.normalizeEmail(
@@ -2083,6 +2086,7 @@ private async buildLoginResponse(user: any) {
 
   const payload = {
     sub: userId,
+    ...(isAgentLogin ? { agentLoginVersion: user.login_session_version } : {}),
     email,
     role: roleID,
     roleID,

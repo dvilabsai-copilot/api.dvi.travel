@@ -393,6 +393,8 @@ export class ImpersonationService {
     const staffContext = STAFF_BACKED_ROLES.has(roleID) ? await this.buildStaffContext(targetUser) : {};
     const payload = {
       sub: String(targetUser.userID),
+      ...((roleID === SystemRole.AGENT || roleID === SystemRole.VEHICLE_AGENT)
+        ? { agentLoginVersion: targetUser.login_session_version } : {}),
       email: String(targetUser.useremail ?? '').trim(),
       role: roleID,
       roleID,
