@@ -14,7 +14,7 @@ import { loadDailyRoadContext, optimizeDailyDraft, savedSightseeingConflict, val
 import type { DraftRoadContext, ReuseProfile } from './daily-optimization.types';
 import { approvedVenueRestrictions, cityKey, destinationJson, DestinationIntelligenceService } from './destination-intelligence.service';
 import { approvedMustVisits, destinationStayIndexes, useReviewedHours, type DestinationStaySnapshot } from './destination-stay.service';
-import { approvalHash, approvedTimelineHash, automaticHotspotAiDisabled, itineraryAiTemplatePublishingEnabled, itineraryApprovalEnabled,
+import { approvalHash, approvedTimelineHash, automaticHotspotAiDisabled, itineraryAiTemplatePublishingEnabled, itineraryApprovalEnabled, manualAiFitEnabled,
   itineraryAutomaticHotspotAiEnabled, itineraryAutomaticOptimizationEnabled, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
 import { automaticDecisionDays, compareSavedSightseeing, selectAutomaticSightseeing, type AutomaticApplyEvidence, type AutomaticCandidateDay } from './itinerary-optimization-evidence';
 import { invalidateAutomaticSequence, saveAutomaticSequence } from './itinerary-automatic-reuse';
@@ -135,8 +135,8 @@ export class ItineraryApprovalService {
     private readonly intelligence: DestinationIntelligenceService, private readonly restrictions: RouteVehicleRestrictionService,
     private readonly templates: SightseeingTemplatesService) {}
 
-  private guard() {
-    if (!itineraryApprovalEnabled()) throw new NotFoundException();
+  private guard(manualFit = false) {
+    if (!(manualFit ? manualAiFitEnabled() : itineraryApprovalEnabled())) throw new NotFoundException();
   }
 
   private async savedDraft(db: Tx, quote: string, draft: ApprovalDraft, planId: number) {
@@ -334,7 +334,7 @@ export class ItineraryApprovalService {
   }
 
   async review(quote: string, draft: ApprovalDraft, actor: number) {
-    this.guard();
+    this.guard(draft.kind === 'manual-fit');
     const prior = await this.applied(this.db, quote, draft);
     if (prior) return { state: 'applied', id: prior.id, apiRequests: 0 };
     const loaded = await this.load(this.db, quote, draft);
@@ -353,12 +353,13 @@ export class ItineraryApprovalService {
   }
 
   async apply(quote: string, reviewId: number, actor: number, manualFitConfirmed = false) {
-    this.guard();
+    this.guard(manualFitConfirmed);
     const review = await this.db.dvi_destination_planning_runs.findFirst({ where: {
       id: reviewId, scope: quote, actor_id: actor, kind: operation.review,
     } });
     if (!review?.request) throw new NotFoundException('Approval review not found.');
     const ticket = review.request as unknown as ReviewTicket;
+    if (manualFitConfirmed && ticket.draft?.kind !== 'manual-fit') throw new NotFoundException('Manual fit review not found.');
     if (ticket.draft.kind === 'manual-fit' && !manualFitConfirmed) throw stale('Confirm from the manual fit review.');
     const previous = await this.applied(this.db, quote, ticket.draft);
     if (previous) return { state: 'applied', id: previous.id, duplicate: true, apiRequests: 0 };

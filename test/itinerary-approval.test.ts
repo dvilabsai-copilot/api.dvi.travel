@@ -3,10 +3,11 @@ import { test } from 'node:test';
 import type { Prisma, dvi_itinerary_plan_details } from '@prisma/client';
 import { approvedRowsEvidence, planApprovedHotspotRebuild, type ApprovedDay, type RebuildRows } from '../src/modules/itineraries/engines/helpers/approved-hotspot-rebuild';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
-import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
+import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled, loadAppliedItineraryDays, manualAiFitEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
 import { ItineraryApprovalController } from '../src/modules/itineraries/itinerary-approval.controller';
-import type { ItineraryApprovalService } from '../src/modules/itineraries/services/itinerary-approval.service';
-import { proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
+import { ManualAiFitController } from '../src/modules/itineraries/manual-ai-fit.controller';
+import { ItineraryApprovalService, proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
+import type { PrismaService } from '../src/prisma.service';
 
 const day: SavedDay = {
   quoteId: 'PHASE4-TEST', routeId: 8, day: 1, date: '2026-12-28', savedDate: '2026-12-28', route: { from: 'Airport', to: 'City' },
@@ -89,11 +90,13 @@ test('enables approvals for staging and loopback development without using the d
     process.env.LISTEN_HOST = '127.0.0.1';
     const admin = { hostname: 'staging.dvi.travel', user: { roleID: 1, userId: 12 } };
     assert.equal(itineraryApprovalEnabled(), false);
+    assert.equal(manualAiFitEnabled(), false);
     assert.throws(() => controller.apply(admin, 'DVI-QA', 42, { confirmed: true }), /Not Found/);
 
     process.env.BASE_URL = 'https://staging.dvi.travel';
     process.env.DATABASE_URL = 'mysql://test@localhost/dvi_main';
     assert.equal(itineraryApprovalEnabled(), true);
+    assert.equal(manualAiFitEnabled(), true);
     assert.throws(() => controller.apply({ ...admin, user: { ...admin.user, isImpersonating: true } }, 'DVI-QA', 42, { confirmed: true }), /Forbidden/);
     assert.throws(() => controller.apply(admin, 'DVI-QA', 42), /Confirm/);
     assert.equal(controller.apply(admin, 'DVI-QA', 42, { confirmed: true }), 'stub');
@@ -101,6 +104,7 @@ test('enables approvals for staging and loopback development without using the d
     process.env.BASE_URL = 'http://localhost:4006';
     process.env.NODE_ENV = 'development';
     assert.equal(itineraryApprovalEnabled(), true);
+    assert.equal(manualAiFitEnabled(), true);
     process.env.LISTEN_HOST = '0.0.0.0';
     assert.equal(itineraryApprovalEnabled(), false);
   } finally {
@@ -109,4 +113,54 @@ test('enables approvals for staging and loopback development without using the d
       else process.env[key] = value;
     }
   }
+});
+
+test('production permits manual fits only, including repeat confirmation and reload', async t => {
+  const prior = { ...process.env };
+  t.after(() => { process.env = prior; });
+  process.env.NODE_ENV = 'production';
+  process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = 'false';
+  for (const url of ['invalid', 'http://dvi.travel', 'https://dvi.travel.example.com']) {
+    process.env.BASE_URL = url;
+    assert.equal(manualAiFitEnabled(), false);
+  }
+  process.env.BASE_URL = 'https://dvi.travel';
+  assert.equal(itineraryApprovalEnabled(), false);
+  const draft = { kind: 'manual-fit', id: 7, day: 1 } as const;
+  const saved = (id: number, kind: string) => ({ id, kind: 'apply', request: { planId: 17, draft: { kind } },
+    result: { days: [{ routeId: 8, timelineHash: String(id) }] } });
+  const runs = {
+    findFirst: async ({ where }) => where.kind === 'apply' ? { id: 12 }
+      : { request: { draft: where.id === 42 ? draft : { kind: 'stay', id: 7 } } },
+    findMany: async () => [saved(13, 'daily'), saved(12, 'manual-fit'), saved(11, 'manual-fit')],
+  };
+  const db = { dvi_destination_planning_runs: runs } as unknown as PrismaService;
+  const approvals = new ItineraryApprovalService(db, null, null, null, null);
+  const quote = 'DVI-QA';
+  assert.equal((await approvals.review(quote, draft, 3)).id, 12);
+  assert.equal((await approvals.apply(quote, 42, 3, true)).duplicate, true);
+  await assert.rejects(approvals.apply(quote, 41, 3, true), /Manual fit review not found/);
+  await assert.rejects(approvals.apply(quote, 42, 3), /Not Found/);
+  await assert.rejects(approvals.review(quote, { kind: 'stay', id: 7 }, 3), /Not Found/);
+  await assert.rejects(approvals.review(quote, { ...draft, kind: 'daily' }, 3), /Not Found/);
+  await assert.rejects(approvals.history(quote), /Not Found/);
+  await assert.rejects(approvals.rollback(quote, 12, 3), /Not Found/);
+  assert.equal((await loadAppliedItineraryDays(db, quote, 17)).get(8)?.timelineHash, '12');
+  assert.equal((await loadAppliedItineraryDays(db, quote, 18)).size, 0);
+  process.env.ITINERARY_AUTO_OPTIMIZATION_ENABLED = 'true';
+  assert.equal((await loadAppliedItineraryDays(db, quote, 17)).get(8)?.timelineHash, '13');
+
+  const actor = { user: { userId: 3 } };
+  const access = t.mock.fn(async () => {});
+  const fit = new ManualAiFitController({
+    preview: async () => 'preview', roadMap: async () => 'map', confirm: async () => 'confirmed',
+  } as unknown as ConstructorParameters<typeof ManualAiFitController>[0],
+  { assertCanEditPlan: access } as unknown as ConstructorParameters<typeof ManualAiFitController>[1]);
+  assert.equal(await fit.preview(actor, 17, 8, { selectedHotspotId: 66 }), 'preview');
+  assert.equal(await fit.roadMap(actor, 17, 42), 'map');
+  assert.equal(await fit.confirm(actor, 17, 42, { confirmed: true }), 'confirmed');
+  assert.equal(access.mock.callCount(), 3);
+  await assert.rejects(fit.confirm(actor, 17, 42, {}), /Confirm/);
+  await assert.rejects(fit.preview({}, 17, 8, {}), /Forbidden/);
+  await assert.rejects(fit.preview({ user: { ...actor.user, isImpersonating: true } }, 17, 8, {}), /Forbidden/);
 });

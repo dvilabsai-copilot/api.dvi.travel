@@ -1,6 +1,6 @@
 import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, NotFoundException, Param, ParseIntPipe, Post, Req } from '@nestjs/common';
 import { ItineraryAccessService, type ItineraryViewer } from './services/itinerary-access.service';
-import { itineraryApprovalEnabled } from './services/itinerary-approval-state';
+import { manualAiFitEnabled } from './services/itinerary-approval-state';
 import { ManualAiFitService } from './services/manual-ai-fit.service';
 
 type Request = { user?: ItineraryViewer & { userId?: number; isImpersonating?: boolean } };
@@ -8,7 +8,7 @@ type Request = { user?: ItineraryViewer & { userId?: number; isImpersonating?: b
 export class ManualAiFitController {
   constructor(private readonly fit: ManualAiFitService, private readonly access: ItineraryAccessService) {}
   private async actor(req: Request, planId: number) {
-    if (!itineraryApprovalEnabled()) throw new NotFoundException();
+    if (!manualAiFitEnabled()) throw new NotFoundException();
     if (!req.user?.userId || req.user.isImpersonating) throw new ForbiddenException();
     await this.access.assertCanEditPlan(planId, req.user);
     return Number(req.user.userId);
