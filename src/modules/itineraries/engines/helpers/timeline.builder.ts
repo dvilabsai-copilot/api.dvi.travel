@@ -437,6 +437,7 @@ export class TimelineBuilder {
     parkingRows: ParkingChargeRow[];
     routeRejectionSummaryByRoute: Record<number, RouteRejectionSummary>;
     sameCityPriorityDecisions: Map<number, SameCityPriorityDecision | null>;
+    verifiedAirportRouteId?: number;
   }> {
     this.rejectionPolicyService.clear();
     const sameCityPriorityDecisions = new Map<number, SameCityPriorityDecision | null>();
@@ -648,6 +649,7 @@ const reservedSameCityHotspotIdsByRoute =
     });
 
     const hotspotRows: HotspotDetailRow[] = [];
+    let verifiedAirportRouteId: number | undefined;
     const parkingRows: ParkingChargeRow[] = [];
     const viaSelectedPreflightFailures = new Map<number, string[]>();
     const lunchRouteIds = new Set<number>();
@@ -8711,6 +8713,9 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
               userId: createdByUserId,
             });
             const transferStart = timeToSeconds(TimeConverter.toTimeString(transfer.hotspot_start_time));
+            if (verifiedHotelTransferOnly && !transfer.airportPickupWarning) {
+              verifiedAirportRouteId = Number(route.itinerary_route_ID);
+            }
             if (verifiedHotelTransferOnly && !transfer.airportPickupWarning && transferStart > timeToSeconds(currentTime)) {
               const leisure = this.buildFreeTimeBreakRow({ planId, routeId: route.itinerary_route_ID, order: order++,
                 startTime: currentTime, endTime: secondsToTime(transferStart), userId: createdByUserId });
@@ -9162,7 +9167,7 @@ if (
         });
       }
     }
-    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions };
+    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions, verifiedAirportRouteId };
   }
 
  /**

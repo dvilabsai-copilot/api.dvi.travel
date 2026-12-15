@@ -72,6 +72,8 @@ export class HotspotEngineService {
       scopeToRouteId?: number;
       prepareAirportSightseeingWindow?: boolean;
       allowAirportPickupWarnings?: boolean;
+      /** A generic return leg is not proof of a verified hotel pickup. */
+      requireVerifiedAirportPickup?: boolean;
  /** Skip parking charge rebuild (safe for preview since it rolls back). */
       skipParking?: boolean;
     },
@@ -361,6 +363,10 @@ const manualHotspots = existingHotspots.filter((h: any) => {
       onRetry: (routeId, attempt) => console.warn('[RouteLunch] RETRY_DIRECT_ROUTE_WITHOUT_OPTIONAL_VISITS', { planId, routeId, attempt }),
     });
     let built = await buildWithinTiming();
+    if (options?.requireVerifiedAirportPickup &&
+        (!scopeRouteId || built.result.verifiedAirportRouteId !== scopeRouteId)) {
+      throw new BadRequestException('The selected hotel pickup could not be verified.');
+    }
     for (let attempt=0;;attempt++) {
       const violations=checkDailyKm([...built.result.hotspotRows,...fixedKmRows]);
       if (!violations.length) break;
