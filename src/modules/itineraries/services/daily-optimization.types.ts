@@ -80,5 +80,6 @@ export type ReuseProfile = {
 };
 export type DraftRoads = { refs: string[]; matrix: (RoadLeg | null)[][] } | null;
 export type DraftRoadContext = { day: SavedDay; roads: DraftRoads; eligible: EligibleStop[];
+  detour?: { minutes: number; km: number; limitMinutes: number; limitKm: number };
   approval?: { baseline: string; prices: string; preferredIds: number[] };
   ineligible: { id: number; name: string; reason: string; admissionUnconfirmed?: boolean; missingRoadLeg?: true }[] };

@@ -30,8 +30,8 @@ export class ManualAiFitController {
   @Post('reviews/:id/confirm')
   @Header('Cache-Control', 'no-store')
   async confirm(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('id', ParseIntPipe) review: number,
-    @Body() body: { confirmed?: boolean; acknowledgeReplacement?: boolean }) {
+    @Body() body: { confirmed?: boolean; acknowledgeReplacement?: boolean; acknowledgeDetour?: boolean }) {
     if (body?.confirmed !== true) throw new BadRequestException('Confirm the reviewed route.');
-    return this.fit.confirm(plan, review, await this.actor(req, plan), body.acknowledgeReplacement === true);
+    return this.fit.confirm(plan, review, await this.actor(req, plan), body.acknowledgeReplacement === true, body.acknowledgeDetour === true);
   }
 }

@@ -7,6 +7,27 @@ import { TravelSegmentBuilder } from "./travel-segment.builder";
 
 type Tx = Prisma.TransactionClient;
 
+type Point = { lat: number; lon: number };
+
+// A hotel without usable coordinates leaves the transfer at the city endpoint.
+// A pickup at a different point can still have the same city name.
+export function isDirectCityTransfer(leg: {
+  routeSource: string;
+  source: string;
+  destination: string;
+  routeStart: Point | null;
+  origin?: Point;
+  hasHotelPoint: boolean;
+  hasSightseeing: boolean;
+  hasVia: boolean;
+}): boolean {
+  return !leg.hasHotelPoint && !leg.hasSightseeing && !leg.hasVia &&
+    !!leg.source && !!leg.destination && leg.source === leg.routeSource &&
+    leg.source.toLowerCase() !== leg.destination.toLowerCase() &&
+    !!leg.routeStart && !!leg.origin &&
+    leg.routeStart.lat === leg.origin.lat && leg.routeStart.lon === leg.origin.lon;
+}
+
 export class HotelTravelBuilder {
   private readonly travelBuilder = new TravelSegmentBuilder();
 

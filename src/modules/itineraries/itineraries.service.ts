@@ -23,6 +23,7 @@ import { TransportVoucherDetails } from "./dto/transport-voucher-details.dto";
 import { PlanEngineService } from "./engines/plan-engine.service";
 import { RouteEngineService } from "./engines/route-engine.service";
 import { HotspotEngineService } from "./engines/hotspot-engine.service";
+import { retryAirportPickupAfterHotelSelection } from "./services/airport-pickup-reconciliation";
 import { TimelineTravelDataService, resolveHouseboatSightseeingDay } from "./engines/helpers/timeline-travel-data.service";
 import { HotelEngineService } from "./engines/hotel-engine.service";
 import { TravellersEngineService } from "./engines/travellers-engine.service";
@@ -494,6 +495,8 @@ function nextDay(date: Date): Date {
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (character) => `\\${character}`);
 }
+
+class AirportPricingFailure extends UnprocessableEntityException {}
 
 @Injectable()
 export class ItinerariesService {
@@ -1827,6 +1830,7 @@ timingStepStartedAt =
               String(result.quoteId), Number(req?.user?.userId || 0),
             );
         await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
+        await this.reconcileAirportPickupAfterSave(result);
         if (result.revisionCreated) {
           const details = await this.itineraryDetails.getItineraryDetails(String(result.quoteId));
           await publishItineraryRevision(this.prisma, result.planId, hotelSearch.searchRunId, String(details.overallCost));
@@ -1860,6 +1864,7 @@ timingStepStartedAt =
             code: 'ITINERARY_REVISION_HOTEL_SEARCH_FAILED',
           });
         }
+        if (error instanceof AirportPricingFailure) throw error;
         // The itinerary transaction is already committed. Return the same
         // recoverable partial-save contract used by initial itinerary create,
         // so the UI opens the saved itinerary and can explicitly retry hotel
@@ -1925,6 +1930,7 @@ timingStepStartedAt =
         Number(req?.user?.userId || 0),
       );
       await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
+      await this.reconcileAirportPickupAfterSave(result);
       timingStepStartedAt = this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'hotel-availability-reset',
@@ -1958,6 +1964,7 @@ timingStepStartedAt =
         },
       };
     } catch (error) {
+      if (error instanceof AirportPricingFailure) throw error;
       throw new UnprocessableEntityException({
         message: 'Itinerary saved, but the initial hotel availability search failed. Open the saved itinerary to retry automatically.',
         planId: result.planId,
@@ -1968,6 +1975,27 @@ timingStepStartedAt =
         airportPickupWarnings: result.airportPickupWarnings,
         hotelSearch: { status: 'FAILED' },
         cause: String((error as any)?.response?.message || (error as any)?.message || 'Hotel search failed'),
+      });
+    }
+  }
+
+  private async reconcileAirportPickupAfterSave(result: {
+    planId: number; quoteId?: string; airportPickupWarnings?: string[]; itineraryReviewWarnings?: string[];
+  }) {
+    if (result.airportPickupWarnings?.length !== 1) return;
+    const routeId = await retryAirportPickupAfterHotelSelection(
+      this.prisma, this.hotspotEngine, result.planId, result.airportPickupWarnings[0],
+    );
+    if (!routeId) return;
+    result.airportPickupWarnings = undefined;
+    try {
+      await this.forceRebuildVehiclePricingAfterHotspotChange(result.planId, routeId);
+    } catch {
+      throw new AirportPricingFailure({
+        message: 'Itinerary saved, but vehicle pricing could not be completed.',
+        planId: result.planId, quoteId: result.quoteId, creationStatus: 'PARTIAL',
+        code: 'VEHICLE_BUILD_FAILED', itineraryReviewWarnings: result.itineraryReviewWarnings,
+        vehicleBuild: { status: 'FAILED', message: 'Retry pricing on the saved itinerary.' },
       });
     }
   }
