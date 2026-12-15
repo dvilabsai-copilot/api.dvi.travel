@@ -2554,10 +2554,12 @@ timingStepStartedAt =
       supplierState: 'SEARCH_MATCH_NOT_PREBOOKED',
     };
     if (data.previewOnly === true) return preview;
+    let airportRouteId: number | undefined;
     try {
-      await this.selectionWorkflowService.bulkSaveHotels(
+      const saved = await this.selectionWorkflowService.bulkSaveHotels(
         planId, selections, Number(data.requestedBy || 1), true, true, true,
       );
+      airportRouteId = saved?.airportRouteId;
     } catch (error) {
       if (error instanceof ConflictException) throw error;
       throw new BadRequestException({
@@ -2599,10 +2601,16 @@ timingStepStartedAt =
         selectedPriceSnapshot: { tboMultiBatchStay: multiStay },
       })),
       financialSummary: {
+        ...this.airportTransferUpdate(itinerary, airportRouteId),
         overallCost: itinerary?.overallCost ?? null,
         costBreakdown: itinerary?.costBreakdown ?? null,
       },
     };
+  }
+
+  private airportTransferUpdate(itinerary: any, routeId?: number) {
+    const day = routeId && itinerary?.days?.find((d: any) => Number(d.id) === routeId);
+    return day ? { airportTransfer: { day, vehicles: itinerary.vehicles } } : {};
   }
 
   private async selectHotelIntentUnlocked(data: any) {
@@ -4045,14 +4053,16 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
         bookingTerms: hotelBookingTerms(selected),
       };
     });
+    let airportRouteId: number | undefined;
     try {
       // RATE_OPTION selections in persistencePayloads were resolved from the
       // fresh provider search above. Avoid a second TBO/VSR availability
       // search in selectHotel: that supplier rotates its booking-code session
       // token on every search, making the just-resolved option appear stale.
-      await this.selectionWorkflowService.bulkSaveHotels(
+      const saved = await this.selectionWorkflowService.bulkSaveHotels(
         Number(data.planId), persistencePayloads, Number(data.requestedBy || 1), true, true, true,
       );
+      airportRouteId = saved?.airportRouteId;
     } catch (error) {
       console.error('[HOTEL_INTENT] atomic persistence failed', error);
       if (error?.status === 409 || error?.statusCode === 409 || error?.response?.statusCode === 409) {
@@ -4297,6 +4307,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       hotelDetails: selections.map((selection: any) => ({ ...selection, availableRoomTypeCategories })),
       selections: selections.map((selection: any) => ({ ...selection, availableRoomTypeCategories })),
       financialSummary: {
+        ...this.airportTransferUpdate(itinerary, airportRouteId),
         overallCost: itinerary?.overallCost ?? null,
         costBreakdown: itinerary?.costBreakdown ?? null,
       },

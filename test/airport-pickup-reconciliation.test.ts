@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { retryAirportPickupAfterHotelSelection } from '../src/modules/itineraries/services/airport-pickup-reconciliation';
+import { refreshAirportPickupAfterHotelEdit, retryAirportPickupAfterHotelSelection } from '../src/modules/itineraries/services/airport-pickup-reconciliation';
 import { buildDirectAirportTransfer } from '../src/modules/itineraries/engines/helpers/direct-airport-transfer';
 import { TimeConverter } from '../src/modules/itineraries/engines/helpers/time-converter';
 
@@ -31,6 +31,44 @@ function fixture() {
   }};
   return { state, run: (message = warning) => retryAirportPickupAfterHotelSelection(db as any, engine as any, 10, message) };
 }
+
+test('a confirmed last-night edit rebuilds only the active direct airport pickup in the write transaction', async () => {
+  const plan = { itinerary_preference: 3, departure_type: 1, departure_location: 'Madurai Airport' };
+  const last = { itinerary_route_ID: 120, vehicle_usage: 'ACTIVE', route_start_time: '08:00:00',
+    next_visiting_location: plan.departure_location };
+  const night = { itinerary_route_ID: 110 };
+  const leisure = { item_type: 3, allow_break_hours: 1, via_location_name: 'Leisure / Shopping Time' };
+  const direct = { ...transfer, is_conflict: 0, conflict_reason: null };
+  let rows: any[] = [leisure, direct];
+  let via = 0;
+  const tx: any = {
+    dvi_itinerary_route_details: { findMany: async () => [last, night] },
+    dvi_itinerary_route_hotspot_details: { findMany: async () => rows },
+    dvi_itinerary_via_route_details: { count: async () => via },
+  };
+  let calls = 0;
+  const engine: any = { rebuildRouteHotspots: async (client, id, _, options) => {
+    assert.equal(client, tx);
+    assert.equal(id, 10);
+    assert.deepEqual(options, { scopeToRouteId: 120, preserveExistingHotspots: false, requireVerifiedAirportPickup: true });
+    if (++calls === 3) throw new Error('Unverified hotel');
+  }};
+  const run = (routeId = 110, groupType = 1) =>
+    refreshAirportPickupAfterHotelEdit(tx, engine, 10, plan, [{ routeId, groupType }]);
+  assert.equal(await run(100), undefined);
+  assert.equal(await run(110, 2), undefined);
+  via = 1;
+  assert.equal(await run(), undefined);
+  via = 0;
+  assert.equal(await run(), 120);
+  for (rows of [[], [{ item_type: 4 }, direct], [leisure, { ...direct, hotspot_plan_own_way: 1 }], [leisure, direct, direct]]) {
+    assert.equal(await run(), undefined);
+  }
+  rows = [transfer];
+  assert.equal(await run(), 120);
+  await assert.rejects(run(), /Unverified hotel/);
+  assert.equal(calls, 3);
+});
 
 test('only the conflicted final airport leg is rebuilt with strict pickup verification', async () => {
   const { state, run } = fixture();
