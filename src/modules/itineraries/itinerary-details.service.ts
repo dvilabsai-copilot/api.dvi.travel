@@ -10,7 +10,7 @@ import {
 import { resolveItineraryPreference } from './utils/itinerary-preference.util';
 import { resolveIntercityDisplayDistanceKm } from './utils/itinerary-distance.util';
 import { resolveTimelineDistance } from './utils/itinerary-timeline-distance.util';
-import { approvedTimelineHash, loadAppliedItineraryDays } from './services/itinerary-approval-state';
+import { loadAppliedItineraryDays, matchingAppliedDay } from './services/itinerary-approval-state';
 import { ItineraryPricingService, money } from './itinerary-pricing.service';
 import { PrismaService } from '../../prisma.service';
 import { LatestItineraryQueryDto } from './dto/latest-itinerary-query.dto';
@@ -25,7 +25,7 @@ import {
   buildEntryTicketBreakdown,
   type EntryTicketBreakdownDto,
 } from './utils/entry-ticket-breakdown.util';
-import { ItineraryDetailsVehicleKmService } from './services/itinerary-details-vehicle-km.service';
+import { ItineraryDetailsVehicleKmService, withApprovedRouteKm } from './services/itinerary-details-vehicle-km.service';
 import { getFinalTerminalDepartureText } from './utils/final-terminal-departure-text.util';
 import { resolveDirectAirportHotelPickup, shouldOmitSyntheticDepartureStart } from './utils/departure-timeline-display.util';
 import { isUnresolvedSupplierPickup, resolveSupplierAirportPickup } from './engines/helpers/airport-supplier-pickup.helper';
@@ -2487,6 +2487,7 @@ const siblingRouteOptions = await this.buildSiblingRouteOptions(
 
 const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId);
     const appliedDays = await loadAppliedItineraryDays(this.prisma, quoteId, planId);
+    const manualRouteKm = new Map<number, { date: string; roadKm: number }>();
     stepStartedAt = this.logItineraryApiTiming({
       api: 'itinerary_details',
       planId,
@@ -2846,8 +2847,10 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
         `) as any[];
 
       const appliedDay = appliedDays.get(route.itinerary_route_ID);
-      const approvedDay = appliedDay && route.itinerary_route_date?.toISOString().slice(0, 10) === appliedDay.date &&
-        approvedTimelineHash(routeHotspots) === appliedDay.timelineHash ? appliedDay : null;
+      const approvedDay = matchingAppliedDay(appliedDay, route.itinerary_route_date?.toISOString().slice(0, 10), routeHotspots);
+      if (approvedDay?.manualFit && route.vehicle_usage === 'ACTIVE') {
+        manualRouteKm.set(route.itinerary_route_ID, approvedDay);
+      }
 
  // Build response segments in actual chronological order.
  // hotspot_order is a persistence grouping key, not a reliable presentation order,
@@ -5364,12 +5367,15 @@ sightseeingDistance, // local sightseeing separately
 
  // Group vehicle details by eligible ID to sum KMs
     const vehicleDetailsByEligible = new Map<number, any[]>();
+    const updatedKmRows = new Set<object>();
     for (const vd of vehicleDetailsRows) {
       const eligibleId = (vd as any).itinerary_plan_vendor_eligible_ID;
       if (!vehicleDetailsByEligible.has(eligibleId)) {
         vehicleDetailsByEligible.set(eligibleId, []);
       }
-      vehicleDetailsByEligible.get(eligibleId)!.push(vd);
+      const display = withApprovedRouteKm(vd, manualRouteKm.get(Number(vd.itinerary_route_id)));
+      if (display !== vd) updatedKmRows.add(display);
+      vehicleDetailsByEligible.get(eligibleId)!.push(display);
     }
     if (debugVehicleTrace) {
       for (const [eligibleId, rows] of vehicleDetailsByEligible.entries()) {
@@ -6384,14 +6390,16 @@ sightseeingDistance, // local sightseeing separately
         parseFloat(String((eligAny as any).total_local_km || 0)) || 0;
       const persistedOutstationUsedKm =
         parseFloat(String((eligAny as any).total_outstation_km || 0)) || 0;
+      // Persisted totals still include the original sightseeing estimate.
       const localUsedKm = roundCurrency(
-        persistedLocalUsedKm > 0 ? persistedLocalUsedKm : computedLocalUsedKm,
+        persistedLocalUsedKm > 0 && !localDayWiseDetails.some(row => updatedKmRows.has(row)) ? persistedLocalUsedKm : computedLocalUsedKm,
       );
       const outstationUsedKm = roundCurrency(
-        persistedOutstationUsedKm > 0 ? persistedOutstationUsedKm : computedOutstationUsedKm,
+        persistedOutstationUsedKm > 0 && !outstationDayWiseDetails.some(row => updatedKmRows.has(row)) ? persistedOutstationUsedKm : computedOutstationUsedKm,
       );
       const totalUsedKm = roundCurrency(
-        persistedTotalUsedKm > 0 ? persistedTotalUsedKm : localUsedKm + outstationUsedKm,
+        dayWiseDetails.some(row => updatedKmRows.has(row)) ? vehicleComponentKmTotal :
+          persistedTotalUsedKm > 0 ? persistedTotalUsedKm : localUsedKm + outstationUsedKm,
       );
       const totalAllowedLocalKm = parseFloat(String(eligAny.total_allowed_local_kms || 0)) || 0;
       const totalAllowedOutstationKm = parseFloat(String(eligAny.total_allowed_kms || 0)) || 0;

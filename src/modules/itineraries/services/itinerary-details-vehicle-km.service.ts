@@ -4,6 +4,28 @@ export interface ItineraryDetailsVehicleKm {
   totalKm: number;
 }
 
+type VendorKmRow = {
+  itinerary_route_id: number; itinerary_route_date: Date | string | null;
+  total_running_km: string | null; total_siteseeing_km: string | null;
+  total_pickup_km: string | null; total_drop_km: string | null;
+};
+
+/** Replace only the planned route portion of the vendor breakdown. Garage
+ * pickup/drop remain separate, and no quoted price or tariff row is written. */
+export function withApprovedRouteKm<T extends VendorKmRow>(row: T, approved: { date: string; roadKm: number } | undefined) {
+  if (!approved || !Number.isFinite(approved.roadKm) || approved.roadKm < 0) return row;
+  const date = row.itinerary_route_date;
+  if ((date instanceof Date ? date.toISOString() : String(date)).slice(0, 10) !== approved.date) return row;
+  const running = parseFloat(row.total_running_km ?? '') || 0;
+  const sightseeing = parseFloat(row.total_siteseeing_km ?? '') || 0;
+  if (Math.round((running + sightseeing) * 100) === Math.round(approved.roadKm * 100)) return row;
+  const travel = Math.min(Math.max(0, running), approved.roadKm);
+  const pickup = parseFloat(row.total_pickup_km ?? '') || 0;
+  const drop = parseFloat(row.total_drop_km ?? '') || 0;
+  return { ...row, total_running_km: travel.toFixed(2), total_siteseeing_km: (approved.roadKm - travel).toFixed(2),
+    total_travelled_km: (pickup + approved.roadKm + drop).toFixed(2) };
+}
+
 /** Loads and aggregates persisted vehicle kilometres by itinerary route. */
 export class ItineraryDetailsVehicleKmService {
   async load(prisma: any, planId: number): Promise<Map<number, ItineraryDetailsVehicleKm>> {
