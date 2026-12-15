@@ -6,6 +6,7 @@ import { PrismaService } from '../../prisma.service';
 import { getRoleId, isLegacyTravelExpertUser, SystemRole } from '../auth/constants/system-role.constants';
 import { HotspotsService } from './hotspots.service';
 import { HotspotAiProvider } from './hotspot-ai-provider';
+import { HotspotOsmService } from './hotspot-osm.service';
 import { coordinate, makeSources, mapGalleryVideo, mapVenues, normalizeCity, normalizeVenue } from './hotspot-ai-enrichment.mapper';
 import { HotspotAiPreview, HotspotAiPreviewDto, HotspotAiUsage } from './dto/hotspot-ai-preview.dto';
 
@@ -70,6 +71,7 @@ export class HotspotAiEnrichmentService {
     private readonly prisma: PrismaService,
     private readonly hotspots: HotspotsService,
     private readonly provider: HotspotAiProvider,
+    private readonly osm: HotspotOsmService,
   ) {}
 
   async preview(user: PreviewUser | undefined, input: HotspotAiPreviewDto, editId?: number): Promise<HotspotAiPreview> {
@@ -152,13 +154,28 @@ export class HotspotAiEnrichmentService {
         : 'Choose the exact venue or refine the search with its city.'],
     };
 
-    const confirmedDuplicates = existingMatches(existing, [input.name, choice.venue.name], choice.venue.city, choice.suggestions);
+    const names = [input.name, choice.venue.name];
+    const confirmedDuplicates = existingMatches(existing, names, choice.venue.city, choice.suggestions);
     if (confirmedDuplicates.length) return { ...base, status: 'duplicate', venue: choice.venue, duplicates: confirmedDuplicates };
+
+    // The cached AI choice is shared with edit previews. Enrich only this add response.
+    let { suggestions, fieldEvidence, warnings } = choice;
+    if (editId === undefined && !suggestions.latitude && !suggestions.longitude) {
+      const point = await this.osm.lookup(choice.venue);
+      if (point) {
+        const nearby = existingMatches(existing, names, choice.venue.city, point);
+        if (nearby.length) return { ...base, status: 'duplicate', venue: choice.venue, duplicates: nearby };
+        suggestions = { ...suggestions, latitude: point.latitude, longitude: point.longitude };
+        fieldEvidence = fieldEvidence.map(item => item.field === 'latitude' || item.field === 'longitude'
+          ? { ...item, status: 'suggested', sources: point.sources } : item);
+      } else {
+        warnings = [...warnings, 'No confirmed map coordinates. Enter latitude and longitude manually.'];
+      }
+    }
     return {
-      ...base, venue: choice.venue, suggestions: choice.suggestions, fieldEvidence: choice.fieldEvidence,
-      warnings: choice.warnings,
+      ...base, venue: choice.venue, suggestions, fieldEvidence, warnings,
       ...(choice.accessNote ? { accessNote: choice.accessNote } : {}),
-      status: choice.fieldEvidence.some(field => field.status === 'unknown' || field.status === 'conflicting') ? 'partial' : 'matched',
+      status: fieldEvidence.some(field => field.status === 'unknown' || field.status === 'conflicting') ? 'partial' : 'matched',
     };
   }
 
