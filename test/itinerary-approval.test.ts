@@ -6,7 +6,7 @@ import type { SavedDay } from '../src/modules/itineraries/services/daily-optimiz
 import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled, loadAppliedItineraryDays, manualAiFitEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
 import { ItineraryApprovalController } from '../src/modules/itineraries/itinerary-approval.controller';
 import { ManualAiFitController } from '../src/modules/itineraries/manual-ai-fit.controller';
-import { ItineraryApprovalService, proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
+import { assertApprovalEndpoints, ItineraryApprovalService, proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
 import type { PrismaService } from '../src/prisma.service';
 
 const day: SavedDay = {
@@ -27,6 +27,41 @@ const approved: ApprovedDay = { day, warnings: [], policy: { kind: 'hotel', targ
     ] },
 };
 const empty: RebuildRows = { timeline: [], entries: [], parking: [] };
+
+test('vehicle-only manual fits use both saved route points, even when the city names match', () => {
+  const start = { ref: 'start', name: 'Kovalam', point: { lat: 8.402546, lon: 76.973239 } };
+  const end = { ref: 'end', name: 'Kovalam', point: { lat: 8.398813, lon: 76.982015 } };
+  const route = { ...day, day: 7, route: { from: start.name, to: end.name }, points: [start, end],
+    warnings: ['Pickup uses the saved route location because a pickup hotel is not selected.',
+      'Arrival uses the saved route location because an overnight hotel is not selected.'] };
+  const facts = { pickupHotel: null, selectedHotel: null, departureDay: false };
+  assert.equal(assertApprovalEndpoints(route, facts, 2, 'manual-fit'), true);
+  const stops = proposedMapStops(route, { ...approved.proposed, stops: [{ ...approved.proposed.stops.at(-1)!, name: end.name }] }, 540);
+  assert.deepEqual(stops.map(stop => stop.point), [start.point, end.point]);
+  for (const points of [[], [start], [{ ...start, point: null }, end], [start, { ...end, point: null }]]) {
+    assert.throws(() => assertApprovalEndpoints({ ...route, points }, facts, 2, 'manual-fit'), /verified start and end/);
+  }
+  for (const kind of ['daily', 'stay', 'automatic'] as const) {
+    assert.throws(() => assertApprovalEndpoints(route, facts, 2, kind), /actual pickup and overnight hotels/);
+  }
+  for (const preference of [1, 3, 0]) {
+    assert.throws(() => assertApprovalEndpoints(route, facts, preference, 'manual-fit'), /actual pickup and overnight hotels/);
+  }
+});
+
+test('hotel and terminal rules remain in force for manual fit reviews', () => {
+  const route = { ...day, points: [{ ref: 'start', name: 'Airport', point: { lat: 8.48, lon: 76.92 } },
+    { ref: 'end', name: 'Nikhil Residence', point: { lat: 8.74, lon: 76.7 } }] };
+  const facts = { pickupHotel: null, selectedHotel: 'Nikhil Residence', departureDay: false };
+  assert.equal(assertApprovalEndpoints(route, facts, 3, 'manual-fit'), false);
+  assert.equal(assertApprovalEndpoints({ ...route, day: 2 }, { ...facts, pickupHotel: 'Hotel' }, 3, 'manual-fit'), false);
+  for (const preference of [2, 3]) {
+    assert.throws(() => assertApprovalEndpoints({ ...route, day: 2 }, facts, preference, 'manual-fit'), /actual pickup/);
+    assert.throws(() => assertApprovalEndpoints(route, { ...facts, pickupHotel: 'Hotel', selectedHotel: null }, preference, 'manual-fit'), /overnight hotels/);
+  }
+  assert.equal(assertApprovalEndpoints({ ...route, day: 2 }, { pickupHotel: 'Hotel', selectedHotel: null, departureDay: true }, 3, 'manual-fit'), false);
+});
+
 test('manual fit map follows validated refs including via and destination, preserving wait and road data', () => {
   const point = { lat: 9, lon: 77 };
   const stops = proposedMapStops({ ...day, points: [{ ref: 'h66', name: 'Temple', point }] }, approved.proposed, 700);
