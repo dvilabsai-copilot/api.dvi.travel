@@ -1,18 +1,49 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BadRequestException } from '@nestjs/common';
-import { displayMarginGst, ItineraryDetailsService } from '../src/modules/itineraries/itinerary-details.service';
+import { vehicleForDisplay, ItineraryDetailsService } from '../src/modules/itineraries/itinerary-details.service';
+
+const alternative = Object.freeze({
+  vendorName: null, branchName: null, vehicleOrigin: null, totalQty: '1', totalAmount: '29462.22',
+  isAssigned: false, subtotal: 25393, vehicleGstAmount: 1269.65,
+  vendorMarginAmount: 2666.27, vendorMarginGstAmount: 133.31, grandTotal: 29462.22,
+});
+const offer = { vendor_margin_amount: 2666.26, vendor_margin_gst_type: 2,
+  vendor_margin_gst_amount: 133.31, vehicle_grand_total: 29462.22 };
+
+test('VSR2026120449 unassigned vendor displays the quoted margin without changing pricing inputs', () => {
+  const result = vehicleForDisplay(alternative, offer);
+  assert.deepEqual(result, { ...alternative, vendorMarginAmount: 2666.26 });
+  assert.equal(alternative.vendorMarginAmount, 2666.27);
+  assert.equal(vehicleForDisplay(result, offer), result);
+  assert.equal((result.subtotal! + result.vehicleGstAmount! + result.vendorMarginAmount! +
+    result.vendorMarginGstAmount!).toFixed(2), '29462.22');
+});
+
+test('margin display preserves missing, invalid, already reconciled and genuinely mismatched prices', () => {
+  for (const saved of [undefined, {}, { ...offer, vendor_margin_amount: NaN }, { ...offer, vendor_margin_amount: null },
+    { ...offer, vehicle_grand_total: 0 }, { ...offer, vehicle_grand_total: 29462.23 },
+    { ...offer, vehicle_grand_total: 29462.21, vendor_margin_amount: 2666.25 },
+    { ...offer, vendor_margin_amount: 2666.24 }]) {
+    assert.equal(vehicleForDisplay(alternative, saved), alternative);
+  }
+  const incomplete = { ...alternative, subtotal: undefined };
+  assert.equal(vehicleForDisplay(incomplete, offer), incomplete);
+});
 
 test('vehicle breakdown respects saved margin GST at a half-paise tie without masking pricing errors', () => {
-  const beforeGst = 21675 + 1083.75 + 1820.70;
-  const saved = { vendor_margin_gst_amount: 91.03, vehicle_grand_total: 24670.48 };
-  assert.equal(displayMarginGst(91.04, beforeGst, saved), 91.03);
-  assert.equal(displayMarginGst(91.03, beforeGst, saved), 91.03);
-  assert.equal(displayMarginGst(91.04, beforeGst, {}), 91.04);
-  assert.equal(displayMarginGst(91.04, beforeGst, { ...saved, vendor_margin_gst_amount: NaN }), 91.04);
-  assert.equal(displayMarginGst(91.04, beforeGst, { ...saved, vehicle_grand_total: 0 }), 91.04);
-  assert.equal(displayMarginGst(91.04, beforeGst + 1, saved), 91.04);
-  assert.equal(displayMarginGst(90, beforeGst, saved), 90);
+  const assigned = { ...alternative, isAssigned: true, subtotal: 21675, vehicleGstAmount: 1083.75,
+    vendorMarginAmount: 1820.70, vendorMarginGstAmount: 91.04, totalAmount: '24670.48', grandTotal: 24670.48 };
+  const saved = { vendor_margin_gst_type: 2, vendor_margin_gst_amount: 91.03, vehicle_grand_total: 24670.48 };
+  const result = vehicleForDisplay(assigned, saved);
+  assert.deepEqual(result, { ...assigned, vendorMarginGstAmount: 91.03 });
+  assert.equal(vehicleForDisplay(result, saved), result);
+  assert.equal(vehicleForDisplay(assigned, {}), assigned);
+  assert.equal(vehicleForDisplay(assigned, { ...saved, vendor_margin_gst_type: 1 }), assigned);
+  assert.equal(vehicleForDisplay(assigned, { ...saved, vendor_margin_gst_amount: NaN }), assigned);
+  assert.equal(vehicleForDisplay(assigned, { ...saved, vehicle_grand_total: 0 }), assigned);
+  assert.equal(vehicleForDisplay({ ...assigned, subtotal: 21676 }, saved).vendorMarginGstAmount, 91.04);
+  assert.equal(vehicleForDisplay({ ...assigned, vendorMarginGstAmount: 90 }, saved).vendorMarginGstAmount, 90);
 });
 
 test('saved hotel pricing uses the persisted recommendation when availability still shows Own Stay', async (t) => {

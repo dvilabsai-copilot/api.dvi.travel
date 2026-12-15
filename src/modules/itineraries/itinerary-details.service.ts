@@ -105,16 +105,31 @@ function roundCurrency(value: number): number {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
 
-// Vehicle pricing saves half-paise ties with toFixed(2). Only use that saved GST
-// when it explains a one-paise difference and reconciles the quoted price.
-export function displayMarginGst(calculated: number, beforeGst: number,
-  saved: { vendor_margin_gst_amount?: number | null; vehicle_grand_total?: number | null }): number {
-  const gst = saved.vendor_margin_gst_amount;
-  const total = saved.vehicle_grand_total;
-  if (gst == null || !Number.isFinite(gst) || gst < 0 || total == null || !Number.isFinite(total) || total <= 0) return calculated;
-  const stored = roundCurrency(gst);
-  return roundCurrency(Math.abs(stored - calculated)) === 0.01 &&
-    roundCurrency(beforeGst + stored) === roundCurrency(total) ? stored : calculated;
+// The engine saves half-paise ties with toFixed(2). Reconcile the display only
+// after pricing, since the calculated margin also feeds itinerary discounts.
+export function vehicleForDisplay(vehicle: ItineraryVehicleRowDto, saved?: {
+  vendor_margin_amount?: number | null; vendor_margin_gst_amount?: number | null;
+  vendor_margin_gst_type?: number | null; vehicle_grand_total?: number | null;
+}): ItineraryVehicleRowDto {
+  const { subtotal, vehicleGstAmount, vendorMarginAmount: margin, vendorMarginGstAmount: gst } = vehicle;
+  const total = saved?.vehicle_grand_total;
+  if (!saved || total == null || !Number.isFinite(total) || total <= 0 ||
+      subtotal == null || vehicleGstAmount == null || margin == null || gst == null) return vehicle;
+
+  const base = subtotal + vehicleGstAmount;
+  const quoted = roundCurrency(total);
+  if (roundCurrency(Math.abs(roundCurrency(base + margin + gst) - quoted)) !== 0.01) return vehicle;
+  const reconcile = (stored: number | null | undefined, calculated: number, other: number) => {
+    if (stored == null || !Number.isFinite(stored) || stored < 0) return undefined;
+    const amount = roundCurrency(stored);
+    return roundCurrency(Math.abs(amount - calculated)) === 0.01 &&
+      roundCurrency(base + other + amount) === quoted ? amount : undefined;
+  };
+  const savedGst = saved.vendor_margin_gst_type === 2
+    ? reconcile(saved.vendor_margin_gst_amount, gst, margin) : undefined;
+  if (savedGst !== undefined) return { ...vehicle, vendorMarginGstAmount: savedGst };
+  const savedMargin = reconcile(saved.vendor_margin_amount, margin, gst);
+  return savedMargin === undefined ? vehicle : { ...vehicle, vendorMarginAmount: savedMargin };
 }
 
 function buildVehicleOfferKey(row: any): string {
@@ -6584,9 +6599,7 @@ isAssigned:
         vendorMarginPercentage,
         vendorMarginAmount,
         vendorMarginGstPercentage,
-        vendorMarginGstAmount: vendorMarginGstType === 2
-          ? displayMarginGst(vendorMarginGstAmount, subtotal + vehicleGstAmount + vendorMarginAmount, eligAny)
-          : vendorMarginGstAmount,
+        vendorMarginGstAmount,
         grandTotal,
 
  // KM columns for the UI card
@@ -8315,8 +8328,9 @@ if (
 const vehiclesForAgent = isAgentRole(viewerRole)
   ? vehicles.filter((vehicle: any) => vehicle?.isAssigned === true)
   : vehicles;
+const savedOffers = new Map(activeEligibleRows.map(row => [row.itinerary_plan_vendor_eligible_ID, row]));
 const visibleVehicles = canViewCostBreakdown
-  ? vehicles
+  ? vehicles.map(vehicle => vehicleForDisplay(vehicle, savedOffers.get(vehicle.vendorEligibleId)))
   : isAgentRole(viewerRole)
     ? vehiclesForAgent.map(redactVehicleForAgent)
     : redactVehicleCostBreakdowns(vehicles);
