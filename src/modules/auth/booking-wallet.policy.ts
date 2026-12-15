@@ -1,5 +1,5 @@
 import { ForbiddenException, Logger } from '@nestjs/common';
-import { getRoleId, SystemRole } from './constants/system-role.constants';
+import { getRoleId, isLegacyTravelExpertUser, SystemRole } from './constants/system-role.constants';
 
 const logger = new Logger('BookingWallet');
 
@@ -16,15 +16,27 @@ export function requireOwner(owner: unknown, selected: unknown, userId: number, 
   return id;
 }
 
-// Plan permissions are checked separately. Converted experts can retain an old agentId.
-export function authorizeWalletActor(user: any, owner: number, planId: number) {
+// A converted Travel Expert can retain an old agentId. Ordinary agency staff
+// retain their employer's wallet scope even when assigned to a shared plan.
+export function bookingWalletScope(user: any, planId: number): number | null {
   const role = getRoleId(user);
   const userId = Number(user?.userId);
-  const delegated = role === SystemRole.ADMIN || role === SystemRole.ACCOUNTS ||
-    ((role === SystemRole.STAFF || role === SystemRole.TRAVEL_EXPERT) && Number(user?.staffId ?? user?.staff_id) > 0);
-  if (!delegated && role !== SystemRole.AGENT && role !== SystemRole.VEHICLE_AGENT) {
-    denyBooking(userId, planId, 'role cannot spend');
+  const agentId = Number(user?.agentId ?? user?.agent_id ?? 0);
+  if (!Number.isSafeInteger(userId) || userId <= 0) denyBooking(userId, planId, 'missing actor');
+  if (role === SystemRole.ADMIN || role === SystemRole.ACCOUNTS) return null;
+  if (Number(user?.staffId ?? user?.staff_id) > 0) {
+    if (role === SystemRole.TRAVEL_EXPERT || isLegacyTravelExpertUser(user)) return null;
+    if (role === SystemRole.STAFF) return agentId === 0 ? null : requireOwner(agentId, agentId, userId, planId);
   }
-  requireOwner(owner, delegated ? owner : user?.agentId ?? user?.agent_id, userId, planId);
+  if (role === SystemRole.AGENT || role === SystemRole.VEHICLE_AGENT) {
+    return requireOwner(agentId, agentId, userId, planId);
+  }
+  denyBooking(userId, planId, 'role cannot spend');
+}
+
+export function authorizeWalletActor(user: any, owner: number, planId: number) {
+  const scope = bookingWalletScope(user, planId);
+  const userId = Number(user.userId);
+  requireOwner(owner, scope ?? owner, userId, planId);
   return userId;
 }

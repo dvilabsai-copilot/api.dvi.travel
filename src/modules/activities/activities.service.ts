@@ -1,5 +1,4 @@
-import { authorizeWalletActor } from '../auth/booking-wallet.policy';
-import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
+import { authorizeWalletActor, bookingWalletScope } from '../auth/booking-wallet.policy';
 // FILE: src/modules/activities/activities.service.ts
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -1170,13 +1169,10 @@ availableDate: selectedDate ? fmtDateISO(selectedDate) : null,
   }
 
   async getStorefrontAgents(user: any) {
-    const role = getRoleId(user);
-    const ownOnly = role === SystemRole.AGENT || role === SystemRole.VEHICLE_AGENT;
-    const agentId = Number(user?.agentId ?? user?.agent_id);
-    if (ownOnly) authorizeWalletActor(user, agentId, 0);
+    const agentId = bookingWalletScope(user, 0);
     const rows = await this.prisma.dvi_agent.findMany({
       where: {
-        ...(ownOnly ? { agent_ID: agentId } : {}),
+        ...(agentId !== null ? { agent_ID: agentId } : {}),
         deleted: 0,
         status: 1,
       },

@@ -94,3 +94,11 @@ test('a standalone activity cannot debit a different agent or trust a posted cre
   const activities = Object.create(ActivitiesService.prototype);
   await assert.rejects(activities.createStorefrontBooking({ agentId: 23, createdby: 1 }, agent), ForbiddenException);
 });
+
+test('ordinary agency staff stay scoped even on an assigned plan, legacy experts keep delegation', async () => {
+  const staff = { ...agent, role: 3, agentId: 23, staffId: plan.staff_id };
+  await assert.rejects(access.authorizeBooking(41, staff, 'confirm', 8), ForbiddenException);
+  assert.throws(() => authorizeWalletActor(staff, 8, 0), ForbiddenException);
+  assert.equal(authorizeWalletActor(staff, 23, 0), staff.userId);
+  assert.equal(authorizeWalletActor(legacy, 8, 0), legacy.userId);
+});
