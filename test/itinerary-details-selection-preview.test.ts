@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BadRequestException } from '@nestjs/common';
-import { ItineraryDetailsService } from '../src/modules/itineraries/itinerary-details.service';
+import { displayMarginGst, ItineraryDetailsService } from '../src/modules/itineraries/itinerary-details.service';
+
+test('vehicle breakdown respects saved margin GST at a half-paise tie without masking pricing errors', () => {
+  const beforeGst = 21675 + 1083.75 + 1820.70;
+  const saved = { vendor_margin_gst_amount: 91.03, vehicle_grand_total: 24670.48 };
+  assert.equal(displayMarginGst(91.04, beforeGst, saved), 91.03);
+  assert.equal(displayMarginGst(91.03, beforeGst, saved), 91.03);
+  assert.equal(displayMarginGst(91.04, beforeGst, {}), 91.04);
+  assert.equal(displayMarginGst(91.04, beforeGst, { ...saved, vendor_margin_gst_amount: NaN }), 91.04);
+  assert.equal(displayMarginGst(91.04, beforeGst, { ...saved, vehicle_grand_total: 0 }), 91.04);
+  assert.equal(displayMarginGst(91.04, beforeGst + 1, saved), 91.04);
+  assert.equal(displayMarginGst(90, beforeGst, saved), 90);
+});
 
 test('saved hotel pricing uses the persisted recommendation when availability still shows Own Stay', async (t) => {
   const quoteId = 'DVI202607282';

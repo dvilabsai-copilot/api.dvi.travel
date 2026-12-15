@@ -105,6 +105,18 @@ function roundCurrency(value: number): number {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
 
+// Vehicle pricing saves half-paise ties with toFixed(2). Only use that saved GST
+// when it explains a one-paise difference and reconciles the quoted price.
+export function displayMarginGst(calculated: number, beforeGst: number,
+  saved: { vendor_margin_gst_amount?: number | null; vehicle_grand_total?: number | null }): number {
+  const gst = saved.vendor_margin_gst_amount;
+  const total = saved.vehicle_grand_total;
+  if (gst == null || !Number.isFinite(gst) || gst < 0 || total == null || !Number.isFinite(total) || total <= 0) return calculated;
+  const stored = roundCurrency(gst);
+  return roundCurrency(Math.abs(stored - calculated)) === 0.01 &&
+    roundCurrency(beforeGst + stored) === roundCurrency(total) ? stored : calculated;
+}
+
 function buildVehicleOfferKey(row: any): string {
   const assignedEligibleId =
     Number(row?.itineary_plan_assigned_status || 0) === 1
@@ -6572,7 +6584,9 @@ isAssigned:
         vendorMarginPercentage,
         vendorMarginAmount,
         vendorMarginGstPercentage,
-        vendorMarginGstAmount,
+        vendorMarginGstAmount: vendorMarginGstType === 2
+          ? displayMarginGst(vendorMarginGstAmount, subtotal + vehicleGstAmount + vendorMarginAmount, eligAny)
+          : vendorMarginGstAmount,
         grandTotal,
 
  // KM columns for the UI card

@@ -1,4 +1,4 @@
-import { restoreApprovedRouteParking, syncApprovedRouteParking, type ParkingPriceSnapshot } from '../engines/helpers/approved-route-parking';
+import { restoreApprovedRouteParking, savedRouteParking, syncApprovedRouteParking, type ParkingPriceSnapshot } from '../engines/helpers/approved-route-parking';
 import type { ManualFitSnapshot } from './manual-ai-fit.service';
 import { withManualFitAdmission } from './manual-fit-admission';
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
@@ -111,8 +111,10 @@ export function proposedMapStops(day: ApprovedDay['day'], proposed: ApprovedDay[
   ];
 }
 
-function previewRows(rows: PlannedRebuild, days: (ApprovedDay & { routeOnly: boolean })[], names: Map<number, string>, includeMap = false) {
+function previewRows(rows: PlannedRebuild, days: (ApprovedDay & { routeOnly: boolean })[], names: Map<number, string>,
+  options: { includeMap?: boolean; fleet?: Awaited<ReturnType<typeof protectedItineraryState>>['fleet'] } = {}) {
   return days.map(({ day, policy, proposed, warnings, routeOnly }) => {
+    const parking = rows.parking.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0);
     const venues = new Map(day.candidates.map(venue => [venue.id, venue]));
     const timeline = rows.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
       .sort((a, b) => a.hotspot_order! - b.hotspot_order!);
@@ -121,7 +123,7 @@ function previewRows(rows: PlannedRebuild, days: (ApprovedDay & { routeOnly: boo
     return {
       day: day.day, date: day.date, route: day.route, deadline: day.deadline, target: policy.target, margin: policy.minutes,
       destination: day.points.at(-1)?.name, pickup: day.points[0]?.name, warnings,
-      ...(includeMap && { mapStops: proposedMapStops(day, proposed,
+      ...(options.includeMap && { mapStops: proposedMapStops(day, proposed,
         timeline[0]?.hotspot_start_time ? approvedWallClock(timeline[0].hotspot_start_time) : day.start) }),
       arrival: arrival ? approvedWallClock(arrival.hotspot_end_time!) : null, plannedArrival: proposed.arrival,
       timeline: timeline.map(row => {
@@ -142,8 +144,8 @@ function previewRows(rows: PlannedRebuild, days: (ApprovedDay & { routeOnly: boo
         road: isTravel && row.hotspot_traveling_time ? approvedWallClock(row.hotspot_traveling_time) : null };
       }),
       entry: timeline.reduce((total, row) => total + (row.hotspot_amout ?? 0), 0),
-      parking: rows.parking.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
-        .reduce((total, row) => total + (row.parking_charges_amt ?? 0), 0),
+      parking: options.fleet ? savedRouteParking(day.routeId, options.fleet, parking)
+        : parking.reduce((total, row) => total + (row.parking_charges_amt ?? 0), 0),
     };
   });
 }
@@ -273,6 +275,7 @@ export class ItineraryApprovalService {
     const before = selectRebuildRows(all, routeIds, true);
     const fingerprint = approvalHash([baseline, prices, freshDays.map(({ day, validation }) => ({ day, validation })), requiredIds, intelligence.current?.id]);
     return { manualFit: 'fit' in saved ? saved.fit : undefined, plan, stateHash: state.hash, quote, draft, before, routeIds, allIds, freshDays, fingerprint, baseline,
+      fleet: draft.kind === 'manual-fit' ? state.fleet : undefined,
       untouchedHash: approvalHash(selectRebuildRows(all, routeIds, false)),
       reserve: draft.kind === 'stay' ? new Set(requiredIds) : undefined,
       requiredInScope, must, required, preference: saved.preference, ratings: intelligence.approved,
@@ -364,7 +367,8 @@ export class ItineraryApprovalService {
       context_hash: fingerprint, request: destinationJson({ draft, planId: loaded.plan.itinerary_plan_ID, fingerprint }),
       ...(days[0]?.mappedLegs && { snapshot: destinationJson({ mappedLegs: days[0].mappedLegs }) }) } });
     return { state: 'review', id: review.id, expiresAt: new Date(review.created_at.getTime() + REVIEW_MINUTES * 60000),
-      before: previewRows(loaded.before, days, names), after: previewRows(planned, days, names, draft.kind === 'manual-fit'), apiRequests: 0 };
+      before: previewRows(loaded.before, days, names, { fleet: loaded.fleet }),
+      after: previewRows(planned, days, names, { includeMap: draft.kind === 'manual-fit' }), apiRequests: 0 };
   }
 
   async apply(quote: string, reviewId: number, actor: number, manualFitConfirmed = false) {
