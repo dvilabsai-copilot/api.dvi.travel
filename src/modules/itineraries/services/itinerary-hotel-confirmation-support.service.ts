@@ -1,3 +1,5 @@
+import { requireOwner } from '../../auth/booking-wallet.policy';
+import { lockBookingOwner } from '../policies/booking-owner';
 // FILE: src/modules/itineraries/services/itinerary-hotel-confirmation-support.service.ts
 
 import { Injectable, BadRequestException } from '@nestjs/common';
@@ -751,13 +753,17 @@ export class ItineraryHotelConfirmationSupportService {
     const details = await this.itineraryDetails.getItineraryDetails(plan.itinerary_quote_ID);
     const cost = details.costBreakdown;
     const debitAmount = Number(cost?.netPayable || 0);
-    const walletInfo = await this.getAgentWalletBalance(dto.agent);
+    const owner = requireOwner(plan.agent_id, dto.agent, userId, dto.itinerary_plan_ID);
+    const walletInfo = await this.getAgentWalletBalance(owner);
 
     await this.prisma.$transaction(async (tx) => {
-      if (dto.hotel_bookings?.some(isTboBatchBooking)) {
-        await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details
-          WHERE itinerary_plan_ID = ${baseResult.itinerary_plan_ID} FOR UPDATE`;
-      }
+      await lockBookingOwner(tx, dto.itinerary_plan_ID, owner, plan.itinerary_quote_ID!, userId);
+      const confirmed = await tx.dvi_confirmed_itinerary_plan_details.findFirst({
+        where: { confirmed_itinerary_plan_ID: baseResult.confirmed_itinerary_plan_ID,
+          itinerary_plan_ID: dto.itinerary_plan_ID, deleted: 0 },
+        select: { agent_id: true },
+      });
+      requireOwner(owner, confirmed?.agent_id, userId, dto.itinerary_plan_ID);
       const existingDebit = await tx.dvi_cash_wallet.findFirst({
         where: {
           transaction_id: plan.itinerary_quote_ID,
@@ -766,9 +772,11 @@ export class ItineraryHotelConfirmationSupportService {
         },
       });
 
-      if (!existingDebit) {
+      if (existingDebit) {
+        requireOwner(owner, existingDebit.agent_id, userId, dto.itinerary_plan_ID);
+      } else {
         const currentAgentWallet = await tx.dvi_agent.findUnique({
-          where: { agent_ID: dto.agent },
+          where: { agent_ID: owner },
           select: {
             total_cash_wallet: true,
           },
@@ -777,9 +785,18 @@ export class ItineraryHotelConfirmationSupportService {
         const resolvedCashBalance = storedCashBalance > 0 ? storedCashBalance : Number(walletInfo.balance || 0);
         const nextCashBalance = resolvedCashBalance - Number(debitAmount || 0);
 
+        if (nextCashBalance < 0) throw new BadRequestException('Insufficient wallet balance.');
+        const claim = await tx.dvi_agent.updateMany({
+          where: { agent_ID: owner, total_cash_wallet: new Prisma.Decimal(storedCashBalance) },
+          data: {
+            total_cash_wallet: new Prisma.Decimal(nextCashBalance),
+          },
+        });
+        if (claim.count !== 1) throw new BadRequestException('Wallet balance changed. Refresh and retry.');
+
         await tx.dvi_cash_wallet.create({
           data: {
-            agent_id: dto.agent,
+            agent_id: owner,
             transaction_date: new Date(),
             transaction_amount: debitAmount,
             transaction_type: 2,
@@ -789,13 +806,6 @@ export class ItineraryHotelConfirmationSupportService {
             createdon: new Date(),
             status: 1,
             deleted: 0,
-          },
-        });
-
-        await tx.dvi_agent.update({
-          where: { agent_ID: dto.agent },
-          data: {
-            total_cash_wallet: new Prisma.Decimal(nextCashBalance),
           },
         });
       }
@@ -827,7 +837,7 @@ export class ItineraryHotelConfirmationSupportService {
         await tx.dvi_accounts_itinerary_details.create({
           data: {
             itinerary_plan_ID: baseResult.itinerary_plan_ID,
-            agent_id: dto.agent,
+            agent_id: owner,
             staff_id: Number(plan.staff_id || 0),
             confirmed_itinerary_plan_ID: baseResult.confirmed_itinerary_plan_ID,
             itinerary_quote_ID: plan.itinerary_quote_ID,

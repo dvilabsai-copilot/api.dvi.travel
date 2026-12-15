@@ -1,3 +1,4 @@
+import { authorizeWalletActor } from '../auth/booking-wallet.policy';
 // FILE: src/itineraries/itineraries.controller.ts
 // Fixes Prisma error by:
 // 1) Moving @Get(':id') to the VERY END (so it wont swallow /customer-info, /confirmed, etc.)
@@ -2184,7 +2185,8 @@ async exportToExcel(
   @ApiOkResponse({
     description: 'Returns quotation number, agent name, and wallet balance',
   })
-  async getCustomerInfoForm(@Param('planId', ParseIntPipe) planId: number) {
+  async getCustomerInfoForm(@Param('planId', ParseIntPipe) planId: number, @Req() req: Request) {
+    await this.itineraryAccessService.assertCanViewPlan(planId, (req as any).user);
     return this.svc.getCustomerInfoForm(planId);
   }
 
@@ -2192,7 +2194,8 @@ async exportToExcel(
   @ApiOperation({ summary: 'Check agent wallet balance' })
   @ApiParam({ name: 'agentId', example: 3, description: 'Agent ID' })
   @ApiOkResponse({ description: 'Returns agent wallet balance and sufficiency status' })
-  async checkWalletBalance(@Param('agentId', ParseIntPipe) agentId: number) {
+  async checkWalletBalance(@Param('agentId', ParseIntPipe) agentId: number, @Req() req: Request) {
+    authorizeWalletActor((req as any).user, agentId, 0);
     return this.svc.checkWalletBalance(agentId);
   }
 
@@ -2263,8 +2266,10 @@ async confirmQuotation(
   @Body() dto: ConfirmQuotationDto,
   @Req() req: Request,
 ) {
-  this.itineraryAccessService.assertVehicleAgentHotelMutation((req as any).user);
-  await this.itineraryAccessService.assertCanEditPlan(Number(dto.itinerary_plan_ID), (req as any).user);
+  const { owner } = await this.itineraryAccessService.authorizeBooking(
+    Number(dto.itinerary_plan_ID), (req as any).user, 'confirm', dto.agent,
+  );
+  dto.agent = owner;
   const confirm = () => this.confirmQuotationForRequest(dto, req);
   return dto.hotel_bookings?.some(isTboBatchBooking)
     ? this.svc.withSplitVsrConfirmationLock(dto, confirm)
@@ -2321,6 +2326,7 @@ const clientIp = String(
           baseResult,
           dto,
           clientIp,
+          actor.id,
         );
   } else {
     const confirmedPlanId = Number(
@@ -2380,8 +2386,10 @@ const clientIp = String(
   @Post('manual-confirm-quotation')
   @ApiOperation({ summary: 'Confirm a manually held package without supplier booking APIs' })
   async manualConfirmQuotation(@Body() dto: ConfirmQuotationDto, @Req() req: Request) {
-    this.itineraryAccessService.assertVehicleAgentHotelMutation((req as any).user);
-    await this.itineraryAccessService.assertCanEditPlan(Number(dto.itinerary_plan_ID), (req as any).user);
+    const { owner } = await this.itineraryAccessService.authorizeBooking(
+      Number(dto.itinerary_plan_ID), (req as any).user, 'confirm', dto.agent,
+    );
+    dto.agent = owner;
     const groupType = Number((dto as any).selectedGroupType || dto.hotel_group_type || 0);
     return this.hotelBlockingService.withSplitVsrHoldConfirmationLock(Number(dto.itinerary_plan_ID), groupType,
       () => this.confirmHeldQuotation(dto, req, groupType));
@@ -2412,7 +2420,7 @@ const clientIp = String(
       ...dto,
       hotel_bookings: [],
       manualHotelHoldWorkflow: true,
-    } as ConfirmQuotationDto);
+    } as ConfirmQuotationDto, actor.id);
     const confirmedPlanId = Number(baseResult?.confirmed_itinerary_plan_ID || 0);
     const confirmedHotelDetails = confirmedPlanId > 0
       ? await this.svc.getConfirmedItineraryDetails(confirmedPlanId)
@@ -2453,8 +2461,11 @@ const clientIp = String(
   @ApiOperation({ summary: 'Cancel a confirmed itinerary' })
   @ApiBody({ type: CancelItineraryDto })
   @ApiOkResponse({ description: 'Itinerary cancelled successfully' })
-  async cancelItinerary(@Body() dto: CancelItineraryDto) {
-    return this.svc.cancelItinerary(dto);
+  async cancelItinerary(@Body() dto: CancelItineraryDto, @Req() req: Request) {
+    const { owner, userId } = await this.itineraryAccessService.authorizeBooking(
+      Number(dto.itinerary_plan_ID), (req as any).user, 'cancel',
+    );
+    return this.svc.cancelItinerary(dto, userId, owner);
   }
 
   @Get(':planId/cancellation-options')

@@ -16,6 +16,7 @@ import {
 } from '../../common/utils/agent-code.util';
 
 type WalletActor = {
+  userId?: number | string;
   role?: number | string;
   roleID?: number | string;
   isImpersonating?: boolean;
@@ -1723,7 +1724,8 @@ private async addWallet(
   body: { amount: number; remark: string },
   actor: WalletActor,
 ) {
-  if (getRoleId(actor) !== SystemRole.ADMIN || actor?.isImpersonating) {
+  const actorId = Number(actor?.userId);
+  if (getRoleId(actor) !== SystemRole.ADMIN || actor?.isImpersonating || !Number.isSafeInteger(actorId) || actorId <= 0) {
     throw new ForbiddenException('Only Super Admin can add manual wallet credits.');
   }
 
@@ -1811,6 +1813,7 @@ private async addWallet(
   addValue(amountCol, input.amount);
   addValue(remarkCol, input.remark);
   addValue(typeCol, 1);
+  addValue(this.pickColumn(columns, ['createdby', 'created_by', 'createdBy'], 'createdby'), actorId);
   addValue(deletedCol, 0);
   addValue(statusCol, 1);
   addNow(createdCol);

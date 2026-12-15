@@ -1,3 +1,5 @@
+import { requireOwner } from '../../auth/booking-wallet.policy';
+import { lockBookingOwner } from '../policies/booking-owner';
 // FILE: src/modules/itineraries/services/itinerary-confirmation.service.ts
 
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
@@ -102,8 +104,7 @@ export class ItineraryConfirmationService {
   private formatDateOnly(...args: any[]) { return this.call('formatDateOnly', ...args); }
   private copyDraftToConfirmed(...args: any[]) { return this.call('copyDraftToConfirmed', ...args); }
 
-  async confirmQuotation(dto: ConfirmQuotationDto) {
- const userId = 1; // TODO: Get from authenticated user
+  async confirmQuotation(dto: ConfirmQuotationDto, userId: number) {
     const manualHotelHoldWorkflow = Boolean((dto as any).manualHotelHoldWorkflow);
 
  // 1. Get plan details and cost breakdown
@@ -116,6 +117,7 @@ export class ItineraryConfirmationService {
     }
 
     if (await hasNoVehicleInDraftChain(this.prisma, dto.itinerary_plan_ID)) throw new BadRequestException('No Vehicle local test drafts cannot be confirmed.');
+    const owner = requireOwner(plan.agent_id, dto.agent, userId, dto.itinerary_plan_ID);
     const itineraryStartDate = this.formatDateOnly(plan.trip_start_date_and_time);
     const todayDate = this.formatDateOnly(new Date());
     if (itineraryStartDate && todayDate && itineraryStartDate < todayDate) {
@@ -134,7 +136,7 @@ export class ItineraryConfirmationService {
     const confirmationLookup = {
       where: { itinerary_plan_ID: dto.itinerary_plan_ID, deleted: 0 },
       orderBy: { confirmed_itinerary_plan_ID: 'desc' as const },
-      select: { confirmed_itinerary_plan_ID: true },
+      select: { confirmed_itinerary_plan_ID: true, agent_id: true },
     };
     const existingConfirmationResult = (confirmedPlanId: number) => ({
       success: true,
@@ -146,7 +148,7 @@ export class ItineraryConfirmationService {
     });
     const splitVsrBooking = dto.hotel_bookings?.some(isTboBatchBooking);
     const checkWallet = async (required: number) => {
-      const walletInfo = await this.getAgentWalletBalance(dto.agent);
+      const walletInfo = await this.getAgentWalletBalance(owner);
       if (walletInfo.balance < required) {
         const message = 'Insufficient wallet balance. Required: ' + required + ', Available: ' + walletInfo.balance;
         throw new BadRequestException(splitVsrBooking ? {
@@ -157,6 +159,7 @@ export class ItineraryConfirmationService {
     };
     const existingConfirmedPlan = await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst(confirmationLookup);
     if (existingConfirmedPlan) {
+      requireOwner(owner, existingConfirmedPlan.agent_id, userId, dto.itinerary_plan_ID);
       if (splitVsrBooking && plan.itinerary_quote_ID) {
         const details = await this.itineraryDetails.getItineraryDetails(plan.itinerary_quote_ID);
         await checkWallet(details.costBreakdown.netPayable);
@@ -337,12 +340,12 @@ export class ItineraryConfirmationService {
 
  // 3. Start Transaction
     return await this.prisma.$transaction(async (tx) => {
-      if (effectiveProviderHotelBookings.some(isTboBatchBooking)) {
-        // Concurrent confirmations must share the same provisional plan and supplier attempts.
-        await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details
-          WHERE itinerary_plan_ID = ${dto.itinerary_plan_ID} FOR UPDATE`;
-        const concurrentPlan = await tx.dvi_confirmed_itinerary_plan_details.findFirst(confirmationLookup);
-        if (concurrentPlan) return existingConfirmationResult(concurrentPlan.confirmed_itinerary_plan_ID);
+      await lockBookingOwner(tx, dto.itinerary_plan_ID, owner, quoteId, userId);
+      const concurrentPlan = await tx.dvi_confirmed_itinerary_plan_details.findFirst(confirmationLookup);
+      if (concurrentPlan) {
+        requireOwner(owner, concurrentPlan.agent_id, userId, dto.itinerary_plan_ID);
+        if (!hasHotelBookings) throw new BadRequestException('Quotation is already confirmed');
+        return existingConfirmationResult(concurrentPlan.confirmed_itinerary_plan_ID);
       }
  // In the manual-hold workflow, reserve the payment against the exact active
  // holds inside the same transaction that debits the wallet. The expiry
@@ -356,7 +359,7 @@ export class ItineraryConfirmationService {
  // For hotel-booking flow this is deferred until all providers succeed.
       if (!hasHotelBookings) {
         const currentAgentWallet = await tx.dvi_agent.findUnique({
-          where: { agent_ID: dto.agent },
+          where: { agent_ID: owner },
           select: {
             total_cash_wallet: true,
           },
@@ -365,9 +368,10 @@ export class ItineraryConfirmationService {
         const resolvedCashBalance = storedCashBalance > 0 ? storedCashBalance : Number(walletInfo.balance || 0);
         const nextCashBalance = resolvedCashBalance - Number(cost.netPayable || 0);
 
+        if (nextCashBalance < 0) throw new BadRequestException('Insufficient wallet balance.');
         const walletClaim = await tx.dvi_agent.updateMany({
           where: {
-            agent_ID: dto.agent,
+            agent_ID: owner,
             total_cash_wallet: new Prisma.Decimal(storedCashBalance),
           },
           data: { total_cash_wallet: new Prisma.Decimal(nextCashBalance) },
@@ -378,7 +382,7 @@ export class ItineraryConfirmationService {
 
         await tx.dvi_cash_wallet.create({
           data: {
-            agent_id: dto.agent,
+            agent_id: owner,
             transaction_date: new Date(),
             transaction_amount: cost.netPayable,
  transaction_type: 2, // Debit
@@ -397,7 +401,7 @@ export class ItineraryConfirmationService {
       const confirmedPlan = await tx.dvi_confirmed_itinerary_plan_details.create({
         data: {
           itinerary_plan_ID: plan.itinerary_plan_ID,
-          agent_id: dto.agent,
+          agent_id: owner,
           staff_id: plan.staff_id || 0,
           location_id: plan.location_id || 0n,
           arrival_location: plan.arrival_location,
@@ -477,7 +481,7 @@ transport_early_arrival_rest_minutes: (plan as any).transport_early_arrival_rest
         data: {
           confirmed_itinerary_plan_ID: confirmedPlanId,
           itinerary_plan_ID: dto.itinerary_plan_ID,
-          agent_id: dto.agent,
+          agent_id: owner,
           primary_customer: 1,
  customer_type: 1, // Adult
           customer_salutation: primaryCustomerSalutation,
@@ -507,7 +511,7 @@ transport_early_arrival_rest_minutes: (plan as any).transport_early_arrival_rest
               data: {
                 confirmed_itinerary_plan_ID: confirmedPlanId,
                 itinerary_plan_ID: dto.itinerary_plan_ID,
-                agent_id: dto.agent,
+                agent_id: owner,
                 primary_customer: 0,
  customer_type: 1, // Adult
                 customer_salutation: additionalAdultPassengerTitles[i] || '',
@@ -531,7 +535,7 @@ transport_early_arrival_rest_minutes: (plan as any).transport_early_arrival_rest
               data: {
                 confirmed_itinerary_plan_ID: confirmedPlanId,
                 itinerary_plan_ID: dto.itinerary_plan_ID,
-                agent_id: dto.agent,
+                agent_id: owner,
                 primary_customer: 0,
  customer_type: 2, // Child
                 customer_name: dto.child_name[i],
@@ -554,7 +558,7 @@ transport_early_arrival_rest_minutes: (plan as any).transport_early_arrival_rest
               data: {
                 confirmed_itinerary_plan_ID: confirmedPlanId,
                 itinerary_plan_ID: dto.itinerary_plan_ID,
-                agent_id: dto.agent,
+                agent_id: owner,
                 primary_customer: 0,
  customer_type: 3, // Infant
                 customer_name: dto.infant_name[i],
@@ -581,7 +585,7 @@ transport_early_arrival_rest_minutes: (plan as any).transport_early_arrival_rest
         await tx.dvi_accounts_itinerary_details.create({
           data: {
             itinerary_plan_ID: dto.itinerary_plan_ID,
-            agent_id: dto.agent,
+            agent_id: owner,
             staff_id: plan.staff_id || 0,
             confirmed_itinerary_plan_ID: confirmedPlanId,
             itinerary_quote_ID: plan.itinerary_quote_ID,

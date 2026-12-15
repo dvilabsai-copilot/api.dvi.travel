@@ -80,7 +80,7 @@ test('manual confirmation uses hotel_group_type throughout and stops before conf
   const calls: string[] = [];
   let holdExists = false;
   const controller = Object.assign(Object.create(ItinerariesController.prototype), {
-    itineraryAccessService: { assertVehicleAgentHotelMutation() {}, async assertCanEditPlan() {} },
+    itineraryAccessService: { async authorizeBooking() { return { owner: 7, userId: 91 }; } },
     hotelBlockingService: {
       async withSplitVsrHoldConfirmationLock(_planId: number, _group: number, work: () => Promise<unknown>) { return work(); },
       async assertPlanReady(planId: number, group: number) {
@@ -91,11 +91,11 @@ test('manual confirmation uses hotel_group_type throughout and stops before conf
       async assertOfflinePaymentAcknowledgements(_planId: number, group: number) { calls.push(`ack:${group}`); },
       async finalizePaidProviderHolds(_planId: number, group: number) { calls.push(`finalize:${group}`); },
     },
-    svc: { async confirmQuotation() { calls.push('confirm'); return { itinerary_plan_ID: 12032 }; } },
+    svc: { async confirmQuotation(dto: any, id: number) { assert.equal(id, 91); assert.equal(dto.agent, 7); calls.push('confirm'); return { itinerary_plan_ID: 12032 }; } },
     bookingConfirmationEmailNotifier: { async sendBookingConfirmationNotifications() { calls.push('notify'); } },
   }) as ItinerariesController;
   const dto = { itinerary_plan_ID: 12032, hotel_group_type: '3' } as Parameters<ItinerariesController['manualConfirmQuotation']>[0];
-  const request = { user: { role: 1 } } as unknown as Parameters<ItinerariesController['manualConfirmQuotation']>[1];
+  const request = { user: { role: 1, userId: 91 } } as unknown as Parameters<ItinerariesController['manualConfirmQuotation']>[1];
   await assert.rejects(controller.manualConfirmQuotation(dto, request), /No active hotel holds/);
   assert.deepEqual(calls, ['ready:3']);
   holdExists = true;

@@ -31,7 +31,7 @@ test('hotel booking fulfillment preserves the external-stay-only response', asyn
   const baseResult = { confirmed_itinerary_plan_ID: 7, message: 'confirmed' };
   const result = await createService().processConfirmationWithTboBookings(
     baseResult,
-    { itinerary_plan_ID: 99, hotel_bookings: [{ provider: 'external' }] } as any,
+    { itinerary_plan_ID: 99, hotel_bookings: [{ provider: 'external' }] } as any, '127.0.0.1', 651,
   );
 
   assert.equal(result.success, true);

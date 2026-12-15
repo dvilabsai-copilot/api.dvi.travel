@@ -62,8 +62,8 @@ export class ItineraryHotelBookingFulfillmentService {
     baseResult: any,
     dto: ConfirmQuotationDto,
     endUserIp: string = process.env.TBO_END_USER_IP || '134.209.145.185',
+    userId: number,
   ) {
- const userId = 1; // TODO: Get from authenticated user
     const mergedHotelBookings = this.pruneHotelBookingsCoveredByMultiNight(
       this.mergeConsecutiveSupplierHotelBookings(dto.hotel_bookings || []),
     );
