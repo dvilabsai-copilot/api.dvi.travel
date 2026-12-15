@@ -2609,8 +2609,12 @@ timingStepStartedAt =
   }
 
   private airportTransferUpdate(itinerary: any, routeId?: number) {
-    const day = routeId && itinerary?.days?.find((d: any) => Number(d.id) === routeId);
-    return day ? { airportTransfer: { day, vehicles: itinerary.vehicles } } : {};
+    if (!routeId || !itinerary?.days) return {};
+    const index = itinerary.days.findIndex((d: any) => Number(d.id) === routeId);
+    if (index < 0) return {};
+    return { airportTransfer: {
+      day: itinerary.days[index], arrivalDay: itinerary.days[index - 1], vehicles: itinerary.vehicles,
+    } };
   }
 
   private async selectHotelIntentUnlocked(data: any) {

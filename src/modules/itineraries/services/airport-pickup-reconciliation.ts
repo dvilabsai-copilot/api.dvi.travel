@@ -3,6 +3,7 @@ import type { HotspotEngineService } from '../engines/hotspot-engine.service';
 import type { Prisma } from '@prisma/client';
 import { isPlanAirportDepartureRoute, readMorningRouteClock } from '../engines/helpers/timeline-arrival-hotel-decision.service';
 import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mode';
+import { refreshFinalHotelArrival } from './hotel-arrival-reconciliation';
 
 // Run inside the hotel write so the engine reads the new pickup and a failed
 // verification cannot commit a different hotel against the old transfer.
@@ -20,7 +21,8 @@ export async function refreshAirportPickupAfterHotelEdit(
     where: { itinerary_plan_ID: planId, status: 1, deleted: 0 },
     orderBy: [{ no_of_days: 'desc' }, { itinerary_route_ID: 'desc' }], take: 2,
     select: { itinerary_route_ID: true, vehicle_usage: true, prefer_houseboats: true,
-      next_visiting_location: true, route_start_time: true, via_selected_hotspot_ids: true },
+      next_visiting_location: true, route_start_time: true, via_selected_hotspot_ids: true,
+      route_end_time: true, no_of_days: true },
   });
   if (!night || !hotels.some(h => Number(h.routeId) === night.itinerary_route_ID) ||
       last.vehicle_usage !== 'ACTIVE' || last.prefer_houseboats || night.prefer_houseboats ||
@@ -46,6 +48,7 @@ export async function refreshAirportPickupAfterHotelEdit(
   await engine.rebuildRouteHotspots(tx, planId, undefined, {
     scopeToRouteId: routeId, preserveExistingHotspots: false, requireVerifiedAirportPickup: true,
   });
+  await refreshFinalHotelArrival(tx, planId, night);
   return routeId;
 }
 
