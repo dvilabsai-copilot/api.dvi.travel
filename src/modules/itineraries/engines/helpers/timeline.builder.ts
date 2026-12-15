@@ -23,7 +23,7 @@ import { HotspotDetailRow, RouteRejectionSummary } from "./types";
 import { RefreshmentBuilder } from "./refreshment.builder";
 import { TravelSegmentBuilder } from "./travel-segment.builder";
 import { HotspotSegmentBuilder } from "./hotspot-segment.builder";
-import { HotelTravelBuilder } from "./hotel-travel.builder";
+import { HotelTravelBuilder, isDirectCityTransfer } from "./hotel-travel.builder";
 import { ReturnSegmentBuilder } from "./return-segment.builder";
 import {
   ParkingChargeBuilder,
@@ -7772,7 +7772,7 @@ const hasAttractionOnCurrentRoute = hotspotRows.some(
     Number(row.hotspot_ID || 0) > 0,
 );
 
-const preferStoredRouteDistance =
+const preferTransportRoute =
   Number(plan.itinerary_preference || 0) === 2 &&
   !hotelInfo &&
   !transportOvernightDestination &&
@@ -7788,6 +7788,19 @@ const finalHotelCoords = automaticHotelPoint ?? (hasValidHotelCoords
   : this.hasUsableCoords(overnightDestinationCoords) ? overnightDestinationCoords
   : hasValidDestinationCityCoords ? {lat:Number(destCityCoords!.lat),lon:Number(destCityCoords!.lon)} : undefined);
 const finalOriginCoords = hasValidCurrentCoords ? {lat:Number(currentCoords!.lat),lon:Number(currentCoords!.lon)} : undefined;
+const preferStoredRouteDistance = preferTransportRoute || (
+  Number(plan.itinerary_preference) === 3 && !isHouseboatDay && !didHotelFirstCheckin &&
+  isDirectCityTransfer({
+    routeSource: routeSourceCity,
+    source: sourceCity,
+    destination: finalTravelDestinationName,
+    routeStart: routeStartCoords,
+    origin: finalOriginCoords,
+    hasHotelPoint: !!automaticHotelPoint || !!hasValidHotelCoords,
+    hasSightseeing: hasAttractionOnCurrentRoute,
+    hasVia: hasExplicitViaRouteOnCurrentRoute || viaSelectedIds.length > 0,
+  })
+);
 let mandatoryFinalRoad = undefined as Awaited<ReturnType<MandatoryRoadTransferResolver['resolve']>> | undefined;
 if (useMandatoryRoad && this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(finalTravelDestinationName)) {
   mandatoryFinalRoad = await mandatoryRoadResolver!.resolve(finalOriginCoords, finalHotelCoords,
