@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { DailyOptimizationContextService } from './daily-optimization-context';
-import { arrivalPolicy, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
+import { arrivalPolicy, illustrateManualDetour, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
 import { MAX_DRAFT_STOPS, type DraftRoadContext } from './daily-optimization.types';
 import { approvalHash, itineraryApprovalBaseline, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
 import { ItineraryApprovalService } from './itinerary-approval.service';
@@ -115,7 +115,7 @@ export class ManualAiFitService {
     const saved = day.saved.stops.filter(stop => stop.kind === 'visit' && !day.fixed.some(fixed => fixed.ref === stop.ref))
       .map(stop => Number(stop.ref.slice(1)));
     if (saved.length >= MAX_DRAFT_STOPS || new Set(saved).size !== saved.length) throw new ConflictException('Use exact Preview for this day with repeated visits or a long sightseeing list.');
-    const context = await loadDailyRoadContext(day, false, { explainDetoursFor: selected });
+    const context = await loadDailyRoadContext(day, false, { explainDetoursFor: selected, manualDetour: true });
     const venue = day.candidates.find(item => item.id === selected);
     const rejected = context.ineligible.find(item => item.id === selected);
     if (!venue || rejected || !context.roads || day.blockers.length) {
@@ -129,18 +129,23 @@ export class ManualAiFitService {
         ...(rejected?.admissionUnconfirmed && !venue?.routingHold && !day.blockers.length && context.roads &&
           { admissionRequired: { routeId, date: day.date } }) };
     }
+    const blockedDetour = () => context.detour
+      ? { detour: context.detour, attempt: illustrateManualDetour(context, selected) } : {};
     const baseline = validateDailyDraft(context, []);
     if (baseline.status !== 'verified' && baseline.status !== 'provisional') {
       return { ...date, fits: false, status: baseline.status === 'unavailable' ? 'cannot_verify' as const : 'does_not_fit' as const,
-        apiRequests: 0, reasons: [...baseline.blockers, ...baseline.warnings] };
+        apiRequests: 0, reasons: [...baseline.blockers, ...baseline.warnings], ...blockedDetour() };
     }
-    const exact = strategy === 'keep-order' ? evaluateManualFits(context, saved, selected, [], [])[0] : undefined;
-    if (strategy === 'keep-order' && !exact?.fits) {
+    const ordered = strategy === 'keep-order' || context.detour ? evaluateManualFits(context, saved, selected, [], [])[0] : undefined;
+    const canReorderDetour = saved.length > 1 && saved.every(id => context.eligible.some(stop => stop.id === id));
+    const keepOrder = strategy === 'keep-order' || Boolean(context.detour && (ordered?.fits || !canReorderDetour));
+    const exact = keepOrder ? ordered : undefined;
+    if (keepOrder && !exact?.fits) {
       const outcome = fitOutcome(context, exact, 'DVi found no slot that can keep the scheduled visits in order.');
       if (admission && outcome.status === 'does_not_fit') {
         outcome.reasons.unshift('DVi could not fit the full visit at the confirmed entry time while keeping the day’s commitments.');
       }
-      return { ...date, apiRequests: 0, ...outcome };
+      return { ...date, apiRequests: 0, ...outcome, ...blockedDetour() };
     }
     context.approval = { baseline: await itineraryApprovalBaseline(this.db, planId), preferredIds: [selected],
       prices: await quoteVenuePrices(this.db, day.candidates.map(stop => stop.id)) };
@@ -164,9 +169,9 @@ export class ManualAiFitService {
     const row = await this.db.dvi_destination_planning_runs.findUniqueOrThrow({ where: { id } });
     const outcome = row.result as unknown as Omit<FitOutcome, 'status'> & { status?: FitStatus };
     const result = { ...date, ...outcome, status: outcome.status ?? (outcome.fits ? 'fits' as const : 'does_not_fit' as const), apiRequests };
-    if (!outcome.fits) return result;
+    if (!outcome.fits) return { ...result, ...blockedDetour() };
     const review = await this.approvals.review(quote, { kind: 'manual-fit', id, day: number }, actor);
-    return { ...result, review, ...(admission && { admissionConfirmed: true }) };
+    return { ...result, review, ...(context.detour && { detour: context.detour }), ...(admission && { admissionConfirmed: true }) };
   }
 
   private async generate(context: DraftRoadContext, selected: number, saved: number[], planId: number, actor: number,
@@ -175,7 +180,7 @@ export class ManualAiFitService {
     const ids = new Set([selected, ...saved]);
     const refs = new Set(['start', 'end', ...day.fixed.map(item => item.ref), ...day.vias.map(item => item.ref), ...[...ids].map(id => 'h' + id)]);
     const indexes = roads!.refs.flatMap((ref, i) => refs.has(ref) ? [i] : []);
-    const replaceable = day.candidates.filter(item => saved.includes(item.id) && item.priority >= 3 &&
+    const replaceable = context.detour ? [] : day.candidates.filter(item => saved.includes(item.id) && item.priority >= 3 &&
       item.priority > (day.candidates.find(v => v.id === selected)?.priority ?? Infinity)).map(item => item.id);
     const payload = { selected, saved, replaceable, date: day.date, route: day.route, pickup: day.start, deadline: arrivalPolicy(day).target,
       lunch: day.lunch ? [780, 825] : null, fixed: day.fixed, vias: day.vias.map(via => via.ref),
@@ -232,9 +237,10 @@ export class ManualAiFitService {
     return { legs: legs?.every((leg, i) => leg.km === stops[i].km && leg.minutes === stops[i].roadMinutes) ? legs : null };
   }
 
-  async confirm(planId: number, reviewId: number, actor: number, acknowledged: boolean) {
+  async confirm(planId: number, reviewId: number, actor: number, acknowledged: boolean, acknowledgeDetour = false) {
     const { review, fit } = await this.reviewedFit(planId, reviewId, actor);
     if (fit.removed.length && !acknowledged) throw new BadRequestException('Acknowledge the displayed replacement.');
+    if (fit.context.detour && acknowledgeDetour !== true) throw new BadRequestException('Acknowledge the extra driving beyond the detour limits.');
     return this.approvals.apply(review.scope, reviewId, actor, true);
   }
 }

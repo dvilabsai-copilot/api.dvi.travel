@@ -285,7 +285,13 @@ export class ItineraryApprovalService {
   private async refresh(loaded: Awaited<ReturnType<ItineraryApprovalService['load']>>, automatic = false):
     Promise<(ApprovedDay & { routeOnly: boolean; validation: Validation; roads: DraftRoadContext; profile: ReuseProfile; mappedLegs?: RoutedLeg[] | null })[]> {
     return Promise.all(loaded.freshDays.map(async ({ day, profile, validation, routeOnly }) => {
-      const roads = await loadDailyRoadContext(day, true);
+      const manual = loaded.manualFit;
+      const detour = manual?.context.detour;
+      const roads = await loadDailyRoadContext(day, true, manual && detour
+        ? { explainDetoursFor: manual.selected, manualDetour: true } : undefined);
+      if (detour && approvalHash(detour) !== approvalHash(roads.detour ?? null)) {
+        throw stale('The measured detour changed. Review a fresh preview before confirming.');
+      }
       const fresh = validateDailyDraft(roads, validation.placed, loaded.reserve);
       if (!valid(fresh)) throw stale(`Day ${day.day} failed fresh road validation. ${[...fresh.blockers, ...fresh.skipped.map(item => item.reason), ...fresh.warnings].join(' ')}`.trim());
       if (day.departureKind && (day.departure === null || fresh.proposed!.arrival > day.departure - fresh.policy.minutes)) {

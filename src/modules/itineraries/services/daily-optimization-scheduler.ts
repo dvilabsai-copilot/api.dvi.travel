@@ -15,7 +15,7 @@ const lunchEnd = LUNCH_END_SECONDS / 60;
 const roadCache = new Map<string, { expires: number; matrix: (RoadLeg | null)[][] }>();
 const pendingRoads = new Map<string, ReturnType<typeof tripAdvisorRoadTable>>();
 
-export async function loadDailyRoadContext(day: SavedDay, fresh = false, options?: { explainDetoursFor: number }) {
+export async function loadDailyRoadContext(day: SavedDay, fresh = false, options?: { explainDetoursFor: number; manualDetour?: boolean }) {
   const heldRefs = new Set(day.candidates.filter(candidate => candidate.routingHold).map(candidate => venueRef(candidate.id)));
   const points = day.points.flatMap(item => item.point && !heldRefs.has(item.ref) ? [{ ref: item.ref, point: item.point }] : []);
   const coordinates = points.map(item => item.point);
@@ -38,7 +38,8 @@ export async function loadDailyRoadContext(day: SavedDay, fresh = false, options
       if (!pending && !fresh) pendingRoads.delete(key);
     }
   }
-  return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null, options?.explainDetoursFor);
+  return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null,
+    options?.explainDetoursFor, options?.manualDetour);
 }
 
 export function arrivalPolicy(day: SavedDay) {
@@ -98,7 +99,8 @@ function explainDetourRejection(day: SavedDay, measured: Detour[], limits: { min
   return reasons.join(' ');
 }
 
-export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDetoursFor?: number): DraftRoadContext {
+export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDetoursFor?: number, manualDetour = false): DraftRoadContext {
+  let detour: DraftRoadContext['detour'];
   const travel = lookup(roads);
   const anchors = [START, ...day.vias.map(via => via.ref), END];
   const eligible: EligibleStop[] = [];
@@ -139,6 +141,10 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
         km: Math.max(0, Math.round((before[1] + after[1] - direct[1]) * 10) / 10) }];
     });
     const detours = measuredDetours.filter(leg => leg.minutes <= limits.minutes && leg.km <= limits.km);
+    // Only a manually selected venue may exceed the cap. Never waive incomplete road data.
+    const exception = manualDetour && candidate.id === explainDetoursFor && !missingRoadLeg && !detours.length
+      ? quickestDetour(measuredDetours) : undefined;
+    if (exception) detours.push(exception);
     if (!detours.length) {
       let reason = 'Road travel is unavailable.';
       if (roads) {
@@ -164,9 +170,10 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
       continue;
     }
     const best = quickestDetour(detours);
+    if (exception) detour = { minutes: best.minutes, km: best.km, limitMinutes: limits.minutes, limitKm: limits.km };
     eligible.push({ ...candidate, windows, legs: detours.map(d => d.index), detourMinutes: best.minutes, detourKm: best.km });
   }
-  return { day, roads, eligible, ineligible };
+  return { day, roads, eligible, ineligible, ...(detour && { detour }) };
 }
 
 type DraftVisit = { ref: string; name: string; kind: 'visit' | 'fixed' | 'via' | 'end';
@@ -181,6 +188,75 @@ function timedLeg(leg: RoadLeg, at: number, final: boolean, lunch: boolean) {
   const departPrevious = lunch && overlapsLunch(at * 60, (at + bufferedDriveMinutes) * 60)
     ? LUNCH_END_SECONDS / 60 : at;
   return { departPrevious, arrive: departPrevious + bufferedDriveMinutes, roadMinutes, bufferedDriveMinutes, km };
+}
+
+/** Illustration only. A skipped visit must never disappear from a failed detour preview.
+ * Keep this separate from the validated draft used for review and persistence. */
+export function illustrateManualDetour(context: DraftRoadContext, selected: number) {
+  const { day, roads, detour } = context;
+  const candidate = context.eligible.find(item => item.id === selected);
+  if (!detour || !candidate || !roads || day.blockers.length) return;
+  const travel = lookup(roads);
+  const saved = day.saved.stops;
+  if (saved.filter(stop => stop.kind === 'via').map(stop => stop.ref).join() !== day.vias.map(v => v.ref).join() ||
+      day.fixed.some(fixed => !saved.some(stop => stop.ref === fixed.ref))) return;
+  const ref = venueRef(selected);
+  const path = [START, ...saved.map(item => item.ref), END];
+  let phase = 0;
+  const positions = path.slice(1).flatMap((to, index) => {
+    const allowed = candidate.legs.includes(phase);
+    if (saved[index]?.kind === 'via') phase++;
+    if (!allowed) return [];
+    const direct = travel(path[index], to), before = travel(path[index], ref), after = travel(ref, to);
+    if (!direct || !before || !after) return [];
+    return [{ index, minutes: before[0] + after[0] - direct[0], km: before[1] + after[1] - direct[1] }];
+  });
+  const position = quickestDetour(positions);
+  if (!position) return;
+  path.splice(position.index + 1, 0, ref);
+  type Row = { kind: string; name: string; start: number; end: number; km: number | null;
+    hotspotId?: number; openingWindows?: EligibleStop['windows']; conflict?: string };
+  const rows: Row[] = [];
+  let at = day.start;
+  const waitUntil = (end: number) => {
+    if (day.lunch && at <= lunchStart && end >= lunchEnd) {
+      if (at < lunchStart) rows.push({ kind: 'Wait', name: 'Waiting', start: at, end: lunchStart, km: null });
+      rows.push({ kind: 'Lunch', name: 'Lunch Break', start: lunchStart, end: lunchEnd, km: null });
+      at = lunchEnd;
+    }
+    if (at < end) rows.push({ kind: 'Wait', name: 'Waiting', start: at, end, km: null });
+    at = end;
+  };
+  rows.push({ kind: 'Start', name: day.points.find(p => p.ref === START)?.name ?? day.route.from, start: at, end: at, km: null });
+  for (const [i, to] of path.slice(1).entries()) {
+    const leg = travel(path[i], to);
+    if (!leg) return;
+    const name = day.points.find(p => p.ref === to)?.name ?? day.route.to;
+    const drive = timedLeg(leg, at, to === END, day.lunch);
+    waitUntil(drive.departPrevious);
+    rows.push({ kind: 'Drive', name, start: at, end: drive.arrive, km: drive.km });
+    at = drive.arrive;
+    if (to === END || day.vias.some(v => v.ref === to)) {
+      const late = at - arrivalPolicy(day).target;
+      rows.push({ kind: 'Arrival', name, start: at, end: at, km: null,
+        ...(to === END && late > 0 && { conflict: `${late} min past target` }) });
+      continue;
+    }
+    const id = Number(to.slice(1));
+    const fixed = day.fixed.find(item => item.ref === to);
+    const venue = context.eligible.find(item => item.id === id) ?? day.candidates.find(item => item.id === id);
+    const duration = fixed ? fixed.end - fixed.start : venue?.duration;
+    if (!venue || !duration) return;
+    const slot = fixed ?? visitOptions({ ...venue, duration, preference: undefined, phase: 0 }, at, day.lunch)
+      .filter(v => venue.admissionStart === undefined || v.start === venue.admissionStart).sort((a, b) => a.start - b.start)[0];
+    const conflict = !slot ? 'No valid visit window' : at > slot.start ? `${at - slot.start} min late` : undefined;
+    let start = Math.max(at, slot?.start ?? at);
+    if (!slot && day.lunch && overlapsLunch(start * 60, (start + duration) * 60)) start = lunchEnd;
+    waitUntil(start);
+    at += slot ? slot.end - slot.start : duration;
+    rows.push({ kind: 'Visit', name: venue.name, start, end: at, km: null, hotspotId: id, openingWindows: venue.windows, conflict });
+  }
+  return rows;
 }
 
 /** Validate the saved clock times with the same directional legs and lunch policy as proposals. */

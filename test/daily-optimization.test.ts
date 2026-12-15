@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import type { PrismaService } from '../src/prisma.service';
 import type { DailyOptimizationContextService } from '../src/modules/itineraries/services/daily-optimization-context';
 import { dailyOptimizationAdvice, dailyOptimizationRequest } from '../src/modules/itineraries/services/daily-optimization-luna';
-import { dailyRoadEligibility, optimizeDailyDraft, validateDailyDraft } from '../src/modules/itineraries/services/daily-optimization-scheduler';
+import { dailyRoadEligibility, illustrateManualDetour, optimizeDailyDraft, validateDailyDraft } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import { DailyOptimizationService } from '../src/modules/itineraries/services/daily-optimization.service';
 import { adaptTemplate, resolveTemplateOrder, reusableProfileKey, SightseeingTemplatesService } from '../src/modules/itineraries/services/sightseeing-templates.service';
 import { findAutomaticSequence, invalidateAutomaticSequence, saveAutomaticSequence } from '../src/modules/itineraries/services/itinerary-automatic-reuse';
@@ -218,15 +218,60 @@ test('explains the Fort Kochi detour against the transfer limits for the selecte
     'The quickest measured detour adds 67 min (limit 40 min) and 52.6 km (limit 25 km).');
   assert.deepEqual(dailyRoadEligibility(day, roads, 1), rejected);
 
+  const manual = dailyRoadEligibility(day, roads, 1, true);
+  assert.deepEqual(manual.detour, { minutes: 67, km: 52.6, limitMinutes: 40, limitKm: 25 });
+  assert.equal(evaluateManualFits(manual, [], 1, [], [])[0].fits, true);
+  assert.deepEqual(dailyRoadEligibility(day, roads, 1), rejected);
+
   roads.matrix[2][3] = null;
+  assert.equal(dailyRoadEligibility(day, roads, 1, true).eligible.length, 0);
   assert.equal(dailyRoadEligibility(day, roads, 1).ineligible[0]?.reason,
     'Road data is missing for the leg from Fort Kochi to Casa Montana.');
   assert.equal(dailyRoadEligibility(day, null, 1).ineligible[0]?.reason, 'Road travel is unavailable.');
 
   roads.matrix[2][3] = [118, 98.3];
   const eligible = dailyRoadEligibility(day, roads, 1);
+  assert.deepEqual(dailyRoadEligibility(day, roads, 1, true), eligible);
   assert.deepEqual(eligible, dailyRoadEligibility(day, roads));
   assert.deepEqual(eligible.eligible.map(stop => [stop.detourMinutes, stop.detourKm]), [[40, 25]]);
+});
+
+test('illustrates a late detour without making the skipped stops or missed arrival confirmable', () => {
+  const { day, roads } = fixture([candidate(1, { duration: 90 }), candidate(2, { windows: [{ start: 540, end: 640 }] })],
+    { vias: [], lunch: false, deadline: 760 });
+  day.saved.stops.pop();
+  roads.matrix[0][4] = [130, 110.3];
+  roads.matrix[0][2] = [52, 37.1];
+  roads.matrix[2][4] = [145, 125.7];
+  roads.matrix[0][3] = [60, 56];
+  roads.matrix[2][3] = [70, 75];
+  const context = dailyRoadEligibility(day, roads, 1, true);
+  assert.deepEqual(context.detour, { minutes: 67, km: 52.5, limitMinutes: 40, limitKm: 25 });
+  assert.ok(evaluateManualFits(context, [2], 1, [], []).every(option => !option.fits));
+  const rows = illustrateManualDetour(context, 1)!;
+  assert.deepEqual(rows.filter(r => r.hotspotId).map(r => r.hotspotId), [1, 2]);
+  assert.equal(rows.find(r => r.hotspotId === 2)?.conflict, 'No valid visit window');
+  assert.match(rows.at(-1)!.conflict!, /past target/);
+  assert.deepEqual(illustrateManualDetour(context, 1), rows);
+  assert.equal(day.saved.stops.length, 1);
+  assert.equal(illustrateManualDetour(dailyRoadEligibility(day, roads), 1), undefined);
+  day.candidates[0].hours = 'closed';
+  assert.equal(dailyRoadEligibility(day, roads, 1, true).detour, undefined);
+});
+
+test('manual confirmation requires separate detour consent on the stored review', async t => {
+  const apply = t.mock.fn(async () => 'applied');
+  const db = { dvi_destination_planning_runs: {
+    findFirst: async () => ({ scope: 'quote', request: { planId: 23, draft: { kind: 'manual-fit', id: 41 } } }),
+    findUnique: async () => ({ scope: 'quote', kind: 'manual-ai-fit', snapshot: {
+      planId: 23, removed: [], context: { detour: { minutes: 67, km: 52.5, limitMinutes: 40, limitKm: 25 } },
+    } }),
+  } } as unknown as PrismaService;
+  const service = new ManualAiFitService(db, {} as DailyOptimizationContextService, { apply } as unknown as ItineraryApprovalService);
+  await assert.rejects(service.confirm(23, 42, 7, true), /Acknowledge the extra driving/);
+  assert.equal(apply.mock.callCount(), 0);
+  assert.equal(await service.confirm(23, 42, 7, false, true), 'applied');
+  assert.deepEqual(apply.mock.calls[0].arguments, ['quote', 42, 7, true]);
 });
 
 test('reports an over-limit measurement and a missing leg when both prevent an insertion', () => {
@@ -239,6 +284,7 @@ test('reports an over-limit measurement and a missing leg when both prevent an i
   roads.matrix[1][2] = null;
 
   const withDetails = dailyRoadEligibility(day, roads, 1);
+  assert.deepEqual(dailyRoadEligibility(day, roads, 1, true), withDetails);
   assert.equal(withDetails.ineligible[0]?.reason,
     'The quickest measured detour adds 114 min (limit 70 min) and 7 km (limit 45 km). ' +
     'Road data is missing for the leg from Required stop to Attraction 1.');
