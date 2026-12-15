@@ -182,14 +182,14 @@ export class HotspotOsmService {
     if (result) return matchVenue(result, venue);
   }
 
-  private async searchRows(endpoint: string, name: string, city: string): Promise<OsmRow[] | undefined> {
+  private async searchRows(endpoint: string, name: string, city: string, extraTags: boolean): Promise<OsmRow[] | undefined> {
     this.nextRequest = Date.now() + 1100;
     const url = new URL(endpoint);
     url.searchParams.set('q', name + ', ' + city);
     url.searchParams.set('format', 'jsonv2');
     url.searchParams.set('addressdetails', '1');
     url.searchParams.set('namedetails', '1');
-    url.searchParams.set('extratags', '1');
+    if (extraTags) url.searchParams.set('extratags', '1');
     url.searchParams.set('limit', '5');
     url.searchParams.set('accept-language', 'en');
     const response = await fetch(url, {
@@ -208,13 +208,14 @@ export class HotspotOsmService {
 
   private async search(endpoint: string, name: string, city: string): Promise<SearchResult | undefined> {
     try {
-      let rows = await this.searchRows(endpoint, name, city);
+      // Extra tags can change the returned feature category. Keep other queries unchanged.
+      let rows = await this.searchRows(endpoint, name, city, /\bmuseum\b|\bcathedral$/i.test(name));
       if (rows?.length === 0 && /\sCathedral$/i.test(name)) {
         // One bounded retry, still inside the single in-flight lookup and rate limit.
         const wait = this.nextRequest - Date.now();
         if (wait > 0) await delay(wait);
         const alias = name.replace(/[’‘]/g, "'").replace(/\sCathedral$/i, ' Church');
-        rows = await this.searchRows(endpoint, alias, city);
+        rows = await this.searchRows(endpoint, alias, city, true);
       }
       if (!rows) return;
       const retrievedAt = new Date().toISOString();

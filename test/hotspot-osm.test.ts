@@ -50,7 +50,10 @@ test('pairs an attraction with its nearby building despite conflicting PINs, wit
   const building = { ...site, category: 'building', osm_id: 215998839, lat: '18.5523293', lon: '73.9014785',
     address: { ...site.address, city: 'Kalyani Nagar', postcode: '411011' } };
   let rows = [building, site];
-  const request = t.mock.method(globalThis, 'fetch', async () => Response.json(rows));
+  const request = t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    assert.equal(url.searchParams.has('extratags'), false);
+    return Response.json(rows);
+  });
   const point = await new HotspotOsmService().lookup(palace);
   assert.equal(point?.latitude, site.lat);
   assert.equal(point?.longitude, site.lon);
@@ -129,7 +132,10 @@ test('verifies a single district museum against its linked item, city and nearby
   let area = 'Patna';
   let rows: unknown[] = [site];
   const request = t.mock.method(globalThis, 'fetch', async (url: URL) => {
-    if (url.hostname === 'nominatim.openstreetmap.org') return Response.json(rows);
+    if (url.hostname === 'nominatim.openstreetmap.org') {
+      assert.equal(url.searchParams.get('extratags'), '1');
+      return Response.json(rows);
+    }
     if (url.searchParams.get('ids') === 'Q80484') {
       return Response.json({ entities: { Q80484: { id: 'Q80484', labels: { en: { value: area } } } } });
     }
