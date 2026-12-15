@@ -1,7 +1,34 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Prisma } from '@prisma/client';
-import { restoreApprovedRouteParking, syncApprovedRouteParking, vehicleAmounts } from '../src/modules/itineraries/engines/helpers/approved-route-parking';
+import { restoreApprovedRouteParking, savedRouteParking, syncApprovedRouteParking, vehicleAmounts } from '../src/modules/itineraries/engines/helpers/approved-route-parking';
+
+const active = { status: 1, deleted: 0, vehicle_type_id: 1 };
+const vehicle = { ...active, vehicle_count: 1 };
+const vendor = { ...active, itinerary_plan_vendor_eligible_ID: 1, itineary_plan_assigned_status: 1, vehicle_grand_total: 500 };
+const day = { ...active, itinerary_route_id: 8, itinerary_plan_vendor_eligible_ID: 1, vehicle_parking_charges: 50 };
+
+test('manual review shows saved parking before confirmation and never adds the itemized amount twice', () => {
+  const fleet = { vehicles: [vehicle], vendors: [vendor], vehicleDays: [day] };
+  assert.equal(savedRouteParking(8, fleet, []), 50);
+  const charges = [50, 60].map(parking_charges_amt => ({ vehicle_type: 1, parking_charges_amt }));
+  assert.equal(savedRouteParking(8, { ...fleet, vehicleDays: [{ ...day, vehicle_parking_charges: 110 }] }, charges), 110);
+  assert.equal(savedRouteParking(8, { ...fleet, vehicleDays: [{ ...day, vehicle_parking_charges: 0 }] }, charges), 0);
+  assert.equal(savedRouteParking(9, fleet, charges), 110);
+  assert.equal(savedRouteParking(9, fleet, []), 0);
+});
+
+test('parking uses assigned offer, combines tariffs and quantities once, and keeps unpriced types itemized', () => {
+  const alternative = { ...vendor, itinerary_plan_vendor_eligible_ID: 2, itineary_plan_assigned_status: 0, vehicle_grand_total: 400 };
+  const fleet = { vehicles: [vehicle, vehicle, { ...vehicle, deleted: 1 }, { ...vehicle, vehicle_type_id: 2 }],
+    vendors: [alternative, vendor], vehicleDays: [day, { ...day, vehicle_parking_charges: 10 }, { ...day, deleted: 1 },
+      { ...day, status: 0 }, { ...day, itinerary_route_id: 9 }, { ...day, itinerary_plan_vendor_eligible_ID: 2, vehicle_parking_charges: 35 }] };
+  const charges = [{ vehicle_type: 2, parking_charges_amt: 25 }];
+  assert.equal(savedRouteParking(8, fleet, charges), 145);
+  assert.equal(savedRouteParking(8, fleet, charges), 145);
+  assert.equal(savedRouteParking(8, { ...fleet, vendors: [{ ...vendor, itineary_plan_assigned_status: 0 }, alternative] }, charges), 95);
+  assert.equal(savedRouteParking(8, { ...fleet, vendors: [{ ...vendor, deleted: 1 }] }, charges), 25);
+});
 
 const rates = { vehicle_gst_type: 2, vehicle_gst_percentage: 5, vendor_margin_percentage: 10,
   vendor_margin_gst_type: 2, vendor_margin_gst_percentage: 5 };

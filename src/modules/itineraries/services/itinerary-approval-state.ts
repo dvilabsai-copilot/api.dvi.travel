@@ -88,7 +88,8 @@ export async function loadAppliedItineraryDays(db: Db, quote: string, planId: nu
 export async function protectedItineraryState(db: Db, planId: number) {
   const upper = { itinerary_plan_ID: planId };
   const lower = { itinerary_plan_id: planId };
-  const [plan, routes, confirmed, revision, ...selections] = await Promise.all([
+  const [plan, routes, confirmed, revision, vias, activities, entryCosts, guides, hotels, rooms, blocks, bookings,
+    vehicles, vendors, vehicleDays, ...otherSelections] = await Promise.all([
     db.dvi_itinerary_plan_details.findUnique({ where: upper }),
     db.dvi_itinerary_route_details.findMany({ where: upper, orderBy: { itinerary_route_ID: 'asc' } }),
     db.dvi_confirmed_itinerary_plan_details.count({ where: { ...upper, deleted: 0 } }),
@@ -110,7 +111,11 @@ export async function protectedItineraryState(db: Db, planId: number) {
     db.dvi_itinerary_agent_pricing.findUnique({ where: upper }),
     db.dvi_itinerary_manual_hotspot_displacement.findMany({ where: upper, orderBy: { displacement_ID: 'asc' } }),
   ]);
-  return { plan, routes, confirmed, revision, hash: approvalHash([plan, routes, confirmed, revision, selections]) };
+  // Preserve the existing fingerprint order while reusing the same snapshot for parking previews.
+  const selections = [vias, activities, entryCosts, guides, hotels, rooms, blocks, bookings,
+    vehicles, vendors, vehicleDays, ...otherSelections];
+  return { plan, routes, confirmed, revision, fleet: { vehicles, vendors, vehicleDays },
+    hash: approvalHash([plan, routes, confirmed, revision, selections]) };
 }
 
 export async function itineraryApprovalBaseline(db: Db, planId: number) {
