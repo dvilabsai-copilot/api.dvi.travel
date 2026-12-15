@@ -244,7 +244,8 @@ export function illustrateManualDetour(context: DraftRoadContext, selected: numb
     }
     const id = Number(to.slice(1));
     const fixed = day.fixed.find(item => item.ref === to);
-    const venue = context.eligible.find(item => item.id === id) ?? day.candidates.find(item => item.id === id);
+    const original = day.candidates.find(item => item.id === id);
+    const venue = context.eligible.find(item => item.id === id) ?? original;
     const duration = fixed ? fixed.end - fixed.start : venue?.duration;
     if (!venue || !duration) return;
     const slot = fixed ?? visitOptions({ ...venue, duration, preference: undefined, phase: 0 }, at, day.lunch)
@@ -254,7 +255,8 @@ export function illustrateManualDetour(context: DraftRoadContext, selected: numb
     if (!slot && day.lunch && overlapsLunch(start * 60, (start + duration) * 60)) start = lunchEnd;
     waitUntil(start);
     at += slot ? slot.end - slot.start : duration;
-    rows.push({ kind: 'Visit', name: venue.name, start, end: at, km: null, hotspotId: id, openingWindows: venue.windows, conflict });
+    // Eligible windows can be shortened by pickup, shopping or reservation rules.
+    rows.push({ kind: 'Visit', name: venue.name, start, end: at, km: null, hotspotId: id, openingWindows: original?.windows, conflict });
   }
   return rows;
 }

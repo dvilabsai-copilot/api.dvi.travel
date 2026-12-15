@@ -239,6 +239,7 @@ test('explains the Fort Kochi detour against the transfer limits for the selecte
 test('illustrates a late detour without making the skipped stops or missed arrival confirmable', () => {
   const { day, roads } = fixture([candidate(1, { duration: 90 }), candidate(2, { windows: [{ start: 540, end: 640 }] })],
     { vias: [], lunch: false, deadline: 760 });
+  day.candidates[0].windows = [{ start: 420, end: 1200 }];
   day.saved.stops.pop();
   roads.matrix[0][4] = [130, 110.3];
   roads.matrix[0][2] = [52, 37.1];
@@ -249,6 +250,7 @@ test('illustrates a late detour without making the skipped stops or missed arriv
   assert.deepEqual(context.detour, { minutes: 67, km: 52.5, limitMinutes: 40, limitKm: 25 });
   assert.ok(evaluateManualFits(context, [2], 1, [], []).every(option => !option.fits));
   const rows = illustrateManualDetour(context, 1)!;
+  assert.equal(rows.find(r => r.hotspotId === 1)?.openingWindows?.[0].start, 420);
   assert.deepEqual(rows.filter(r => r.hotspotId).map(r => r.hotspotId), [1, 2]);
   assert.equal(rows.find(r => r.hotspotId === 2)?.conflict, 'No valid visit window');
   assert.match(rows.at(-1)!.conflict!, /past target/);
