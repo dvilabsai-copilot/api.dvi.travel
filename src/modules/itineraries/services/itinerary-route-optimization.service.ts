@@ -1,4 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import { dailyKmLimit, distanceCents } from '../engines/helpers/strict-daily-km.helper';
+import { sharedMandatoryRoadEnabled, mandatoryInteriorWindowFits } from '../engines/helpers/mandatory-road-transfer.helper';
+import { timeToSeconds } from '../engines/helpers/time.helper';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ItineraryRouteRoadMatrix } from './itinerary-route-road-matrix.service';
 import { PrismaService } from '../../../prisma.service';
@@ -8,6 +11,7 @@ import {
 } from './itinerary-route-normalization.service';
 import {
   parseDurationToMinutes,
+  DistanceHelper,
 } from '../engines/helpers/distance.helper';
 import { approvalHash, itineraryAutomaticOptimizationEnabled } from './itinerary-approval-state';
 import { destinationJson } from './destination-intelligence.service';
@@ -88,8 +92,11 @@ export type RouteOptimizationPreview = {
 
   originalRouteLocations: string[];
   originalDistanceKm?: number;
+  originalDistanceUnavailable?: true;
   searchExhaustive?: boolean;
   distanceSource?: 'osrm' | 'stored';
+  distanceBasis?: 'table';
+  originalRouteInfeasible?: true;
 
   fixedArrival: string;
 
@@ -105,11 +112,287 @@ type EvaluatedCandidate = {
   metrics: RouteOptimizationScoreBreakdown;
 };
 
+
+// DVI_MINIMUM_KM_STABLE_SEARCH
+export async function refineManualRoadCandidates(
+  initial: EvaluatedCandidate[],
+  initialOrders: string[][],
+  key: (chain: string[]) => string,
+  neighbors: (seed: string[], limit: number) => string[][],
+  evaluate: (orders: string[][]) => Promise<EvaluatedCandidate[]>,
+  roundLimit: number,
+): Promise<EvaluatedCandidate[]> {
+  const pool = new Map(initial.map(candidate => [key(candidate.routeLocations), candidate]));
+  const attempted = new Set(initialOrders.map(key));
+  const rank = (a: EvaluatedCandidate, b: EvaluatedCandidate) =>
+    a.metrics.totalDistanceKm - b.metrics.totalDistanceKm ||
+    a.metrics.totalTravelMinutes - b.metrics.totalTravelMinutes ||
+    key(a.routeLocations).localeCompare(key(b.routeLocations));
+  let best = [...pool.values()].sort(rank)[0];
+  if (!best) return [];
+  // Bounded multi-pass local improvement, NOT an unbounded global-optimality claim.
+  // Existing evaluator enforces the literal multiset, anchors, protected days,
+  // available driving windows, directional metrics and Location Master pairs.
+  const limit = Math.min(2500, Math.max(1, Math.floor(roundLimit)));
+  for (let round = 0; round < 4; round++) {
+    const orders: string[][] = [];
+    for (const order of neighbors(best.routeLocations.slice(1, -1), limit)) {
+      const id = key(order);
+      if (attempted.has(id)) continue;
+      attempted.add(id);
+      orders.push(order);
+      if (orders.length >= limit) break;
+    }
+    if (!orders.length) break;
+    const beforeKm = best.metrics.totalDistanceKm;
+    for (const candidate of await evaluate(orders)) {
+      const id = key(candidate.routeLocations);
+      const previous = pool.get(id);
+      if (!previous || rank(candidate, previous) < 0) pool.set(id, candidate);
+    }
+    best = [...pool.values()].sort(rank)[0];
+    if (best.metrics.totalDistanceKm >= beforeKm) break;
+  }
+  return [...pool.values()].sort(rank);
+}
+
+
+// DVI_DRAFT_DAILY_KM_POLICY: compare both road estimates and mandatory stored transfers.
+type DraftDailyKmPolicy = { limit: number; master: ReadonlyMap<string, number | null>; coordinate: ReadonlyMap<string, number | null>; sharedRoad: boolean; refreshSeconds: number; roadBufferSeconds: number };
+const draftDailyPairKey = (a: unknown, b: unknown) => JSON.stringify([a,b].map(v => String(v ?? '').trim().toLowerCase().replace(/\s+/g, ' ')));
+function buildDraftMasterKm(rows: readonly {source_location: unknown; destination_location: unknown; distance: unknown}[]): Map<string, number | null> {
+  const result = new Map<string, number | null>();
+  for (const row of rows) {
+    const key = draftDailyPairKey(row.source_location, row.destination_location);
+    const cents = distanceCents(row.distance);
+    const previous = result.get(key);
+    // Save may pick any active exact pair. Conservatively reject ambiguous unsafe data.
+    result.set(key, cents === null || previous === null ? null : Math.max(previous ?? 0, cents));
+  }
+  return result;
+}
+
+// DVI_DRAFT_SAVE_DISTANCE_COMPATIBILITY: the legacy final-transfer engine can
+// use corrected coordinate distance. Check it for feasibility, never ranking.
+function buildDraftCoordinateKm(names: readonly string[],
+  pointFor: (name: string) => {lat:number;lon:number} | undefined,
+  estimate: (a:{lat:number;lon:number},b:{lat:number;lon:number}) => number
+): Map<string, number | null> {
+  const result = new Map<string, number | null>();
+  for (const a of names) for (const b of names) {
+    const key = draftDailyPairKey(a,b);
+    if (key === draftDailyPairKey(a,a)) { result.set(key,0); continue; }
+    const from = pointFor(a), to = pointFor(b);
+    const km = from && to ? estimate(from,to) : NaN;
+    const cents = Number.isFinite(km) && km >= 0 ? Math.round(km*100) : null;
+    result.set(key, cents !== null && Number.isSafeInteger(cents) ? cents : null);
+  }
+  return result;
+}
+
+function draftLegDistances(policy: DraftDailyKmPolicy, from: string, to: string, road: number, interior: boolean): {road:number;master:number;coordinate:number} | null {
+  if (!Number.isFinite(road) || road < 0) return null;
+  const stay = draftDailyPairKey(from,from) === draftDailyPairKey(from,to);
+  if (stay ? road !== 0 : road <= 0) return null;
+  const stored = stay ? 0 : policy.master.get(draftDailyPairKey(from,to));
+  if (stored == null || (!stay && stored <= 0)) return null;
+  // Use road metrics for interior transfers only when the scheduling engine
+  // is configured to use them too. Retain the legacy boundary checks.
+  const coordinate = stay ? 0 : policy.sharedRoad && interior
+    ? Math.round(road*100) : policy.coordinate.get(draftDailyPairKey(from,to));
+  if (coordinate == null || coordinate < 0) return null;
+  return {road:Math.round(road*100),master:stored,coordinate};
+}
+
+function draftDailyKmAllowed(policy: DraftDailyKmPolicy, chain: readonly string[], routes: readonly any[], distances: readonly number[]): boolean {
+  if (chain.length !== routes.length + 1 || distances.length !== routes.length) return false;
+  const totals = new Map<number, {road:number; master:number; coordinate:number}>();
+  const limit = Math.round(policy.limit * 100);
+  for (let i=0; i<routes.length; i++) {
+    const leg = draftLegDistances(policy,chain[i],chain[i+1],distances[i],i>0 && i<routes.length-1);
+    if (!leg) return false;
+    const dayValue = Number(routes[i]?.no_of_days);
+    const day = Number.isSafeInteger(dayValue) && dayValue > 0 ? dayValue : i+1;
+    const total = totals.get(day) ?? {road:0, master:0, coordinate:0};
+    total.road += leg.road;
+    total.master += leg.master;
+    total.coordinate += leg.coordinate;
+    if (total.road > limit || total.master > limit || total.coordinate > limit) return false;
+    totals.set(day,total);
+  }
+  return true;
+}
+
+/** Exact count-state search for manageable drafts, including revisits.
+ * Large state spaces use the existing heuristic. Never assert booking optimality:
+ * the selected city matrix, day windows and master-pair rules are the inputs. */
+export function findExactDraftRoadSeed(
+  start: string, end: string, middle: readonly string[],
+  legKm: (from:string,to:string,dayIndex:number)=>number|null,
+  stateBudget = 500_000,
+): string[] | null {
+  if (middle.length > 100 || !Number.isSafeInteger(stateBudget) || stateBudget < 1) return null;
+  const counts = new Map<string,number>();
+  for (const name of middle) counts.set(name,(counts.get(name)??0)+1);
+  const names = [...counts.keys()].sort();
+  const remaining = names.map(name=>counts.get(name)!);
+  const stride:number[]=[]; let space=1;
+  for (const n of remaining) { stride.push(space); space *= n+1; if (!Number.isSafeInteger(space) || !Number.isSafeInteger(space*(names.length+1))) return null; }
+  const width=names.length+1, memo=new Map<number,{km:number;next:number}>();
+  const initial=space-1;
+  // Budget actual reachable states, not the theoretical full Cartesian product.
+  let visited=0, budgetExceeded=false;
+  const cost=(mask:number,last:number,day:number):number=>{
+    const id=mask*width+last; const cached=memo.get(id); if(cached)return cached.km;
+    if(budgetExceeded || ++visited>stateBudget){budgetExceeded=true;return Infinity;}
+    const from=last===names.length?start:names[last];
+    if(mask===0){const km=legKm(from,end,day);const value=km!==null&&Number.isFinite(km)&&km>=0?km:Infinity;memo.set(id,{km:value,next:-1});return value;}
+    let best=Infinity,next=-1;
+    for(let j=0;j<names.length;j++){
+      if(Math.floor(mask/stride[j])%(remaining[j]+1)===0)continue;
+      const km=legKm(from,names[j],day);
+      if(km===null||!Number.isFinite(km)||km<0)continue;
+      const tail=cost(mask-stride[j],j,day+1);
+      if(budgetExceeded)return Infinity;
+      if(km+tail<best){best=km+tail;next=j;}
+    }
+    memo.set(id,{km:best,next});return best;
+  };
+  const bestCost=cost(initial,names.length,0);
+  if(budgetExceeded||!Number.isFinite(bestCost))return null;
+  let mask=initial,last=names.length;const order:string[]=[];
+  while(mask){const j=memo.get(mask*width+last)?.next??-1;if(j<0)return null;order.push(names[j]);mask-=stride[j];last=j;}
+  return order.length===middle.length?order:null;
+}
+
+
+// DVI_ONE_CLICK_CONSTRAINED_SEARCH: deterministic, directed, day-indexed count-state
+// beam search with bounded local improvement. All returned orders still pass the
+// existing full candidate evaluator. No routing calls or database access here.
+export function findBoundedDraftRoadOrders(
+  start: string, end: string, middle: readonly string[],
+  legKm: (from:string,to:string,day:number)=>number|null,
+  exactSeed: readonly string[] | null = null,
+  beamWidth = 512, localRounds = 12,
+): string[][] {
+  if (!middle.length || middle.length > 100) return [];
+  const names=[...new Set([start,end,...middle])].sort();
+  const ids=new Map(names.map((name,i)=>[name,i]));
+  const n=middle.length, k=names.length, first=ids.get(start)!, last=ids.get(end)!;
+  const original=middle.map(name=>ids.get(name)!);
+  const counts=Array<number>(k).fill(0); for(const id of original)counts[id]++;
+  const width=Math.max(1,Math.min(1024,Math.floor(beamWidth)||1));
+  const rounds=Math.max(0,Math.min(20,Math.floor(localRounds)||0));
+  // Each direction is cached separately, and the day is part of the key.
+  const table=new Float64Array((n+1)*k*k); table.fill(NaN);
+  const edge=(a:number,b:number,day:number):number=>{
+    const index=(day*k+a)*k+b, old=table[index]; if(!Number.isNaN(old))return old;
+    const value=legKm(names[a],names[b],day);
+    return table[index]=value!==null&&Number.isFinite(value)&&value>=0?value:Infinity;
+  };
+  const routeCost=(order:readonly number[])=>{
+    let km=0,from=first;
+    for(let i=0;i<order.length;i++){km+=edge(from,order[i],i);if(!Number.isFinite(km))return Infinity;from=order[i];}
+    return km+edge(from,last,n);
+  };
+  const compareOrder=(a:readonly number[],b:readonly number[])=>{for(let i=0;i<Math.min(a.length,b.length);i++)if(a[i]!==b[i])return a[i]-b[i];return a.length-b.length;};
+  type Complete={order:number[];km:number};
+  const rank=(a:Complete,b:Complete)=>a.km-b.km||compareOrder(a.order,b.order);
+  const complete=new Map<string,Complete>();
+  const add=(order:readonly number[])=>{
+    if(order.length!==n)return;
+    const seen=Array<number>(k).fill(0);for(const id of order)seen[id]++;
+    if(seen.some((v,i)=>v!==counts[i]))return;
+    const km=routeCost(order);if(!Number.isFinite(km))return;
+    complete.set(order.join(','),{order:[...order],km});
+  };
+  // Start the search from canonical seeds, not the previously displayed route.
+  // Otherwise a second click can start a new local-search basin.
+  const canonical=original.slice().sort((a,b)=>a-b);
+  add(canonical);add([...canonical].reverse());
+  if(exactSeed){const seed=exactSeed.map(name=>ids.get(name)??-1);if(seed.every(id=>id>=0))add(seed);}
+  // A cheap admissible lower bound: the least possible incoming edge for each
+  // remaining occurrence and the final endpoint, across all day positions.
+  // It may be loose (especially for repeated stays), but never fabricates a leg.
+  const active=counts.map((v,i)=>v>0?i:-1).filter(i=>i>=0);
+  const fromIds=[...new Set([first,...active])], toIds=[...new Set([...active,last])];
+  const minIn=Array<number>(k).fill(Infinity);
+  for(let day=0;day<=n;day++){
+    for(const a of fromIds)for(const b of toIds){
+      if(day===0&&a!==first)continue;
+      if(day===n&&b!==last)continue;
+      if(day<n&&!counts[b])continue;
+      if(day>0&&!counts[a])continue;
+      const v=edge(a,b,day);if(v<minIn[b])minIn[b]=v;
+    }
+  }
+  const bound=(left:readonly number[])=>{
+    let sum=minIn[last];
+    for(const id of active)if(left[id])sum+=left[id]*minIn[id];
+    return sum;
+  };
+  type State={order:number[];left:number[];at:number;km:number;estimate:number};
+  const stateRank=(a:State,b:State)=>a.estimate-b.estimate||a.km-b.km||compareOrder(a.order,b.order);
+  let beam:State[]=[{order:[],left:counts,at:first,km:0,estimate:bound(counts)}];
+  for(let day=0;day<n&&beam.length;day++){
+    const next=new Map<string,State>();
+    for(const state of beam)for(const b of active){
+      if(!state.left[b])continue;
+      const km=state.km+edge(state.at,b,day);if(!Number.isFinite(km))continue;
+      const left=state.left.slice();left[b]--;
+      const tail=day===n-1?edge(b,last,n):bound(left);
+      if(!Number.isFinite(tail))continue;
+      const order=[...state.order,b], candidate={order,left,at:b,km,estimate:km+tail};
+      const key=b+'|'+left.join(','), prev=next.get(key);
+      if(!prev||stateRank(candidate,prev)<0)next.set(key,candidate);
+    }
+    beam=[...next.values()].sort(stateRank).slice(0,width);
+  }
+  for(const state of beam)add(state.order);
+  // Deterministic best-improvement swap / relocate / reverse. Preserve occurrence
+  // counts and the two fixed endpoints. Start from distinct best candidates.
+  const local=(seed:Complete)=>{
+    let best=seed;
+    for(let pass=0;pass<rounds;pass++){
+      let improved=best;
+      const consider=(order:number[])=>{
+        const km=routeCost(order);if(!Number.isFinite(km))return;
+        if(km<improved.km-1e-9||(Math.abs(km-improved.km)<=1e-9&&compareOrder(order,improved.order)<0))improved={order,km};
+      };
+      for(let i=0;i<n;i++)for(let j=i+1;j<n;j++){
+        const swap=best.order.slice();[swap[i],swap[j]]=[swap[j],swap[i]];consider(swap);
+        if(j>i+1){const rev=best.order.slice();rev.splice(i,j-i+1,...rev.slice(i,j+1).reverse());consider(rev);}
+        const fwd=best.order.slice();fwd.splice(j,0,fwd.splice(i,1)[0]);consider(fwd);
+        const back=best.order.slice();back.splice(i,0,back.splice(j,1)[0]);consider(back);
+      }
+      if(improved===best)break;
+      best=improved;
+    }
+    add(best.order);
+  };
+  // An exact seed already solves the edge-level objective; don't spend local
+  // search on it. Beam alternatives remain for full-evaluator rejection cases.
+  if(!exactSeed)for(const seed of [...complete.values()].sort(rank).slice(0,3))local(seed);
+  // Compare with the original only after the deterministic search is finished.
+  add(original);
+  return [...complete.values()].sort(rank).slice(0,32).map(x=>x.order.map(id=>names[id]));
+}
+
+
+export function hasMeasuredOverLimitDraftLeg(chain:readonly string[],limit:number,
+  getKm:(from:string,to:string)=>number|null):boolean {
+  if(!Number.isFinite(limit)||limit<=0)return false;
+  return chain.slice(1).some((to,i)=>{
+    const km=getKm(chain[i],to);
+    return km!==null&&Number.isFinite(km)&&Math.round(km*100)>Math.round(limit*100);
+  });
+}
+
 @Injectable()
 export class ItineraryRouteOptimizationService {
   // Nest providers are singletons: never keep the current itinerary matrix in
   // a shared field. This scope follows only the async work of one preview.
-  private readonly roadMatrixScope = new AsyncLocalStorage<{ matrix?: ItineraryRouteRoadMatrix }>();
+  private readonly roadMatrixScope = new AsyncLocalStorage<{ matrix?: ItineraryRouteRoadMatrix; dailyPolicy?: DraftDailyKmPolicy }>();
   private readonly routeMetricCache =
     new Map<
       string,
@@ -126,6 +409,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       await this.previewRouteOptions(
         routes,
         plan,
+        false, // Keep automatic save behavior unchanged.
       );
 
     if (
@@ -146,11 +430,12 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
   async previewRouteOptions(
     routes: any[],
     plan?: any,
+    manualPreview = true,
   ): Promise<RouteOptimizationPreview> {
     // Explicit opt-in permits a safe deployment and a one-setting rollback.
     // An enabled road request NEVER falls back to estimated master distance.
     if (process.env.DVI_ROUTE_OPT_ROAD_MATRIX_ENABLED === 'true') {
-      return this.roadMatrixScope.run({}, () => this.previewRouteOptionsInternal(routes, plan));
+      return this.roadMatrixScope.run({}, () => this.previewRouteOptionsInternal(routes, plan, manualPreview));
     }
     return this.previewRouteOptionsInternal(routes, plan);
   }
@@ -158,6 +443,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
   private async previewRouteOptionsInternal(
     routes: any[],
     plan?: any,
+    manualPreview = false,
   ): Promise<RouteOptimizationPreview> {
     const roadScope = this.roadMatrixScope.getStore();
     const safeRoutes =
@@ -232,11 +518,26 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
             next_visiting_location: resolvedDestination,
           };
     });
-    const context =
-      this.routeNormalization
-        .extractRouteOptimizationContext(
-          optimizerRoutes,
-        );
+    const normalizedContext =
+      this.routeNormalization.extractRouteOptimizationContext(optimizerRoutes);
+    // A fresh, unsaved manual preview may reorder all literal destinations,
+    // including duplicate nights. No city-name aggregation or date locking of
+    // ordinary stays. Saved routes and automatic saves retain their old rules.
+    const flexibleDraftOccurrences = Boolean(roadScope) && manualPreview &&
+      (plan?.itinerary_plan_id == null || Number(plan.itinerary_plan_id) === 0) &&
+      optimizerRoutes.every(route =>
+        route?.itinerary_route_id == null || Number(route.itinerary_route_id) === 0);
+    const context: RouteOptimizationContext & { flexibleDraftOccurrences?: boolean } = flexibleDraftOccurrences ? {
+      flexibleDraftOccurrences: true,
+      ...normalizedContext,
+      cleanedFullPath: [...normalizedContext.rawFullPath],
+      rawMiddleLocations: normalizedContext.rawFullPath.slice(1, -1),
+      movableStops: normalizedContext.rawFullPath.slice(1, -1).map(name => ({
+        name,
+        normalizedName: this.routeNormalization.normalizeLocationName(name),
+      })),
+      stayDays: [], // Every night is already represented by a literal occurrence.
+    } : normalizedContext;
 
     this.logOptimizationSummary(
       context,
@@ -307,7 +608,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
     );
 
     const baselineChain = this.buildRawRouteLocations(optimizerRoutes);
-    const circuitKey = roadScope && itineraryAutomaticOptimizationEnabled() ? approvalHash([
+    const circuitKey = !flexibleDraftOccurrences && roadScope && itineraryAutomaticOptimizationEnabled() ? approvalHash([
       1, context.start, context.end, [...middleLocations].sort(),
       optimizerRoutes.map((route, index) => this.hasProtectedRouteSelection(route) ||
         this.sameLiteralLocation(route.location_name, route.next_visiting_location)
@@ -334,86 +635,162 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
         return this.buildFallbackPreview(safeRoutes, plan, 'Selected enroute visits require the original route.');
       }
       try {
-        roadScope.matrix = await ItineraryRouteRoadMatrix.load(this.prisma, literalChain);
+        // DVI_ORIGINAL_LEGS_FIRST: reserve comparison legs only for a manual unsaved draft.
+        roadScope.matrix = await ItineraryRouteRoadMatrix.load(this.prisma, literalChain, undefined, undefined, flexibleDraftOccurrences);
       } catch (error) {
-        console.warn('[RouteOptimization] Road matrix unavailable', {
-          reason: error instanceof Error ? error.message : String(error),
-        });
-        return this.buildFallbackPreview(safeRoutes, plan, 'Verified road-distance data is unavailable. Your route remains unchanged.');
+        const reason = error instanceof Error ? error.message : String(error);
+        console.warn('[RouteOptimization] Road matrix unavailable', { reason });
+        // Only expose a selected location, never arbitrary infrastructure errors.
+        const conflictingLocation = literalChain.find((name) =>
+          reason === `Missing coordinates for ${name}.` ||
+          reason.startsWith(`Missing or ambiguous coordinates for ${name}:`));
+        return this.buildFallbackPreview(safeRoutes, plan, conflictingLocation
+          ? `Missing or inconsistent road coordinates for ${conflictingLocation}. Your route remains unchanged. Please contact Location Master support.`
+          : 'Verified road-distance data is unavailable. Your route remains unchanged.');
       }
     } else {
       // Existing stored-distance workflow remains available for rollback.
       await this.preloadRouteMetrics([context.start, ...middleLocations, context.end]);
     }
 
-    const originalMetrics = baselineChain.length === optimizerRoutes.length + 1
-      ? await this.getChainSegmentDistances(baselineChain) : null;
-    if (!originalMetrics) {
+    if (baselineChain.length !== optimizerRoutes.length + 1) {
+      return this.buildFallbackPreview(safeRoutes, plan, 'Route endpoints are inconsistent. Your route remains unchanged.');
+    }
+    if (roadScope?.matrix && flexibleDraftOccurrences) {
+      try {
+        const names = [...new Set(baselineChain)];
+        const [settings, master] = await Promise.all([
+          this.prisma.dvi_global_settings.findFirst({ where: {status:1, deleted:0}, select: {itinerary_distance_limit:true, itinerary_common_buffer_time:true, itinerary_travel_by_road_buffer_time:true} }),
+          this.prisma.dvi_stored_locations.findMany({
+            where: {status:1, deleted:0, source_location:{in:names}, destination_location:{in:names}},
+            select: {source_location:true, destination_location:true, distance:true},
+          }),
+        ]);
+        const helper = new DistanceHelper();
+        const coordinate = buildDraftCoordinateKm(names,
+          name => roadScope.matrix?.getDraftCompatibilityPoint(name),
+          (a,b) => helper.calculateHaversine(a.lat,a.lon,b.lat,b.lon));
+        helper.setGlobalSettings(settings ?? {});
+        roadScope.dailyPolicy = {limit:dailyKmLimit(settings?.itinerary_distance_limit), master:buildDraftMasterKm(master), coordinate,
+          sharedRoad:sharedMandatoryRoadEnabled(),
+          refreshSeconds:timeToSeconds(settings?.itinerary_common_buffer_time || '01:00:00'),
+          roadBufferSeconds:timeToSeconds(await helper.getBufferTime(this.prisma,2))};
+      } catch (error) {
+        console.warn('[RouteOptimization] Cannot load daily travel policy', {reason:error instanceof Error ? error.message : String(error)});
+        return this.buildFallbackPreview(safeRoutes, plan, 'Daily travel limit or stored distances could not be checked. Your route remains unchanged.');
+      }
+    }
+
+    const originalMetrics = await this.getChainSegmentDistances(baselineChain);
+    // DVI_FEASIBLE_GRAPH_FIRST: proof from a validated road cell, not absence of data.
+    const originalPolicy=roadScope?.dailyPolicy, originalMatrix=roadScope?.matrix;
+    const originalRouteInfeasible=Boolean(flexibleDraftOccurrences && originalPolicy && originalMatrix &&
+      hasMeasuredOverLimitDraftLeg(baselineChain,originalPolicy.limit,(from,to)=>originalMatrix.get(from,to)?.distanceKm??null));
+
+    // Only new, unsaved manual OSRM drafts may search without a baseline.
+    // An unknown baseline must never be represented by zero or Infinity.
+    const allowMissingOriginal = Boolean(roadScope?.matrix && flexibleDraftOccurrences);
+    if (!originalMetrics && !allowMissingOriginal) {
       return this.buildFallbackPreview(safeRoutes, plan,
         'Original road distance unavailable. Your route remains unchanged.');
     }
-    let originalDistanceKm = this.round(originalMetrics.reduce((sum, km) => sum + km, 0));
+    let originalDistanceKm: number | undefined = originalMetrics
+      ? this.round(originalMetrics.reduce((sum, km) => sum + km, 0)) : undefined;
+    if (originalDistanceKm === undefined) {
+      log('[RouteOptimization] Original road distance unavailable; searching verified draft alternatives.');
+    }
     const preferredCandidates = preferred
       ? await this.evaluateMovableOrders(optimizerRoutes, plan, context, [preferred], logDebug) : [];
-    if (!preferredCandidates.length || preferredCandidates[0].metrics.totalDistanceKm >= originalDistanceKm) preferred = null;
+    if (originalDistanceKm === undefined || !preferredCandidates.length || preferredCandidates[0].metrics.totalDistanceKm >= originalDistanceKm) preferred = null;
 
     let movableOrders: string[][];
-
-    const useExhaustiveSearch =
-      this.shouldUseExhaustiveSearch(
-        middleLocations.length,
-        exhaustivePermutationBudget,
-      );
-
-    if (preferred) {
-      movableOrders = [preferred];
-    } else if (useExhaustiveSearch) {
-      movableOrders =
-        this.generatePermutations_PHP(
-          [...middleLocations],
-        );
-
-      log(
-        `[RouteOptimization] Smart exhaustive candidate generation. ` +
-        `movable=${middleLocations.length}, ` +
-        `permutationBudget=${exhaustivePermutationBudget}, ` +
-        `candidates=${movableOrders.length}`,
-      );
+    const sharedPolicy = roadScope?.dailyPolicy;
+    const exactMatrix = roadScope?.matrix;
+    const useDeterministicSearch = !preferred && flexibleDraftOccurrences && Boolean(sharedPolicy?.sharedRoad && exactMatrix) &&
+        !optimizerRoutes.some(route => this.hasProtectedRouteSelection(route)) &&
+        new Set(optimizerRoutes.map((route,i)=>Number(route?.no_of_days)||i+1)).size===optimizerRoutes.length;
+    // The deterministic beam path is bounded, so do not advertise exhaustive search.
+    const useExhaustiveSearch = !useDeterministicSearch && this.shouldUseExhaustiveSearch(middleLocations.length, exhaustivePermutationBudget);
+    if (useDeterministicSearch && sharedPolicy && exactMatrix) {
+      const allowedOriginalPairs = new Set(optimizerRoutes.map(route=>draftDailyPairKey(route.location_name,route.next_visiting_location)));
+      const limit = Math.round(sharedPolicy.limit*100);
+      const edgeCosts = new Map<string,number|null>();
+      const legKm = (from:string,to:string,day:number):number|null => {
+        const key=JSON.stringify([day,from,to]);
+        if(edgeCosts.has(key))return edgeCosts.get(key)!;
+        const metric=exactMatrix.get(from,to);
+        const interior=day>0 && day<optimizerRoutes.length-1;
+        const leg=metric&&draftLegDistances(sharedPolicy,from,to,metric.distanceKm,interior);
+        let result:number|null=null;
+        if(metric && leg && leg.road<=limit && leg.master<=limit && leg.coordinate<=limit &&
+            (allowedOriginalPairs.has(draftDailyPairKey(from,to))||exactMatrix.canSavePair(from,to))) {
+          const available=this.resolveDayAvailableMinutes(day,optimizerRoutes,plan);
+          const timeFits=metric.durationMinutes===0 || (available>0 && metric.durationMinutes<=available);
+          if(timeFits && (!interior || metric.distanceKm===0 || mandatoryInteriorWindowFits(
+              this.parseWallClockMinutes(optimizerRoutes[day]?.route_start_time,8*60)*60,
+              this.parseWallClockMinutes(optimizerRoutes[day]?.route_end_time,20*60)*60,
+              sharedPolicy.refreshSeconds,sharedPolicy.roadBufferSeconds,metric))) result=metric.distanceKm;
+        }
+        edgeCosts.set(key,result);return result;
+      };
+      const seed=findExactDraftRoadSeed(context.start,context.end,middleLocations,legKm);
+      movableOrders=findBoundedDraftRoadOrders(context.start,context.end,middleLocations,legKm,seed);
+      // Always submit the original to the authoritative evaluator too. Its
+      // feasibility is not established merely by a city-level edge search.
+      movableOrders.push([...middleLocations]);
+      log('[RouteOptimization] One-click constrained search: exact seed='+Boolean(seed)+', full candidates='+movableOrders.length+', cached day edges='+edgeCosts.size);
     } else {
-      /*
-       * IMPORTANT:
-       * Existing Nearest Neighbor + Simulated Annealing logic remains
-       * completely untouched and is still used as the distance seed.
-       */
-      const distanceSeedChain =
-        await this
-          .optimizeWith_NearestNeighborAndAnnealing(
-            context.start,
-            context.end,
-            middleLocations,
-            logDebug,
+      if (preferred) {
+        movableOrders = [preferred];
+      } else if (useExhaustiveSearch) {
+        movableOrders =
+          this.generatePermutations_PHP(
+            [...middleLocations],
           );
 
-      const distanceSeedMiddle =
-        distanceSeedChain.slice(1, -1);
-
-      movableOrders =
-        this.buildHeuristicMovableOrders(
-          middleLocations,
-          distanceSeedMiddle,
-          heuristicCandidateBudget,
+        log(
+          `[RouteOptimization] Smart exhaustive candidate generation. ` +
+          `movable=${middleLocations.length}, ` +
+          `permutationBudget=${exhaustivePermutationBudget}, ` +
+          `candidates=${movableOrders.length}`,
         );
+      } else {
+        /*
+         * IMPORTANT:
+         * Existing Nearest Neighbor + Simulated Annealing logic remains
+         * completely untouched and is still used as the distance seed.
+         */
+        const distanceSeedChain =
+          await this
+            .optimizeWith_NearestNeighborAndAnnealing(
+              context.start,
+              context.end,
+              middleLocations,
+              logDebug,
+            );
 
-      log(
-        `[RouteOptimization] Smart heuristic candidate generation. ` +
-        `movable=${middleLocations.length}, ` +
-        `permutationBudget=${exhaustivePermutationBudget}, ` +
-        `candidateBudget=${heuristicCandidateBudget}, ` +
-        `candidates=${movableOrders.length}`,
-      );
+        const distanceSeedMiddle =
+          distanceSeedChain.slice(1, -1);
+
+        movableOrders =
+          this.buildHeuristicMovableOrders(
+            middleLocations,
+            distanceSeedMiddle,
+            heuristicCandidateBudget,
+          );
+
+        log(
+          `[RouteOptimization] Smart heuristic candidate generation. ` +
+          `movable=${middleLocations.length}, ` +
+          `permutationBudget=${exhaustivePermutationBudget}, ` +
+          `candidateBudget=${heuristicCandidateBudget}, ` +
+          `candidates=${movableOrders.length}`,
+        );
+      }
+
     }
 
-    const evaluated = preferred ? preferredCandidates : await this.evaluateMovableOrders(
+    let evaluated = preferred ? preferredCandidates : await this.evaluateMovableOrders(
         optimizerRoutes,
         plan,
         context,
@@ -421,40 +798,147 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
         logDebug,
       );
 
+    if (useDeterministicSearch && evaluated.length === 0) {
+      const canonical=[...middleLocations].sort();
+      const fallbackOrders=this.buildHeuristicMovableOrders(canonical,canonical,heuristicCandidateBudget);
+      evaluated=await this.evaluateMovableOrders(optimizerRoutes,plan,context,fallbackOrders,logDebug);
+      log('[RouteOptimization] Full-evaluator fallback candidates='+evaluated.length);
+    }
+    if (flexibleDraftOccurrences && !useExhaustiveSearch && !useDeterministicSearch && evaluated.length > 0) {
+      const initialCount = evaluated.length;
+      const refined = await refineManualRoadCandidates(
+        evaluated, movableOrders,
+        chain => this.routeLocationsKey(chain),
+        (seed, limit) => this.buildHeuristicMovableOrders(seed, seed, limit),
+        orders => this.evaluateMovableOrders(optimizerRoutes, plan, context, orders, logDebug),
+        heuristicCandidateBudget,
+      );
+      // Recompute dynamic scores on the combined pool. Actual road KM remains priority #1.
+      evaluated = this.applyDynamicTourismScores(refined).sort((left, right) =>
+        left.metrics.totalDistanceKm - right.metrics.totalDistanceKm ||
+        left.metrics.totalCost - right.metrics.totalCost ||
+        left.metrics.totalTravelMinutes - right.metrics.totalTravelMinutes);
+      log('[RouteOptimization] Multi-pass draft search: ' + initialCount + ' initial valid candidates; ' + evaluated.length + ' total valid candidates; best matrix km=' + evaluated[0].metrics.totalDistanceKm);
+    }
+
     if (evaluated.length === 0) {
+      const matrix = roadScope?.matrix;
+      const lastDay = optimizerRoutes.length - 1;
+      const availableMinutes = this.resolveDayAvailableMinutes(lastDay, optimizerRoutes, plan);
+      // Every possible final-day origin is a selected intermediate occurrence.
+      // Report infeasibility only when ALL such road metrics are known and exceed the window.
+      const finalDayOrigins = [...new Set(baselineChain.slice(1, -1))];
+      if (matrix && availableMinutes > 0 && finalDayOrigins.length > 0) {
+        const metrics = finalDayOrigins.map((origin) => matrix.get(origin, context.end));
+        if (metrics.every((metric) => metric !== null && Number.isFinite(metric.durationMinutes) && metric.durationMinutes > availableMinutes)) {
+          const shortestMinutes = Math.ceil(Math.min(...metrics.map((metric) => metric!.durationMinutes)));
+          return this.buildFallbackPreview(safeRoutes, plan,
+            `Departure-day travel time exceeded: Day ${lastDay + 1} has ${availableMinutes} minutes available, but the shortest road-matrix drive to ${context.end} takes ${shortestMinutes} minutes. Select an overnight stop closer to departure or adjust the departure time. Your route remains unchanged.`);
+        }
+      }
+      const distinctRoadLocations=[...new Set(baselineChain)];
+      const missingRoadConnections=matrix ? distinctRoadLocations.reduce((sum,from)=>sum+distinctRoadLocations.filter(to=>from!==to&&matrix.get(from,to)===null).length,0):0;
+      if(missingRoadConnections>0){
+        return this.buildFallbackPreview(safeRoutes,plan,
+          'Road data incomplete: '+missingRoadConnections+' directional connections are unavailable. No feasible route could be verified from the available data. Retry with an approved routing service or contact Location Master support. Your route remains unchanged.');
+      }
       return this.buildFallbackPreview(
         safeRoutes,
         plan,
-        'No candidate had usable distance and travel-time data.',
+        originalDistanceKm === undefined
+          ? 'No verified alternative route was found. Some road distances or travel times are unavailable. Your route remains unchanged.'
+          : roadScope?.dailyPolicy ? 'No feasible route was found within the configured search and daily road/time constraints. Review the selected destinations or add an intermediate overnight stop. Your route remains unchanged.' : 'No candidate had usable distance and travel-time data.',
       );
     }
 
     let selected = this.selectDisplayCandidates(evaluated);
+    if (flexibleDraftOccurrences) {
+      // Do not spend the verification budget on a high-KM comfort alternative
+      // ahead of a lower-KM candidate in a manual distance-first preview.
+      selected = selected.map((selection, index) => ({ ...selection, candidate: evaluated[index] }));
+    }
     const verifiedSegments = new Map<EvaluatedCandidate, number[]>();
+    let distanceBasis: 'table' | undefined;
     if (roadScope?.matrix) {
       // Do not replace equal-distance or longer journeys. Matrix distances are
       // compared at the same displayed precision as the existing scorer.
-      if (evaluated[0].metrics.totalDistanceKm >= originalDistanceKm) {
+      if (!originalRouteInfeasible && originalDistanceKm !== undefined && evaluated[0].metrics.totalDistanceKm >= originalDistanceKm) {
         return {
           ...await this.buildFallbackPreview(safeRoutes, plan, 'No shorter valid route was found. Your route remains unchanged.'),
           originalDistanceKm, searchExhaustive: useExhaustiveSearch, distanceSource: 'osrm',
         };
       }
       const matrix = roadScope.matrix;
-      const verifiedOriginal = await matrix.verifyJourney(baselineChain);
-      if (!verifiedOriginal) {
-        return this.buildFallbackPreview(safeRoutes, plan, 'Original road journey could not be verified. Your route remains unchanged.');
+      // DVI_SPLIT_MATRIX_DRAFT_COMPARISON: a draft consists of independent day-to-day transfers.
+      // A bounded Table is road-network data, not a geometry verification. Use it
+      // consistently for BOTH totals only when the original is fully comparable.
+      const compareSplitTable = flexibleDraftOccurrences && originalDistanceKm !== undefined && matrix.usesSplitMatrix();
+      const demoProvider = [process.env.ROUTE_OPT_OSRM_ROUTE_URL,process.env.OSRM_BASE_URL,process.env.ROUTE_OPT_OSRM_TABLE_URL].some(value=>{
+        try { return /^(router\.project-osrm\.org|routing\.openstreetmap\.de)$/i.test(new URL(value || '').hostname); } catch { return false; }
+      });
+      const allowLocalTableEstimate = compareSplitTable && demoProvider && process.env.ROUTE_OPT_ALLOW_BATCHED_DEMO_TEST === 'true' && process.env.NODE_ENV !== 'production';
+      // Independent Route responses are preferred even for split matrices. A
+      // dedicated/production provider never falls back to table-only success.
+      let verifiedOriginal = originalDistanceKm === undefined || originalRouteInfeasible ? null : await matrix.verifyJourney(baselineChain,flexibleDraftOccurrences);
+      if (originalDistanceKm !== undefined && !verifiedOriginal && !allowLocalTableEstimate && !originalRouteInfeasible) {
+        return this.buildFallbackPreview(safeRoutes, plan, 'Original road journey could not be independently verified. Your route remains unchanged.');
       }
-      // Only publish verified display candidates. If the minimum-distance
-      // candidate disagrees with the road provider, do not guess a replacement.
+      // Verify candidates sequentially; a failed first candidate must not hide another verified route.
+      // Keep automatic/saved optimization's original strict first-candidate policy.
       const baselineKey = this.routeLocationsKey(baselineChain);
-      const verified = await Promise.all(selected.map(({ candidate }) =>
-        this.routeLocationsKey(candidate.routeLocations) === baselineKey
-          ? Promise.resolve(verifiedOriginal) : matrix.verifyJourney(candidate.routeLocations)));
-      if (!verified[0]) {
+      let verified: Array<Awaited<ReturnType<typeof matrix.verifyJourney>>> = [];
+      const acceptsJourney=(candidate:EvaluatedCandidate,journey:Awaited<ReturnType<typeof matrix.verifyJourney>>) => {
+        if(!journey)return null;
+        const policy=roadScope.dailyPolicy;
+        if(policy&&!draftDailyKmAllowed(policy,candidate.routeLocations,optimizerRoutes,journey.segmentDistancesKm))return null;
+        if(!flexibleDraftOccurrences||!policy)return journey;
+        if(journey.segmentDurationsMinutes.length!==optimizerRoutes.length)return null;
+        for(let day=0;day<optimizerRoutes.length;day++){
+          const distanceKm=journey.segmentDistancesKm[day],durationMinutes=journey.segmentDurationsMinutes[day];
+          if(!Number.isFinite(distanceKm)||distanceKm<0||!Number.isFinite(durationMinutes)||durationMinutes<0||
+             (distanceKm===0?durationMinutes!==0:durationMinutes<=0))return null;
+          const available=this.resolveDayAvailableMinutes(day,optimizerRoutes,plan);
+          if(durationMinutes>0&&(available<=0||durationMinutes>available))return null;
+          if(policy?.sharedRoad&&day>0&&day<optimizerRoutes.length-1&&distanceKm>0&&
+             !mandatoryInteriorWindowFits(this.parseWallClockMinutes(optimizerRoutes[day]?.route_start_time,8*60)*60,
+               this.parseWallClockMinutes(optimizerRoutes[day]?.route_end_time,20*60)*60,policy.refreshSeconds,policy.roadBufferSeconds,{distanceKm,durationMinutes}))return null;
+        }
+        return journey;
+      };
+      // Best-ranked alternatives first, within the existing routing request cap.
+      for (const { candidate } of selected) {
+        const key = this.routeLocationsKey(candidate.routeLocations);
+        const rawJourney = key === baselineKey ? verifiedOriginal :
+          (originalDistanceKm === undefined || verifiedOriginal || originalRouteInfeasible ? await matrix.verifyJourney(candidate.routeLocations,flexibleDraftOccurrences) : null);
+        const journey = acceptsJourney(candidate,rawJourney);
+        verified.push(journey);
+        if (!journey) console.warn('[RouteOptimization] Candidate road verification failed', { route: candidate.routeLocations });
+      }
+      // Infeasible baseline must not consume the candidate verification allowance.
+      // If candidate verification succeeded, compare only independently verified totals.
+      const hasIndependentAlternative=verified.some((journey,index)=>journey!==null &&
+          this.routeLocationsKey(selected[index].candidate.routeLocations)!==baselineKey);
+      if(originalRouteInfeasible && hasIndependentAlternative && originalDistanceKm!==undefined){
+        verifiedOriginal=await matrix.verifyJourney(baselineChain,flexibleDraftOccurrences);
+        if(!verifiedOriginal)originalDistanceKm=undefined;
+      }
+      if (allowLocalTableEstimate && !(originalRouteInfeasible && hasIndependentAlternative) && (!verifiedOriginal || !hasIndependentAlternative)) {
+        // Controlled local testing only. Never compare one Route total with one
+        // Table total. The response remains explicitly labelled table estimate.
+        verifiedOriginal=matrix.summarizeSplitMatrixJourney(baselineChain);
+        if(verifiedOriginal){
+          verified=selected.map(({candidate})=>acceptsJourney(candidate,matrix.summarizeSplitMatrixJourney(candidate.routeLocations)));
+          distanceBasis='table';
+          log('[RouteOptimization] Local demo only: independent Route verification unavailable; both totals use the validated Table estimate.');
+        }
+      }
+      if(originalDistanceKm!==undefined&&!verifiedOriginal)return this.buildFallbackPreview(safeRoutes,plan,'Original road journey could not be independently verified. Your route remains unchanged.');
+      const hasVerifiedAlternative = verified.some((journey, index) => journey !== null &&
+        this.routeLocationsKey(selected[index].candidate.routeLocations) !== baselineKey);
+      if ((!flexibleDraftOccurrences && !verified[0]) || (flexibleDraftOccurrences && !hasVerifiedAlternative)) {
         return this.buildFallbackPreview(safeRoutes, plan, 'Optimized road journey could not be verified. Your route remains unchanged.');
       }
-      originalDistanceKm = this.round(verifiedOriginal.distanceKm);
+      if (verifiedOriginal) originalDistanceKm = this.round(verifiedOriginal.distanceKm);
       selected = selected.filter(({ candidate }, index) => {
         const journey = verified[index];
         if (!journey) return false;
@@ -462,16 +946,17 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
         verifiedSegments.set(candidate, journey.segmentDistancesKm);
         return true;
       });
-      const first = selected[0];
+      const first = selected.find(selection => selection.label === 'Best Overall');
       selected.sort((a, b) => a.candidate.metrics.totalDistanceKm - b.candidate.metrics.totalDistanceKm);
       const bestVerified = selected[0];
-      if (bestVerified.candidate.metrics.totalDistanceKm >= originalDistanceKm) {
+      if (!originalRouteInfeasible && originalDistanceKm !== undefined && bestVerified.candidate.metrics.totalDistanceKm >= originalDistanceKm) {
         return {
           ...await this.buildFallbackPreview(safeRoutes, plan, 'No shorter valid route was found. Your route remains unchanged.'),
           originalDistanceKm, searchExhaustive: useExhaustiveSearch, distanceSource: 'osrm',
         };
       }
-      [first.label, bestVerified.label] = [bestVerified.label, first.label];
+      if (first) [first.label, bestVerified.label] = [bestVerified.label, first.label];
+      else bestVerified.label = 'Best Overall';
     }
 
     const bestCost =
@@ -572,6 +1057,9 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
 
       originalRouteLocations,
       originalDistanceKm,
+      ...(originalRouteInfeasible ? { originalRouteInfeasible: true as const } : {}),
+      ...(distanceBasis ? { distanceBasis } : {}),
+      ...(originalDistanceKm === undefined ? { originalDistanceUnavailable: true as const } : {}),
       searchExhaustive: useExhaustiveSearch,
       distanceSource: roadScope ? 'osrm' : 'stored',
 
@@ -932,7 +1420,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
   private async evaluateMovableOrders(
     routes: any[],
     plan: any,
-    context: RouteOptimizationContext,
+    context: RouteOptimizationContext & { flexibleDraftOccurrences?: boolean },
     movableOrders: string[][],
     logDebug: (msg: string) => void,
   ): Promise<EvaluatedCandidate[]> {
@@ -1003,7 +1491,7 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
       })) continue;
       // Keep explicit dates and stay locations even for repeated visits. Do not
       // move an explicit stay day to a different occurrence in road mode.
-      if (roadMatrix && routes.some((route, i) =>
+      if (roadMatrix && !context.flexibleDraftOccurrences && routes.some((route, i) =>
         this.sameLiteralLocation(route.location_name, route.next_visiting_location) &&
         (!this.sameLiteralLocation(route.location_name, routeLocations[i]) ||
          !this.sameLiteralLocation(route.next_visiting_location, routeLocations[i + 1])))) continue;
@@ -1014,6 +1502,12 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
 
       if (byKey.has(key)) {
         continue;
+      }
+
+      const dailyPolicy = this.roadMatrixScope.getStore()?.dailyPolicy;
+      if (dailyPolicy && roadMatrix) {
+        const distances = routeLocations.slice(1).map((destination,i) => roadMatrix.get(routeLocations[i],destination)?.distanceKm ?? NaN);
+        if (!draftDailyKmAllowed(dailyPolicy, routeLocations, routes, distances)) continue;
       }
 
       const metrics =
@@ -1177,6 +1671,13 @@ return scoredCandidates.sort(
         routes,
         plan,
       );
+
+    const sharedPolicy = this.roadMatrixScope.getStore()?.dailyPolicy;
+    if (sharedPolicy?.sharedRoad && index > 0 && index < routes.length-1 && metric.distanceKm > 0) {
+      const start = this.parseWallClockMinutes(routes[index]?.route_start_time, 8*60)*60;
+      const end = this.parseWallClockMinutes(routes[index]?.route_end_time, 20*60)*60;
+      if (!mandatoryInteriorWindowFits(start,end,sharedPolicy.refreshSeconds,sharedPolicy.roadBufferSeconds,metric)) return null;
+    }
 
     // HARD CONSTRAINT:
     // If the road transfer itself cannot fit inside the available

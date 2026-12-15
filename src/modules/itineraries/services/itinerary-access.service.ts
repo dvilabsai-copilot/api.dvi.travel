@@ -1,3 +1,4 @@
+import { authorizeWalletActor, denyBooking, requireOwner } from '../../auth/booking-wallet.policy';
 import { ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import {
@@ -347,6 +348,24 @@ if (
     const snapshot = await this.getPlanSnapshot(planId);
     if (!snapshot) throw new ForbiddenException('You are not allowed to edit this itinerary.');
     assertVehicleAgentPlanAccess(viewer, snapshot);
+  }
+
+  async authorizeBooking(planId: number, viewer: ItineraryViewer & { userId?: number },
+                         action: 'confirm' | 'cancel', selectedAgent?: number) {
+    const userId = Number(viewer?.userId);
+    const plan = await this.getPlanSnapshot(planId);
+    if (!plan || !(await this.canViewPlan(plan, viewer))) {
+      denyBooking(userId, planId, 'plan access denied');
+    }
+    const owner = Number(plan.agent_id);
+    authorizeWalletActor(viewer, owner, planId);
+    if (action === 'confirm') {
+      this.assertVehicleAgentHotelMutation(viewer);
+      await assertRevisionEditable(this.prisma, planId);
+      assertVehicleAgentPlanAccess(viewer, plan);
+      requireOwner(owner, selectedAgent, userId, planId);
+    }
+    return { owner, userId };
   }
 
   async assertQuoteRevisionEditable(quoteId: string) {

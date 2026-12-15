@@ -2,6 +2,7 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { PrismaService } from '../prisma.service';
+import { SystemRole } from '../modules/auth/constants/system-role.constants';
 import { IMPERSONATION_COOKIE_NAME, IMPERSONATION_TOKEN_TYPE } from '../modules/auth/impersonation.constants';
 
 @Injectable()
@@ -21,6 +22,21 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     });
   }
 
+  private isAgentRole(role: number) {
+    return role === SystemRole.AGENT || role === SystemRole.VEHICLE_AGENT;
+  }
+
+  private assertAgentSession(payload: any, user: {
+    userapproved: number; login_session_version: number;
+  }) {
+    // Old tokens can work only until the first toggle increments the generation.
+    const version = payload.agentLoginVersion ?? 0;
+    if (user.userapproved !== 1 || !Number.isSafeInteger(version) ||
+        version !== user.login_session_version) {
+      throw new UnauthorizedException('Your Agent login session is no longer active.');
+    }
+  }
+
   async validate(payload: any) {
     if (payload?.tokenType === IMPERSONATION_TOKEN_TYPE) {
       const sessionId = String(payload.impersonationSessionId || '').trim();
@@ -34,6 +50,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         this.prisma.dvi_users.findFirst({ where: { userID: session.target_user_id, roleID: session.target_role_id, status: 1, userbanned: 0, deleted: 0 } }),
       ]);
       if (!admin || !target) throw new UnauthorizedException('Impersonation identities are no longer eligible.');
+      if (this.isAgentRole(target.roleID)) this.assertAgentSession(payload, target);
       return {
         userId: payload.sub,
         email: payload.email,
@@ -56,6 +73,24 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         impersonationSessionId: sessionId,
         originalAdminUserId: String(session.original_admin_user_id),
       };
+    }
+    // Re-check ordinary Agent sessions against the primary-key indexed user row.
+    const role = Number(payload.roleID ?? payload.role ?? 0);
+    if (this.isAgentRole(role)) {
+      const userId = String(payload.sub ?? '');
+      const agentId = Number(payload.agentId ?? 0);
+      if (!/^[1-9]\d*$/.test(userId) || !Number.isSafeInteger(agentId) || agentId <= 0) {
+        throw new UnauthorizedException('Invalid Agent login session.');
+      }
+      const user = await this.prisma.dvi_users.findFirst({
+        where: {
+          userID: BigInt(userId), agent_id: agentId, roleID: role,
+          deleted: 0, status: 1, userbanned: 0,
+        },
+        select: { userapproved: true, login_session_version: true },
+      });
+      if (!user) throw new UnauthorizedException('Your Agent login has been disabled.');
+      this.assertAgentSession(payload, user);
     }
  // attach to req.user
     return {

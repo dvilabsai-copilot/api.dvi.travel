@@ -1,3 +1,4 @@
+import { authorizeWalletActor, bookingWalletScope } from '../auth/booking-wallet.policy';
 // FILE: src/modules/activities/activities.service.ts
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -1167,9 +1168,11 @@ availableDate: selectedDate ? fmtDateISO(selectedDate) : null,
     }
   }
 
-  async getStorefrontAgents() {
+  async getStorefrontAgents(user: any) {
+    const agentId = bookingWalletScope(user, 0);
     const rows = await this.prisma.dvi_agent.findMany({
       where: {
+        ...(agentId !== null ? { agent_ID: agentId } : {}),
         deleted: 0,
         status: 1,
       },
@@ -1205,7 +1208,8 @@ availableDate: selectedDate ? fmtDateISO(selectedDate) : null,
     };
   }
 
-  async getStorefrontAgentWallet(agentId: number) {
+  async getStorefrontAgentWallet(agentId: number, user: any) {
+    authorizeWalletActor(user, agentId, 0);
     const agent = await this.prisma.dvi_agent.findFirst({
       where: {
         agent_ID: agentId,
@@ -1728,7 +1732,8 @@ image:
     };
   }
 
-  async createStorefrontBooking(dto: CreateActivityBookingDto) {
+  async createStorefrontBooking(dto: CreateActivityBookingDto, user: any) {
+    const userId = authorizeWalletActor(user, Number(dto.agentId), 0);
     const activityId = toInt(dto.activityId, 0);
     const agentId = toInt(dto.agentId, 0);
     const guests = Math.max(toInt(dto.guests, 1), 1);
@@ -1780,14 +1785,11 @@ image:
     await this.ensureActivityBookingRequestsTable();
 
     const result = await this.prisma.$transaction(async (tx) => {
-      await tx.dvi_agent.update({
-        where: {
-          agent_ID: agentId,
-        },
-        data: {
-          total_cash_wallet: new Prisma.Decimal(walletAfter),
-        },
+      const claim = await tx.dvi_agent.updateMany({
+        where: { agent_ID: agentId, total_cash_wallet: new Prisma.Decimal(walletBefore) },
+        data: { total_cash_wallet: new Prisma.Decimal(walletAfter) },
       });
+      if (claim.count !== 1) throw new BadRequestException('Wallet balance changed. Refresh and retry.');
 
       await tx.$executeRaw(
         Prisma.sql`INSERT INTO dvi_activity_booking_requests
@@ -1837,7 +1839,7 @@ image:
             ${dto.destination ?? null},
             ${notes},
             'confirmed',
-            ${toInt(dto.createdby, 0)},
+            ${userId},
             ${new Date()},
             1,
             0

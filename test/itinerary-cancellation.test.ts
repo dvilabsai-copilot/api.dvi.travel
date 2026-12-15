@@ -8,24 +8,24 @@ function createService() {
 
 test('cancellation preserves required plan validation', async () => {
   await assert.rejects(
-    () => createService().cancelItinerary({ itinerary_plan_ID: 0, reason: 'test' } as any),
+    () => createService().cancelItinerary({ itinerary_plan_ID: 0, reason: 'test' } as any, 651, 7),
     /Itinerary Plan ID is required/,
   );
 });
 
 test('cancellation preserves required reason validation', async () => {
   await assert.rejects(
-    () => createService().cancelItinerary({ itinerary_plan_ID: 99 } as any),
+    () => createService().cancelItinerary({ itinerary_plan_ID: 99 } as any, 651, 7),
     /Cancellation reason is required/,
   );
 });
 
-function setupCancellation(vsrOutcomes: string[]) {
+function setupCancellation(vsrOutcomes: string[], debits = [{ agent_id: 7, transaction_amount: 100 }]) {
   const calls: string[] = [];
   const record = (name: string) => async () => { calls.push(name); };
   let completed = false;
   const tx = {
-    $queryRaw: record('lock itinerary'),
+    $queryRaw: async () => { calls.push('lock itinerary'); return [{ agent_id: 7, itinerary_quote_ID: 'Q42' }]; },
     dvi_cancelled_itineraries: {
       findFirst: async () => completed ? { cancelled_itinerary_ID: 5 } : null,
       create: async () => { calls.push('create cancellation'); return { cancelled_itinerary_ID: 5 }; },
@@ -38,12 +38,19 @@ function setupCancellation(vsrOutcomes: string[]) {
     dvi_confirmed_itinerary_plan_hotel_details: { updateMany: record('mark confirmed hotel cancelled') },
     dvi_confirmed_itinerary_plan_hotel_voucher_details: { updateMany: record('mark hotel voucher cancelled') },
     dvi_cancelled_itinerary_plan_hotel_details: { create: record('copy hotel cancellation') },
-    dvi_cash_wallet: { create: record('refund wallet') },
+    dvi_cash_wallet: {
+      findMany: async () => debits,
+      create: async ({ data }: any) => {
+        assert.equal(data.agent_id, 7);
+        assert.equal(data.createdby, 651);
+        calls.push('refund wallet');
+      },
+    },
     dvi_confirmed_itinerary_plan_details: { update: record('mark itinerary cancelled') },
   };
   const prisma = {
     dvi_confirmed_itinerary_plan_details: {
-      findFirst: async () => ({ itinerary_plan_ID: 42, confirmed_itinerary_plan_ID: 4, itinerary_total_net_payable_amount: 100 }),
+      findFirst: async () => ({ itinerary_plan_ID: 42, confirmed_itinerary_plan_ID: 4, agent_id: 7, itinerary_quote_ID: 'Q42', itinerary_total_net_payable_amount: 100 }),
     },
     $transaction: async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx),
   };
@@ -73,22 +80,31 @@ const hotelCancellation = {
 test('a rejected VSR stay blocks all itinerary cancellation writes and allows a retry', async () => {
   const outcomes = ['cancelled', 'failed'];
   const { service, calls } = setupCancellation(outcomes);
-  await assert.rejects(service.cancelItinerary(hotelCancellation), /VSR did not confirm/);
+  await assert.rejects(service.cancelItinerary(hotelCancellation, 651, 7), /VSR did not confirm/);
   assert.deepEqual(calls, ['lock itinerary', 'verify VSR cancellation']);
 
   outcomes.splice(0, outcomes.length, 'cancelled');
-  await service.cancelItinerary(hotelCancellation);
+  await service.cancelItinerary(hotelCancellation, 651, 7);
   assert.deepEqual(calls.slice(2), [
     'lock itinerary', 'verify VSR cancellation', 'create cancellation', 'cancel ResAvenue', 'cancel HOBSE',
     'mark planned hotel cancelled', 'mark confirmed hotel cancelled', 'mark hotel voucher cancelled',
     'copy hotel cancellation', 'refund wallet', 'mark itinerary cancelled', 'complete cancellation', 'notify',
   ]);
-  await assert.rejects(service.cancelItinerary(hotelCancellation), /Itinerary already cancelled/);
+  await assert.rejects(service.cancelItinerary(hotelCancellation, 651, 7), /Itinerary already cancelled/);
   assert.equal(calls.at(-1), 'lock itinerary');
 });
 
 test('an itinerary with no active VSR booking can cancel normally', async () => {
   const { service, calls } = setupCancellation([]);
-  assert.equal((await service.cancelItinerary(hotelCancellation)).data.cancellation_details.hotels_cancelled, 1);
+  assert.equal((await service.cancelItinerary(hotelCancellation, 651, 7)).data.cancellation_details.hotels_cancelled, 1);
   assert.ok(calls.includes('complete cancellation'));
+});
+
+test('a missing, ambiguous, insufficient or foreign debit blocks cancellation before supplier calls', async () => {
+  const debit = { agent_id: 7, transaction_amount: 100 };
+  for (const rows of [[], [debit, debit], [{ ...debit, transaction_amount: 10 }], [{ ...debit, agent_id: 8 }]]) {
+    const { service, calls } = setupCancellation([], rows);
+    await assert.rejects(service.cancelItinerary(hotelCancellation, 651, 7), /wallet/i);
+    assert.deepEqual(calls, ['lock itinerary']);
+  }
 });

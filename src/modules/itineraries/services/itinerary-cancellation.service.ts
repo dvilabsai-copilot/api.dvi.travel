@@ -1,6 +1,8 @@
+import { requireOwner } from '../../auth/booking-wallet.policy';
+import { lockBookingOwner } from '../policies/booking-owner';
 // FILE: src/modules/itineraries/services/itinerary-cancellation.service.ts
 
-import { Injectable, BadRequestException, NotFoundException, ConflictException } from '@nestjs/common';
+import { Injectable, BadRequestException, NotFoundException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { CancelItineraryDto } from '../dto/cancel-itinerary.dto';
 import { TboHotelBookingService } from './tbo-hotel-booking.service';
@@ -16,8 +18,7 @@ export class ItineraryCancellationService {
     private readonly hobseHotelBooking: HobseHotelBookingService,
   ) {}
 
-  async cancelItinerary(dto: CancelItineraryDto) {
- const userId = 1; // TODO: Get from authenticated user
+  async cancelItinerary(dto: CancelItineraryDto, userId: number, owner: number) {
 
  // Validation
     if (!dto.itinerary_plan_ID) {
@@ -59,15 +60,26 @@ export class ItineraryCancellationService {
     try {
       return await this.prisma.$transaction(async (tx) => {
         // Serialize cancellation attempts for the same itinerary before calling suppliers.
-        await tx.$queryRaw`
-          SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details
-          WHERE itinerary_plan_ID = ${dto.itinerary_plan_ID} FOR UPDATE
-        `;
+        requireOwner(owner, confirmedPlan.agent_id, userId, dto.itinerary_plan_ID);
+        await lockBookingOwner(tx, dto.itinerary_plan_ID, owner, confirmedPlan.itinerary_quote_ID!, userId);
         const existingCancellation = await tx.dvi_cancelled_itineraries.findFirst({
           where: { itinerary_plan_id: dto.itinerary_plan_ID, deleted: 0 },
         });
         if (existingCancellation) {
           throw new ConflictException(`Itinerary already cancelled. Cancellation ID: ${existingCancellation.cancelled_itinerary_ID}`);
+        }
+
+        // Verify the actual payer before any irreversible supplier cancellation.
+        if (refundAmount > 0) {
+          const debits = await tx.dvi_cash_wallet.findMany({
+            where: { transaction_id: confirmedPlan.itinerary_quote_ID, transaction_type: 2, status: 1, deleted: 0 },
+            select: { agent_id: true, transaction_amount: true },
+            take: 2,
+          });
+          if (debits.length !== 1 || refundAmount > Number(debits[0].transaction_amount)) {
+            throw new ConflictException('Cannot verify the original wallet debit. Review before refunding.');
+          }
+          requireOwner(owner, debits[0].agent_id, userId, dto.itinerary_plan_ID);
         }
 
         if (cancellationOptions.modify_hotel) {
@@ -151,7 +163,7 @@ export class ItineraryCancellationService {
         if (refundAmount > 0) {
           await tx.dvi_cash_wallet.create({
             data: {
-              agent_id: confirmedPlan.agent_id,
+              agent_id: owner,
               transaction_date: new Date(),
               transaction_amount: Math.round(refundAmount),
  transaction_type: 1, // Credit
@@ -259,7 +271,7 @@ export class ItineraryCancellationService {
         timeout: 120000,
       });
     } catch (error) {
-      if (error instanceof BadRequestException ||
+      if (error instanceof ForbiddenException || error instanceof BadRequestException ||
           error instanceof NotFoundException ||
           error instanceof ConflictException) {
         throw error;

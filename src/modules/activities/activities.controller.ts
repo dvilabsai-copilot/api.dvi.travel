@@ -10,6 +10,7 @@ import {
   Post,
   Put,
   Query,
+  Req,
   UseInterceptors,
   UploadedFiles,
 } from '@nestjs/common';
@@ -85,13 +86,13 @@ export class ActivitiesController {
   }
 
   @Get('storefront/agents')
-  async storefrontAgents() {
-    return this.service.getStorefrontAgents();
+  async storefrontAgents(@Req() req: any) {
+    return this.service.getStorefrontAgents(req.user);
   }
 
   @Get('storefront/agents/:agentId/wallet')
-  async storefrontAgentWallet(@Param('agentId', ParseIntPipe) agentId: number) {
-    return this.service.getStorefrontAgentWallet(agentId);
+  async storefrontAgentWallet(@Param('agentId', ParseIntPipe) agentId: number, @Req() req: any) {
+    return this.service.getStorefrontAgentWallet(agentId, req.user);
   }
 
   @Get('storefront/wishlist')
@@ -130,8 +131,8 @@ export class ActivitiesController {
   }
 
   @Post('storefront/bookings')
-  async createStorefrontBooking(@Body() dto: CreateActivityBookingDto) {
-    return this.service.createStorefrontBooking(dto);
+  async createStorefrontBooking(@Body() dto: CreateActivityBookingDto, @Req() req: any) {
+    return this.service.createStorefrontBooking(dto, req.user);
   }
 
  // === BASIC INFO (Create) ===

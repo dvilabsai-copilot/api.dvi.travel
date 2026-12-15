@@ -4,6 +4,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Header,
   Headers,
   Post,
   Req,
@@ -26,6 +27,13 @@ import { ResetPasswordDto } from './dto/reset-password.dto';
 @Controller('auth')
 export class AuthController {
   constructor(private auth: AuthService) {}
+
+  // Protected by the existing global JwtAuthGuard. Never mark this @Public.
+  @Get('session-status')
+  @Header('Cache-Control', 'no-store')
+  sessionStatus() {
+    return { active: true };
+  }
 
   @ApiOperation({ summary: 'Login and receive JWT' })
   @ApiBody({ type: LoginDto })

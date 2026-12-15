@@ -192,7 +192,7 @@ function makeFixture(roomTypes?: string[]) {
     const synced = await support.syncSelectedHotelDraftRowsForConfirmation(dto as any, 1);
     assert.deepEqual(synced.selectedRouteIds, [routeId]);
     assert.equal(synced.providerHotelBookings.length, 2);
-    return fulfillment.processConfirmationWithTboBookings(base, dto as any, '127.0.0.1');
+    return fulfillment.processConfirmationWithTboBookings(base, dto as any, '127.0.0.1', 651);
   }
   return {
     service, supplier, book, stored, attempts, calls, confirmedDrafts, draft: () => currentDraft,

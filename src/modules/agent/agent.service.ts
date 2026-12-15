@@ -16,6 +16,7 @@ import {
 } from '../../common/utils/agent-code.util';
 
 type WalletActor = {
+  userId?: number | string;
   role?: number | string;
   roleID?: number | string;
   isImpersonating?: boolean;
@@ -100,6 +101,19 @@ export class AgentService {
       if (!map.has(k)) map.set(k, u);
     }
     return map;
+  }
+
+  private async getEnabledAgentIds(agentIds: number[]): Promise<Set<number>> {
+    if (!agentIds.length) return new Set<number>();
+    const users = await this.prisma.dvi_users.findMany({
+      where: {
+        agent_id: { in: agentIds },
+        roleID: { in: [SystemRole.AGENT, SystemRole.VEHICLE_AGENT] },
+        deleted: 0, status: 1, userapproved: 1, userbanned: 0,
+      },
+      select: { agent_id: true },
+    });
+    return new Set(users.map((user) => user.agent_id));
   }
 
   private async getCompanyNameMapByAgentIds(agentIds: number[]) {
@@ -360,9 +374,10 @@ private async getGeoNameMaps(opts: {
 
        const agentIds = rows.map((r) => r.agent_ID);
 
-    const [usersMap, companyNameMap] = await Promise.all([
+    const [usersMap, companyNameMap, enabledAgentIds] = await Promise.all([
       this.getUsersMapByAgentIds(agentIds),
       this.getCompanyNameMapByAgentIds(agentIds),
+      this.getEnabledAgentIds(agentIds),
     ]);
 
     const countryIds = rows.map((r) => r.agent_country ?? 0).filter(Boolean) as number[];
@@ -402,6 +417,7 @@ private async getGeoNameMaps(opts: {
 
       return {
         ...mapped,
+        status: enabledAgentIds.has(a.agent_ID) ? '1' : '0',
         id: a.agent_ID,
         name: displayName,
         agent_name: displayName,
@@ -482,6 +498,7 @@ const [
   companyNameMap,
   travelExpertNameMap,
   agentCodeMap,
+  enabledAgentIds,
 ] = await Promise.all([
   this.getUsersMapByAgentIds(
     agentIds,
@@ -537,13 +554,14 @@ const [
   this.getAgentCodeMapByAgentIds(
     agentIds,
   ),
+  this.getEnabledAgentIds(agentIds),
 ]);
     const { countryMap, stateMap, cityMap } = geoMaps;
 
  // Build the EXACT object you requested per agent
     const data = rows.map((a) => {
       const user = usersMap.get(a.agent_ID) ?? null;
-      const login_enabled = !!(user && user.userapproved === 1 && user.userbanned === 0);
+      const login_enabled = enabledAgentIds.has(a.agent_ID);
 
               const cityLabel = a.agent_city ? cityMap.get(a.agent_city) ?? null : null;
       const companyName = companyNameMap.get(a.agent_ID) ?? null;
@@ -675,7 +693,7 @@ const agentCode =
       where: { deleted: 0, agent_id: id },
       orderBy: { userID: 'desc' },
     });
-    const login_enabled = !!(user && user.userapproved === 1 && user.userbanned === 0);
+    const login_enabled = (await this.getEnabledAgentIds([id])).has(id);
 
     const { countryMap, stateMap, cityMap } = await this.getGeoNameMaps({
       countryIds: a.agent_country ? [a.agent_country] : [],
@@ -1706,7 +1724,8 @@ private async addWallet(
   body: { amount: number; remark: string },
   actor: WalletActor,
 ) {
-  if (getRoleId(actor) !== SystemRole.ADMIN || actor?.isImpersonating) {
+  const actorId = Number(actor?.userId);
+  if (getRoleId(actor) !== SystemRole.ADMIN || actor?.isImpersonating || !Number.isSafeInteger(actorId) || actorId <= 0) {
     throw new ForbiddenException('Only Super Admin can add manual wallet credits.');
   }
 
@@ -1794,6 +1813,7 @@ private async addWallet(
   addValue(amountCol, input.amount);
   addValue(remarkCol, input.remark);
   addValue(typeCol, 1);
+  addValue(this.pickColumn(columns, ['createdby', 'created_by', 'createdBy'], 'createdby'), actorId);
   addValue(deletedCol, 0);
   addValue(statusCol, 1);
   addNow(createdCol);
@@ -1984,35 +2004,55 @@ private async addWallet(
     return { agent_ID: id, deleted: true };
   }
 
-  /** Toggle agent account login (enable/disable) */
+  /** Admin account-wide Agent login control; invalidate all previously issued sessions. */
   async toggleLogin(agentId: number, enable: boolean) {
-    const agent = await this.prisma.dvi_agent.findFirst({
-      where: { agent_ID: agentId, deleted: 0 },
-      select: { agent_ID: true },
-    });
-    if (!agent) throw new NotFoundException('Agent not found');
-
-    const user = await this.prisma.dvi_users.findFirst({
-      where: { deleted: 0, agent_id: agentId },
-      orderBy: { userID: 'desc' },
-    });
-    if (!user) throw new NotFoundException('Agent user not found');
-
-    const currentEnabled = user.userapproved === 1 && user.userbanned === 0;
-    if (currentEnabled === enable) {
-      return { agent_ID: agentId, login_enabled: enable, changed: false };
+    if (!Number.isSafeInteger(agentId) || agentId <= 0 || typeof enable !== 'boolean') {
+      throw new BadRequestException('Invalid Agent login request');
     }
-
-    await this.prisma.dvi_users.update({
-      where: { userID: user.userID },
-      data: {
-        userapproved: enable ? 1 : 0,
-        userbanned: enable ? 0 : 1,
-        status: enable ? 1 : 0,
-        updatedon: new Date(),
-      },
+    return this.prisma.$transaction(async (tx) => {
+      // Serialize competing ON/OFF operations for this Agent.
+      const agents = await tx.$queryRaw<Array<{ agent_ID: number }>>`
+        SELECT agent_ID FROM dvi_agent
+        WHERE agent_ID = ${agentId} AND deleted = 0
+        FOR UPDATE
+      `;
+      if (!agents.length) throw new NotFoundException('Agent not found');
+      const where = {
+        agent_id: agentId,
+        deleted: 0,
+        roleID: { in: [SystemRole.AGENT, SystemRole.VEHICLE_AGENT] },
+      };
+      const users = await tx.dvi_users.findMany({
+        where,
+        orderBy: { userID: 'desc' },
+        select: { userID: true, status: true, userapproved: true, userbanned: true },
+      });
+      if (!users.length) throw new NotFoundException('Agent login account not found');
+      const now = new Date();
+      if (!enable) {
+        // Never short-circuit on the latest row: older rows may still be usable.
+        const result = await tx.dvi_users.updateMany({
+          where,
+          data: {
+            userapproved: 0, userbanned: 1, status: 0,
+            login_session_version: { increment: 1 }, updatedon: now,
+          },
+        });
+        return { agent_ID: agentId, login_enabled: false, changed: result.count > 0 };
+      }
+      if (users.some(u => u.status === 1 && u.userapproved === 1 && u.userbanned === 0)) {
+        return { agent_ID: agentId, login_enabled: true, changed: false };
+      }
+      // Re-enable only the latest linked login; older disabled duplicates stay disabled.
+      // Increment again so even tokens issued before this patch cannot revive.
+      await tx.dvi_users.update({
+        where: { userID: users[0].userID },
+        data: {
+          userapproved: 1, userbanned: 0, status: 1,
+          login_session_version: { increment: 1 }, updatedon: now,
+        },
+      });
+      return { agent_ID: agentId, login_enabled: true, changed: true };
     });
-
-    return { agent_ID: agentId, login_enabled: enable, changed: true };
   }
 }

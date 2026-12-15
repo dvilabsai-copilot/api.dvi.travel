@@ -514,13 +514,21 @@ update(
   }
 
   /** Toggle agent account login (enable/disable) */
+  @UseGuards(JwtAuthGuard)
   @Put(':id/login')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Enable or disable agent account login' })
   async toggleLogin(
+    @Req() req: any,
     @Param('id', ParseIntPipe) id: number,
     @Body() body: { enable: boolean },
   ) {
+    if (Number(req.user?.roleID ?? req.user?.role ?? 0) !== SystemRole.ADMIN || req.user?.isImpersonating) {
+      throw new ForbiddenException('Only Admin can change Agent login access');
+    }
+    if (typeof body?.enable !== 'boolean') {
+      throw new BadRequestException('Enable must be a boolean value');
+    }
     return this.service.toggleLogin(id, body.enable);
   }
 }

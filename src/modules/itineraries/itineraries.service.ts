@@ -5479,7 +5479,7 @@ private async syncAccountsAfterConfirmation(
     );
   }
 
-async confirmQuotation(dto: ConfirmQuotationDto, actorId?: number) {
+async confirmQuotation(dto: ConfirmQuotationDto, actorId: number) {
   if (await hasNoVehicleInDraftChain(this.prisma, dto.itinerary_plan_ID)) throw new BadRequestException('No Vehicle local test drafts cannot be confirmed.');
   const manualHotelHoldWorkflow = (dto as ConfirmQuotationDto & { manualHotelHoldWorkflow?: boolean }).manualHotelHoldWorkflow;
   if (manualHotelHoldWorkflow && dto.hotel_bookings?.some(isTboBatchBooking)) {
@@ -5488,7 +5488,7 @@ async confirmQuotation(dto: ConfirmQuotationDto, actorId?: number) {
   if (!manualHotelHoldWorkflow) await this.prepareVsrConfirmation(dto, actorId);
   const result =
     await this.confirmationService
-      .confirmQuotation(dto);
+      .confirmQuotation(dto, actorId);
 
   if (result?.success === true) {
     await this.syncAccountsAfterConfirmation(
@@ -5909,6 +5909,7 @@ async processConfirmationWithTboBookings(
   endUserIp: string =
     process.env.TBO_END_USER_IP ||
     "134.209.145.185",
+  actorId: number,
 ) {
   const result =
     await this.hotelBookingFulfillmentService
@@ -5916,6 +5917,7 @@ async processConfirmationWithTboBookings(
         baseResult,
         dto,
         endUserIp,
+        actorId,
       );
 
   if (result?.success === true) {
@@ -5949,8 +5951,8 @@ async processConfirmationWithTboBookings(
       options,
     );
   }
-    async cancelItinerary(dto: CancelItineraryDto) {
-    return this.cancellationService.cancelItinerary(dto);
+    async cancelItinerary(dto: CancelItineraryDto, userId: number, owner: number) {
+    return this.cancellationService.cancelItinerary(dto, userId, owner);
   }
 
   async getItineraryCancellationDetails(itineraryPlanId: number) {

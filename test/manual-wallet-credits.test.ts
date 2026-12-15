@@ -20,7 +20,7 @@ function setup() {
     },
     $queryRawUnsafe: async (_sql: string, table: string) => {
       calls.push(table);
-      return ['agent_id', 'transaction_amount', 'remarks', 'transaction_type']
+      return ['agent_id', 'transaction_amount', 'remarks', 'transaction_type', 'createdby']
         .map(COLUMN_NAME => ({ COLUMN_NAME }));
     },
     $executeRawUnsafe: async (_sql: string, ...values: unknown[]) => calls.push(values),
@@ -55,7 +55,7 @@ for (const type of ['cash', 'coupon'] as const) {
     assert.deepEqual(calls, [
       { agent_ID: 42, deleted: 0 },
       `dvi_${type}_wallet`,
-      [42, 150, 'Deposit', 1],
+      [42, 150, 'Deposit', 1, 5],
       { where: { agent_ID: 42 }, data: { [`total_${type}_wallet`]: { increment: 150 } } },
     ]);
   });

@@ -5479,6 +5479,7 @@ model dvi_users {
   last_loggedon    DateTime? @db.DateTime(0)
   userapproved     Int       @default(0)
   userbanned       Int       @default(0)
+  login_session_version Int  @default(0)
   createdby        BigInt    @default(0)
   createdon        DateTime? @db.DateTime(0)
   updatedon        DateTime  @default(now()) @db.Timestamp(0)

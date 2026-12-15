@@ -8,7 +8,7 @@ function createService(prisma: any = {}) {
 
 test('quotation confirmation preserves missing-plan validation', async () => {
   await assert.rejects(
-    () => createService({ dvi_itinerary_plan_details: { findUnique: async () => null } }).confirmQuotation({ itinerary_plan_ID: 99 } as any),
+    () => createService({ dvi_itinerary_plan_details: { findUnique: async () => null } }).confirmQuotation({ itinerary_plan_ID: 99 } as any, 651),
     /Itinerary plan not found/,
   );
 });
@@ -31,8 +31,8 @@ test('confirmation preserves booking-key normalization', () => {
 test('a split VSR retry checks the wallet against the approved total before reusing the provisional confirmation', async () => {
   const prisma = {
     dvi_itinerary_route_details: { count: async () => 0 },
-    dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_quote_ID: 'SPLIT_FIXTURE', quotation_status: 0 }), findMany: async () => [] },
-    dvi_confirmed_itinerary_plan_details: { findFirst: async () => ({ confirmed_itinerary_plan_ID: 123 }) },
+    dvi_itinerary_plan_details: { findUnique: async () => ({ agent_id: 99, itinerary_quote_ID: 'SPLIT_FIXTURE', quotation_status: 0 }), findMany: async () => [] },
+    dvi_confirmed_itinerary_plan_details: { findFirst: async () => ({ confirmed_itinerary_plan_ID: 123, agent_id: 99 }) },
   };
   const details = { getItineraryDetails: async () => ({ costBreakdown: { netPayable: 935 } }) };
   const service = new ItineraryConfirmationService(prisma as any, details as any, null as any);
@@ -41,7 +41,7 @@ test('a split VSR retry checks the wallet against the approved total before reus
   await assert.rejects(
     () => service.confirmQuotation({
       itinerary_plan_ID: 87, agent: 99, hotel_bookings: [{ provider: 'tbo', batchIndex: 0 }],
-    } as any),
+    } as any, 651),
     (error: any) => {
       assert.deepEqual(error.getResponse(), {
         code: 'VSR_WALLET_INSUFFICIENT',
@@ -65,6 +65,7 @@ async function assertManualPayment(itineraryPreference: 1 | 2 | 3) {
   const quotationUpdates: any[] = [];
   const paidHoldClaims: any[] = [];
   const transaction = {
+    $queryRaw: async () => [plan],
     dvi_itinerary_plan_hotel_details: {
       findMany: async () => {
         assert.equal(isVehicleOnly, false, 'vehicle-only confirmation must not look up hotel selections');
@@ -95,6 +96,7 @@ async function assertManualPayment(itineraryPreference: 1 | 2 | 3) {
       create: async (args: any) => cashWalletEntries.push(args.data),
     },
     dvi_confirmed_itinerary_plan_details: {
+      findFirst: async () => null,
       create: async (args: any) => {
         confirmedPlans.push(args.data);
         return { confirmed_itinerary_plan_ID: 555 };
@@ -174,7 +176,7 @@ async function assertManualPayment(itineraryPreference: 1 | 2 | 3) {
     departure_date_time: '09-11-2030 6:00 PM',
     arrival_place: 'Test Airport',
     departure_place: 'Test Airport',
-  } as any);
+  } as any, 651);
 
   assert.equal(result.success, true);
   assert.equal(result.confirmed_itinerary_plan_ID, 555);
@@ -191,6 +193,10 @@ async function assertManualPayment(itineraryPreference: 1 | 2 | 3) {
   assert.equal(walletUpdates.length, 1);
   assert.equal(Number(walletUpdates[0].data.total_cash_wallet.toString()), 0);
   assert.equal(cashWalletEntries.length, 1);
+  for (const entry of [cashWalletEntries[0], confirmedPlans[0], accountEntries[0]]) {
+    assert.equal(entry.agent_id, 70);
+    assert.equal(entry.createdby, 651);
+  }
   assert.equal(cashWalletEntries[0].transaction_type, 2);
   assert.equal(cashWalletEntries[0].transaction_amount, 1000);
   assert.equal(confirmedPlans.length, 1);
@@ -219,7 +225,7 @@ test('No Vehicle draft is rejected before payment or confirmation', async () => 
   };
   const details = { getItineraryDetails: async () => { assert.fail('Must not calculate payment'); } };
   const service = new ItineraryConfirmationService(prisma as any, details as any, null as any);
-  await assert.rejects(() => service.confirmQuotation({ itinerary_plan_ID: 99 } as any), /No Vehicle local test drafts cannot be confirmed/);
+  await assert.rejects(() => service.confirmQuotation({ itinerary_plan_ID: 99 } as any, 651), /No Vehicle local test drafts cannot be confirmed/);
   assert.equal(countCalls, 1);
 });
 
@@ -232,5 +238,5 @@ test('Active leg is rejected before payment when a linked draft has No Vehicle',
   };
   const details = { getItineraryDetails: async () => { assert.fail('Must not calculate payment for a linked No Vehicle draft'); } };
   const service = new ItineraryConfirmationService(prisma as any, details as any, null as any);
-  await assert.rejects(() => service.confirmQuotation({ itinerary_plan_ID: 11 } as any), /No Vehicle local test drafts cannot be confirmed/);
+  await assert.rejects(() => service.confirmQuotation({ itinerary_plan_ID: 11 } as any, 651), /No Vehicle local test drafts cannot be confirmed/);
 });
