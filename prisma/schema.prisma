@@ -2911,6 +2911,7 @@ model dvi_driver_review_details {
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
 model dvi_global_settings {
+  dvi_service_margin_config              Json? // Date-wise DVI margin configuration; separate from vendor margin
   global_settings_ID                     Int       @id @default(autoincrement())
   eligibile_country_code                 String?   @db.Text
   vsr_hotel_card_limit                   Int       @default(50)

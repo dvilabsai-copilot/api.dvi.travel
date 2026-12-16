@@ -11,6 +11,8 @@ import {
 import { StateConfigResultDto, StateConfigUpdateDto } from "./dto/state-config.dto";
 import { getHouseboatCityIds, readHouseboatCities } from "../../itineraries/utils/houseboat-city-policy.util";
 
+import { validateServiceMarginConfig } from "./service-margin-config";
+
 const GLOBAL_SETTINGS_UPDATE_FIELDS = [
   "eligibile_country_code",
   "vsr_hotel_card_limit",
@@ -168,6 +170,14 @@ export class GlobalSettingsService {
 
     if ("same_city_hotspot_distribution_mode" in dto && dto.same_city_hotspot_distribution_mode) {
       data.same_city_hotspot_distribution_mode = String(dto.same_city_hotspot_distribution_mode).trim().toUpperCase();
+    }
+
+    if (dto.dvi_service_margin_config !== undefined) {
+      try {
+        data.dvi_service_margin_config = validateServiceMarginConfig(dto.dvi_service_margin_config);
+      } catch (error) {
+        throw new BadRequestException(error instanceof Error ? error.message : "Invalid date-wise margin configuration.");
+      }
     }
 
     return data;
@@ -369,6 +379,11 @@ export class GlobalSettingsService {
       if (nextValue === undefined) continue;
 
       const previousValue = existing[field as keyof typeof existing];
+      if (field === "dvi_service_margin_config" && previousValue != null) {
+        try {
+          if (JSON.stringify(nextValue) === JSON.stringify(validateServiceMarginConfig(previousValue))) continue;
+        } catch { /* allow a valid replacement of invalid legacy JSON */ }
+      }
       if (!this.valuesEqual(nextValue, previousValue)) {
         changedData[field] = nextValue;
       }

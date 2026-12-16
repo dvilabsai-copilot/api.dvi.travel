@@ -72,6 +72,11 @@ updateGlobalSettings(
     );
   }
 
+  if (dto.dvi_service_margin_config !== undefined &&
+      (getRoleId(req.user) !== SystemRole.ADMIN || req.user?.isImpersonating)) {
+    throw new ForbiddenException("Only an administrator can change date-wise DVI margin configuration.");
+  }
+
   return this.service.updateGlobalSettings(dto);
 }
 
