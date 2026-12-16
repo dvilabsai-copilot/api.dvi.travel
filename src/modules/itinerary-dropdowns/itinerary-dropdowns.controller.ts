@@ -73,6 +73,7 @@ export class ItineraryDropdownsController {
     @Query('day_no') dayNo?: string,
     @Query('total_no_of_days') totalNoOfDays?: string,
     @Query('departure_location') departureLocation?: string,
+    @Query('enforce_daily_limit') enforceDailyLimit?: string,
   ) {
     return this.svc.getLocations(
       type,
@@ -80,7 +81,18 @@ export class ItineraryDropdownsController {
       dayNo,
       totalNoOfDays,
       departureLocation,
+      enforceDailyLimit === 'true',
     );
+  }
+
+  @Get('route-destination-status')
+  @ApiOperation({ summary: 'Read-only Route Details destination distance diagnosis' })
+  routeDestinationStatus(
+    @Query('source') source?: string,
+    @Query('search') search?: string,
+    @Query('exact') exact?: string,
+  ) {
+    return this.svc.getRouteDestinationStatus(source, search, exact === 'true');
   }
 
   @Get('itinerary-types')

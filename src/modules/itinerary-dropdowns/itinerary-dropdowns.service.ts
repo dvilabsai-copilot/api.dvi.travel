@@ -872,12 +872,74 @@ return {
     return Number(row.itinerary_distance_limit);
   }
 
+  // Route Details only: read the two separate configured distance limits.
+  private async getRouteDestinationLimits() {
+    const row = await this.prisma.dvi_global_settings.findFirst({
+      where: { deleted: 0, status: 1 },
+      select: { itinerary_distance_limit: true, allowed_km_limit_per_day: true },
+    });
+    const positive = (raw: unknown): number | null => {
+      const value = Number(raw);
+      return Number.isFinite(value) && value > 0 ? value : null;
+    };
+    return { daily: positive(row?.allowed_km_limit_per_day), between: positive(row?.itinerary_distance_limit) };
+  }
+
+  // Read-only diagnosis; never creates locations or changes route eligibility itself.
+  async getRouteDestinationStatus(sourceLocation?: string, search?: string, exact = false) {
+    const source = String(sourceLocation ?? '').trim();
+    const query = String(search ?? '').trim();
+    if (!source) return { status: 'source_required' };
+    if (query.length < 2 || query.length > 200 || source.length > 300) return { status: 'restricted' };
+    const match = exact ? { equals: query } : { contains: query };
+    const active = { deleted: 0, status: 1 };
+    const [limits, rows] = await Promise.all([
+      this.getRouteDestinationLimits(),
+      this.prisma.dvi_stored_locations.findMany({
+        where: { ...active, source_location: source,
+          ...(exact ? { destination_location: match } : { OR: [
+            { destination_location: match }, { destination_location_city: match },
+          ] }),
+        },
+        select: { destination_location: true, distance: true },
+        take: 101,
+      }),
+    ]);
+    // Never claim an entire partial search is blocked from a truncated result.
+    if (rows.length > 100) return { status: 'restricted' };
+    if (!rows.length) {
+      const exists = await this.prisma.dvi_stored_locations.findFirst({
+        where: { ...active, OR: [
+          { source_location: match }, { destination_location: match },
+          { source_location_city: match }, { destination_location_city: match },
+        ] }, select: { location_ID: true },
+      });
+      return { status: exists ? 'route_unavailable' : 'not_found' };
+    }
+    const known = rows.map(row => {
+      const raw = String(row.distance ?? '').trim();
+      const km = raw ? Number(raw) : NaN;
+      const same = String(row.destination_location ?? '').trim().toLowerCase() === source.toLowerCase();
+      return Number.isFinite(km) && (km > 0 || (km === 0 && same)) ? km : null;
+    });
+    if (known.some(km => km === null)) return { status: 'route_unavailable' };
+    const distances = known as number[];
+    if (limits.daily !== null && distances.every(km => km > limits.daily!)) {
+      return { status: 'daily_limit', limit: limits.daily, distance: Math.min(...distances) };
+    }
+    if (limits.between !== null && distances.every(km => km > limits.between!)) {
+      return { status: 'location_limit', limit: limits.between, distance: Math.min(...distances) };
+    }
+    return { status: 'restricted' };
+  }
+
   async getLocations(
     type: LocationType = 'source',
     sourceLocation?: string,
     dayNo?: string,
     totalNoOfDays?: string,
     departureLocation?: string,
+    enforceDailyLimit = false,
   ): Promise<LocationOption[]> {
     const isDestination = type === 'destination';
 
@@ -922,7 +984,12 @@ return {
         params.push(trimmedDepartureLocation);
       }
 
-      const itineraryDistanceLimit = await this.getItineraryDistanceLimit();
+      let itineraryDistanceLimit = await this.getItineraryDistanceLimit();
+      if (enforceDailyLimit) {
+        const limits = await this.getRouteDestinationLimits();
+        const configured = [limits.daily, limits.between].filter((value): value is number => value !== null);
+        itineraryDistanceLimit = configured.length ? Math.min(...configured) : null;
+      }
       if (
         itineraryDistanceLimit != null &&
         Number.isFinite(itineraryDistanceLimit) &&

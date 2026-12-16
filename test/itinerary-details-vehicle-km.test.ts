@@ -1,6 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ItineraryDetailsVehicleKmService } from '../src/modules/itineraries/services/itinerary-details-vehicle-km.service';
+import { ItineraryDetailsVehicleKmService, withApprovedRouteKm } from '../src/modules/itineraries/services/itinerary-details-vehicle-km.service';
+
+test('manual route replaces stale sightseeing distance once and preserves tariff and garage costs', () => {
+  const approved = { date: '2026-12-24', roadKm: 84 };
+  const row = Object.freeze({ itinerary_route_id: 5, itinerary_route_date: new Date('2026-12-24T00:00:00Z'),
+    total_running_km: '0.00', total_siteseeing_km: '34.66', total_drop_km: '0', total_pickup_km: '0',
+    total_travelled_km: '34.66', vehicle_parking_charges: 310, total_vehicle_amount: 3160 });
+  const result = withApprovedRouteKm(row, approved);
+  assert.deepEqual(result, { ...row, total_siteseeing_km: '84.00', total_travelled_km: '84.00' });
+  assert.equal(withApprovedRouteKm(result, approved), result);
+  assert.equal(withApprovedRouteKm(row, undefined), row);
+  assert.equal(withApprovedRouteKm(row, { ...approved, date: '2026-12-25' }), row);
+  assert.equal(withApprovedRouteKm(row, { ...approved, roadKm: NaN }), row);
+  const transfer = { ...row, total_running_km: '40.00', total_pickup_km: '4.5', total_drop_km: '2.25' };
+  assert.deepEqual(withApprovedRouteKm(transfer, approved), { ...transfer, total_siteseeing_km: '44.00', total_travelled_km: '90.75' });
+  assert.deepEqual(withApprovedRouteKm(transfer, { ...approved, roadKm: 38 }), {
+    ...transfer, total_running_km: '38.00', total_siteseeing_km: '0.00', total_travelled_km: '44.75',
+  });
+});
 
 test('aggregates route vehicle kilometres using the maximum persisted values', async () => {
   const prisma = {

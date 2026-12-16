@@ -5,6 +5,8 @@ import { createConnection } from 'mysql2/promise';
 import { PrismaService } from '../../../prisma.service';
 import type { TboRoomOccupancy } from '../../hotels/utils/tbo-occupancy.util';
 import { RouteEngineService } from '../engines/route-engine.service';
+import { HotspotEngineService } from '../engines/hotspot-engine.service';
+import { refreshAirportPickupAfterHotelEdit } from './airport-pickup-reconciliation';
 import { ItineraryVehiclesEngine } from '../engines/itinerary-vehicles.engine';
 import { ItineraryHotelDetailsTboService } from '../itinerary-hotel-details-tbo.service';
 import { OfflineHotelCatalogService, resolveOfflineRouteCharge } from './offline-hotel-catalog.service';
@@ -59,6 +61,7 @@ export class ItinerarySelectionWorkflowService {
     private readonly hotelDetailsTboService: ItineraryHotelDetailsTboService,
     private readonly offlineHotelCatalogService?: OfflineHotelCatalogService,
     private readonly hotelAvailabilitySnapshotService?: HotelAvailabilitySnapshotService,
+    private readonly hotspotEngine: HotspotEngineService = new HotspotEngineService(prisma),
   ) {}
 
   private requireTargetGroupType(groupType: unknown): number {
@@ -1485,6 +1488,7 @@ export class ItinerarySelectionWorkflowService {
       });
     }
     const lockConnection = lockAlreadyHeld ? null : await createConnection(databaseUrl);
+    let airportRouteId: number | undefined;
     let lockAcquired = false;
     try {
       if (lockConnection) {
@@ -1513,7 +1517,7 @@ export class ItinerarySelectionWorkflowService {
         }
       }
 
-      await this.prisma.$transaction(async (tx: any) => {
+      airportRouteId = await this.prisma.$transaction(async (tx: any) => {
         for (const hotel of hotels) {
           await this.selectHotel({
             planId,
@@ -1614,7 +1618,17 @@ export class ItinerarySelectionWorkflowService {
               : {}),
           });
         }
-      });
+        return refreshAirportPickupAfterHotelEdit(tx, this.hotspotEngine, planId, plan, hotels);
+      }, { timeout: 30000 });
+      if (airportRouteId) {
+        // The hotel and pickup have committed. A pricing failure must not be
+        // reported as a failed hotel write and trigger a duplicate selection.
+        try {
+          await this.forceRebuildVehiclePricingAfterHotspotChange(planId, airportRouteId);
+        } catch (error) {
+          console.error('[AirportPickup] Vehicle pricing refresh failed', { planId, airportRouteId, error });
+        }
+      }
     } finally {
       if (lockConnection) {
         if (lockAcquired) {
@@ -1632,6 +1646,7 @@ export class ItinerarySelectionWorkflowService {
     return {
       success: true,
       message: `Successfully saved ${hotels.length} hotel selections`,
+      ...(airportRouteId ? { airportRouteId } : {}),
     };
   }
 
