@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SmartAddController } from '../src/modules/itineraries/smart-add.controller';
-import { decodeRanking, exactAdditions, planSmart, smartChoices } from '../src/modules/itineraries/services/smart-add-planner';
+import { commitmentConflict, decodeRanking, exactAdditions, planSmart, smartChoices } from '../src/modules/itineraries/services/smart-add-planner';
 import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import { smartAddEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
@@ -60,6 +60,19 @@ test('fixed visit stays put and a feasible subset never validates for the full r
   assert.ok(exactAdditions(day, validation, selected));
   assert.ok(!exactAdditions(day, validation, ids));
   assert.ok(!exactAdditions(day, validation, []));
+});
+
+test('a hotel transfer and rest before sightseeing must never disappear from an airport day', () => {
+  const { day, roads } = fixture();
+  const at = (m: number) => new Date(m * 60000);
+  const row = (type: number, start: number, end: number, hotspot = 0) => ({ itinerary_route_ID: day.routeId,
+    item_type: type, hotspot_ID: hotspot, hotspot_start_time: at(start), hotspot_end_time: at(end), status: 1, deleted: 0 });
+  const normal = [row(1,480,540), row(4,560,605,1),row(4,620,665,2),row(5,665,700),row(6,700,700)] as any[];
+  assert.equal(commitmentConflict(day, normal), undefined);
+  assert.match(commitmentConflict(day, [...normal,row(1,700,790)])!, /rest period/);
+  const conflict = commitmentConflict(day,[row(5,390,450),row(6,450,450),...normal]);
+  assert.match(conflict!, /transfer/);
+  assert.equal(smartChoices(dailyRoadEligibility(day,roads),conflict).available.length,0);
 });
 
 test('AI cannot add an unknown ID, lose, duplicate, reorder or move a visit to another day', () => {

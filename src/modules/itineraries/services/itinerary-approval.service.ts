@@ -1,5 +1,5 @@
 import { restoreApprovedRouteParking, savedRouteParking, syncApprovedRouteParking, type ParkingPriceSnapshot } from '../engines/helpers/approved-route-parking';
-import { exactAdditions, type SmartSnapshot } from './smart-add-planner';
+import { commitmentConflict, exactAdditions, type SmartSnapshot } from './smart-add-planner';
 import { smartAddEnabled } from './itinerary-approval-state';
 import type { ManualFitSnapshot } from './manual-ai-fit.service';
 import { withManualFitAdmission } from './manual-fit-admission';
@@ -303,6 +303,10 @@ export class ItineraryApprovalService {
     }
     const routeIds = freshDays.map(({ day }) => day.routeId);
     const before = selectRebuildRows(all, routeIds, true);
+    if (draft.kind === 'smart-add') {
+      const conflict = commitmentConflict(freshDays[0].day, before.timeline);
+      if (conflict) throw stale(conflict);
+    }
     const fingerprint = approvalHash([baseline, prices, freshDays.map(({ day, validation }) => ({ day, validation })), requiredIds, intelligence.current?.id]);
     const smart = 'smart' in saved ? saved.smart : undefined;
     const manualFit = 'fit' in saved ? saved.fit : undefined;

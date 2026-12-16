@@ -8,7 +8,7 @@ import { destinationJson } from './destination-intelligence.service';
 import { approvalHash, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
 import { assertApprovalEndpoints, assertEditable, ItineraryApprovalService, previewRows } from './itinerary-approval.service';
 import { requestRouteProposals } from './manual-fit-provider';
-import { decodeRanking, flexible, planSmart, smartChoices, type Ranking, type SmartSnapshot } from './smart-add-planner';
+import { commitmentConflict, decodeRanking, flexible, planSmart, smartChoices, type Ranking, type SmartSnapshot } from './smart-add-planner';
 import { TripAdvisorContextService } from './trip-advisor-context';
 import { itineraryAiModel } from './trip-advisor-luna';
 
@@ -86,7 +86,7 @@ export class SmartAddService {
       quoteVenuePrices(this.db, day.candidates.map(c => c.id))]);
     const baseline = approvalHash([state.hash, rows]);
     context.approval = { baseline, prices, preferredIds: [] };
-    const { available, conflicts, base } = smartChoices(context);
+    const { available, conflicts, base } = smartChoices(context, commitmentConflict(day, rows.timeline));
     const choices = available.slice(0, max);
     const ids = choices.map(c => c.id);
     const key = approvalHash([actor, planId, context, ids, itineraryAiModel(), prompt]);
