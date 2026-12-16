@@ -273,12 +273,13 @@ export class DistanceHelper {
     // identifies such a leg, prefer its exact stored driving route so distance
     // and duration stay consistent. All other callers retain coordinate-first
     // behavior (especially hotspot and selected-hotel legs).
-    if (preferStoredRoute && !sourceDestNamesSame) {
+    if (preferStoredRoute && (!sourceDestNamesSame || coordsAreSame)) {
       const source = trimmedSource.split('|')[0].trim();
       const destination = trimmedDest.split('|')[0].trim();
       const storedRoute = await (tx as any).dvi_stored_locations.findFirst({
         where: {
           deleted: 0,
+          ...(sourceDestNamesSame ? { status: 1 } : {}),
           source_location: source,
           destination_location: destination,
         },
@@ -294,7 +295,17 @@ export class DistanceHelper {
         Number.isFinite(Number(storedMinutes)) &&
         Number(storedMinutes) > 0;
 
-      if (storedRouteIsUsable) {
+      // Same-city master data is applicable only to the stored city endpoints,
+      // not to a hotel or hotspot that happens to share the city name.
+      const matchesSameCityMasterPoints = !sourceDestNamesSame || (
+        !!sourceCoords && !!destCoords &&
+        Number(storedRoute?.source_location_lattitude) === Number(sourceCoords.lat) &&
+        Number(storedRoute?.source_location_longitude) === Number(sourceCoords.lon) &&
+        Number(storedRoute?.destination_location_lattitude) === Number(destCoords.lat) &&
+        Number(storedRoute?.destination_location_longitude) === Number(destCoords.lon)
+      );
+
+      if (storedRouteIsUsable && matchesSameCityMasterPoints) {
         return {
           distanceKm: storedDistance,
           travelTime: minutesToDurationTime(

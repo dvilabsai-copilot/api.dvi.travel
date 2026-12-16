@@ -6,7 +6,7 @@ import type { SavedDay } from '../src/modules/itineraries/services/daily-optimiz
 import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled, loadAppliedItineraryDays, manualAiFitEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
 import { ItineraryApprovalController } from '../src/modules/itineraries/itinerary-approval.controller';
 import { ManualAiFitController } from '../src/modules/itineraries/manual-ai-fit.controller';
-import { assertApprovalEndpoints, ItineraryApprovalService, proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
+import { assertApprovalEndpoints, ItineraryApprovalService, markNewManualVisits, proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
 import type { PrismaService } from '../src/prisma.service';
 
 const day: SavedDay = {
@@ -198,4 +198,30 @@ test('production permits manual fits only, including repeat confirmation and rel
   await assert.rejects(fit.confirm(actor, 17, 42, {}), /Confirm/);
   await assert.rejects(fit.preview({}, 17, 8, {}), /Forbidden/);
   await assert.rejects(fit.preview({ user: { ...actor.user, isImpersonating: true } }, 17, 8, {}), /Forbidden/);
+});
+
+test('restoring a deleted visit preserves history and review evidence', async () => {
+  const original = (await planApprovedHotspotRebuild(fakeDb(), plan, 2, [approved], empty)).timeline.find(row => row.item_type === 4)!;
+  const historical = { ...original, route_hotspot_ID: 51, status: 0, deleted: 1, hotspot_plan_own_way: 0 };
+  const before = { ...empty, timeline: [historical] } as unknown as RebuildRows;
+  const review = await planApprovedHotspotRebuild(fakeDb(), plan, 2, [approved], before);
+  const apply = await planApprovedHotspotRebuild(fakeDb(), plan, 2, [approved], before);
+  markNewManualVisits(review, before, [66]);
+  markNewManualVisits(apply, before, [66]);
+  assert.equal(review.timeline.find(row => row.route_hotspot_ID === 51)?.hotspot_plan_own_way, 0);
+  assert.equal(review.timeline.find(row => row.item_type === 4 && row.deleted === 0 && row.hotspot_ID === 66)?.hotspot_plan_own_way, 1);
+  assert.equal(historical.hotspot_plan_own_way, 0);
+  assert.deepEqual(approvedRowsEvidence(review), approvedRowsEvidence(apply));
+});
+
+test('marking manual visits leaves existing active and unrelated historical visits unchanged', async () => {
+  const planned = await planApprovedHotspotRebuild(fakeDb(), plan, 2, [approved], empty);
+  const visit = planned.timeline.find(row => row.item_type === 4)!;
+  visit.hotspot_plan_own_way = 0;
+  const before = { ...empty, timeline: [{ ...visit, route_hotspot_ID: 52 }] } as unknown as RebuildRows;
+  const historical = { ...visit, hotspot_ID: 77, status: 0, deleted: 1, hotspot_plan_own_way: 0 };
+  planned.timeline.push(historical);
+  markNewManualVisits(planned, before, [66, 77]);
+  assert.equal(visit.hotspot_plan_own_way, 0);
+  assert.equal(historical.hotspot_plan_own_way, 0);
 });

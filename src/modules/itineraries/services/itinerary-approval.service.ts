@@ -60,6 +60,16 @@ export function validateMappedFit(context: DraftRoadContext, original: Validatio
   return fresh;
 }
 
+/** Review and apply must mark the same new active visits, never deleted history. */
+export function markNewManualVisits(planned: PlannedRebuild, before: RebuildRows, requested: readonly number[]) {
+  const alreadySaved = new Set(before.timeline.filter(row => row.status === 1 && row.deleted === 0 && row.item_type === 4)
+    .map(row => row.hotspot_ID));
+  for (const row of planned.timeline) {
+    if (row.status === 1 && row.deleted === 0 && row.item_type === 4 && row.hotspot_ID && requested.includes(row.hotspot_ID) &&
+        !alreadySaved.has(row.hotspot_ID)) row.hotspot_plan_own_way = 1;
+  }
+}
+
 function selectRebuildRows(all: RebuildRows, routeIds: number[], include: boolean): RebuildRows {
   return {
     timeline: all.timeline.filter(row => routeIds.includes(row.itinerary_route_ID) === include),
@@ -236,8 +246,9 @@ export class ItineraryApprovalService {
     for (const { context: { day: old }, validation } of days) {
       if (old.date !== old.savedDate) throw stale('Only drafts for the saved travel dates can be applied.');
       const input = draft.kind === 'stay' ? stay : undefined;
-      const { day, profile } = await contexts.load(quote, old.day, undefined, approval.preferredIds, input);
       const manual = 'fit' in saved ? saved.fit : undefined;
+      const { day, profile } = await contexts.load(quote, old.day, undefined, approval.preferredIds, input,
+        draft.kind === 'manual-fit' ? manual?.selected : undefined);
       const fresh = manual?.admission ? withManualFitAdmission(day, manual.selected, manual.admission) :
         draft.kind === 'stay' ? useReviewedHours(day, reviewed) : day;
       if (approvalHash(comparableDay(old)) !== approvalHash(comparableDay(fresh))) {
@@ -365,7 +376,7 @@ export class ItineraryApprovalService {
     const days = await this.refresh(loaded);
     const planned = await planApprovedHotspotRebuild(this.db, loaded.plan, actor, days, loaded.before);
     if (loaded.manualFit) {
-      for (const row of planned.timeline) if (row.item_type === 4 && row.hotspot_ID === loaded.manualFit.selected) row.hotspot_plan_own_way = 1;
+      markNewManualVisits(planned, loaded.before, [loaded.manualFit.selected]);
     }
     const names = new Map(days.flatMap(({ day }) => day.candidates.map(stop => [stop.id, stop.name] as const)));
     const fingerprint = approvalHash([loaded.fingerprint, approvedRowsEvidence(planned)]);
@@ -451,12 +462,7 @@ export class ItineraryApprovalService {
       const planned = await planApprovedHotspotRebuild(tx, loaded.plan, actor, days, loaded.before);
       const manualRequested = loaded.manualFit ? [loaded.manualFit.selected] : automatic?.requested;
       if (manualRequested?.length) {
-        const alreadySaved = new Set(loaded.before.timeline.filter(row => row.status === 1 && row.deleted === 0 && row.item_type === 4)
-          .map(row => row.hotspot_ID));
-        for (const row of planned.timeline) {
-          if (row.status === 1 && row.deleted === 0 && row.item_type === 4 && row.hotspot_ID && manualRequested.includes(row.hotspot_ID) &&
-              !alreadySaved.has(row.hotspot_ID)) row.hotspot_plan_own_way = 1;
-        }
+        markNewManualVisits(planned, loaded.before, manualRequested);
       }
       if (review && approvalHash([loaded.fingerprint, approvedRowsEvidence(planned)]) !== review.fingerprint) {
         throw stale('The quotation or rebuilt pricing changed after review. Review the draft again.');
