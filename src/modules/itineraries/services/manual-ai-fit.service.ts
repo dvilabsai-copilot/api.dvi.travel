@@ -103,7 +103,7 @@ export class ManualAiFitService {
 
   private async previewDay(quote: string, planId: number, routeId: number, number: number, selected: number, actor: number,
     strategy: 'allow-reorder' | 'keep-order', admission?: AdmissionConfirmation) {
-    const { day: savedDay, planId: current } = await this.contexts.load(quote, number, undefined, [selected]);
+    const { day: savedDay, planId: current } = await this.contexts.load(quote, number, undefined, [selected], undefined, selected);
     if (current !== planId || savedDay.routeId !== routeId) throw new ConflictException('Reopen the current quotation.');
     const date = { day: number, date: savedDay.date };
     if (savedDay.saved.stops.some(stop => stop.ref === 'h' + selected)) {

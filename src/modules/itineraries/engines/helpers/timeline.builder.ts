@@ -7790,7 +7790,39 @@ const finalHotelCoords = automaticHotelPoint ?? (hasValidHotelCoords
   : this.hasUsableCoords(overnightDestinationCoords) ? overnightDestinationCoords
   : hasValidDestinationCityCoords ? {lat:Number(destCityCoords!.lat),lon:Number(destCityCoords!.lon)} : undefined);
 const finalOriginCoords = hasValidCurrentCoords ? {lat:Number(currentCoords!.lat),lon:Number(currentCoords!.lon)} : undefined;
-const preferStoredRouteDistance = preferTransportRoute || (
+// Use a same-city master journey only before any actual movement/visit and
+// only for the original city endpoints of a transport-only route.
+const isSameCityMasterJourney =
+  sourceCity.trim().toLowerCase() === finalTravelDestinationName.trim().toLowerCase();
+const canUseSameCityMaster =
+  !isHouseboatDay && !didHotelFirstCheckin &&
+  !automaticHotelPoint && !hasValidHotelCoords &&
+  !hasExplicitViaRouteOnCurrentRoute && viaSelectedIds.length === 0 &&
+  !!routeSourceCity && !!routeDestinationCity &&
+  sourceCity.trim().toLowerCase() === routeSourceCity.trim().toLowerCase() &&
+  finalTravelDestinationName.trim().toLowerCase() === routeDestinationCity.trim().toLowerCase() &&
+  !hotspotRows.some(row =>
+    Number(row.itinerary_route_ID) === Number(route.itinerary_route_ID) &&
+    ([4, 5, 6, 7].includes(Number(row.item_type)) ||
+      (Number(row.item_type) === 3 &&
+        (Number(row.allow_break_hours) !== 1 || Number(row.allow_via_route) === 1)))
+  ) &&
+  !!routeStartCoords && !!finalOriginCoords && !!finalHotelCoords &&
+  routeStartCoords.lat === finalOriginCoords.lat &&
+  routeStartCoords.lon === finalOriginCoords.lon &&
+  finalOriginCoords.lat === finalHotelCoords.lat &&
+  finalOriginCoords.lon === finalHotelCoords.lon;
+const preferUnselectedHotelSameCityMaster =
+  Number(plan.itinerary_preference) === 3 &&
+  Number((plan as any).selected_hotel_group_type ?? 0) === 0 &&
+  !hotelInfo &&
+  !transportOvernightDestination &&
+  isSameCityMasterJourney &&
+  canUseSameCityMaster;
+
+const preferStoredRouteDistance =
+  preferUnselectedHotelSameCityMaster ||
+  (preferTransportRoute && (!isSameCityMasterJourney || canUseSameCityMaster)) || (
   Number(plan.itinerary_preference) === 3 && !isHouseboatDay && !didHotelFirstCheckin &&
   isDirectCityTransfer({
     routeSource: routeSourceCity,

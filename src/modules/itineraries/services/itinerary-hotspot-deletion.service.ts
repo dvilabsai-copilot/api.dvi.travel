@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { SameCityOptimizerMoveRejectedError } from './same-city-optimizer-move-rejected.error';
 import { normaliseViaSelectedHotspotIds, removeSelectedVisitFromGroups } from '../utils/via-selected-hotspot-mode';
 import { PrismaService } from '../../../prisma.service';
 import { HotspotEngineService } from '../engines/hotspot-engine.service';
@@ -344,7 +345,18 @@ return {
     // Deletion must use the same ordering, otherwise the vehicle route can
     // remain priced from the pre-optimizer timeline until the user clicks
     // Rebuild Route again.
-    await this.applySameCityCrossDayOptimizerAfterHotspotChange(normalizedPlanId);
+    try {
+      await this.applySameCityCrossDayOptimizerAfterHotspotChange(normalizedPlanId);
+    } catch (error) {
+      // The optimizer has its own transaction. A rejected optional move has rolled back;
+      // the earlier deletion remains committed and still requires parking/vehicle repricing.
+      if (!(error instanceof SameCityOptimizerMoveRejectedError)) throw error;
+      console.warn('[HotspotDeletion][OPTIONAL_OPTIMIZER_MOVE_ROLLED_BACK]', {
+        planId: normalizedPlanId,
+        routeId: normalizedRouteId,
+        reason: error.message,
+      });
+    }
     await this.hotspotEngine.rebuildParkingCharges(normalizedPlanId, userId);
 
  // Force full vehicle pricing rebuild from current rebuilt hotspot timeline.
