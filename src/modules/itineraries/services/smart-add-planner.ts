@@ -1,3 +1,4 @@
+import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { createDailyScheduleEvaluator, validateDailyDraft } from './daily-optimization-scheduler';
 import { MAX_DRAFT_STOPS, venueRef, type DraftRoadContext, type SavedDay } from './daily-optimization.types';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
@@ -37,11 +38,31 @@ export function exactAdditions(day: SavedDay, validation: Validation, ids: numbe
     validation.proposed.arrival <= validation.policy.target && retains(day, validation.proposed.stops, ids);
 }
 
-export function smartChoices(context: DraftRoadContext) {
+// The approved rebuild only carries over initial rest and one terminal transfer.
+// Some airport days have an intermediate hotel check-in before sightseeing.
+export function commitmentConflict(day: SavedDay, rows: RebuildRows['timeline']) {
+  const active = rows.filter(r => r.itinerary_route_ID === day.routeId && r.status === 1 && !r.deleted);
+  const visits = active.filter(r => r.item_type === 4);
+  if (visits.some(r => !r.hotspot_ID) || visits.length !== original(day).length) {
+    return 'A saved attraction or activity cannot be matched to exactly one visit. Check the saved day first.';
+  }
+  const lastVisit = Math.max(0, ...visits.map(r => approvedWallClock(r.hotspot_end_time)));
+  const terminal = active.filter(r => [5,6,7].includes(r.item_type) && !r.allow_break_hours);
+  if (new Set(terminal.map(r => r.item_type)).size !== terminal.length ||
+      terminal.some(r => approvedWallClock(r.hotspot_start_time) < lastVisit ||
+        (day.departureKind ? r.item_type !== 7 : r.item_type === 7))) {
+    return 'This day includes a separate hotel or airport transfer. Smart Add cannot verify that stop and its rest period, so the saved day is protected.';
+  }
+  if (active.some(r => [1,2].includes(r.item_type) && (!r.hotspot_end_time || approvedWallClock(r.hotspot_end_time) > day.start))) {
+    return 'A saved rest period falls inside the sightseeing window. Smart Add cannot move or remove it.';
+  }
+}
+
+export function smartChoices(context: DraftRoadContext, protectedConflict?: string) {
   const { day } = context;
   const ids = original(day);
   const base = validateDailyDraft(context, flexible(day).map(id => ({ id, preference: null })));
-  const conflicts = [...base.blockers, ...base.skipped.map(s =>
+  const conflicts = [...(protectedConflict ? [protectedConflict] : []), ...base.blockers, ...base.skipped.map(s =>
     (day.candidates.find(c => c.id === s.id)?.name || '#' + s.id) + ' — ' + s.reason)];
   if (!unique(ids) || ids.length >= MAX_DRAFT_STOPS) conflicts.push('The saved visits repeat or reach the daily stop limit.');
   if (!base.saved.road) conflicts.push('The saved route needs complete road and via evidence.');
