@@ -70,11 +70,12 @@ export function matchingAppliedDay(applied: AppliedDayView | undefined, date: st
   return applied && date === applied.date && approvedTimelineHash(timeline) === applied.timelineHash ? applied : null;
 }
 
-export async function loadAppliedItineraryDays(db: Db, quote: string, planId: number) {
+export async function loadAppliedItineraryDays(db: Db, quote: string, planId: number, beforeId?: number) {
   const days = new Map<number, AppliedDayView>();
   const manualOnly = !itineraryApprovalEnabled() && !itineraryAutomaticOptimizationEnabled();
   if (manualOnly && !manualAiFitEnabled()) return days;
-  const rows = await db.dvi_destination_planning_runs.findMany({ where: { scope: quote, kind: { in: ['apply', 'apply-rollback'] } },
+  const rows = await db.dvi_destination_planning_runs.findMany({
+    where: { scope: quote, kind: { in: ['apply', 'apply-rollback'] }, ...(beforeId !== undefined && { id: { lt: beforeId } }) },
     orderBy: { id: 'desc' }, take: 40, select: { id: true, kind: true, result: true, request: true } });
   const restored = new Set<number>();
   for (const row of rows) {

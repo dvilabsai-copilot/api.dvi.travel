@@ -70,3 +70,58 @@ test('current route uses the applied manual geometry only while dates, timeline 
   rolledBack = true;
   assert.equal((await current()).legs, null);
 });
+
+test('Before shows the previous matching review as of that edit, without borrowing later geometry', async t => {
+  const prior = process.env.BASE_URL;
+  process.env.BASE_URL = 'https://staging.dvi.travel';
+  t.after(() => { if (prior === undefined) delete process.env.BASE_URL; else process.env.BASE_URL = prior; });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('No fresh directions'); });
+  const day = { day: 2, routeId: 5, date: '2026-12-24', route: { from: 'Start', to: 'End' }, vias: [],
+    points: ['start', 'h841', 'h172', 'end'].map((ref, i) => ({ ref, name: ref, point: { lat: 17 + i / 10, lon: 78 } })) };
+  const previous = structuredClone(day);
+  const timeline = [3, 4, 3, 4, 5].map((item_type, i) => ({
+    item_type, itinerary_route_ID: 5, status: 1, deleted: 0, hotspot_ID: i < 2 ? 841 : 172,
+    hotspot_order: i + 1, route_hotspot_ID: i + 1, allow_break_hours: 0, allow_via_route: 0, via_location_name: null,
+    hotspot_start_time: '1970-01-01T1' + i + ':00:00Z', hotspot_end_time: '1970-01-01T1' + (i + 1) + ':00:00Z',
+    hotspot_travelling_distance: ['15.40', '0', '8.70', '0', '13.00'][i],
+  }));
+  const mappedLegs = [15.4, 8.7, 13].map(km => ({ km, minutes: 20, coordinates: [[78,17], [78,18]] }));
+  const earlier = { id: 470, kind: 'apply', request: { planId: 2, draft: { kind: 'manual-fit', id: 468 }, reviewId: 469 },
+    result: { days: [{ date: day.date, routeId: 5, timelineHash: approvedTimelineHash(timeline) }] } };
+  const edit = { id: 499, kind: 'apply', request: { planId: 2, draft: { kind: 'manual-fit', id: 493 }, reviewId: 498 },
+    snapshot: { before: { timeline }, after: { timeline } } };
+  const rollback = { id: 501, kind: 'apply-rollback', request: { planId: 2, applicationId: 470 } };
+  const db = { dvi_itinerary_plan_details: { findFirst: async () => ({ itinerary_plan_ID: 2 }) },
+    dvi_destination_planning_runs: {
+      findMany: async ({ where }: any) => {
+        assert.equal(where.scope, 'quote');
+        assert.equal(where.id.lt, edit.id);
+        return [rollback, edit, earlier].filter(row => row.id < where.id.lt);
+      },
+      findFirst: async ({ where }: any) => {
+        assert.equal(where.scope, 'quote');
+        if (where.kind === 'apply' && where.id === edit.id) return edit;
+        if (where.kind === 'manual-ai-fit') return { snapshot: { context: { day: where.id === 468 ? previous : day } } };
+        if (where.kind === 'apply-review' && where.id === 469) return { snapshot: { mappedLegs } };
+        return null;
+      },
+    } };
+  const before = () => readLearnRouteMap(db as any, {} as any, 'quote', 2, { id: 499, side: 'before' });
+  assert.deepEqual((await before()).legs, mappedLegs);
+  assert.deepEqual((await before()).legs, mappedLegs);
+  assert.equal(fetch.mock.callCount(), 0);
+  previous.points[2].point.lat += 1;
+  assert.equal((await before()).legs, null);
+  previous.points[2].point.lat = day.points[2].point.lat;
+  mappedLegs[1].km = 8.8;
+  assert.equal((await before()).legs, null);
+  mappedLegs[1].km = 8.7;
+  timeline[2].hotspot_travelling_distance = '8.80';
+  assert.equal((await before()).legs, null);
+  timeline[2].hotspot_travelling_distance = '8.70';
+  rollback.id = 490;
+  assert.equal((await before()).legs, null);
+  earlier.request.planId = 3;
+  rollback.id = 501;
+  assert.equal((await before()).legs, null);
+});
