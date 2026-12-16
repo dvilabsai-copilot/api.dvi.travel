@@ -19,6 +19,10 @@ import {
 
 
 export class UpdateGlobalSettingsDto {
+  // Validated strictly by the service; preserve raw JSON for validation.
+  @Allow()
+  dvi_service_margin_config?: unknown;
+
   // Keep false as a JSON boolean when the global validation pipe enables coercion.
 @Type(() => Object)
 @ValidateIf((_dto, value) => value !== undefined)
