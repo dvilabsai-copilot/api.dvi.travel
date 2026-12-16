@@ -26,7 +26,8 @@ function retains(day: SavedDay, visits: Visits, additions: number[]) {
   const added = visits.filter(v => additions.includes(v.id!));
   return kept.length === day.saved.stops.length && kept.every((v, i) => v.ref === day.saved.stops[i].ref) &&
     added.length === additions.length && additions.every(id => added.some(v => v.kind === 'visit' && v.id === id)) &&
-    day.fixed.every(f => kept.some(v => v.ref === f.ref && v.start === f.start && v.end === f.end)) &&
+    day.fixed.every(f => kept.some(v => v.kind === 'fixed' && v.ref === f.ref && v.start <= f.start && v.end >= f.end)) &&
+    day.saved.stops.filter(s => s.kind === 'fixed').every(s => kept.some(v => v.ref === s.ref && v.start === s.start && v.end === s.end)) &&
     visits.filter(v => v.kind === 'via').map(v => v.ref).join() === day.vias.map(v => v.ref).join();
 }
 
@@ -61,7 +62,7 @@ export function commitmentConflict(day: SavedDay, rows: RebuildRows['timeline'])
 export function smartChoices(context: DraftRoadContext, protectedConflict?: string) {
   const { day } = context;
   const ids = original(day);
-  const base = validateDailyDraft(context, flexible(day).map(id => ({ id, preference: null })));
+  const base = validateDailyDraft(context, flexible(day).map(id => ({ id, preference: null })), undefined, true);
   const conflicts = [...(protectedConflict ? [protectedConflict] : []), ...base.blockers, ...base.skipped.map(s =>
     (day.candidates.find(c => c.id === s.id)?.name || '#' + s.id) + ' — ' + s.reason)];
   if (!unique(ids) || ids.length >= MAX_DRAFT_STOPS) conflicts.push('The saved visits repeat or reach the daily stop limit.');
@@ -88,7 +89,7 @@ export function smartChoices(context: DraftRoadContext, protectedConflict?: stri
 export function planSmart(context: DraftRoadContext, ids: number[], target: number, ranking?: Ranking) {
   const { day } = context;
   const keep = flexible(day);
-  const evaluate = createDailyScheduleEvaluator(context, new Set());
+  const evaluate = createDailyScheduleEvaluator(context, new Set(), true);
   const catalogue = new Map(day.candidates.map(c => [c.id, c]));
   const saved = original(day);
   const ordered = (ranking?.ranked ?? ids).filter(id => ids.includes(id));
@@ -127,7 +128,32 @@ export function planSmart(context: DraftRoadContext, ids: number[], target: numb
     frontier = next.sort((a,b) => a.score - b.score).slice(0, 8);
     best = frontier[0];
   }
-  const validation = validateDailyDraft(context, asStops(best?.order ?? keep));
+  const targetCount = Math.min(target, ids.length, MAX_DRAFT_STOPS - saved.length);
+  if (targetCount > (best?.selected.length ?? 0) && targetCount <= 8) {
+    // A useful temporary detour can be pruned from the small beam. Try the selected IDs jointly
+    // before falling back to a subset. Limit shortlist combinations so suggestions stay responsive.
+    const combinations: number[][] = [];
+    function collect(offset: number, group: number[]) {
+      if (combinations.length >= 12) return;
+      if (group.length === targetCount) {
+        combinations.push(group);
+        return;
+      }
+      for (let i = offset; i <= ordered.length - (targetCount - group.length); i++) {
+        collect(i + 1, [...group, ordered[i]]);
+      }
+    }
+    collect(0, []);
+    for (const selected of combinations) {
+      if (!unique([...saved, ...selected]) || visitsRepeatVenue([...saved, ...selected], catalogue)) continue;
+      const fit = evaluate(asStops(keep), asStops(selected));
+      if (!fit?.road || !retains(day, fit.visits, selected)) continue;
+      const order = fit.visits.filter(stop => stop.kind === 'visit').map(stop => stop.id!);
+      const checked = validateDailyDraft(context, asStops(order), undefined, true);
+      if (exactAdditions(day, checked, selected)) return { validation: checked, selected };
+    }
+  }
+  const validation = validateDailyDraft(context, asStops(best?.order ?? keep), undefined, true);
   const selected = best && exactAdditions(day, validation, best.selected) ? best.selected : [];
   return { validation, selected };
 }

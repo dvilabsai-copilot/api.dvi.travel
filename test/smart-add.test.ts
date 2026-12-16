@@ -62,6 +62,46 @@ test('fixed visit stays put and a feasible subset never validates for the full r
   assert.ok(!exactAdditions(day, validation, []));
 });
 
+test('preserves a booked activity nested inside the saved visit', () => {
+  const { day, roads } = fixture();
+  day.saved.stops[0].kind = 'fixed';
+  day.fixed = [
+    { ref: 'h1', id: 1, name: 'Temple 1', start: 560, end: 605 },
+    { ref: 'h1', id: 1, name: 'Booked activity', start: 570, end: 595 },
+  ];
+  const context = dailyRoadEligibility(day, roads);
+  const result = planSmart(context, [3], 1);
+  assert.deepEqual(result.selected, [3]);
+  const saved = result.validation.proposed!.stops.find(stop => stop.id === 1)!;
+  assert.deepEqual([saved.start, saved.end], [560, 605]);
+  assert.ok(exactAdditions(day, result.validation, [3]));
+});
+
+test('joint insertion search finds a valid five-stop route missed by the scoring beam', () => {
+  const { day, roads } = fixture();
+  day.deadline = 1120;
+  day.candidates = day.candidates.slice(0, 7);
+  day.points = day.points.filter(point => point.ref !== 'h8');
+  const points = [[20,26],[17,20],[21,23],[1,12],[5,21],[6,25],[12,8],[5,11],[18,15]];
+  roads.refs = day.points.map(point => point.ref);
+  roads.matrix = points.map(([x,y], i) => points.map(([a,b], j) => {
+    const offset = Math.abs(x-a) + Math.abs(y-b);
+    return i === j ? [0,0] : [3 + offset, Number((offset / 3).toFixed(2))];
+  }));
+  const windows = [[540,1200],[540,1200],[730,880],[654,1155],[654,770],[692,990],[692,1045]];
+  const limits = [[4,65],[2,55],[1,35],[4,35],[1,25],[4,25],[1,45]];
+  day.candidates.forEach((candidate, i) => {
+    const [start,end] = windows[i];
+    const [priority,duration] = limits[i];
+    Object.assign(candidate, { windows: [{start,end}], priority, duration });
+  });
+  const ids = [3,4,5,6,7];
+  const result = planSmart(dailyRoadEligibility(day, roads), ids, 5);
+  assert.equal(result.selected.length, 5);
+  assert.ok(exactAdditions(day, result.validation, ids));
+  assert.ok(result.validation.proposed!.arrival <= 1100);
+});
+
 test('a hotel transfer and rest before sightseeing must never disappear from an airport day', () => {
   const { day, roads } = fixture();
   const at = (m: number) => new Date(m * 60000);

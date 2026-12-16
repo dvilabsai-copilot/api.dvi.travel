@@ -78,7 +78,7 @@ export class SmartAddService {
     const trip = await this.advisor.load(quote);
     const index = trip.endpointSources.findIndex(s => s.routeId === routeId);
     if (trip.planId !== planId || index < 0) throw expired();
-    const { day } = await this.contexts.load(quote, index + 1);
+    const { day } = await this.contexts.load(quote, index + 1, undefined, [], undefined, undefined, true);
     if (day.routeId !== routeId || day.date !== day.savedDate) throw expired();
     const routeOnly = assertApprovalEndpoints(day, trip.context.travelDays[index], plan.itinerary_preference, 'smart-add');
     const [context, rows, prices] = await Promise.all([loadDailyRoadContext(day),
@@ -89,7 +89,7 @@ export class SmartAddService {
     const { available, conflicts, base } = smartChoices(context, commitmentConflict(day, rows.timeline));
     const choices = available.slice(0, max);
     const ids = choices.map(c => c.id);
-    const key = approvalHash([actor, planId, context, ids, itineraryAiModel(), prompt]);
+    const key = approvalHash(['strict-add-v2', actor, planId, context, ids, itineraryAiModel(), prompt]);
     const runs = this.db.dvi_destination_planning_runs;
     const where = { kind: 'smart-session', actor_id: actor, scope: quote, context_hash: key };
     const last = await runs.findFirst({ where: { scope: quote, kind: { in: ['apply','apply-rollback'] } },
@@ -151,8 +151,9 @@ export class SmartAddService {
     if (fit.selected.length !== selected.length) {
       const names = context.eligible.filter(c => selected.includes(c.id) && !fit.selected.includes(c.id)).map(c => c.name);
       return { feasible: false, alternative: fit.selected, conflicts: [
-        names.join(', ') + ' could not be combined with the other visits within opening hours and the ' +
-        fit.validation.policy.minutes + '-minute arrival margin. All existing stops must stay in order.'] };
+        'No route was verified for all of the selected visits. ' +
+        (names.length ? 'The best verified selection leaves out ' + names.join(', ') + '. ' : '') +
+        'Routes must keep the saved stops in order and meet opening hours, road and arrival requirements.'] };
     }
     const snapshot: SmartSnapshot = { planId, context, selected, validation: fit.validation, apiRequests };
     const draft = await this.db.dvi_destination_planning_runs.create({ data: { kind: 'smart-add', actor_id: actor, scope: row.scope,

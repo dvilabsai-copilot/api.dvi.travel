@@ -411,6 +411,7 @@ private saveManualFitAttemptEntry(...args: any[]) {
     hotspotRows: any[];
     activityRows: any[];
     routeExcludedHotspotIds: any[];
+    routeUpdatedAt: Date | null;
   }> {
     const hotspotRows = await (this.prisma as any).$queryRawUnsafe(`
       SELECT *
@@ -430,7 +431,7 @@ private saveManualFitAttemptEntry(...args: any[]) {
 
     const routeRow = await (this.prisma as any).dvi_itinerary_route_details.findUnique({
       where: { itinerary_route_ID: Number(routeId) },
-      select: { excluded_hotspot_ids: true },
+      select: { excluded_hotspot_ids: true, updatedon: true },
     });
 
     return {
@@ -438,6 +439,7 @@ private saveManualFitAttemptEntry(...args: any[]) {
       routeId: Number(routeId),
       hotspotRows: Array.isArray(hotspotRows) ? hotspotRows : [],
       activityRows: Array.isArray(activityRows) ? activityRows : [],
+      routeUpdatedAt: routeRow?.updatedon ?? null,
       routeExcludedHotspotIds: Array.isArray(routeRow?.excluded_hotspot_ids)
         ? routeRow.excluded_hotspot_ids
         : [],
@@ -450,6 +452,7 @@ private saveManualFitAttemptEntry(...args: any[]) {
     hotspotRows: any[];
     activityRows: any[];
     routeExcludedHotspotIds: any[];
+    routeUpdatedAt: Date | null;
   }): Promise<boolean> {
     try {
       await this.prisma.$transaction(async (tx) => {
@@ -476,7 +479,7 @@ private saveManualFitAttemptEntry(...args: any[]) {
             excluded_hotspot_ids: Array.isArray(snapshot.routeExcludedHotspotIds)
               ? snapshot.routeExcludedHotspotIds
               : [],
-            updatedon: new Date(),
+            updatedon: snapshot.routeUpdatedAt,
           },
         });
       }, { timeout: 120000 });
