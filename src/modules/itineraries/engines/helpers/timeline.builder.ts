@@ -31,6 +31,7 @@ import {
 } from "./parking-charge.builder";
 import { timeToSeconds, addSeconds, secondsToTime, wrapToDay, normalizeTimeRange } from "./time.helper";
 import { DistanceHelper } from "./distance.helper";
+import { resolveEmptySameCityViaRoad } from "./empty-same-city-via-road.helper";
 import { MandatoryRoadTransferResolver, sharedMandatoryRoadEnabled } from "./mandatory-road-transfer.helper";
 import { TimeConverter } from "./time-converter";
 import { queueDeferredMustVisitHotspot } from "./deferred-retry.helper";
@@ -7593,7 +7594,7 @@ const canAddTrailingLeisure =
   !forceNoSightseeingOnThisRoute &&
   !isVehicleHotelRestEarlyArrival &&
   (!didHotelFirstCheckin || shouldHotelLastByDistance) &&
-  (hasScheduledVisitOnRoute || selectedHotspots.length > 0);
+  (hasScheduledVisitOnRoute || (selectedHotspots.length > 0 && !(hasExplicitViaRouteOnCurrentRoute && viaSelectedIds.length === 0)));
 
 
 const trailingLeisureShoppingWindow =
@@ -7794,10 +7795,10 @@ const finalOriginCoords = hasValidCurrentCoords ? {lat:Number(currentCoords!.lat
 // only for the original city endpoints of a transport-only route.
 const isSameCityMasterJourney =
   sourceCity.trim().toLowerCase() === finalTravelDestinationName.trim().toLowerCase();
-const canUseSameCityMaster =
+const atUnmovedCityEndpoints =
   !isHouseboatDay && !didHotelFirstCheckin &&
   !automaticHotelPoint && !hasValidHotelCoords &&
-  !hasExplicitViaRouteOnCurrentRoute && viaSelectedIds.length === 0 &&
+  viaSelectedIds.length === 0 &&
   !!routeSourceCity && !!routeDestinationCity &&
   sourceCity.trim().toLowerCase() === routeSourceCity.trim().toLowerCase() &&
   finalTravelDestinationName.trim().toLowerCase() === routeDestinationCity.trim().toLowerCase() &&
@@ -7812,6 +7813,20 @@ const canUseSameCityMaster =
   routeStartCoords.lon === finalOriginCoords.lon &&
   finalOriginCoords.lat === finalHotelCoords.lat &&
   finalOriginCoords.lon === finalHotelCoords.lon;
+const canUseSameCityMaster = atUnmovedCityEndpoints && !hasExplicitViaRouteOnCurrentRoute;
+// A via location is a route waypoint even when no sightseeing visit is selected.
+// Only this proven empty, city-anchor loop may use the complete stored via journey.
+const needsEmptyViaRoad = (Number(plan.itinerary_preference) === 2 || Number(plan.itinerary_preference) === 3) &&
+  isSameCityMasterJourney && atUnmovedCityEndpoints && hasExplicitViaRouteOnCurrentRoute &&
+  !hotelInfo && !transportOvernightDestination &&
+  Number((plan as any).selected_hotel_group_type ?? 0) === 0;
+const emptyViaRoad = needsEmptyViaRoad ? await resolveEmptySameCityViaRoad(tx, {
+  locationId: route.location_id, city: routeSourceCity, origin: finalOriginCoords!, destination: finalHotelCoords!,
+  vias: currentRouteViaRows, bufferTime: await this.distanceHelper.getBufferTime(tx, 2),
+}) : null;
+if (needsEmptyViaRoad && !emptyViaRoad) {
+  throw new BadRequestException(`Day ${routeIndex}: Cannot verify the full Via Route journey. Check the selected via location and both road distances.`);
+}
 const preferUnselectedHotelSameCityMaster =
   Number(plan.itinerary_preference) === 3 &&
   Number((plan as any).selected_hotel_group_type ?? 0) === 0 &&
@@ -7873,7 +7888,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
 
     // Prefer actual selected-hotel coordinates, then a resolvable guest
     // overnight location. City coordinates are the legacy fallback.
-    scheduledRoadLeg: mandatoryFinalRoad ?? (automaticHotelPoint ? roadLeg?.(currentCoords, automaticHotelPoint, hotelRoadBuffer) : undefined),
+    scheduledRoadLeg: emptyViaRoad ?? mandatoryFinalRoad ?? (automaticHotelPoint ? roadLeg?.(currentCoords, automaticHotelPoint, hotelRoadBuffer) : undefined),
     destCoords: finalHotelCoords,
     preferStoredRouteDistance,
   });
@@ -7903,7 +7918,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
           const absoluteStart = this.toAbsoluteSecondsForRoute(hotelStartTime, routeStartSeconds);
           const absoluteEnd = absoluteStart + (hotelArrivalAbsoluteSeconds - hotelStartTimeSeconds);
           const deadline = lunchHotelDeadline;
-          if (overlapsLunch(absoluteStart, absoluteEnd) || (reserveInteriorHotelTravel && absoluteEnd > deadline)) {
+          if (overlapsLunch(absoluteStart, absoluteEnd) || ((reserveInteriorHotelTravel || emptyViaRoad) && absoluteEnd > deadline)) {
             const travelSeconds = timeToSeconds(TimeConverter.toTimeString(adjustedHotelRow.hotspot_traveling_time));
             const bufferSeconds = adjustedHotelRow.itinerary_travel_type_buffer_time == null ? 0 :
               timeToSeconds(TimeConverter.toTimeString(adjustedHotelRow.itinerary_travel_type_buffer_time));
@@ -7998,7 +8013,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
         const hotelCutoffSeconds = routeEndSeconds;
 
  // Use the actual arrival time, but respect the route cutoff
-        if (reserveInteriorHotelTravel && hotelArrivalAbsoluteSeconds > hotelCutoffSeconds) {
+        if ((reserveInteriorHotelTravel || emptyViaRoad) && hotelArrivalAbsoluteSeconds > hotelCutoffSeconds) {
           throw new BadRequestException(`Day ${routeIndex}: full measured final transfer exceeds the route deadline. Adjust mandatory travel timing.`);
         }
         const finalHotelEndSeconds = Math.min(hotelArrivalAbsoluteSeconds, hotelCutoffSeconds);
