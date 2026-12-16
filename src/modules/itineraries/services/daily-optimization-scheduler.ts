@@ -179,7 +179,7 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
 type DraftVisit = { ref: string; name: string; kind: 'visit' | 'fixed' | 'via' | 'end';
   id: number | null; departPrevious: number; arrive: number; start: number; end: number;
   roadMinutes: number; bufferedDriveMinutes: number; km: number; fallback: boolean };
-type State = { ref: string; time: number; next: number; anchor: number; via: number; fallbacks: number; visits: DraftVisit[] };
+type State = { ref: string; time: number; next: number; anchor: number; via: number; fallbacks: number; visits: DraftVisit[]; additions?: number };
 
 function timedLeg(leg: RoadLeg, at: number, final: boolean, lunch: boolean) {
   const [roadMinutes, km] = leg;
@@ -334,17 +334,29 @@ function prepareDay({ day, roads, eligible }: DraftRoadContext) {
 }
 
 function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: ReturnType<typeof prepareDay>, chosen: DraftStop[], cutoff: number,
-  reserve?: ReadonlySet<number>) {
-  if (!roads || day.blockers.length || visitsRepeatVenue(chosen.map(stop => stop.id), editable)) return null;
+  reserve?: ReadonlySet<number>, preserveSavedOrder = false, additions: DraftStop[] = []) {
+  if (!roads || day.blockers.length || visitsRepeatVenue([...chosen, ...additions].map(stop => stop.id), editable)) return null;
+  const keptRefs = new Set(preserveSavedOrder ? [...chosen.map(stop => venueRef(stop.id)),
+    ...[...fixed, ...day.vias].map(stop => stop.ref)] : []);
+  const savedRefs = day.saved.stops.filter(stop => keptRefs.has(stop.ref)).map(stop => stop.ref);
+  const savedSet = new Set(savedRefs);
+  const additionMask = (1 << additions.length) - 1;
+  let visitsExamined = 0;
   let frontier: State[] = [{ ref: START, time: day.start, next: 0, anchor: 0, via: 0, fallbacks: 0, visits: [] }];
-  for (let level = 0; level < chosen.length + fixed.length + day.vias.length; level++) {
+  for (let level = 0; level < chosen.length + fixed.length + day.vias.length + additions.length; level++) {
     const best = new Map<string, State>();
-    const add = (state: State, visit: DraftVisit, next: number, anchor: number, via: number) => {
+    const add = (state: State, visit: DraftVisit, next: number, anchor: number, via: number, mask = state.additions ?? 0) => {
       if (visit.end > cutoff) return;
+      if (savedSet.has(visit.ref)) {
+        const kept = state.visits.filter(stop => savedSet.has(stop.ref)).length;
+        if (savedRefs[kept] !== visit.ref) return;
+      }
       const fallbacks = state.fallbacks + Number(visit.fallback);
-      const key = `${next}:${anchor}:${via}:${visit.ref}:${fallbacks}`;
+      // For insertion search keep distinct times. Some venues prohibit waiting until opening.
+      const prefix = `${next}:${anchor}:${via}:${visit.ref}:${fallbacks}`;
+      const key = additions.length ? `${prefix}:${mask}:${visit.end}` : prefix;
       if ((best.get(key)?.time ?? Infinity) <= visit.end) return;
-      best.set(key, { ref: visit.ref, time: visit.end, next, anchor, via, fallbacks, visits: [...state.visits, visit] });
+      best.set(key, { ref: visit.ref, time: visit.end, next, anchor, via, fallbacks, additions: mask, visits: [...state.visits, visit] });
     };
     for (const state of frontier) {
       const via = day.vias[state.via];
@@ -360,27 +372,34 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
           add(state, { ...leg, ...commitment, kind: 'fixed', fallback: false }, state.next, state.anchor + 1, state.via);
         }
       }
-      const selected = chosen[state.next];
-      const candidate = editable.get(selected?.id);
-      if (!candidate?.duration || !candidate.legs.includes(state.via)) continue;
-      const ref = venueRef(candidate.id), leg = arrival(state, ref);
-      if (!leg) continue;
-      const preference = selected.preference ?? undefined;
-      const options = visitOptions({ ...candidate, duration: candidate.duration, preference, phase: state.via }, leg.arrive, day.lunch);
-      for (const visit of options) {
-        if (candidate.admissionStart !== undefined && visit.start !== candidate.admissionStart) continue;
-        const lunchWait = day.lunch && visit.start === LUNCH_END_SECONDS / 60 &&
-          overlapsLunch(leg.arrive * 60, (leg.arrive + candidate.duration) * 60);
-        if (visit.start !== leg.arrive && candidate.admissionStart === undefined && !reserve?.has(candidate.id) && !slots.shouldAllowWaitUntilOpenForCandidate(candidate.priority, candidate.type) &&
-            !lunchWait && !(preference === 'evening' && visit.start === 960)) continue;
-        if (!hours.checkHotspotOperatingHoursFromMap(timing, candidate.id, weekday, visit.start * 60, visit.end * 60).canVisitNow) continue;
-        add(state, { ...leg, ...visit, ref, name: candidate.name, kind: 'visit', id: candidate.id }, state.next + 1, state.anchor, state.via);
+      const mask = state.additions ?? 0;
+      const optionsToAdd = [{ stop: chosen[state.next], index: -1 }, ...additions.flatMap((stop, index) =>
+        mask & (1 << index) ? [] : [{ stop, index }])];
+      for (const { stop: selected, index } of optionsToAdd) {
+        if (additions.length && ++visitsExamined > 70_000) return null;
+        const candidate = editable.get(selected?.id);
+        if (!candidate?.duration || !candidate.legs.includes(state.via)) continue;
+        const ref = venueRef(candidate.id), leg = arrival(state, ref);
+        if (!leg) continue;
+        const preference = selected.preference ?? undefined;
+        const options = visitOptions({ ...candidate, duration: candidate.duration, preference, phase: state.via }, leg.arrive, day.lunch);
+        for (const visit of options) {
+          if (candidate.admissionStart !== undefined && visit.start !== candidate.admissionStart) continue;
+          const lunchWait = day.lunch && visit.start === LUNCH_END_SECONDS / 60 &&
+            overlapsLunch(leg.arrive * 60, (leg.arrive + candidate.duration) * 60);
+          if (visit.start !== leg.arrive && candidate.admissionStart === undefined && !reserve?.has(candidate.id) && !slots.shouldAllowWaitUntilOpenForCandidate(candidate.priority, candidate.type) &&
+              !lunchWait && !(preference === 'evening' && visit.start === 960)) continue;
+          if (!hours.checkHotspotOperatingHoursFromMap(timing, candidate.id, weekday, visit.start * 60, visit.end * 60).canVisitNow) continue;
+          add(state, { ...leg, ...visit, ref, name: candidate.name, kind: 'visit', id: candidate.id },
+            state.next + Number(index < 0), state.anchor, state.via, index < 0 ? mask : mask | (1 << index));
+        }
       }
     }
     frontier = [...best.values()];
     if (frontier.length === 0) return null;
   }
   const final = frontier.flatMap(state => {
+    if ((state.additions ?? 0) !== additionMask || state.next !== chosen.length) return [];
     const leg = arrival(state, END);
     if (!leg || leg.arrive > cutoff) return [];
     const destination = day.points.find(point => point.ref === END);
@@ -416,7 +435,7 @@ function lunchComparison(context: DraftRoadContext, travel: ReturnType<typeof lo
     reason: 'An en-route break needs a confirmed lunch venue and separately routed legs. This illustration assumes the same total buffered drive.' };
 }
 
-export function validateDailyDraft(context: DraftRoadContext, requested: DraftStop[], reserve?: ReadonlySet<number>) {
+export function validateDailyDraft(context: DraftRoadContext, requested: DraftStop[], reserve?: ReadonlySet<number>, preserveSavedOrder = false) {
   const { day, roads } = context;
   const policy = arrivalPolicy(day);
   const prepared = prepareDay(context);
@@ -457,27 +476,27 @@ export function validateDailyDraft(context: DraftRoadContext, requested: DraftSt
   const missingRoad = !roads || !direct;
   if (missingRoad) blockers.push('Road travel estimates are unavailable. No travel times were inferred.');
   if (admissionBlocked) blockers.push('A fixed commitment needs admission confirmation.');
-  const protectedFit = blockers.length ? null : fitDay(prepared, [], policy.target);
-  let solution = protectedFit ?? (blockers.length ? null : fitDay(prepared, [], day.deadline));
+  const protectedFit = blockers.length ? null : fitDay(prepared, [], policy.target, undefined, preserveSavedOrder);
+  let solution = protectedFit ?? (blockers.length ? null : fitDay(prepared, [], day.deadline, undefined, preserveSavedOrder));
   if (!solution && !blockers.length) blockers.push('The required transfer and fixed commitments do not fit before the cutoff.');
   const baseTight = Boolean(solution && !protectedFit);
   let optionalTight = false;
   if (baseTight) warnings.push('The required route fits the cutoff but cannot preserve the operational arrival margin.');
   const full = requested.length && protectedFit && requested.every(stop => optional.has(stop.id))
-    ? fitDay(prepared, requested, policy.target, reserve) : null;
+    ? fitDay(prepared, requested, policy.target, reserve, preserveSavedOrder) : null;
   if (full) {
     solution = full;
     matched.push(...requested);
   }
   for (const stop of full ? [] : requested) {
     const next = [...matched, stop];
-    const proposed = protectedFit && optional.has(stop.id) ? fitDay(prepared, next, policy.target, reserve) : null;
+    const proposed = protectedFit && optional.has(stop.id) ? fitDay(prepared, next, policy.target, reserve, preserveSavedOrder) : null;
     if (proposed) {
       matched.push(stop);
       solution = proposed;
       continue;
     }
-    const failsMargin = baseTight || Boolean(solution && optional.has(stop.id) && fitDay(prepared, next, day.deadline, reserve));
+    const failsMargin = baseTight || Boolean(solution && optional.has(stop.id) && fitDay(prepared, next, day.deadline, reserve, preserveSavedOrder));
     if (!unavailable.has(stop.id)) optionalTight ||= failsMargin;
     skipped.push({ id: stop.id, reason: unavailable.get(stop.id) ??
       (!solution ? 'The required route and commitments cannot reach the cutoff.' : failsMargin ?
@@ -503,13 +522,13 @@ export function validateDailyDraft(context: DraftRoadContext, requested: DraftSt
 }
 
 /** Reuse one day’s feasibility state across the cross-day search. */
-export function createDailyScheduleEvaluator(context: DraftRoadContext, reserve: ReadonlySet<number>) {
+export function createDailyScheduleEvaluator(context: DraftRoadContext, reserve: ReadonlySet<number>, preserveSavedOrder = false) {
   const prepared = prepareDay(context);
   const policy = arrivalPolicy(context.day);
-  const base = validateDailyDraft(context, []);
+  const base = validateDailyDraft(context, [], undefined, preserveSavedOrder);
   const fits = base.status === 'verified' || base.status === 'provisional';
-  return (stops: DraftStop[]) => {
-    const result = fits ? fitDay(prepared, stops, policy.target, reserve) : null;
+  return (stops: DraftStop[], additions: DraftStop[] = [], cutoff = policy.target) => {
+    const result = fits ? fitDay(prepared, stops, cutoff, reserve, preserveSavedOrder, additions) : null;
     if (!result) return null;
     const road = roadTotal(prepared.travel, [START, ...result.visits.map(stop => stop.ref)]);
     return { visits: result.visits, fallbacks: result.fallbacks,

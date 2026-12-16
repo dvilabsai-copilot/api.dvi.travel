@@ -64,7 +64,7 @@ export class DailyOptimizationContextService {
 
   async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = [], stay?: {
     days: ReadonlySet<number>; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
-  }, explicitManualHotspotId?: number): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
+  }, explicitManualHotspotId?: number, preserveSavedVisits = false): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
     const { planId, context, endpointSources } = stay?.trip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
     const evidence = endpointSources[number - 1];
@@ -173,13 +173,21 @@ export class DailyOptimizationContextService {
         blockers.push(`The saved commitment ${name} is missing a valid location or time.`);
         return;
       }
+      if (preserveSavedVisits && fixed.some(stop => stop.id === id && stop.start === from && stop.end === to)) return;
       fixed.push({ ref: venueRef(id), id, name, start: from, end: to });
     }
     for (const row of rows.filter(row => row.item_type === 4 && row.hotspot_plan_own_way === 1)) {
       lock(row.hotspot_ID, nameFor(row.hotspot_ID), clock(row.hotspot_start_time), clock(row.hotspot_end_time));
     }
     for (const activity of facts.savedActivities) {
-      lock(activity.hotspotId, activity.name || nameFor(activity.hotspotId), wallClock(activity.start), wallClock(activity.end));
+      const from = wallClock(activity.start), to = wallClock(activity.end);
+      const covering = preserveSavedVisits && from !== null && to !== null && from < to
+        ? rows.filter(row => row.item_type === 4 && row.hotspot_ID === activity.hotspotId &&
+          row.hotspot_start_time && row.hotspot_end_time && clock(row.hotspot_start_time)! <= from && clock(row.hotspot_end_time)! >= to)
+        : [];
+      const visit = covering.length === 1 ? covering[0] : undefined;
+      lock(activity.hotspotId, visit ? nameFor(activity.hotspotId) : activity.name || nameFor(activity.hotspotId),
+        visit ? clock(visit.hotspot_start_time) : from, visit ? clock(visit.hotspot_end_time) : to);
     }
     fixed.sort((a, b) => a.start - b.start || a.end - b.end || a.id - b.id);
     const fixedIds = new Set(fixed.map(stop => stop.id));
@@ -236,8 +244,8 @@ export class DailyOptimizationContextService {
           windows.length && windows.every(w => w.start >= 960) ? 'evening' : null);
       const physicalVenueId = reviewedSightseeingVenue(id);
       const identity = physicalVenueId === undefined ? {} : { physicalVenueId,
-        ...(occupiedVenues.has(physicalVenueId) && { venueScheduledElsewhere: true }),
-        ...(stay?.explicitVisits?.has(id) && { explicitVenueRepeat: true }) };
+        ...(occupiedVenues.has(physicalVenueId) && !(preserveSavedVisits && savedIds.has(id)) && { venueScheduledElsewhere: true }),
+        ...((stay?.explicitVisits?.has(id) || (preserveSavedVisits && savedIds.has(id))) && { explicitVenueRepeat: true }) };
       return [{ id, ...identity, name: nameFor(id), type: row.hotspot_type ?? '', membership: option?.candidate.membership ?? [],
         duration: row.hotspot_duration ? ((clock(row.hotspot_duration) ?? 0) + Math.ceil(row.hotspot_duration.getUTCSeconds() / 60)) || null : null,
         priority: row.hotspot_priority, rating: row.hotspot_rating, windows, weeklyClosures,
@@ -262,7 +270,7 @@ export class DailyOptimizationContextService {
       }
       if (row.item_type === 4 && row.hotspot_ID > 0) {
         savedStops.push({ ref: venueRef(row.hotspot_ID), name: nameFor(row.hotspot_ID),
-          kind: row.hotspot_plan_own_way === 1 ? 'fixed' : 'visit', start: clock(row.hotspot_start_time), end: clock(row.hotspot_end_time) });
+          kind: (preserveSavedVisits ? fixedIds.has(row.hotspot_ID) : row.hotspot_plan_own_way === 1) ? 'fixed' : 'visit', start: clock(row.hotspot_start_time), end: clock(row.hotspot_end_time) });
       }
     }
     for (const stop of fixed) {

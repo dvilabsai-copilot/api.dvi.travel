@@ -95,6 +95,7 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
   revision?: { id: number; side: 'before' | 'after' }) {
   let stops: Stop[];
   let savedRoads: RoutedLeg[] | undefined;
+  let estimateBefore = false;
   if (revision) {
     const plan = await db.dvi_itinerary_plan_details.findFirst({ where: { itinerary_quote_ID: quote, deleted: 0 },
       orderBy: { itinerary_plan_ID: 'desc' }, select: { itinerary_plan_ID: true } });
@@ -105,6 +106,7 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
     const snapshot = run?.snapshot as unknown as { before: RebuildRows; after: RebuildRows } | null;
     const day = request?.draft && await historicalDay(db, quote, plan.itinerary_plan_ID, number, request.draft);
     if (!day || day.day !== number || !snapshot?.[revision.side]?.timeline) throw new NotFoundException('Saved route history unavailable.');
+    estimateBefore = revision.side === 'before' && request.draft.kind === 'smart-add';
     const rows = snapshot[revision.side].timeline.filter(row => row.itinerary_route_ID === day.routeId);
     stops = savedRouteStops(day, rows);
     if (revision.side === 'after' && (request?.draft?.kind === 'manual-fit' || request?.draft?.kind === 'smart-add') && request.reviewId) {
@@ -120,5 +122,10 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
     savedRoads = await matchingReviewedRoads(db, quote, planId, day, rows, stops);
   }
   const legs = savedRoads?.length === stops.length - 1 ? savedRoads : await proposedRoadShapes(stops.map(stop => stop.point), undefined, true);
-  return { stops, legs: matchSavedRoadLegs(stops, legs) };
+  const matched = matchSavedRoadLegs(stops, legs);
+  // Archived Smart Add runs saved stops and distances, but may lack the older road polylines.
+  if (estimateBefore && legs?.length === stops.length - 1 && matched) {
+    return { stops, legs: matched.map((leg, i) => leg ?? { ...legs[i], estimated: true }) };
+  }
+  return { stops, legs: matched };
 }

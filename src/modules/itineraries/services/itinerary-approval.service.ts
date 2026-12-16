@@ -42,7 +42,7 @@ const valid = (result: Validation) => ['verified', 'provisional'].includes(resul
   !result.blockers.length && !result.skipped.length && result.proposed?.road && result.proposed.arrival <= result.policy.target;
 
 /** Apply directions only to the chosen legs. The remaining matrix still supports feasibility checks. */
-export function validateMappedFit(context: DraftRoadContext, original: Validation, legs: RoutedLeg[]) {
+export function validateMappedFit(context: DraftRoadContext, original: Validation, legs: RoutedLeg[], preserveSavedOrder = false) {
   const refs = ['start', ...(original.proposed?.stops.map(stop => stop.ref) ?? [])];
   if (!context.roads || legs.length !== refs.length - 1) throw stale('The driving route is incomplete.');
   const { matrix, refs: matrixRefs } = context.roads;
@@ -52,7 +52,7 @@ export function validateMappedFit(context: DraftRoadContext, original: Validatio
     if (!matrix[from]?.[to]) throw stale('A scheduled road leg is unavailable.');
     updated[from][to] = [leg.minutes, leg.km];
   }
-  const fresh = validateDailyDraft({ ...context, roads: { refs: matrixRefs, matrix: updated } }, original.placed);
+  const fresh = validateDailyDraft({ ...context, roads: { refs: matrixRefs, matrix: updated } }, original.placed, undefined, preserveSavedOrder);
   const stops = fresh.proposed?.stops ?? [];
   if (!valid(fresh) || stops.length !== legs.length || stops.some((stop, i) =>
     stop.ref !== refs[i + 1] || stop.km !== legs[i].km || stop.roadMinutes !== legs[i].minutes)) {
@@ -267,7 +267,7 @@ export class ItineraryApprovalService {
       const input = draft.kind === 'stay' ? stay : undefined;
       const manual = 'fit' in saved ? saved.fit : undefined;
       const { day, profile } = await contexts.load(quote, old.day, undefined, approval.preferredIds, input,
-        draft.kind === 'manual-fit' ? manual?.selected : undefined);
+        draft.kind === 'manual-fit' ? manual?.selected : undefined, draft.kind === 'smart-add');
       const fresh = manual?.admission ? withManualFitAdmission(day, manual.selected, manual.admission) :
         draft.kind === 'stay' ? useReviewedHours(day, reviewed) : day;
       if (approvalHash(comparableDay(old)) !== approvalHash(comparableDay(fresh))) {
@@ -329,7 +329,7 @@ export class ItineraryApprovalService {
       if (detour && approvalHash(detour) !== approvalHash(roads.detour ?? null)) {
         throw stale('The measured detour changed. Review a fresh preview before confirming.');
       }
-      const fresh = validateDailyDraft(roads, validation.placed, loaded.reserve);
+      const fresh = validateDailyDraft(roads, validation.placed, loaded.reserve, !!loaded.smart);
       if (!valid(fresh)) throw stale(`Day ${day.day} failed fresh road validation. ${[...fresh.blockers, ...fresh.skipped.map(item => item.reason), ...fresh.warnings].join(' ')}`.trim());
       if (day.departureKind && (day.departure === null || fresh.proposed!.arrival > day.departure - fresh.policy.minutes)) {
         throw stale(`Day ${day.day} does not preserve the required margin before the saved departure.`);
@@ -343,7 +343,7 @@ export class ItineraryApprovalService {
         mappedLegs = await proposedRoadShapes([points.get('start') ?? null,
           ...fresh.proposed!.stops.map(stop => points.get(stop.ref) ?? null)]);
       }
-      const checked = mappedLegs ? validateMappedFit(roads, fresh, mappedLegs) : fresh;
+      const checked = mappedLegs ? validateMappedFit(roads, fresh, mappedLegs, !!loaded.smart) : fresh;
       if (loaded.smart && (!mappedLegs || !exactAdditions(day, checked, loaded.smart.selected))) {
         throw stale('The complete mapped route could not be verified. Please review the selection again.');
       }
