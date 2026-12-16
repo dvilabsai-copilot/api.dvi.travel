@@ -483,7 +483,7 @@ export class ItineraryApprovalService {
         ? (await protectedItineraryState(tx, planId)).hash : state.hash;
       const admission = loaded.manualFit?.admission && { ...loaded.manualFit.admission, hotspotId: loaded.manualFit.selected,
         routeId: days[0].day.routeId };
-      const manualApiRequests = loaded.manualFit ? Number(!admission) : undefined;
+      const manualApiRequests = loaded.manualFit ? loaded.manualFit.apiRequests ?? Number(!admission) : undefined;
       const revision = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.applied, scope: quote, actor_id: actor,
         context_hash: approvalHash(draft), request: destinationJson({ draft, reviewId: review?.id, planId, ...(admission && { admission }),
           automatic: winningEvidence ?? (loaded.manualFit ? { source: 'manual', trigger: 'manual', requested: [loaded.manualFit.selected], apiRequests: manualApiRequests } : undefined) }),

@@ -1,7 +1,7 @@
 import { evaluateManualFits, ManualAiFitService } from '../src/modules/itineraries/services/manual-ai-fit.service';
 import { validateMappedFit, type ItineraryApprovalService } from '../src/modules/itineraries/services/itinerary-approval.service';
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import type { PrismaService } from '../src/prisma.service';
 import type { DailyOptimizationContextService } from '../src/modules/itineraries/services/daily-optimization-context';
 import { dailyOptimizationAdvice, dailyOptimizationRequest } from '../src/modules/itineraries/services/daily-optimization-luna';
@@ -514,4 +514,132 @@ test('manual AI fit rejects invented, duplicate, missing and unapproved removed 
   assert.equal(plans[1].fits, true);
   const blocked = evaluateManualFits(dailyRoadEligibility(day, null), [2], 1, [], []);
   assert.ok(blocked.every(plan => !plan.fits && plan.validation.blockers.length));
+});
+
+function manualPreview(t: TestContext, reply: () => Response, savedPriority = 1) {
+  const { day } = fixture([candidate(1), candidate(2, { priority: savedPriority })], { day: 1, vias: [], lunch: false });
+  day.saved.stops = day.saved.stops.filter(stop => stop.kind === 'visit');
+  const previous = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'secret-for-test';
+  t.after(() => {
+    if (previous === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previous;
+  });
+  const provider = t.mock.fn(reply);
+  t.mock.method(globalThis, 'fetch', async input => {
+    if (String(input).includes('api.openai.com')) return provider();
+    const size = new URL(String(input)).pathname.split('/').at(-1)!.split(';').length;
+    const matrix = (n: number) => Array.from({ length: size }, (_, i) =>
+      Array.from({ length: size }, (_, j) => i === j ? 0 : n));
+    return Response.json({ code: 'Ok', durations: matrix(300), distances: matrix(2000) });
+  });
+  const runs = [];
+  const empty = { findMany: async () => [], findUnique: async () => null };
+  const db = new Proxy({
+    dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_quote_ID: day.quoteId, quotation_status: 0 }) },
+    dvi_itinerary_route_details: { findMany: async () => [{ itinerary_route_ID: day.routeId }] },
+    dvi_confirmed_itinerary_plan_details: { count: async () => 0 },
+    dvi_destination_planning_runs: {
+      findFirst: async ({ where }) => runs.find(row => row.context_hash === where.context_hash),
+      create: async ({ data }) => ({ id: runs.push({ ...data, id: runs.length + 1 }) }),
+      findUniqueOrThrow: async ({ where }) => runs[where.id - 1],
+    },
+  }, { get: (tables, key) => Reflect.get(tables, key) ?? empty }) as unknown as PrismaService;
+  const review = t.mock.fn(async () => ({ id: 42 }));
+  const service = new ManualAiFitService(db, { load: async () => ({ day, planId: 23 }) } as unknown as DailyOptimizationContextService,
+    { review } as unknown as ItineraryApprovalService);
+  const logs: string[] = [];
+  t.mock.method(service['logger'], 'warn', message => logs.push(message));
+  return { preview: () => service.preview(23, 15, 1, 7), day, runs, provider, logs, review };
+}
+
+const healthyRoutes = () => Response.json({ status: 'completed', output: [{ type: 'message', content: [{
+  type: 'output_text', text: JSON.stringify({ routes: [{ order: [2, 1], reason: 'Keep both visits.' }] }),
+}] }] });
+
+test('one shared retry recovers a 503, records the actual attempts and reuses the verified draft', async t => {
+  let failed = false;
+  const run = manualPreview(t, () => {
+    if (failed) return healthyRoutes();
+    failed = true;
+    return new Response('private provider response', { status: 503, headers: { 'x-request-id': 'req_123' } });
+  });
+  const previews = await Promise.all([run.preview(), run.preview()]);
+  assert.deepEqual(previews.map(r => r.apiRequests).sort(), [0, 2]);
+  assert.equal(run.runs.length, 1);
+  assert.equal(run.runs[0].snapshot.apiRequests, 2);
+  assert.equal(run.runs[0].snapshot.aiProposed, true);
+  assert.equal((await run.preview()).apiRequests, 0);
+  assert.equal(run.provider.mock.callCount(), 2);
+  assert.equal(JSON.parse(run.logs[0]).requestId, 'req_123');
+  assert.match(run.logs[0], /"httpStatus":503.*"action":"retry"/);
+  assert.doesNotMatch(run.logs.join(), /secret-for-test|private provider|Attraction/);
+});
+
+test('timeout then malformed output uses a verified local insertion, and recovery is not cached out', async t => {
+  let count = 0;
+  const run = manualPreview(t, () => {
+    if (++count === 1) throw new DOMException('secret-for-test', 'TimeoutError');
+    if (count === 2) return Response.json({ status: 'completed', output: [] });
+    return healthyRoutes();
+  });
+  const result = await run.preview();
+  assert.equal(result.fits, true);
+  assert.equal(result.apiRequests, 2);
+  assert.deepEqual(run.logs.map(line => JSON.parse(line).failure), ['timeout', 'invalid_routes']);
+  assert.doesNotMatch(run.logs.join(), /secret-for-test/);
+  assert.deepEqual(run.runs[0].snapshot.removed, []);
+  assert.equal(run.runs[0].snapshot.aiProposed, false);
+  assert.ok(run.runs[0].snapshot.validation.placed.some(stop => stop.id === 1));
+  assert.equal(run.review.mock.callCount(), 1);
+  assert.equal((await run.preview()).apiRequests, 1);
+  assert.equal(run.runs[1].snapshot.aiProposed, true);
+});
+
+test('a non-retryable provider error allows one lower priority replacement for review only', async t => {
+  const run = manualPreview(t, () => new Response(null, { status: 401 }), 4);
+  run.day.deadline = 640;
+  const result = await run.preview();
+  assert.equal(result.apiRequests, 1);
+  assert.equal(result.fits, true);
+  assert.deepEqual(run.runs[0].snapshot.removed, [2]);
+  assert.deepEqual(run.runs[0].result.removed, ['Attraction 2']);
+  assert.equal(run.review.mock.callCount(), 1);
+});
+
+test('without a key, fallback never drops an equal priority visit or reviews an unsafe schedule', async t => {
+  const run = manualPreview(t, healthyRoutes);
+  delete process.env.OPENAI_API_KEY;
+  run.day.deadline = 640;
+  const result = await run.preview();
+  assert.equal(result.fits, false);
+  assert.equal(result.apiRequests, 0);
+  assert.equal(result.status, 'does_not_fit');
+  assert.ok(result.reasons.length);
+  assert.equal(run.provider.mock.callCount(), 0);
+  assert.equal(run.review.mock.callCount(), 0);
+});
+
+test('a long rate-limit delay goes straight to local reordering before replacing visits', async t => {
+  const run = manualPreview(t, () => new Response(null, { status: 429, headers: { 'retry-after': '120' } }), 4);
+  run.day.candidates[1].windows = [{ start: 720, end: 1080 }];
+  run.day.candidates.push(candidate(3, { windows: [{ start: 540, end: 650 }] }));
+  run.day.points.push(routePoint('h3', 4));
+  run.day.saved.stops.push({ ref: 'h3', name: 'Attraction 3', kind: 'visit', start: 590, end: 630 });
+  const result = await run.preview();
+  assert.equal(result.fits, true);
+  assert.equal(run.provider.mock.callCount(), 1);
+  const { removed, order } = run.runs[0].result;
+  assert.deepEqual(removed, []);
+  assert.deepEqual(order.filter(stop => stop.id !== 1).map(stop => stop.id), [3, 2]);
+});
+
+test('two incomplete responses end in a local preview and log the output limit', async t => {
+  const run = manualPreview(t, () => Response.json({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }));
+  const result = await run.preview();
+  assert.equal(result.fits, true);
+  assert.equal(run.provider.mock.callCount(), 2);
+  assert.deepEqual(run.logs.map(line => JSON.parse(line).action), ['retry', 'local_schedule']);
+  assert.equal(JSON.parse(run.logs[1]).failure, 'output_limit');
+  assert.equal(run.runs[0].snapshot.aiProposed, false);
 });
