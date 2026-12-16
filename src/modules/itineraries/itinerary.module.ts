@@ -1,3 +1,5 @@
+import { SmartAddController } from './smart-add.controller';
+import { SmartAddService } from './services/smart-add.service';
 import { ManualAiFitController } from './manual-ai-fit.controller';
 import { ManualAiFitService } from './services/manual-ai-fit.service';
 // REPLACE-WHOLE-FILE
@@ -154,11 +156,12 @@ import { TboVoucherRetryScheduler } from './services/tbo-voucher-retry.scheduler
     AccountsManagerModule,
     GlobalSettingsModule,
   ],
-  controllers: [ManualAiFitController, ItinerariesController, ItineraryHotelApprovalController, HotelBlockingController, HotelBlockingPublicController, OfflineHotelBookingController, HotelVoucherConfirmationController, SupplierVoucherController, ResAvenueTestController, ItineraryScenarioSourceController, TripAdvisorController, DailyOptimizationController, SightseeingTemplatesController, DestinationPlanningController, ItineraryApprovalController],
+  controllers: [SmartAddController, ManualAiFitController, ItinerariesController, ItineraryHotelApprovalController, HotelBlockingController, HotelBlockingPublicController, OfflineHotelBookingController, HotelVoucherConfirmationController, SupplierVoucherController, ResAvenueTestController, ItineraryScenarioSourceController, TripAdvisorController, DailyOptimizationController, SightseeingTemplatesController, DestinationPlanningController, ItineraryApprovalController],
   providers: [
     TripAdvisorContextService,
     TripAdvisorService,
     DailyOptimizationContextService,
+    SmartAddService,
     ManualAiFitService,
     DailyOptimizationService,
     SightseeingTemplatesService,

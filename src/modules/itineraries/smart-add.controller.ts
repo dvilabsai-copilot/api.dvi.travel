@@ -1,0 +1,75 @@
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, NotFoundException, Param, ParseIntPipe, Post, Req } from '@nestjs/common';
+import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
+import { ItineraryAccessService, type ItineraryViewer } from './services/itinerary-access.service';
+import { smartAddEnabled } from './services/itinerary-approval-state';
+import { SmartAddService, type Selection } from './services/smart-add.service';
+
+type Request = { user?: ItineraryViewer & { userId?: number; isImpersonating?: boolean } };
+const id = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
+const only = (body: object, keys: string[]) => body && typeof body === 'object' && !Array.isArray(body) &&
+  Object.keys(body).every(k => keys.includes(k));
+const roles: number[] = [SystemRole.ADMIN, SystemRole.STAFF, SystemRole.TRAVEL_EXPERT, SystemRole.ACCOUNTS,
+  SystemRole.AGENT, SystemRole.VEHICLE_AGENT];
+
+@Controller('itineraries/:planId')
+export class SmartAddController {
+  constructor(private readonly service: SmartAddService, private readonly access: ItineraryAccessService) {}
+
+  private async scope(req: Request, planId: number, routeId?: number) {
+    if (!smartAddEnabled()) throw new NotFoundException();
+    if (!id(planId) || (routeId !== undefined && !id(routeId))) throw new BadRequestException('Invalid quotation or day.');
+    const actor = Number(req.user?.userId), role = getRoleId(req.user);
+    if (!id(actor) || req.user?.isImpersonating || !roles.includes(role)) throw new ForbiddenException();
+    await this.access.assertCanEditPlan(planId, req.user);
+    return { planId, routeId: routeId!, actor, costs: [1,3,6,8].includes(role) };
+  }
+
+  @Get('smart-add')
+  @Header('Cache-Control', 'private, no-store')
+  async capability(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number) {
+    if (!smartAddEnabled()) return { enabled: false };
+    const { actor } = await this.scope(req, plan);
+    return this.service.capability(plan, actor);
+  }
+
+  @Post('routes/:routeId/smart-add/suggestions')
+  @Header('Cache-Control', 'private, no-store')
+  async suggestions(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
+    @Body() body: { targetCount?: number; maxCandidates?: number }) {
+    const scope = await this.scope(req, plan, route);
+    const { targetCount = 4, maxCandidates = 8 } = body ?? {};
+    if (!only(body, ['targetCount','maxCandidates']) || ![4,5].includes(targetCount) || !id(maxCandidates) || maxCandidates > 8)
+      throw new BadRequestException('Pick four or five from up to eight suggestions.');
+    return this.service.suggestions(scope, targetCount, maxCandidates);
+  }
+
+  @Post('routes/:routeId/smart-add/preview')
+  @Header('Cache-Control', 'private, no-store')
+  async preview(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
+    @Body() body: Selection) {
+    const scope = await this.scope(req, plan, route);
+    const ids = body?.selectedHotspotIds;
+    if (!only(body, ['sessionId','selectedHotspotIds','requestVersion']) || !id(body.sessionId) || !id(body.requestVersion) ||
+      !Array.isArray(ids) || !ids.length || ids.length > 8 || !ids.every(id) || new Set(ids).size !== ids.length)
+      throw new BadRequestException('Select one to eight different suggestions.');
+    return this.service.preview(scope, body);
+  }
+
+  @Post('routes/:routeId/smart-add/reviews/:reviewId/confirm')
+  @Header('Cache-Control', 'private, no-store')
+  async confirm(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
+    @Param('reviewId', ParseIntPipe) review: number, @Body() body: { confirmed: boolean }) {
+    const scope = await this.scope(req, plan, route);
+    if (!id(review) || !only(body, ['confirmed']) || body.confirmed !== true) throw new BadRequestException('Confirm this review.');
+    return this.service.commit(scope, review, false);
+  }
+
+  @Post('routes/:routeId/smart-add/applications/:applicationId/undo')
+  @Header('Cache-Control', 'private, no-store')
+  async undo(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
+    @Param('applicationId', ParseIntPipe) application: number, @Body() body: { confirmed: boolean }) {
+    const scope = await this.scope(req, plan, route);
+    if (!id(application) || !only(body, ['confirmed']) || body.confirmed !== true) throw new BadRequestException('Confirm undo.');
+    return this.service.commit(scope, application, true);
+  }
+}

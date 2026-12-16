@@ -35,6 +35,10 @@ export function itineraryApprovalEnabled() {
   return localDevelopment || runtimeOrigin() === 'https://staging.dvi.travel';
 }
 
+export function smartAddEnabled() {
+  return itineraryApprovalEnabled() && process.env.ITINERARY_SMART_ADD_ENABLED === 'true';
+}
+
 export function manualAiFitEnabled() {
   return itineraryApprovalEnabled() || runtimeOrigin() === 'https://dvi.travel';
 }
@@ -63,7 +67,7 @@ export function approvedTimelineHash(rows: TimelineRow[]) {
 }
 
 type AppliedDayView = { routeId: number; date: string; timelineHash: string; roadKm: number;
-  manualFit?: { draftId: number; reviewId: number };
+  manualFit?: { smart?: boolean; draftId: number; reviewId: number };
   opening: { id: number; windows: { start: number; end: number; lastEntry?: number }[] }[] };
 
 export function matchingAppliedDay(applied: AppliedDayView | undefined, date: string | undefined, timeline: TimelineRow[]) {
@@ -84,8 +88,9 @@ export async function loadAppliedItineraryDays(db: Db, quote: string, planId: nu
     if (row.kind === 'apply-rollback' && request.applicationId) restored.add(request.applicationId);
     if (row.kind !== 'apply' || restored.has(row.id)) continue;
     if (manualOnly && request.draft?.kind !== 'manual-fit') continue;
-    const manualFit = request.draft?.kind === 'manual-fit' && request.draft.id && request.reviewId
-      ? { draftId: request.draft.id, reviewId: request.reviewId } : undefined;
+    const smart = request.draft?.kind === 'smart-add';
+    const manualFit = (request.draft?.kind === 'manual-fit' || smart) && request.draft?.id && request.reviewId
+      ? { ...(smart && { smart }), draftId: request.draft.id, reviewId: request.reviewId } : undefined;
     for (const day of (row.result as { days?: AppliedDayView[] } | null)?.days ?? []) {
       if (day.timelineHash && !days.has(day.routeId)) days.set(day.routeId, { ...day, manualFit });
     }

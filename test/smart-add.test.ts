@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { SmartAddController } from '../src/modules/itineraries/smart-add.controller';
+import { decodeRanking, exactAdditions, planSmart, smartChoices } from '../src/modules/itineraries/services/smart-add-planner';
+import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
+import { smartAddEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
+import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
+import { ItineraryApprovalService } from '../src/modules/itineraries/services/itinerary-approval.service';
+
+function fixture() {
+  const points = ['start','h1','h2','h3','h4','h5','h6','h7','h8','end'].map((ref,i) =>
+    ({ ref, name: ref, point: { lat: 9.9 + i / 100, lon: 78.1 } }));
+  const day: SavedDay = { quoteId: 'SMART-QA', routeId: 55, day: 2, savedDate: '2026-12-14', date: '2026-12-14',
+    route: { from: 'City', to: 'City' }, start: 540, deadline: 1200, arrival: null, departureKind: null, departure: null,
+    lunch: true, vehicle: 'active', sightseeingAllowed: true, points, vias: [], fixed: [], blockers: [], warnings: [], approved: [],
+    candidates: Array.from({ length: 8 }, (_,i) => ({ id: i+1, name: 'Temple ' + (i+1), membership: ['source'],
+      type: 'temple', priority: 1, rating: 4, duration: 45, windows: [{ start: 540, end: 1200 }],
+      weeklyClosures: [], hours: 'master', sources: [], preference: null })),
+    saved: { stops: [1,2].map((id,i) => ({ ref: 'h'+id, name: 'Temple '+id, kind: 'visit', start: 560+i*60, end: 605+i*60 })),
+      arrival: 700, scheduledDriveMinutes: 60, recordedDriveMinutes: 60, recordedKm: 10, discrepancies: [] } };
+  return { day, roads: { refs: points.map(p => p.ref), matrix: points.map((_,i) =>
+    points.map((__,j): [number,number] => i === j ? [0,0] : [8,3])) } };
+}
+
+test('four or five additions retain both visits in order, with lunch, return margin and no input mutations', () => {
+  const { day, roads } = fixture();
+  const context = dailyRoadEligibility(day, roads);
+  const prior = JSON.stringify(context);
+  const ids = smartChoices(context).available.map(c => c.id);
+  for (const count of [1,4,5]) {
+    const result = planSmart(context, ids, count);
+    assert.equal(result.selected.length, count);
+    assert.ok(exactAdditions(day, result.validation, result.selected));
+    assert.deepEqual(result.validation.placed.filter(s => s.id < 3).map(s => s.id), [1,2]);
+    assert.deepEqual(planSmart(context, ids, count), result);
+    if (count === 5) assert.ok(result.validation.proposed!.lunchMinutes > 0);
+  }
+  assert.equal(JSON.stringify(context), prior);
+});
+
+test('missing roads, closures, split windows, last entry, unconfirmed admission, physical aliases and holds', () => {
+  const { day, roads } = fixture();
+  day.candidates[2].hours = 'closed';
+  day.candidates[3].windows = [{ start: 545, end: 555 }, { start: 770, end: 840, lastEntry: 765 }];
+  day.candidates[4].hours = 'admission-unverified';
+  day.candidates[5].physicalVenueId = day.candidates[0].physicalVenueId = 91;
+  day.candidates[6].routingHold = true;
+  assert.deepEqual(smartChoices(dailyRoadEligibility(day, roads)).available.map(c=>c.id), [8]);
+  assert.equal(smartChoices(dailyRoadEligibility(day, null)).available.length, 0);
+});
+
+test('fixed visit stays put and a feasible subset never validates for the full request', () => {
+  const { day, roads } = fixture();
+  day.fixed = [{ ref: 'h1', id: 1, name: 'Temple 1', start: 560, end: 605 }];
+  day.saved.stops[0].kind = 'fixed';
+  day.deadline = 810;
+  const ids = [3,4,5,6,7];
+  const { selected, validation } = planSmart(dailyRoadEligibility(day, roads), ids, 5);
+  assert.ok(selected.length && selected.length < 5);
+  assert.ok(exactAdditions(day, validation, selected));
+  assert.ok(!exactAdditions(day, validation, ids));
+  assert.ok(!exactAdditions(day, validation, []));
+});
+
+test('AI cannot add an unknown ID, lose, duplicate, reorder or move a visit to another day', () => {
+  const { day } = fixture();
+  const valid = { day: 2, ranked: [4,3], orders: [[1,4,3,2]] };
+  assert.ok(decodeRanking(valid, day, [3,4]));
+  for (const order of [[2,3,1],[2,3],[1,2,3,3],[1,2,999]]) assert.equal(decodeRanking({ ...valid, orders: [order] }, day, [3,4]), null);
+  assert.equal(decodeRanking({ ...valid, day: 3 }, day, [3,4]), null);
+});
+
+test('staging only, direct authorized actor, strict IDs, no client override, agent costs hidden', async t => {
+  const env = { ...process.env };
+  t.after(() => { process.env = env; });
+  process.env = { ...env, BASE_URL: 'https://dvi.travel', NODE_ENV: 'production', ITINERARY_SMART_ADD_ENABLED: 'true' };
+  assert.equal(smartAddEnabled(), false);
+  process.env.BASE_URL = 'https://staging.dvi.travel';
+  const controller = new SmartAddController({ preview: (scope: any) => scope } as any, { assertCanEditPlan: async () => {} } as any);
+  const req = { user: { userId: 4, roleID: 4 } };
+  const body = { sessionId: 1, selectedHotspotIds: [3], requestVersion: 1 };
+  assert.equal((await controller.preview(req, 1, 55, body) as any).costs, false);
+  for (const ids of [[3,3],[-1],[],[1.5],Array.from({length:9},(_,i)=>i+1)]) {
+    await assert.rejects(controller.preview(req,1,55,{...body, selectedHotspotIds: ids}));
+  }
+  await assert.rejects(controller.preview(req,1,55,{...body, force: true} as any));
+  await assert.rejects(controller.preview({user:{...req.user,isImpersonating:true}},1,55,body));
+  await assert.rejects(controller.preview({user:{...req.user,roleID:2}},1,55,body));
+  const row = { request: { planId: 1, draft: { kind: 'smart-add', routeId: 55, actor: 4 } }, actor_id: 4, snapshot: {} };
+  const approval = new ItineraryApprovalService({ dvi_destination_planning_runs: { findFirst: async () => row } } as any,null!,null!,null!,null!);
+  await assert.rejects(approval.apply('Q',1,4), /Not Found/);
+  await assert.rejects(approval.apply('Q',1,4,false,{ planId: 1, routeId: 66 }), /Not Found/);
+  await assert.rejects(approval.rollback('Q',1,3,{ planId: 1, routeId: 55 }), /Not Found/);
+  await assert.rejects(approval.rollback('Q',1,4), /Not Found/);
+});

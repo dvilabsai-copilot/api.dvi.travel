@@ -58,7 +58,7 @@ export function matchSavedRoadLegs(stops: Stop[], roads: RoutedLeg[] | null): (R
   return roads.map((road, index) => road.km === stops[index + 1].incoming?.km ? road : null);
 }
 
-async function historicalDay(db: PrismaService, quote: string, planId: number, day: number, draft: ApprovalDraft) {
+async function historicalDay(db: PrismaService, quote: string, planId: number, day: number, draft: Pick<ApprovalDraft, 'kind' | 'id'>) {
   if (draft.kind === 'daily') {
     const where = { quote_id: quote, plan_id: planId };
     const row = await db.dvi_daily_optimization_drafts.findFirst({ where: { ...where, id: draft.id }, select: { root_id: true, road_context: true } });
@@ -66,7 +66,7 @@ async function historicalDay(db: PrismaService, quote: string, planId: number, d
     return (root?.road_context as unknown as DraftRoadContext | null)?.day;
   }
   const row = await db.dvi_destination_planning_runs.findFirst({ where: { scope: quote, id: draft.id,
-    kind: draft.kind === 'manual-fit' ? 'manual-ai-fit' : 'stay' }, select: { snapshot: true } });
+    kind: draft.kind === 'manual-fit' ? 'manual-ai-fit' : draft.kind === 'smart-add' ? 'smart-add' : 'stay' }, select: { snapshot: true } });
   const snapshot = row?.snapshot as unknown as { context?: DraftRoadContext; days?: DraftRoadContext[] } | null;
   return snapshot?.context?.day ?? snapshot?.days?.find(d => d.day.day === day)?.day;
 }
@@ -82,7 +82,7 @@ async function matchingReviewedRoads(db: PrismaService, quote: string, planId: n
   const fit = matchingAppliedDay(applied, day.date, rows)?.manualFit;
   if (!fit) return;
   // Venue and hotel coordinates can change without changing the saved timeline.
-  const original = await historicalDay(db, quote, planId, day.day, { kind: 'manual-fit', day: day.day, id: fit.draftId });
+  const original = await historicalDay(db, quote, planId, day.day, { kind: fit.smart ? 'smart-add' : 'manual-fit', id: fit.draftId });
   if (original?.routeId !== day.routeId) return;
   const prior = savedRouteStops(original, rows);
   if (prior.length !== stops.length || !stops.every(({ point }, i) => point &&
@@ -107,9 +107,9 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
     if (!day || day.day !== number || !snapshot?.[revision.side]?.timeline) throw new NotFoundException('Saved route history unavailable.');
     const rows = snapshot[revision.side].timeline.filter(row => row.itinerary_route_ID === day.routeId);
     stops = savedRouteStops(day, rows);
-    if (revision.side === 'after' && request?.draft?.kind === 'manual-fit' && request.reviewId) {
+    if (revision.side === 'after' && (request?.draft?.kind === 'manual-fit' || request?.draft?.kind === 'smart-add') && request.reviewId) {
       savedRoads = await reviewedLegs(db, quote, request.reviewId);
-    } else if (revision.side === 'before' && request?.draft?.kind === 'manual-fit') {
+    } else if (revision.side === 'before' && (request?.draft?.kind === 'manual-fit' || request?.draft?.kind === 'smart-add')) {
       // Reconstruct which review was active before this edit, excluding later edits and rollbacks.
       savedRoads = await matchingReviewedRoads(db, quote, plan.itinerary_plan_ID, day, rows, stops, revision.id);
     }
