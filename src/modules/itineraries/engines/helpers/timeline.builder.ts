@@ -52,6 +52,9 @@ import { ArrivalPolicyDecisionState, TimelineDataAccessService } from './timelin
 import { TimelineTravelDataService } from './timeline-travel-data.service';
 import { matchingHotelPoint } from '../../services/matching-hotel-point';
 import { loadSightseeingLegs, shouldSwapForClosingTime, visitDuringOpeningWait } from './automatic-sightseeing-roads';
+import { fillAutomaticSightseeingGaps } from './automatic-sightseeing-gap';
+import { dailyKmLimit } from './strict-daily-km.helper';
+import type { dvi_itinerary_plan_details } from '@prisma/client';
 import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasibility.service';
 import { TimelineCandidatePolicyService } from './timeline-candidate-policy.service';
 import { TimelineDay1SourceFallbackService } from './timeline-day1-source-fallback.service';
@@ -117,6 +120,8 @@ interface PlanHeader {
 
 interface RouteRow {
   itinerary_route_ID: number;
+  no_of_days: number;
+  vehicle_usage?: string;
   itinerary_plan_ID: number;
   itinerary_route_date: Date;
   route_start_time: string;
@@ -451,7 +456,7 @@ export class TimelineBuilder {
     this.logTimeline('[TIMELINE] buildTimelineForPlan started for planId:', planId, existingHotspots ? `with ${existingHotspots.length} pre-loaded hotspots` : '');
 
     let opStart = Date.now();
-    const plan = (await this.dataAccessService.loadPlan(tx, planId)) as PlanHeader | null;
+    const plan = (await this.dataAccessService.loadPlan(tx, planId)) as (PlanHeader & dvi_itinerary_plan_details) | null;
     this.logTimeline('[TIMELINE] Fetch plan:', Date.now() - opStart, 'ms');
 
     if (!plan) {
@@ -572,6 +577,7 @@ const reservedSameCityHotspotIdsByRoute =
         itinerary_travel_by_road_buffer_time: true,
         itinerary_common_buffer_time: true,
         same_city_hotspot_rank_enabled: true,
+        itinerary_distance_limit: true,
         same_city_hotspot_max_rank: true,
         same_city_hotspot_base_increment: true,
         same_city_hotspot_distribution_mode: true,
@@ -659,6 +665,7 @@ const reservedSameCityHotspotIdsByRoute =
     const parkingRows: ParkingChargeRow[] = [];
     const viaSelectedPreflightFailures = new Map<number, string[]>();
     const lunchRouteIds = new Set<number>();
+    const trailingSightseeingWindows = new Map<number, number>();
     // Keep a single occupied travel interval during optimisation. Materialise
     // the two physical driving rows only after candidate removal/reordering.
     const lunchSplitSightseeingRows = new Map<HotspotDetailRow, NonNullable<ReturnType<typeof splitLunchFinalTransfer>>>();
@@ -7682,6 +7689,12 @@ if (
 
   leisureRow.via_location_name = 'Leisure / Shopping Time';
   hotspotRows.push(leisureRow);
+  if (Number(plan.itinerary_preference) === 2 && automaticSelections && sameCityRoutePolicyContext?.eligible &&
+      sameCityHotspotPolicyConfig.enabled && sameCityHotspotPolicyConfig.distributionMode === 'BALANCED' &&
+      (!options?.scopeToRouteId || freshScopedRebuild) && !options?.sameCityAllocationPlan && !options?.protectedHotspotIds?.length &&
+      !enforceTransportDay1LocalSightseeingCutoff && !didHotelFirstCheckin) {
+    trailingSightseeingWindows.set(route.itinerary_route_ID, routeIndex);
+  }
   currentTime = leisureEndTime;
 
   this.logBookingRule({
@@ -9105,6 +9118,13 @@ if (
       }
     }
 
+    const verifiedGapHotspotsByRoute = await fillAutomaticSightseeingGaps(tx, plan, routes, trailingSightseeingWindows,
+      hotspotRows, parkingRows, dailyKmLimit(globalSettingsForBuilder?.itinerary_distance_limit)).catch(error => {
+      console.warn('[AutomaticSightseeing] Gap context unavailable', { planId,
+        message: error instanceof Error ? error.message : String(error) });
+      return undefined;
+    });
+
  // FINAL VALIDATION: Enforce route_end_time constraints before returning
  // Check each row to ensure it doesn't exceed its route's end time
     const routeEndTimesMap = new Map<number, number>();
@@ -9224,6 +9244,7 @@ if (
         routeOnlyHotspotIdsByRoute,
         priorityLimitsByRoute,
         fallbackHotspotByRoute,
+        verifiedGapHotspotsByRoute,
         hotspotLocationMatchesCity: (location: string, cityKey: string) =>
           this.hotspotLocationMatchesCity(location, cityKey),
       });
