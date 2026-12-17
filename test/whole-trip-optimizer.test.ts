@@ -162,3 +162,13 @@ test('revisits a newly filled day to find a second linked insertion', () => {
   const all = ids(optimizeWholeTrip(input)).flat();
   assert.deepEqual(all.sort(),[1,2,3]);
 });
+
+test('lunch comparisons respect the configured window during the search', () => {
+  const input = sample(2, [], [1,2], 600, day => { day.lunch = true; day.start = 660; });
+  const [proposal] = optimizeFlexibleMeals([input],{}, {earliestLunch:815, latestLunch:815});
+  assert.equal(proposal.meal?.start,815);
+  assert.equal(proposal.meal?.end,860);
+  const approved = sample(2,[1],[1,2],400);
+  approved.checkInsertion = order => order[0].id === 1;
+  assert.deepEqual(ids(optimizeWholeTrip([approved])), [[1,2]]);
+});
