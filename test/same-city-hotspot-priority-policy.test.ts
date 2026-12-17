@@ -350,6 +350,30 @@ const main = (): void => {
   });
   assert.deepEqual(adjustedViolations.map(({ hotspotId }) => hotspotId), [6]);
 
+  const sparsePriorityPool = [1, 16, 17, 18, 19, 98, 0].map((hotspot_priority, index) => ({
+    hotspot_ID: index + 1, hotspot_priority, hotspot_location: "Tirupati", hotspot_to_location: "Tirupati",
+  }));
+  const sparseContext = { ...localDay, cityKey: "tirupati", cityDay: 1 };
+  const sparsePolicy = {
+    allHotspots: sparsePriorityPool,
+    config: localConfig,
+    hotspotLocationMatchesCity: matchesCity,
+  };
+  const sparse = filterSameCityAutomaticCandidates({
+    ...sparsePolicy, candidates: sparsePriorityPool, context: sparseContext,
+    unavailableHotspotIds: new Set([2]),
+    findBlockedVenueAlias: id => id === 4 ? 2 : undefined,
+  });
+  assert.deepEqual(sparse.candidates.map(({ hotspot_priority }) => hotspot_priority), [1]);
+  assert.deepEqual(sparse.fallback.map(({ hotspot_priority }) => hotspot_priority), [17, 19],
+    "sparse master ranks remain available for fallback within the configured maximum, excluding reserved visits and aliases");
+  const sparseRows = [3, 5].map(hotspot_ID => ({ hotspot_ID, item_type: 4, itinerary_route_ID: sparseContext.routeId }));
+  const validation = { ...sparsePolicy, rows: sparseRows, contexts: new Map([[sparseContext.routeId, sparseContext]]) };
+  assert.deepEqual(findSameCityPolicyViolations(validation).map(({ hotspotId }) => hotspotId), [3, 5]);
+  assert.deepEqual(findSameCityPolicyViolations({
+    ...validation, fallbackHotspotByRoute: new Map([[sparseContext.routeId, 3]]),
+  }).map(({ hotspotId }) => hotspotId), [5], "only the scheduler-admitted fallback may exceed the original day band");
+
   const maduraiPool = [
     [934, 1], [26, 1], [27, 2], [31, 3], [30, 4], [28, 5],
     [34, 6], [32, 9], [53, 10], [894, 0], [99, 11],
