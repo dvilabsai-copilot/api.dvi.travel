@@ -123,8 +123,12 @@ export class DailyOptimizationContextService {
         ?? namedPoints.find(item => key(item.via_route_location) === key(name));
       const advisorPoint = facts.waypoints.find(item => key(item.name) === key(name));
       const ref = viaRef(index);
+      const label = name.split(',').map(key);
       const city = key(stored?.via_route_location_city);
-      if (city && city === key(name.split(',')[0])) cityViaRefs.add(ref);
+      const state = key(stored?.via_route_location_state);
+      if (city && city === label[0] && (label.length === 1 || (label.length <= 3 && state && state === label[1]))) {
+        cityViaRefs.add(ref);
+      }
       return { ref, name,
         point: tripPoint(stored?.via_route_location_lattitude, stored?.via_route_location_longitude) ?? advisorPoint?.point ?? null };
     });
