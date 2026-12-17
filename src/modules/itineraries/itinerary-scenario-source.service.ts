@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service';
 import { readLearnComparison } from './services/learn-optimization-comparison';
+import { readSelection } from './services/hotspot-selection-evidence';
 import * as scenarioBuilder from '../../../scripts/analyze-itinerary-hotspot-scenarios';
 import { sightseeingOrderChanged, type AutomaticApplyEvidence, type AutomaticDecisionDay } from './services/itinerary-optimization-evidence';
 
@@ -12,6 +13,7 @@ type ScenarioSourceResult = {
   heading: string;
   mapVersions?: { id: number; label: string }[];
   comparison?: Awaited<ReturnType<typeof readLearnComparison>>;
+  selection?: Awaited<ReturnType<typeof readSelection>>;
 };
 
 const safe = (value: string) => value.replace(/[\r\n]/g, ' ').replace(/[\\|<>*_[\]`]/g, '\\$&');
@@ -61,13 +63,23 @@ function dayMarkdown(day: AutomaticDecisionDay) {
 export class ItineraryScenarioSourceService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async getScenarioMarkdown(quoteId: string, dayNo?: number): Promise<ScenarioSourceResult> {
+  private async getLearnDay(quoteId: string, dayNo: number): Promise<ScenarioSourceResult> {
+    const selection = await readSelection(this.prisma, quoteId, dayNo);
+    if (!selection) return this.getScenarioMarkdown(quoteId, dayNo);
+    const lines = selection.selected.map((s,i) => `${i+1}. **${safe(s.name)}** · ${safe(s.reason)}`);
+    return { quoteId, dayNo, heading: `Learn · Day ${dayNo}`, sourceFile: 'saved-route-selection',
+      selection, markdown: lines.join('\n') || 'No sightseeing visits are scheduled on this day.',
+      mapVersions: selection.history.filter(item => item.changed).map(item => ({ id: item.id, label: 'Previous route' })) };
+  }
+
+  async getScenarioMarkdown(quoteId: string, dayNo?: number, selectedRoute = false): Promise<ScenarioSourceResult> {
     const normalizedQuoteId = String(quoteId || '').trim();
     if (!normalizedQuoteId) {
       throw new Error('Quote ID is required.');
     }
 
     const normalizedDayNo = Number.isInteger(dayNo as number) && Number(dayNo) > 0 ? Number(dayNo) : undefined;
+    if (selectedRoute && normalizedDayNo) return this.getLearnDay(normalizedQuoteId, normalizedDayNo);
     const scenarioLabel = normalizedDayNo
       ? `Source Preview - ${normalizedQuoteId} Day ${normalizedDayNo}`
       : `Source Preview - ${normalizedQuoteId}`;

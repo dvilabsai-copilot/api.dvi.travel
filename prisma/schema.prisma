@@ -4792,6 +4792,13 @@ model dvi_itinerary_route_guide_slot_cost_details {
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
 model dvi_itinerary_route_hotspot_details {
   route_hotspot_ID                  Int       @id @default(autoincrement())
+  selection_reason                  String?   @db.Text
+  selection_source                  String?   @db.VarChar(64)
+  selection_evidence                String?   @db.LongText
+  selection_run_id                  Int?
+  optimizer_version                 String?   @db.VarChar(64)
+  selection_score                   Float?
+  selection_locked                  Boolean?
   itinerary_plan_ID                 Int       @default(0)
   itinerary_route_ID                Int       @default(0)
   item_type                         Int       @default(0)

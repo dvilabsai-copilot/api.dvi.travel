@@ -43,11 +43,19 @@ export function manualAiFitEnabled() {
   return itineraryApprovalEnabled() || runtimeOrigin() === 'https://dvi.travel';
 }
 
+// Older approval and undo snapshots predate these nullable visit columns. On returned
+// timeline rows, NULL carries the same meaning as an absent pre-migration field.
+const optionalSelectionFields = new Set(['selection_reason', 'selection_source', 'selection_evidence',
+  'selection_run_id', 'optimizer_version', 'selection_score', 'selection_locked']);
+
 export function approvalHash(value: unknown): string {
   const serialized = JSON.stringify(value, (_key, item: unknown) => {
     if (typeof item === 'bigint') return item.toString();
     if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-    return Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)));
+    const entries = Object.entries(item);
+    const fields = 'route_hotspot_ID' in item && 'item_type' in item
+      ? entries.filter(([key, v]) => v !== null || !optionalSelectionFields.has(key)) : entries;
+    return Object.fromEntries(fields.sort(([a], [b]) => a.localeCompare(b)));
   });
   return createHash('sha256').update(serialized).digest('hex');
 }

@@ -6,6 +6,8 @@ import type { DraftRoadContext, SavedDay } from './daily-optimization.types';
 import type { ApprovalDraft } from './itinerary-approval.service';
 import { loadAppliedItineraryDays, matchingAppliedDay } from './itinerary-approval-state';
 import { proposedRoadShapes, type RoutedLeg } from './trip-advisor-road';
+import type { SelectionResult } from './hotspot-selection-evidence';
+import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
 
 type Row = RebuildRows['timeline'][number];
 type Stop = { kind: 'start' | 'end' | 'visit' | 'via'; name: string; point: SavedDay['points'][number]['point'];
@@ -13,12 +15,20 @@ type Stop = { kind: 'start' | 'end' | 'visit' | 'via'; name: string; point: Save
   incoming: { start: number | null; end: number | null; km: number | null } | null };
 const minutes = (value: Date | string | null) => value == null ? null : Math.floor(approvedWallClock(value));
 
-export function savedRouteStops(day: SavedDay, timeline: Row[]): Stop[] {
+export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias' | 'route'>, timeline: Row[]): Stop[] {
   const rows = timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
     .sort((a, b) => (minutes(a.hotspot_start_time) ?? Infinity) - (minutes(b.hotspot_start_time) ?? Infinity)
       || (minutes(a.hotspot_end_time) ?? Infinity) - (minutes(b.hotspot_end_time) ?? Infinity)
       || a.route_hotspot_ID - b.route_hotspot_ID);
   if (!rows.length) return [];
+  // A single terminal drive interrupted by lunch has one arrival, not two destinations.
+  const terminal = rows.filter(r => r.item_type === 5);
+  if (terminal.length === 2 && findTerminalTravelAndOvernightRows(rows, 0)) {
+    const [first, last] = terminal;
+    rows[rows.indexOf(last)] = { ...last, hotspot_start_time: first.hotspot_start_time,
+      hotspot_travelling_distance: (Number(first.hotspot_travelling_distance) + Number(last.hotspot_travelling_distance)).toFixed(2) };
+    rows.splice(rows.indexOf(first), 1);
+  }
   const points = new Map(day.points.map(p => [p.ref, p]));
   const pickup = minutes(rows[0].hotspot_start_time);
   const stops: Stop[] = [{ kind: 'start', name: points.get('start')?.name || day.route.from,
@@ -102,6 +112,15 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
     if (!plan) throw new NotFoundException();
     const run = await db.dvi_destination_planning_runs.findFirst({ where: { id: revision.id, scope: quote, kind: 'apply',
       request: { path: '$.planId', equals: plan.itinerary_plan_ID } }, select: { request: true, snapshot: true } });
+    if (!run) {
+      const latest = await db.dvi_destination_planning_runs.findFirst({ where: { scope: quote, kind: 'selection',
+        request: { path: '$.planId', equals: plan.itinerary_plan_ID } }, orderBy: { id: 'desc' }, select: { id: true, result: true } });
+      const day = (latest?.result as unknown as SelectionResult | null)?.days.find(d => d.day === number);
+      if (latest?.id !== revision.id || !day?.previous) throw new NotFoundException('Saved route history unavailable.');
+      const stops = (revision.side === 'before' ? day.previous : day.current).stops;
+      const legs = await proposedRoadShapes(stops.map(stop => stop.point), undefined, true);
+      return { stops, legs: matchSavedRoadLegs(stops, legs)?.map((leg,i) => leg ?? { ...legs![i], estimated: true }) ?? null };
+    }
     const request = run?.request as unknown as { draft?: ApprovalDraft; reviewId?: number } | null;
     const snapshot = run?.snapshot as unknown as { before: RebuildRows; after: RebuildRows } | null;
     const day = request?.draft && await historicalDay(db, quote, plan.itinerary_plan_ID, number, request.draft);
