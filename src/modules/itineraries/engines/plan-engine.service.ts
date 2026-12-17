@@ -11,6 +11,7 @@ import {
 } from "../dto/create-itinerary.dto";
 import { TransportEarlyArrivalOption } from "../transport-early-arrival";
 import { buildTransportTripTypeWriteData, isTransportTripType } from "../transport-trip-type";
+import { localPackageWriteData } from "../transport-booking-pricing";
 import {
   getCanonicalMealPlanFlags,
   inferCanonicalHotelRatePlanCode,
@@ -647,6 +648,13 @@ export class PlanEngineService {
       throw new BadRequestException("Invalid transport_trip_type. Choose local, outstation, or transfer.");
     }
 
+    let localPackageData: ReturnType<typeof localPackageWriteData>;
+    try {
+      localPackageData = localPackageWriteData(plan.transport_trip_type, plan.transport_local_package_hours, plan.transport_local_package_km);
+    } catch (error) {
+      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid Local rental package.');
+    }
+
     const baseData: any = {
  // Identity / foreign keys
       agent_id: Number(plan.agent_id ?? 0),
@@ -705,6 +713,7 @@ export class PlanEngineService {
       // Omitted on legacy edits: preserve stored mode, rather than resetting it.
       // New rows get outstation from the DB default.
       ...buildTransportTripTypeWriteData(plan.transport_trip_type),
+      ...localPackageData,
 
       transport_overnight_location_name:
         Number(plan.itinerary_preference ?? 0) === 2

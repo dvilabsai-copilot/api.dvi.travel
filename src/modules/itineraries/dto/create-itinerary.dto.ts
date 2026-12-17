@@ -155,6 +155,18 @@ agent_id!: number;
   @IsIn([...TRANSPORT_TRIP_TYPES])
   transport_trip_type?: TransportTripType;
 
+  @ApiPropertyOptional({ enum: [4, 8, 12], description: 'Explicit Local rental package hours.' })
+  @IsOptional()
+  @IsInt()
+  @IsIn([4, 8, 12])
+  transport_local_package_hours?: number;
+
+  @ApiPropertyOptional({ enum: [40, 80, 120], description: 'Explicit Local rental package kilometres.' })
+  @IsOptional()
+  @IsInt()
+  @IsIn([40, 80, 120])
+  transport_local_package_km?: number;
+
   @ApiProperty({ enum: TransportEarlyArrivalOption, required: false })
   @IsOptional()
   @IsEnum(TransportEarlyArrivalOption)

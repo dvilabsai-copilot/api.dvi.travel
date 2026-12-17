@@ -236,6 +236,7 @@ export class VehicleUpgradePricingService {
     sharedCache?: VehicleCalcRunCache,
     previewContext?: PermitPreviewContext,
     draftQuote = false,
+    explicitMode?: Pick<VehicleCalculationContext,'transport_trip_type'|'transport_local_package_hours'|'transport_local_package_km'>,
   ): Promise<Pick<UpgradePriceRow, 'unitPrice' | 'price' | 'breakdown'> | null> {
     // Keep branch-specific vehicle origin data isolated between candidates.
     const cache = sharedCache
@@ -283,6 +284,7 @@ export class VehicleUpgradePricingService {
       evening_charges: numberOf(vehicle.evening_charges),
       buildCache: cache,
       draftQuote,
+      ...explicitMode,
     };
   const firstRoute = routes[0];
 const lastRoute = routes[routes.length - 1];
@@ -426,7 +428,7 @@ if (process.env.DEBUG_VEHICLE_UPGRADE_PRICES === '1') {
       item.DRIVER_MORINING_CHARGES + item.VENDOR_VEHICLE_MORNING_CHARGES +
       item.DRIVER_EVEINING_CHARGES + item.VENDOR_VEHICLE_EVENING_CHARGES, 0);
     const localExtra = days.reduce((sum, item) => sum + item.TOTAL_LOCAL_EXTRA_KM_CHARGES, 0);
-    const outstation = days.filter((item) => item.travel_type === 2);
+    const outstation = ctx.transport_trip_type === "transfer" ? [] : days.filter((item) => item.travel_type === 2);
     const outstationKm = outstation.reduce((sum, item) => sum +
       numberOf(item.TOTAL_PICKUP_KM) + numberOf(item.TOTAL_RUNNING_KM) +
       numberOf(item.SIGHT_SEEING_TRAVELLING_KM) + numberOf(item.TOTAL_DROP_KM), 0);
@@ -600,9 +602,14 @@ if (process.env.DEBUG_VEHICLE_UPGRADE_PRICES === '1') {
       throw new BadRequestException('Valid itineraryPlanId and currentVehicleTypeId are required');
     }
     const plan = await this.prisma.dvi_itinerary_plan_details.findUnique({
-      where: { itinerary_plan_ID: planId }, select: { itinerary_plan_ID: true },
+      where: { itinerary_plan_ID: planId }, select: { itinerary_plan_ID: true, transport_trip_type:true, transport_local_package_hours:true, transport_local_package_km:true },
     });
     if (!plan) throw new NotFoundException('Itinerary not found');
+    const explicitMode: Pick<VehicleCalculationContext,'transport_trip_type'|'transport_local_package_hours'|'transport_local_package_km'> = {
+      transport_trip_type: plan.transport_trip_type === 'local' || plan.transport_trip_type === 'transfer' ? plan.transport_trip_type : 'outstation',
+      transport_local_package_hours: plan.transport_local_package_hours,
+      transport_local_package_km: plan.transport_local_package_km,
+    };
 
 const currentWhere = {
   itinerary_plan_id: planId,
@@ -743,7 +750,7 @@ if (selectedMapping && selectedVehicle && selectedVendor && selectedBranch) {
     const check = await this.quoteVehicle(
       planId, currentVehicleTypeId, vehicleCount,
       selectedMapping, selectedVehicle, selectedVendor, selectedBranch, routes,
-      sharedCache, permitContext,
+      sharedCache, permitContext, false, explicitMode,
     );
 
     recalculatedPrice = check?.price ?? null;
@@ -1344,7 +1351,7 @@ for (const vehicle of rebuildableVehicles) {
           const quote = await this.quoteVehicle(
             planId, candidate.typeId, vehicleCount,
             candidate.mapping, candidate.vehicle, candidate.vendor,
-            candidate.branch, routes, sharedCache, permitContext,
+            candidate.branch, routes, sharedCache, permitContext, false, explicitMode,
           );
           if (!quote || quote.price === null || !Number.isFinite(quote.price)) {
             diagnostic.rejectedQuotes++;

@@ -529,6 +529,8 @@ export interface ItineraryDetailsResponseDto {
  confirmed_itinerary_plan_ID?: number; // ID needed for /confirmed/:id endpoint
   special_instructions?: string | null;
   transport_trip_type?: TransportTripType;
+  transport_local_package_hours?: number | null;
+  transport_local_package_km?: number | null;
   specialInstructions?: string | null;
   special_instruction?: string | null;
   specialInstruction?: string | null;
@@ -8429,6 +8431,8 @@ confirmedVehiclePreviewRows,
 confirmed_itinerary_plan_ID: confirmedPlan?.confirmed_itinerary_plan_ID,
       special_instructions: specialInstructions,
       transport_trip_type: readTransportTripType((plan as any).transport_trip_type),
+      transport_local_package_hours: (plan as any).transport_local_package_hours ?? null,
+      transport_local_package_km: (plan as any).transport_local_package_km ?? null,
       specialInstructions,
       special_instruction: specialInstructions,
       specialInstruction: specialInstructions,

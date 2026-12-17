@@ -1,3 +1,4 @@
+import { readTransportTripType } from '../transport-trip-type';
 // REPLACE-WHOLE-FILE
 // FILE: src/modules/itineraries/engines/itinerary-vehicles.engine.ts
 
@@ -17,6 +18,7 @@ import {
   VehicleCalcRunCache,
   RouteData,
   calculateRouteVehicleDetails,
+  ExplicitTransportPricingError,
   getVehicleLocationDetails,
   getLocationIdFromSourceDest,
   getStoredLocationCity,
@@ -999,6 +1001,9 @@ const tAny: any = tx;
       select: {
         itinerary_plan_ID: true,
         itinerary_type: true,
+        transport_trip_type: true,
+        transport_local_package_hours: true,
+        transport_local_package_km: true,
         pick_up_date_and_time: true,
         trip_start_date_and_time: true,
         trip_end_date_and_time: true,
@@ -1846,7 +1851,7 @@ const vehicleWhere: any = {
             kmsLimitCache.set(kmsKey, kms);
           }
 
-          const allowedKmPerDayNum = kms.allowedKmPerDayNum;
+          const allowedKmPerDayNum = plan.transport_trip_type === "local" || plan.transport_trip_type === "transfer" ? 0 : kms.allowedKmPerDayNum;
 
  // PHP parity: Count only OUTSTATION days (travel_type = 2) for allowed KMs calculation
  // This happens AFTER vehicle_details records are created, so we need to count them
@@ -1964,7 +1969,7 @@ const existingDetailsWhere = {
             priceBookCache.set(pbKey, rentalPerDayNum);
           }
 
-          const totalRentalNum = rentalPerDayNum * noOfDays;
+          const totalRentalNum = plan.transport_trip_type === "local" || plan.transport_trip_type === "transfer" ? 0 : rentalPerDayNum * noOfDays;
 
  // Aggregate parking charges from hotspot parking charge table
           const parkingAgg = await (tx as any).dvi_itinerary_route_hotspot_parking_charge.aggregate({
@@ -2376,7 +2381,7 @@ const updRes =
       });
       const originVendorById = new Map(originVendors.map((vendor) => [vendor.vendor_id, vendor]));
 
-      for (const e of eligibles) {
+      explicitCandidate: for (const e of eligibles) {
         const eligibleId = Number(e.itinerary_plan_vendor_eligible_ID ?? 0);
         if (!eligibleId) continue;
 
@@ -2534,6 +2539,9 @@ const updRes =
           extra_hour_charge: toNum(vehicle.extra_hour_charge),
           selected_time_limit_id: selectedTimeLimitId || undefined,
           force_local_trip: forceLocalTrip,
+          transport_trip_type: readTransportTripType(plan.transport_trip_type),
+          transport_local_package_hours: plan.transport_local_package_hours,
+          transport_local_package_km: plan.transport_local_package_km,
           buildCache,
  get_kms_limit: 250, // Default outstation KM limit
           driver_batta: toNum(vendorVehicleType.driver_batta),
@@ -2655,15 +2663,27 @@ const updRes =
 
  // Calculate all route details using PHP-parity logic
           calculateRouteVehicleDetailsCallCount += 1;
-          const result = await calculateRouteVehicleDetails(
-            calcCtx,
-            routeData,
-            route_count,
-            total_routes,
-            previous_destination_city,
-            isLastRouteOfDay,
-            isFirstRouteOfDay
-          );
+          let result: Awaited<ReturnType<typeof calculateRouteVehicleDetails>>;
+          try {
+            result = await calculateRouteVehicleDetails(
+              calcCtx,
+              routeData,
+              route_count,
+              total_routes,
+              previous_destination_city,
+              isLastRouteOfDay,
+              isFirstRouteOfDay
+            );
+          } catch (error) {
+            if (!(error instanceof ExplicitTransportPricingError)) throw error;
+            // Remove all partial days for this candidate; no partial or zero-rate quotation.
+            for (let i = pendingVehicleDetailCreates.length - 1; i >= 0; i--) {
+              if (Number(pendingVehicleDetailCreates[i].itinerary_plan_vendor_eligible_ID) === eligibleId) pendingVehicleDetailCreates.splice(i,1);
+            }
+            await tx.dvi_itinerary_plan_vendor_eligible_list.update({where:{itinerary_plan_vendor_eligible_ID:eligibleId},data:{status:0,itineary_plan_assigned_status:0,vehicle_grand_total:0,vehicle_total_amount:0,total_rental_charges:0}});
+            console.warn('[EXPLICIT_TRANSPORT_RATE_UNAVAILABLE]',{planId,eligibleId,message:error.message});
+            continue explicitCandidate;
+          }
           permitLookupCount += 1;
           if (debugVehicleTrace) {
  console.log('[VEHICLE_CALC_RETURN]', {
@@ -3190,7 +3210,7 @@ const allVehicleDetailsRows = await tx.dvi_itinerary_plan_vendor_vehicle_details
       const persistedAllowedKmPerDay = Number(eligible.outstation_allowed_km_per_day || 0);
       const defaultOutstationAllowedKmPerDay =
         outstationKmsLimitId > 0 && outstationRecords.length > 0 ? 250 : 0;
-      const allowedKmPerDay =
+      const allowedKmPerDay = plan.transport_trip_type === "transfer" ? 0 :
         allowedKmPerDayFromKmsLimit > 0
           ? allowedKmPerDayFromKmsLimit
           : persistedAllowedKmPerDay > 0
