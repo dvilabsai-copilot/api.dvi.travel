@@ -11,6 +11,7 @@ import { distanceFromRoute, tripPoint } from './trip-advisor-road';
 import { approvedVenueRestrictions, type VenueRestrictions } from './destination-intelligence.service';
 import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
+import { recoverSavedViaStops } from './saved-via-evidence';
 import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
 const active = { status: 1, deleted: 0 };
@@ -115,12 +116,20 @@ export class DailyOptimizationContextService {
       ] },
       orderBy: [{ status: 'desc' }, { via_route_location_ID: 'asc' }],
     });
+    const cityViaRefs = new Set<string>();
     const routeVias: RoutePoint[] = vias.map((via, index) => {
       const name = place(via.itinerary_via_location_name);
       const stored = namedPoints.find(item => item.via_route_location_ID === BigInt(via.itinerary_via_location_ID) && key(item.via_route_location) === key(name))
         ?? namedPoints.find(item => key(item.via_route_location) === key(name));
       const advisorPoint = facts.waypoints.find(item => key(item.name) === key(name));
-      return { ref: viaRef(index), name,
+      const ref = viaRef(index);
+      const label = name.split(',').map(key);
+      const city = key(stored?.via_route_location_city);
+      const state = key(stored?.via_route_location_state);
+      if (city && city === label[0] && (label.length === 1 || (label.length <= 3 && state && state === label[1]))) {
+        cityViaRefs.add(ref);
+      }
+      return { ref, name,
         point: tripPoint(stored?.via_route_location_lattitude, stored?.via_route_location_longitude) ?? advisorPoint?.point ?? null };
     });
     const blockers: string[] = [];
@@ -296,13 +305,20 @@ export class DailyOptimizationContextService {
           kind: (preserveSavedVisits ? fixedIds.has(row.hotspot_ID) : row.hotspot_plan_own_way === 1) ? 'fixed' : 'visit', start: clock(row.hotspot_start_time), end: clock(row.hotspot_end_time) });
       }
     }
+    const savedVisitEvidence = new Set(savedStops.filter(stop => stop.kind !== 'via'));
     for (const stop of fixed) {
       if (!savedStops.some(item => item.ref === stop.ref && item.start !== null && item.end !== null && item.start <= stop.start && item.end >= stop.end)) {
         const after = savedStops.findIndex(item => item.start !== null && item.start > stop.start);
         savedStops.splice(after < 0 ? savedStops.length : after, 0, { ...stop, kind: 'fixed' });
       }
     }
-    if (viaMarkers.size !== routeVias.length) warnings.push('The saved timeline does not locate every via stop, so its road total cannot be recalculated as saved.');
+    const viaEvidence = preserveSavedVisits && viaMarkers.size !== routeVias.length
+      ? recoverSavedViaStops(savedStops, routeVias, { visits: savedVisitEvidence, cityViaRefs, points, locations: master })
+      : { stops: savedStops, warnings: [] };
+    warnings.push(...viaEvidence.warnings);
+    if (viaMarkers.size !== routeVias.length && !viaEvidence.warnings.length) {
+      warnings.push('The saved timeline does not locate every via stop, so its road total cannot be recalculated as saved.');
+    }
     const departureKind = facts.departureDay ? context.departure.mode as SavedDay['departureKind'] : null;
     const profile: ReuseProfile = { routeKey, storedLocationId: String(route.location_id),
       from: { id: key(facts.from), name: facts.from }, to: { id: key(facts.to), name: facts.to },
@@ -315,7 +331,7 @@ export class DailyOptimizationContextService {
       departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch), vehicle,
       arrival: number === 1 ? wallClock(context.arrival.time) : null, sightseeingAllowed: !houseboat,
       points, vias: routeVias, fixed, candidates, approved, blockers, warnings,
-      saved: { stops: savedStops, ...savedDrive(rows), arrival: clock(rows.filter(row => row.item_type === (facts.departureDay ? 7 : 6)).at(-1)
+      saved: { stops: viaEvidence.stops, ...savedDrive(rows), arrival: clock(rows.filter(row => row.item_type === (facts.departureDay ? 7 : 6)).at(-1)
         ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } }, restrictions) };
   }
 }
