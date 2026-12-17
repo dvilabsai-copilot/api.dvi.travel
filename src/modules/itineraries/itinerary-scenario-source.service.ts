@@ -66,7 +66,7 @@ export class ItineraryScenarioSourceService {
   private async getLearnDay(quoteId: string, dayNo: number): Promise<ScenarioSourceResult> {
     const selection = await readSelection(this.prisma, quoteId, dayNo);
     if (!selection) return this.getScenarioMarkdown(quoteId, dayNo);
-    const lines = selection.selected.map((s,i) => `${i+1}. **${safe(s.name)}** · ${safe(s.reason)}`);
+    const lines = selection.selected.map((s,i) => `${i+1}. **${safe(s.name)}** · ${[s.reason,s.fit ?? '',...s.details].filter(Boolean).map(safe).join(' · ')}`);
     return { quoteId, dayNo, heading: `Learn · Day ${dayNo}`, sourceFile: 'saved-route-selection',
       selection, markdown: lines.join('\n') || 'No sightseeing visits are scheduled on this day.',
       mapVersions: selection.history.filter(item => item.changed).map(item => ({ id: item.id, label: 'Previous route' })) };

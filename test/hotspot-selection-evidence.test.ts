@@ -76,3 +76,36 @@ test('only changed final saves expose prior route and evidence is scoped to curr
   rows[1].hotspot_ID=1;
   assert.equal((await readSelection(db,'QA',1))?.runId,null);
 });
+
+test('Learn separates recorded scheduling decisions from a saved timeline and current hours', async t => {
+  const rows:any[] = [row(1,3,942,960,1,'4.30'),row(2,4,960,1050,1)];
+  let run:any;
+  const db:any = {
+    dvi_itinerary_plan_details:{findUnique:async()=>({itinerary_quote_ID:'QA'}),findFirst:async()=>({itinerary_plan_ID:3,itinerary_quote_ID:'QA'})},
+    dvi_itinerary_route_details:{findFirst:async()=>({itinerary_route_ID:9,route_end_time:at(1200),itinerary_route_date:new Date('2026-12-26')})},
+    dvi_itinerary_route_hotspot_details:{findMany:async()=>rows,update:async({data}:any)=>Object.assign(rows[1],data)},
+    dvi_destination_planning_runs:{create:async({data}:any)=>run={...data,id:5,created_at:new Date()},findFirst:async()=>run},
+    dvi_itinerary_quote_revision:{findUnique:async()=>null},
+    dvi_hotspot_place:{findMany:async()=>[{hotspot_ID:1,hotspot_name:'Temple'}]},
+    dvi_hotspot_timing:{findMany:async()=>[]},dvi_hotspot_verified_hours:{findMany:async()=>[]},
+  };
+  t.mock.method(TripAdvisorContextService.prototype,'load',async()=>({
+    endpointSources:[{routeId:9}],context:{travelDays:[{day:1,start:{name:'A',point:null},end:{name:'B',point:null},
+      routeDeadline:'20:00',waypoints:[],hotspots:[{id:1,name:'Temple',point:null}]}]}}));
+  const old=await readSelection(db,'QA',1);
+  assert.equal(old?.selected[0].reason,'');
+  assert.equal(old?.selected[0].originalReasonMissing,true);
+  assert.deepEqual(old?.selected[0].details,['16:00–17:30 (90 min)','18 min drive / 4.3 km']);
+  const input={source:'whole-trip',actor:1,version:'1',days:[{day:1,selected:[{
+    id:1,source:'retained',reason:'Retained from the planned itinerary.',evidence:{priority:1,minimumDetour:14}
+  }],rejected:[]}]};
+  await persistSelection(db,3,null,input,undefined,new Map([['9/1','Reserved an opening slot.']]));
+  const current=await readSelection(db,'QA',1);
+  assert.equal(rows[1].selection_reason,'Reserved an opening slot.');
+  assert.equal(current?.selected[0].reason,rows[1].selection_reason);
+  assert.equal(current?.selected[0].originalReasonMissing,false);
+  assert.deepEqual(current?.selected[0].details.slice(-2),['Priority 1','Minimum detour 14 min']);
+  rows[1].hotspot_plan_own_way=1;
+  await persistSelection(db,3,null,input,undefined,new Map([['9/1','Wrong reason']]));
+  assert.equal(rows[1].selection_reason,'Manually selected on this route.');
+});

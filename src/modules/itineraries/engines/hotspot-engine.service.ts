@@ -57,6 +57,7 @@ export class HotspotEngineService {
     options?: {
       protectedRouteHotspotIds?: number[];
       protectedHotspotIds?: number[];
+      acceptedVisits?: Map<string, string>;
       /** Preserve the current selected sightseeing set during a scoped rebuild. */
       preserveExistingHotspots?: boolean;
       anchorOrderByRoute?: Record<number, number>;
@@ -344,6 +345,7 @@ const manualHotspots = existingHotspots.filter((h: any) => {
         sameCityAllocationPlan: options?.sameCityAllocationPlan || null,
         osrmRouteCache: options?.osrmRouteCache,
         scopeToRouteId: options?.scopeToRouteId,
+        acceptedVisits: options?.acceptedVisits,
         allowScopedSameCityFallback: options?.allowScopedSameCityFallback === true &&
           !options.skipParking && !options.protectedRouteHotspotIds?.length,
         prepareAirportSightseeingWindow: options?.prepareAirportSightseeingWindow,
