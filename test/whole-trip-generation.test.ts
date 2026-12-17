@@ -79,3 +79,47 @@ test('global and per-hotspot settings require a direct administrator session', a
   await controller.updateGlobal(actor,{...globalDefaults,showPreview:false});
   assert.deepEqual(saved.map(x => [x.actor_id,x.scope]),[[4,'hotspot-34'],[4,'global']]);
 });
+
+test('hotel Create and route Edit finish once after the selected stay is available and before template capture', async () => {
+  const { ItinerariesService } = await import('../src/modules/itineraries/itineraries.service');
+  async function run(edit: boolean, changed: boolean, failedSearch = false) {
+    const events: string[] = [];
+    const svc = Object.assign(Object.create(ItinerariesService.prototype), {
+      logItineraryApiTiming: () => 0,
+      planPersistenceService: {
+        createPlan: async (...args: any[]) => {
+          events.push('base');
+          args[6].finish = async () => {
+            events.push('optimize');
+            return { strategy: 'whole-trip', changed };
+          };
+          return { planId: 9, quoteId: 'QA', routeChanged: edit, generationStrategy: 'base' };
+        },
+        saveReusableTemplate: async () => events.push('template'),
+      },
+      hotelAvailabilitySnapshotService: { resetAndPersist: async () => {
+        events.push('hotels');
+        if (failedSearch) throw new Error('inventory unavailable');
+        return { response: { hotels: [] } };
+      } },
+      reconcileHouseboatTimelineAfterSave: async () => {},
+      reconcileAirportPickupAfterSave: async () => events.push('pickup'),
+      forceRebuildVehiclePricingAfterHotspotChange: async () => events.push('price'),
+    });
+    const request = svc.createPlan({ plan: { itinerary_plan_id: edit ? 9 : 0, itinerary_preference: 3, no_of_nights: 5 } },
+      { user: { userId: 2 } }, false, 'itineary_basic_info');
+    if (failedSearch) {
+      await assert.rejects(request);
+      assert.deepEqual(events,['base','hotels']);
+      return;
+    }
+    const response = await request;
+    assert.equal(response.generationStrategy,'whole-trip');
+    assert.equal(JSON.stringify(response).includes('finish'),false);
+    assert.deepEqual(events,['base','hotels','pickup','optimize',...(changed ? ['price'] : []),'template']);
+  }
+  await run(false,true);
+  await run(true,true);
+  await run(false,false);
+  await run(false,true,true);
+});
