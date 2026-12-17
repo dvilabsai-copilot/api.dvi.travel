@@ -416,6 +416,8 @@ export class TimelineBuilder {
   sameCityAllocationPlan?: SameCityAllocationPlan | null;
   osrmRouteCache?: TimelineOsrmRouteCache;
 
+  /** Request-local record of accepted candidates. Only final visits are persisted. */
+  acceptedVisits?: Map<string, string>;
   /** When set, only process/rebuild this route instead of the entire plan. */
   scopeToRouteId?: number;
   allowScopedSameCityFallback?: boolean;
@@ -483,6 +485,7 @@ export class TimelineBuilder {
     }
 
  // When scoped to a single route (preview mode), skip all other routes.
+    options?.acceptedVisits?.clear();
     const scopedRoutes = options?.scopeToRouteId
       ? routes.filter((r) => r.itinerary_route_ID === options!.scopeToRouteId)
       : routes;
@@ -3029,6 +3032,11 @@ if (skipOptionalSightseeingForTransfer) {
           });
 
           hotspotRows.push(hotspotRow);
+          options?.acceptedVisits?.set(route.itinerary_route_ID + '/' + sh.hotspot_ID,
+            viaSelectedIds.includes(Number(sh.hotspot_ID)) ? 'You selected this visit on the via route.' :
+            destinationFallback ? 'No initial stop fit. This destination visit fit a later opening window or time slot.' :
+            'DVi scheduled this ' + (isSourceBucket ? 'departure-area' : isRouteMovementBucket ? 'en route' : 'destination') +
+            ' visit in priority order, allowing for travel and opening hours.');
           if (returnDecision.detour) {
             returnDetourKm += returnDecision.detour.extraKm;
             returnDetourSeconds += returnDecision.detour.extraSeconds;
@@ -3249,6 +3257,8 @@ for (const sh of skippedHotspots) {
                   });
 
                   hotspotRows.push(hotspotRow);
+                  options?.acceptedVisits?.set(route.itinerary_route_ID + '/' + sh.hotspot_ID,
+                    'This visit filled an available slot on the arrival day.');
                   markHotspotAsPlanned(sh.hotspot_ID);
  lastAddedHotspotId = sh.hotspot_ID; // Update for next hotspot-to-hotspot travel segment
 
@@ -6088,6 +6098,20 @@ if (!sharedFeasibility.feasible) {
           });
 
           hotspotRows.push(hotspotRow);
+          if (options?.acceptedVisits) {
+            const area = normalizedBucket === 'destination' ? 'at the destination' :
+              normalizedBucket === 'source' ? 'in the departure area' : 'along the route';
+            const why = isExplicitUserViaHotspot ? 'You selected this stop on the via route.' :
+              preserveScopedHotspot ? 'The edit kept this previously scheduled visit.' :
+              pass === PASS_STRICT ? 'DVi placed this priority stop ' + area + ' before looking for extra visits.' :
+              (pass === PASS_FILLER_PRIMARY || pass === PASS_FILLER_SECONDARY) ?
+                'This stop ' + area + ' fit the time left after priority visits.' :
+              (pass === PASS_DEFERRED_PRIMARY || pass === PASS_DEFERRED_SECONDARY) ?
+                'DVi reconsidered this stop ' + area + ' after scheduling the earlier visits.' :
+                'This stop ' + area + ' fit on a later scheduling pass.';
+            options.acceptedVisits.set(route.itinerary_route_ID + '/' + hotspotId, why +
+              (sharedFeasibility.usedWaitUntilOpen ? ' The schedule allows time for the venue to open.' : ''));
+          }
           if (returnDecision.detour) {
             returnDetourKm += returnDecision.detour.extraKm;
             returnDetourSeconds += returnDecision.detour.extraSeconds;
@@ -6397,6 +6421,8 @@ if (!sharedFeasibility.feasible) {
             });
           }
 
+          options?.acceptedVisits?.set(route.itinerary_route_ID + '/' + slot.hotspotId,
+            'DVi reserved this time for a priority visit before filling the remaining gaps.');
           this.logBookingRule({
             rule: 'PROTECTED_STRICT_SLOT_INSERTED',
             quoteId: (plan as any).quote_id ?? (plan as any).quoteId ?? (plan as any).quote_ID ?? null,
@@ -6963,6 +6989,9 @@ if (!sharedCycle4Feasibility.feasible) {
             parkingRows.push(...parkingRowsForHotspot);
           }
 
+          options?.acceptedVisits?.set(route.itinerary_route_ID + '/' + sh.hotspot_ID, isFallback ?
+            'The higher-priority options could not fill this gap. This alternative fit the remaining time.' :
+            'This extra visit fit the time left after the main sightseeing stops.');
           this.logBookingRule({
             rule: 'ANCHOR_APPEND_GATE_ACCEPTED',
             quoteId: (plan as any).quote_id ?? (plan as any).quoteId ?? (plan as any).quote_ID ?? null,
@@ -8704,6 +8733,8 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
               });
 
             hotspotRows.push(hotspotRow);
+            options?.acceptedVisits?.set(currentRouteId + '/' + hotspotId,
+              'The departure day had no sightseeing. This visit fit before the transfer.');
 
             markHotspotAsPlanned(hotspotId);
             lastAddedHotspotId = hotspotId;

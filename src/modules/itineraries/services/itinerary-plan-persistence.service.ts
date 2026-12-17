@@ -314,7 +314,8 @@ export async function generationKey(tx: Prisma.TransactionClient, planId: number
 
 export async function applyGeneration(tx: Prisma.TransactionClient, planId: number, actor: number,
   allowedDays: number[], routes: { itinerary_route_ID: number }[], before: SelectionSnapshot | null,
-  recordReasons: boolean, started: number, logger: Pick<Logger,'warn'>, onRebuild?: () => void) {
+  recordReasons: boolean, started: number, logger: Pick<Logger,'warn'>, onRebuild?: () => void,
+  acceptedVisits?: ReadonlyMap<string,string>, rebuiltAllDays = false) {
   // 120s interactive transaction. Reserve time for writes and final validations.
   if (!allowedDays.length || Date.now() - started > 65_000) return 'base';
   const lockedByDay = Object.fromEntries((before?.days ?? []).map(d => [d.day, d.lockedIds ?? []]));
@@ -335,7 +336,7 @@ export async function applyGeneration(tx: Prisma.TransactionClient, planId: numb
     await persistApprovedHotspotRebuild(tx, planId, routeIds, planned);
     onRebuild?.();
   }
-  if (recordReasons) await persistSelection(tx, planId, before, evidence, allowedDays);
+  if (recordReasons) await persistSelection(tx, planId, before, evidence, rebuiltAllDays ? undefined : allowedDays, acceptedVisits);
   return 'whole-trip';
 }
 
@@ -2156,6 +2157,13 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
 
       opStart2 = Date.now();
 
+      const acceptedVisits = generation?.recordReasons ? new Map<string,string>() : undefined;
+      // A change to one travel time only invalidates that endpoint's base timeline.
+      // Rebuilding every day here would discard decisions outside the optimizer's scope.
+      const timeOnly = protectingEdit && !shouldRebuildRouteData && !shouldRebuildHotelRows &&
+        !exploreDestinationEdit && !earlyArrivalChanged && !vehicleSelectionChanged &&
+        itineraryStartTimeChanged !== itineraryEndTimeChanged;
+      const timeRoute = timeOnly ? routes[itineraryStartTimeChanged ? 0 : routes.length - 1] : undefined;
       let airportPickupWarnings: string[] = [];
       if (shouldRebuildTimeline) {
         hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
@@ -2167,6 +2175,8 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
           ) : existingHotspotsWithDates,
           {
             osrmRouteCache: hotspotBuild.osrmRouteCache,
+            acceptedVisits,
+            ...(timeRoute ? { scopeToRouteId: timeRoute.itinerary_route_ID } : {}),
             allowAirportPickupWarnings: true,
             ...(scopedExploreRouteId ? {
               scopeToRouteId: scopedExploreRouteId,
@@ -2210,6 +2220,9 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
           dto.routes?.[day-1]?.via_selected_hotspot_ids ?? oldRoutes[day-1]?.via_selected_hotspot_ids).length &&
           !before?.days.find(d => d.day === day)?.stops.some(stop => stop.manual));
         const { recordReasons } = generation;
+        // A full timeline rebuild also replaces rows outside the days eligible for
+        // optimization. Record what happened on every rebuilt day, including retained visits.
+        const rebuiltAllDays = !timeRoute && !scopedExploreRouteId;
         // A hotel reset replaces the very endpoints the optimizer needs. Do not score
         // placeholder hotels or expose the intermediate timeline in Learn.
         if (hotelGeneration && !airportPickupWarnings.length && allowed.length && hotelsRequired && Number(dto.plan.no_of_nights) > 0 &&
@@ -2222,14 +2235,14 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
             }
             let changed = false;
             const strategy = await applyGeneration(finalTx, planId, userId, allowed, routes, before,
-              recordReasons, Date.now(), this.logger, () => { changed = true; });
+              recordReasons, Date.now(), this.logger, () => { changed = true; }, acceptedVisits, rebuiltAllDays);
             await assertManualHotspotsPreserved(finalTx, planId, preserveManualRouteIds, expectedManualHotspots);
             await this.routeVehicleRestrictions.assertPersistedPlan(planId, 'create-itinerary-timeline', finalTx);
             return { strategy, changed };
           }, { timeout: 120000, maxWait: 20000 });
         } else {
           generationStrategy = await applyGeneration(tx, planId, userId, allowed, routes, before,
-            recordReasons, txStart, this.logger);
+            recordReasons, txStart, this.logger, undefined, acceptedVisits, rebuiltAllDays);
         }
         await assertManualHotspotsPreserved(tx, planId, preserveManualRouteIds, expectedManualHotspots);
       }

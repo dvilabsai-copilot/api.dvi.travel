@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { approvalHash } from './itinerary-approval-state';
+import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
 import { savedRouteStops } from './learn-route-map';
 import { TripAdvisorContextService } from './trip-advisor-context';
 
@@ -87,13 +88,13 @@ function selectionFor(row: Row, name: string, decision?: Decision, source?: stri
   const manual = row.hotspot_plan_own_way === 1;
   return { id: row.hotspot_ID, name, locked: manual || !!decision?.locked,
     source: manual ? 'manual' : decision?.source || source || 'saved',
-    reason: decision?.reason || (manual ? 'Manually selected on this route.' : 'Saved visit. No selection reason was recorded.'),
+    reason: manual ? 'Manually selected on this route.' : decision?.reason ?? '',
     score: Number.isFinite(decision?.score) ? decision!.score! : null, evidence: decision?.evidence };
 }
 
 /** Caller owns the transaction. Only final active visit rows receive provenance. */
 export async function persistSelection(tx: Tx, planId: number, before: SelectionSnapshot | null, input: SelectionInput,
-  allowedDays?: number[]) {
+  allowedDays?: number[], acceptedVisits?: ReadonlyMap<string,string>) {
   const after = await captureSelection(tx, planId);
   if (!after) return null;
   const rows = await savedRows(tx, planId);
@@ -105,6 +106,10 @@ export async function persistSelection(tx: Tx, planId: number, before: Selection
       .map(row => {
         const name = current.stops.find(s => s.hotspotId === row.hotspot_ID)?.name ?? 'Hotspot #' + row.hotspot_ID;
         const decision = selectionFor(row, name, evidence?.selected.find(s => s.id === row.hotspot_ID), input.source);
+        if (decision.source === 'retained' && !decision.locked) {
+          const accepted = acceptedVisits?.get(current.routeId + '/' + row.hotspot_ID);
+          if (accepted) decision.reason = accepted;
+        }
         visits.push({ rowId: row.route_hotspot_ID, decision });
         return decision;
       });
@@ -123,6 +128,89 @@ export async function persistSelection(tx: Tx, planId: number, before: Selection
   return run.id;
 }
 
+const clock = (minute: number) => [Math.floor(minute / 60),minute % 60].map(n => String(n).padStart(2,'0')).join(':');
+
+// Compare saved times with today's catalogue without presenting today's hours as historical evidence.
+async function explainVisits(tx: Tx, selected: Selected[], rows: Row[], routeId: number, date: Date | null) {
+  const visits = savedRouteStops({routeId, points: [], vias: [], route: {from:'',to:''}},rows)
+    .filter(s => s.kind === 'visit');
+  const ids = selected.map(v => v.id);
+  const [venues,timings,verified] = date && ids.length ? await Promise.all([
+    tx.dvi_hotspot_place.findMany({where:{hotspot_ID:{in:ids}},select:{hotspot_ID:true,hotspot_name:true,
+      hotspot_location:true,hotspot_address:true}}),
+    tx.dvi_hotspot_timing.findMany({where:{hotspot_ID:{in:ids},...active},
+      orderBy:[{hotspot_timing_day:'asc'},{hotspot_start_time:'asc'},{hotspot_timing_ID:'asc'}]}),
+    tx.dvi_hotspot_verified_hours.findMany({where:{hotspot_id:{in:ids},recheck_at:{gt:new Date()}}}),
+  ]) : [[],[],[]];
+  return selected.map((visit,i) => {
+    const matches = visits.filter(s => s.hotspotId === visit.id);
+    const stop = matches.length === 1 ? matches[0] : visits[i]?.hotspotId === visit.id ? visits[i] : undefined;
+    const details: string[] = [];
+    let fit: string | undefined;
+    if (stop && stop.start != null && stop.end != null) {
+      const {start,end} = stop;
+      const minutes = (end-start+1440)%1440;
+      details.push(clock(start) + '–' + clock(end) + (minutes ? ' (' + minutes + ' min)' : ''));
+      const leg = stop.incoming;
+      if (leg?.start != null && leg.end != null && leg.end <= start && leg.end >= leg.start) {
+        const distance = leg.km != null && Number.isFinite(leg.km) ? ' / ' + leg.km + ' km' : '';
+        details.push((leg.end-leg.start) + ' min drive' + distance);
+        if (leg.end < start) details.push((start-leg.end) + ' min before the visit');
+      }
+      const venue = venues.find(v => v.hotspot_ID === visit.id);
+      if (venue && date && end > start) {
+        const hours = sightseeingOperatingWindows(venue,timings.filter(t => t.hotspot_ID === visit.id),
+          date.toISOString().slice(0,10),verified.find(v => v.hotspot_id === visit.id));
+        const window = hours.windows.find(w => start >= w.start && end <= w.end);
+        if (hours.closed || (!window && hours.windows.length)) {
+          fit = 'The saved visit falls outside the hours currently listed. Check the venue before confirming.';
+        } else if (window) {
+          const hoursLabel = clock(window.start) + '–' + clock(window.end);
+          if (window.start === 0 && window.end === 1440) fit = 'The venue is listed as open all day.';
+          else if (start === window.start) fit = 'The visit starts right at opening (' + hoursLabel + ').';
+          else if (window.end === end) fit = 'The visit ends exactly at closing (' + hoursLabel + ').';
+          else if (window.end - end <= 30) fit = 'The visit ends ' + (window.end-end) + ' min before closing at ' + clock(window.end) + '.';
+          else fit = 'Fits the listed opening hours of ' + hoursLabel + '.';
+        }
+      }
+    }
+    const priority = visit.evidence?.priority;
+    const detour = visit.evidence?.minimumDetour;
+    if (typeof priority === 'number' && priority > 0 && priority < 9999) details.push('Priority ' + priority);
+    if (typeof detour === 'number' && detour >= 0) details.push('Minimum detour ' + detour + ' min');
+    const retained = visit.reason.startsWith('Retained from the planned itinerary.');
+    const reason = retained ? '' : visit.reason;
+    return {...visit, reason, details, fit, originalReasonMissing: retained || !reason};
+  });
+}
+
+// An older revision could rebuild a day without copying its decision rows. Only reuse
+// evidence from the direct parent for the identical date, timeline, pins and manual flags.
+async function inheritedDecisions(tx: Tx, planId: number, day: number, date: Date, rows: Row[]) {
+  const revision = await tx.dvi_itinerary_quote_revision.findUnique({where:{plan_id:planId},
+    select:{parent_plan_id:true,original_plan_id:true,status:true}});
+  if (!revision?.parent_plan_id || revision.status !== 'READY') return;
+  const parent = await tx.dvi_itinerary_quote_revision.findUnique({where:{plan_id:revision.parent_plan_id},
+    select:{plan_id:true,original_plan_id:true,quote_id:true,status:true}});
+  if (!parent || parent.status !== 'READY' || parent.original_plan_id !== revision.original_plan_id) return;
+  const previous = await tx.dvi_itinerary_route_details.findFirst({where:{itinerary_plan_ID:parent.plan_id,
+    ...active,itinerary_route_date:date,no_of_days:day},select:{itinerary_route_ID:true}});
+  if (!previous) return;
+  const priorRows = await savedRows(tx,parent.plan_id,previous.itinerary_route_ID);
+  const visits = priorRows.filter(r => r.item_type === 4 && r.hotspot_ID > 0);
+  const id = visits[0]?.selection_run_id;
+  if (!id || !visits.every(v => v.selection_run_id === id) || timelineKey(priorRows) !== timelineKey(rows)) return;
+  const run = await tx.dvi_destination_planning_runs.findFirst({where:{id,kind:'selection',scope:parent.quote_id,
+    request:{path:'$.planId',equals:parent.plan_id}},select:{result:true}});
+  const saved = (run?.result as unknown as SelectionResult | undefined)?.days.find(d => d.day === day &&
+    d.current.routeId === previous.itinerary_route_ID && d.current.timelineKey === timelineKey(rows));
+  if (!saved) return;
+  const current = (await captureSelection(tx,planId))?.days.find(d => d.day === day);
+  if (!current || current.stops.length < 2 || routeChanged(saved.current,current) || saved.current.stops.length < 2 ||
+      current.stops.some((stop,i) => !!stop.manual !== !!saved.current.stops[i]?.manual)) return;
+  return saved.selected;
+}
+
 /** Read the latest matching save only. A subsequent manual rebuild invalidates its explanations. */
 export async function readSelection(tx: Tx, quoteId: string, day: number) {
   const plan = await tx.dvi_itinerary_plan_details.findFirst({ where: { itinerary_quote_ID: quoteId, deleted: 0 },
@@ -132,7 +220,7 @@ export async function readSelection(tx: Tx, quoteId: string, day: number) {
   const route = await tx.dvi_itinerary_route_details.findFirst({
     where: { itinerary_plan_ID: planId, ...active }, skip: day - 1,
     orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_ID: 'asc' }],
-    select: { itinerary_route_ID: true, route_end_time: true } });
+    select: { itinerary_route_ID: true, route_end_time: true, itinerary_route_date: true } });
   if (!route) return;
   const rows = await savedRows(tx, planId, route.itinerary_route_ID);
   const visits = rows.filter(r => r.item_type === 4 && r.hotspot_ID > 0);
@@ -151,13 +239,17 @@ export async function readSelection(tx: Tx, quoteId: string, day: number) {
     const changed = routeChanged(saved.previous, saved.current) &&
       (await tx.dvi_destination_planning_runs.findFirst({ where: { kind: 'selection', scope: plan.itinerary_quote_ID,
         request: { path: '$.planId', equals: planId } }, orderBy: { id: 'desc' }, select: { id:true } }))?.id === run.id;
-    return { runId: run.id, source: result.source, version: result.version, selected: saved.selected, rejected: saved.rejected,
+    return { runId: run.id, source: result.source, version: result.version, selected: await explainVisits(tx,saved.selected,rows,route.itinerary_route_ID,route.itinerary_route_date), rejected: saved.rejected,
       metrics, ...(changed && { previousMetrics: saved.previous!.metrics }),
       history: [{ id: run.id, createdAt: run.created_at.toISOString(), changed }] };
   }
+  const inherited = !runId && visits.length && route.itinerary_route_date && visits.every(v => !v.selection_run_id)
+    ? await inheritedDecisions(tx,planId,day,route.itinerary_route_date,rows) : undefined;
+  if (inherited) return {runId:null, source:'inherited', version:null, metrics, history:[], rejected:[],
+    selected:await explainVisits(tx,inherited,rows,route.itinerary_route_ID,route.itinerary_route_date)};
   const names = await tx.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: visits.map(r => r.hotspot_ID) } },
     select: { hotspot_ID: true, hotspot_name: true } });
   const selected = visits.map(row => selectionFor(row,
     names.find(n => n.hotspot_ID === row.hotspot_ID)?.hotspot_name || 'Hotspot #' + row.hotspot_ID));
-  return { runId: null, source: 'saved', version: null, selected, rejected: [], metrics, history: [] };
+  return { runId: null, source: 'saved', version: null, selected: await explainVisits(tx,selected,rows,route.itinerary_route_ID,route.itinerary_route_date), rejected: [], metrics, history: [] };
 }
