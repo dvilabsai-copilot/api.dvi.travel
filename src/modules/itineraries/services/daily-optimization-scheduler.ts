@@ -334,16 +334,16 @@ function prepareDay({ day, roads, eligible }: DraftRoadContext) {
 }
 
 function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: ReturnType<typeof prepareDay>, chosen: DraftStop[], cutoff: number,
-  reserve?: ReadonlySet<number>, preserveSavedOrder = false, additions: DraftStop[] = []) {
-  if (!roads || day.blockers.length || visitsRepeatVenue([...chosen, ...additions].map(stop => stop.id), editable)) return null;
+  reserve?: ReadonlySet<number>, preserveSavedOrder = false, pool: DraftStop[] = [], count = pool.length) {
+  if (!roads || day.blockers.length || visitsRepeatVenue(chosen.map(stop => stop.id), editable)) return null;
   const keptRefs = new Set(preserveSavedOrder ? [...chosen.map(stop => venueRef(stop.id)),
     ...[...fixed, ...day.vias].map(stop => stop.ref)] : []);
   const savedRefs = day.saved.stops.filter(stop => keptRefs.has(stop.ref)).map(stop => stop.ref);
   const savedSet = new Set(savedRefs);
-  const additionMask = (1 << additions.length) - 1;
+  const candidateChoices = pool.map((stop, index) => ({ stop, index, bit: 1 << index }));
   let visitsExamined = 0;
   let frontier: State[] = [{ ref: START, time: day.start, next: 0, anchor: 0, via: 0, fallbacks: 0, visits: [] }];
-  for (let level = 0; level < chosen.length + fixed.length + day.vias.length + additions.length; level++) {
+  for (let level = 0; level < chosen.length + fixed.length + day.vias.length + count; level++) {
     const best = new Map<string, State>();
     const add = (state: State, visit: DraftVisit, next: number, anchor: number, via: number, mask = state.additions ?? 0) => {
       if (visit.end > cutoff) return;
@@ -354,7 +354,7 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
       const fallbacks = state.fallbacks + Number(visit.fallback);
       // For insertion search keep distinct times. Some venues prohibit waiting until opening.
       const prefix = `${next}:${anchor}:${via}:${visit.ref}:${fallbacks}`;
-      const key = additions.length ? `${prefix}:${mask}:${visit.end}` : prefix;
+      const key = pool.length ? `${prefix}:${mask}:${visit.end}` : prefix;
       if ((best.get(key)?.time ?? Infinity) <= visit.end) return;
       best.set(key, { ref: visit.ref, time: visit.end, next, anchor, via, fallbacks, additions: mask, visits: [...state.visits, visit] });
     };
@@ -373,10 +373,17 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
         }
       }
       const mask = state.additions ?? 0;
-      const optionsToAdd = [{ stop: chosen[state.next], index: -1 }, ...additions.flatMap((stop, index) =>
-        mask & (1 << index) ? [] : [{ stop, index }])];
-      for (const { stop: selected, index } of optionsToAdd) {
-        if (additions.length && ++visitsExamined > 70_000) return null;
+      const stillNeeded = count - (level - state.next - state.anchor - state.via);
+      const optionsToAdd = [{ stop: chosen[state.next], index: -1, bit: 0 }];
+      if (stillNeeded > 0) {
+        const available = candidateChoices.filter(candidate => !(mask & candidate.bit));
+        const shortest = available.map(candidate => editable.get(candidate.stop.id)?.duration ?? Infinity)
+          .sort((a, b) => a - b).slice(0, stillNeeded).reduce((sum, minutes) => sum + minutes, 0);
+        if (available.length < stillNeeded || state.time + shortest > cutoff) continue;
+        optionsToAdd.push(...available);
+      }
+      for (const { stop: selected, index, bit } of optionsToAdd) {
+        if (pool.length && ++visitsExamined > 120_000) return null;
         const candidate = editable.get(selected?.id);
         if (!candidate?.duration || !candidate.legs.includes(state.via)) continue;
         const ref = venueRef(candidate.id), leg = arrival(state, ref);
@@ -391,7 +398,7 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
               !lunchWait && !(preference === 'evening' && visit.start === 960)) continue;
           if (!hours.checkHotspotOperatingHoursFromMap(timing, candidate.id, weekday, visit.start * 60, visit.end * 60).canVisitNow) continue;
           add(state, { ...leg, ...visit, ref, name: candidate.name, kind: 'visit', id: candidate.id },
-            state.next + Number(index < 0), state.anchor, state.via, index < 0 ? mask : mask | (1 << index));
+            state.next + Number(index < 0), state.anchor, state.via, mask | bit);
         }
       }
     }
@@ -399,7 +406,7 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
     if (frontier.length === 0) return null;
   }
   const final = frontier.flatMap(state => {
-    if ((state.additions ?? 0) !== additionMask || state.next !== chosen.length) return [];
+    if (state.next !== chosen.length || state.anchor !== fixed.length || state.via !== day.vias.length) return [];
     const leg = arrival(state, END);
     if (!leg || leg.arrive > cutoff) return [];
     const destination = day.points.find(point => point.ref === END);
@@ -527,8 +534,8 @@ export function createDailyScheduleEvaluator(context: DraftRoadContext, reserve:
   const policy = arrivalPolicy(context.day);
   const base = validateDailyDraft(context, [], undefined, preserveSavedOrder);
   const fits = base.status === 'verified' || base.status === 'provisional';
-  return (stops: DraftStop[], additions: DraftStop[] = [], cutoff = policy.target) => {
-    const result = fits ? fitDay(prepared, stops, cutoff, reserve, preserveSavedOrder, additions) : null;
+  return (stops: DraftStop[], pool: DraftStop[] = [], count = pool.length, cutoff = policy.target) => {
+    const result = fits ? fitDay(prepared, stops, cutoff, reserve, preserveSavedOrder, pool, count) : null;
     if (!result) return null;
     const road = roadTotal(prepared.travel, [START, ...result.visits.map(stop => stop.ref)]);
     return { visits: result.visits, fallbacks: result.fallbacks,

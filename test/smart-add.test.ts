@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { nestedBookingMatches } from '../src/modules/itineraries/services/daily-optimization-context';
 import { SmartAddController } from '../src/modules/itineraries/smart-add.controller';
 import { commitmentConflict, decodeRanking, exactAdditions, planSmart, smartChoices } from '../src/modules/itineraries/services/smart-add-planner';
 import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
@@ -100,6 +101,57 @@ test('joint insertion search finds a valid five-stop route missed by the scoring
   assert.equal(result.selected.length, 5);
   assert.ok(exactAdditions(day, result.validation, ids));
   assert.ok(result.validation.proposed!.arrival <= 1100);
+});
+
+test('Pick 5 searches lower-ranked combinations across the entire eligible pool', () => {
+  const { day } = fixture();
+  day.lunch = false;
+  day.deadline = 735;
+  day.candidates = Array.from({ length: 10 }, (_, index) => ({
+    ...day.candidates[0], id: index + 1, name: 'Stop ' + (index + 1),
+    duration: index < 2 ? 10 : index < 5 ? 60 : 15,
+  }));
+  day.points = [day.points[0], ...day.candidates.map((candidate, i) => ({
+    ref: 'h' + candidate.id, name: candidate.name, point: {lat: 10 + i / 100, lon: 78},
+  })), day.points.at(-1)!];
+  const roads = { refs: day.points.map(point => point.ref),
+    matrix: day.points.map((_, i) => day.points.map((__, j): [number,number] => i === j ? [0,0] : [2,1])) };
+  const context = dailyRoadEligibility(day, roads);
+  const ids = smartChoices(context).available.map(candidate => candidate.id);
+  assert.equal(ids.length, 8);
+  const result = planSmart(context, ids, 5);
+  assert.deepEqual(result.selected, [6,7,8,9,10]);
+  assert.ok(exactAdditions(day, result.validation, result.selected));
+});
+
+test('an active partial reservation is accepted only inside its exact linked visit', () => {
+  const at = (minutes: number) => new Date(minutes * 60000);
+  const visit = { route_hotspot_ID: 20, hotspot_ID: 80, hotspot_start_time: at(600), hotspot_end_time: at(660) };
+  const booking = { route_hotspot_ID: 20, hotspot_ID: 80, activity_start_time: at(615), activity_end_time: at(645) };
+  assert.equal(nestedBookingMatches(visit, booking), true);
+  assert.equal(nestedBookingMatches(visit, {...booking, route_hotspot_ID: 21}), false);
+  assert.equal(nestedBookingMatches(visit, {...booking, hotspot_ID: 81}), false);
+  assert.equal(nestedBookingMatches(visit, {...booking, activity_start_time: at(590)}), false);
+  assert.equal(nestedBookingMatches(visit, {...booking, activity_end_time: at(675)}), false);
+  assert.equal(nestedBookingMatches(visit, {...booking, activity_end_time: at(615)}), false);
+});
+
+test('a locked repeated visit is preserved at both times and cannot be a new addition', () => {
+  const { day, roads } = fixture();
+  day.saved.stops = [
+    { ref: 'h1', name: 'Temple', kind: 'fixed', start: 560, end: 605 },
+    day.saved.stops[1],
+    { ref: 'h1', name: 'Temple', kind: 'fixed', start: 925, end: 965 },
+  ];
+  day.fixed = [{ ref: 'h1', id: 1, name: 'Temple', start: 560, end: 605 },
+    { ref: 'h1', id: 1, name: 'Temple', start: 925, end: 965 }];
+  const context = dailyRoadEligibility(day, roads);
+  const choices = smartChoices(context).available.map(candidate => candidate.id);
+  assert.ok(choices.includes(3));
+  assert.ok(!choices.includes(1));
+  const result = planSmart(context, [3], 1);
+  assert.ok(exactAdditions(day, result.validation, [3]));
+  assert.deepEqual(result.validation.proposed?.stops.filter(stop => stop.id === 1).map(stop => [stop.start, stop.end]), [[560,605],[925,965]]);
 });
 
 test('a hotel transfer and rest before sightseeing must never disappear from an airport day', () => {

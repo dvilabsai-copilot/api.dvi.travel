@@ -8,7 +8,7 @@ import { destinationJson } from './destination-intelligence.service';
 import { approvalHash, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
 import { assertApprovalEndpoints, assertEditable, ItineraryApprovalService, previewRows } from './itinerary-approval.service';
 import { requestRouteProposals } from './manual-fit-provider';
-import { commitmentConflict, decodeRanking, flexible, planSmart, smartChoices, type Ranking, type SmartSnapshot } from './smart-add-planner';
+import { commitmentConflict, decodeRanking, flexible, planSmart, smartChoices, smartGroupConstraint, type Ranking, type SmartSnapshot } from './smart-add-planner';
 import { TripAdvisorContextService } from './trip-advisor-context';
 import { itineraryAiModel } from './trip-advisor-luna';
 
@@ -48,11 +48,13 @@ export class SmartAddService {
   async capability(planId: number, actor: number) {
     const { quote } = await this.quote(planId);
     const last = await this.db.dvi_destination_planning_runs.findFirst({ where: { scope: quote, kind: { in: ['apply','apply-rollback'] } },
-      orderBy: { id: 'desc' }, select: { id: true, request: true, actor_id: true } });
-    const req = last?.request as { planId?: number; draft?: { kind?: string; routeId: number } } | null;
-    const undo = last?.actor_id === actor && req?.planId === planId && req.draft?.kind === 'smart-add'
-      ? { applicationId: last.id, routeId: req.draft.routeId } : null;
-    return { enabled: true, undo };
+      orderBy: { id: 'desc' }, select: { id: true, kind: true, request: true, actor_id: true } });
+    const req = last?.request as { planId?: number; reviewId?: number; applicationId?: number; draft?: { kind?: string; routeId: number } } | null;
+    const own = last?.actor_id === actor && req?.planId === planId;
+    const undo = own && last.kind === 'apply' && req.draft?.kind === 'smart-add'
+      ? { applicationId: last.id, routeId: req.draft.routeId, reviewId: req.reviewId } : null;
+    const restoredApplicationId = own && last.kind === 'apply-rollback' ? req.applicationId : undefined;
+    return { enabled: true, undo, restoredApplicationId };
   }
 
   private async rank(context: DraftRoadContext, ids: number[], planId: number): Promise<Session> {
@@ -89,7 +91,7 @@ export class SmartAddService {
     const { available, conflicts, base } = smartChoices(context, commitmentConflict(day, rows.timeline));
     const choices = available.slice(0, max);
     const ids = choices.map(c => c.id);
-    const key = approvalHash(['strict-add-v2', actor, planId, context, ids, itineraryAiModel(), prompt]);
+    const key = approvalHash(['strict-add-v3', actor, planId, context, ids, itineraryAiModel(), prompt]);
     const runs = this.db.dvi_destination_planning_runs;
     const where = { kind: 'smart-session', actor_id: actor, scope: quote, context_hash: key };
     const last = await runs.findFirst({ where: { scope: quote, kind: { in: ['apply','apply-rollback'] } },
@@ -153,7 +155,7 @@ export class SmartAddService {
       return { feasible: false, alternative: fit.selected, conflicts: [
         'No route was verified for all of the selected visits. ' +
         (names.length ? 'The best verified selection leaves out ' + names.join(', ') + '. ' : '') +
-        'Routes must keep the saved stops in order and meet opening hours, road and arrival requirements.'] };
+        smartGroupConstraint(context, selected, fit.validation.policy.target)] };
     }
     const snapshot: SmartSnapshot = { planId, context, selected, validation: fit.validation, apiRequests };
     const draft = await this.db.dvi_destination_planning_runs.create({ data: { kind: 'smart-add', actor_id: actor, scope: row.scope,
