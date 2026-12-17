@@ -70,6 +70,7 @@ export class HotspotEngineService {
       osrmRouteCache?: TimelineOsrmRouteCache;
  /** Scope delete + rebuild to a single route. Used by preview simulations to avoid rebuilding every day. */
       scopeToRouteId?: number;
+      allowScopedSameCityFallback?: boolean;
       prepareAirportSightseeingWindow?: boolean;
       allowAirportPickupWarnings?: boolean;
       /** A generic return leg is not proof of a verified hotel pickup. */
@@ -343,6 +344,8 @@ const manualHotspots = existingHotspots.filter((h: any) => {
         sameCityAllocationPlan: options?.sameCityAllocationPlan || null,
         osrmRouteCache: options?.osrmRouteCache,
         scopeToRouteId: options?.scopeToRouteId,
+        allowScopedSameCityFallback: options?.allowScopedSameCityFallback === true &&
+          !options.skipParking && !options.protectedRouteHotspotIds?.length,
         prepareAirportSightseeingWindow: options?.prepareAirportSightseeingWindow,
         allowAirportPickupWarnings: options?.allowAirportPickupWarnings,
         preserveExistingHotspots: options?.preserveExistingHotspots !== false,
@@ -373,7 +376,7 @@ const manualHotspots = existingHotspots.filter((h: any) => {
       const violations=checkDailyKm([...built.result.hotspotRows,...fixedKmRows]);
       if (!violations.length) break;
       // Never drop manually inserted or protected visits, or change another day in a scoped rebuild.
-      if (options?.scopeToRouteId || options?.protectedHotspotIds?.length || options?.protectedRouteHotspotIds?.length || options?.sameCityAllocationPlan || options?.skipParking || attempt>=9) throw new BadRequestException(dailyLimitMessage(violations));
+      if (options?.protectedHotspotIds?.length || options?.protectedRouteHotspotIds?.length || options?.sameCityAllocationPlan || options?.skipParking || attempt>=9) throw new BadRequestException(dailyLimitMessage(violations));
       const badIds=new Set(violations.flatMap(v=>v.routeIds));
       const fallbacks = [...built.result.fallbackHotspotByRoute].filter(([routeId, id]) => badIds.has(routeId) &&
         built.result.hotspotRows.some(row => Number(row.item_type) === 4 &&
@@ -389,6 +392,7 @@ const manualHotspots = existingHotspots.filter((h: any) => {
         built = await buildWithinTiming();
         continue;
       }
+      if (options?.scopeToRouteId) throw new BadRequestException(dailyLimitMessage(violations));
       const eligibleDays=(strictDays as {itinerary_route_ID:number;via_selected_hotspot_ids:unknown}[]).filter(d=>badIds.has(Number(d.itinerary_route_ID)) && normaliseViaSelectedHotspotIds(d.via_selected_hotspot_ids).length &&
         !(existingHotspots ?? []).some((h:any)=>Number(h.itinerary_route_ID)===Number(d.itinerary_route_ID)&&Number(h.hotspot_plan_own_way||0)===1&&Number(h.deleted||0)===0));
       const allowed=new Map<number,Set<number>>(eligibleDays.map(d=>[Number(d.itinerary_route_ID),new Set(normaliseViaSelectedHotspotIds(d.via_selected_hotspot_ids))] as const));
