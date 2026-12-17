@@ -413,6 +413,7 @@ export class TimelineBuilder {
 
   /** When set, only process/rebuild this route instead of the entire plan. */
   scopeToRouteId?: number;
+  allowScopedSameCityFallback?: boolean;
   prepareAirportSightseeingWindow?: boolean;
   allowAirportPickupWarnings?: boolean;
   /** Internal bounded retry; never change saved Via checkbox selections. */
@@ -3767,12 +3768,14 @@ const strictHotspots = (
         // Explicit selections and saved placements keep their own timing and order contracts.
         const automaticHotels = !isLastRoute && !isHouseboatDay && Number(plan.itinerary_preference) === 3 &&
           (isFirstRoute ? !didHotelFirstCheckin : this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity));
-        const automaticDay = (!options?.scopeToRouteId || (automaticHotels && options.preserveExistingHotspots === false)) &&
-          !hasExplicitViaRouteOnCurrentRoute &&
+        const automaticSelections = !hasExplicitViaRouteOnCurrentRoute &&
           !viaSelectedIds.length && !routeDesiredMovableSet.size &&
           !selectedHotspots.some(h => h.isManualSelection || h.isManual || isScopedProtectedHotspot(h.hotspot_ID));
-        const canTrySameCityFallback = automaticDay && sameCityFallback.size > 0 &&
-          !options?.scopeToRouteId && !options?.sameCityAllocationPlan && !options?.protectedHotspotIds?.length &&
+        const freshScopedRebuild = options?.allowScopedSameCityFallback === true && options.preserveExistingHotspots === false;
+        const automaticDay = automaticSelections && (!options?.scopeToRouteId || (automaticHotels && options.preserveExistingHotspots === false));
+        const canTrySameCityFallback = automaticSelections && sameCityFallback.size > 0 &&
+          (!options?.scopeToRouteId || freshScopedRebuild) &&
+          !options?.sameCityAllocationPlan && !options?.protectedHotspotIds?.length &&
           !options?.skipSameCityFallbackRouteIds?.has(route.itinerary_route_ID) && !forceNoSightseeingOnThisRoute;
         if (automaticDay && automaticHotels && (selectedHotspots.length || canTrySameCityFallback)) {
           const previous = previousRouteByRouteId.get(Number(route.itinerary_route_ID));
@@ -6442,21 +6445,23 @@ if (!sharedFeasibility.feasible) {
             .filter((id: number) => id > 0),
         );
 
-        const routePlannedHotspotIds = new Set<number>(persistedRouteHotspotIds.values());
+        const generatedRouteHotspotIds = new Set<number>();
         for (const row of hotspotRows as Array<any>) {
           if (Number(row?.itinerary_route_ID || 0) !== Number(route.itinerary_route_ID || 0)) continue;
           if (Number(row?.item_type || 0) !== 4) continue;
           const id = Number(row?.hotspot_ID || 0);
           if (id > 0) {
-            routePlannedHotspotIds.add(id);
+            generatedRouteHotspotIds.add(id);
           }
         }
 
+        const routePlannedHotspotIds = new Set([...persistedRouteHotspotIds, ...generatedRouteHotspotIds]);
+        const fallbackRouteHotspotIds = freshScopedRebuild ? generatedRouteHotspotIds : routePlannedHotspotIds;
         const cycle4PrefilterRejects: Array<{ hotspotId: number; reason: string }> = [];
 
         const normalCandidateIds = new Set(selectedHotspots.map(({ hotspot_ID }) => Number(hotspot_ID)));
         // The priority band can be empty when its first choice is already assigned to another day.
-        const fallbackCandidates = canTrySameCityFallback && !routePlannedHotspotIds.size
+        const fallbackCandidates = canTrySameCityFallback && !fallbackRouteHotspotIds.size
           ? [...sameCityFallback.values()].filter(({ hotspot_ID }) => {
             const id = Number(hotspot_ID);
             return !normalCandidateIds.has(id) && !savedHotspotIds.has(id) && !reservedHotspotIds.has(id) &&
@@ -6478,7 +6483,8 @@ if (!sharedFeasibility.feasible) {
           .filter((h) => {
             const hotspotId = Number((h as any).hotspot_ID || 0);
             if (hotspotId <= 0) return false;
-            if (routePlannedHotspotIds.has(hotspotId)) {
+            const planned = fallbackSet.has(h) ? fallbackRouteHotspotIds : routePlannedHotspotIds;
+            if (planned.has(hotspotId)) {
               cycle4PrefilterRejects.push({ hotspotId, reason: 'already_persisted_or_planned_on_route' });
               return false;
             }
@@ -6517,7 +6523,7 @@ if (!sharedFeasibility.feasible) {
         let fallbackRoads: typeof roadLeg;
         for (const sh of cycle4Candidates) {
           const isFallback = fallbackSet.has(sh);
-          if (isFallback && routePlannedHotspotIds.size) break;
+          if (isFallback && fallbackRouteHotspotIds.size) break;
           if (automaticVenueConflict(Number(sh.hotspot_ID), sh) !== undefined) continue;
           let cycle4CurrentSeconds = timeToSeconds(currentTime);
           if (cycle4CurrentSeconds < routeStartSeconds) {
@@ -6919,6 +6925,7 @@ if (!sharedCycle4Feasibility.feasible) {
 
           hotspotRows.push(hotspotRow);
           routePlannedHotspotIds.add(Number((sh as any).hotspot_ID || 0));
+          generatedRouteHotspotIds.add(Number((sh as any).hotspot_ID || 0));
           markHotspotAsPlanned((sh as any).hotspot_ID);
           if (carryForwardHotspots.some((h) => Number((h as any).hotspot_ID || 0) === Number((sh as any).hotspot_ID || 0))) {
             carryForwardHotspots = carryForwardHotspots.filter(

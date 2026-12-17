@@ -199,6 +199,7 @@ const engineResult = await this.hotspotEngine.rebuildRouteHotspots(
     // supplies protection separately because it must preserve other current
     // hotspots while recalculating the affected route.
     preserveExistingHotspots: false,
+    allowScopedSameCityFallback: true,
   },
 );
         await this.routeVehicleRestrictions.assertPersistedPlan(
