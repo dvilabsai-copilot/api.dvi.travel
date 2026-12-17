@@ -4002,6 +4002,8 @@ model dvi_itinerary_plan_details {
   food_type                            Int       @default(0)
   special_instructions                 String?   @db.Text
   transport_trip_type                   String    @default("outstation") @db.VarChar(20)
+  transport_local_package_hours         Int?
+  transport_local_package_km            Int?
   transport_early_arrival_option       String?   @db.VarChar(50)
 transport_early_arrival_hotel_name    String? @db.VarChar(255)
 transport_overnight_location_name    String? @db.VarChar(255)
@@ -7441,4 +7443,23 @@ model dvi_transport_availability_period {
 enum DailyVehicleUsage {
   ACTIVE
   STANDBY
+}
+
+
+// Independent, date-effective, directional fare; never inferred from Tour tariffs.
+model dvi_vehicle_one_way_tariff {
+  one_way_tariff_id Int @id @default(autoincrement())
+  vendor_id Int
+  vendor_branch_id Int
+  vendor_vehicle_type_id Int
+  pickup_city_id Int
+  drop_city_id Int
+  valid_from DateTime @db.Date
+  valid_to DateTime @db.Date
+  fixed_fare Decimal @db.Decimal(12,2)
+  status Int @default(1) @db.TinyInt
+  deleted Int @default(0) @db.TinyInt
+  createdon DateTime @default(now()) @db.DateTime(0)
+  updatedon DateTime? @db.DateTime(0)
+  @@index([vendor_id, vendor_branch_id, vendor_vehicle_type_id, pickup_city_id, drop_city_id, status, deleted], map: "idx_one_way_tariff_scope")
 }

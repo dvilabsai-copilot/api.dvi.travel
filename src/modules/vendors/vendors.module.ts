@@ -1,3 +1,4 @@
+import { OneWayTariffService } from './one-way-tariff.service';
 import { VendorOwnershipGuard } from './vendor-ownership.guard';
 import { Module } from '@nestjs/common';
 import { VendorsController } from './vendors.controller';
@@ -15,6 +16,7 @@ import { VendorBankDetailsService } from './vendor-bank-details.service';
     VendorBankDetailsController,
   ],
   providers: [
+    OneWayTariffService,
     VendorsService,
     PrismaService,
     VendorOwnershipGuard,

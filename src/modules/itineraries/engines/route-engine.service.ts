@@ -34,6 +34,8 @@ import { Prisma } from "@prisma/client";
 import { CreatePlanDto, CreateRouteDto } from "../dto/create-itinerary.dto";
 import { normaliseViaSelectedHotspotIds, normaliseViaHotspotGroups, hotspotBelongsToSelectedVia } from "../utils/via-selected-hotspot-mode";
 import { normalizeCityName } from "../utils/city-normalization.util";
+import { validateTransportRoutePolicy } from "../transport-route-policy";
+import { getStoredLocationCity } from "./vehicle-calculation.helpers";
 import { timeStringToPrismaTime } from "../utils/itinerary.utils";
 
 type Tx = Prisma.TransactionClient;
@@ -749,6 +751,25 @@ private normalizeKmValue(value: unknown): string {
 
     const normalizedRoutes = this.normalizeSparseRouteDays(Array.isArray(routes) ? routes : []);
     const totalRoutes = normalizedRoutes.length;
+
+    // Explicit cab modes are validated before any existing route is deleted.
+    // Legacy clients omitting the mode retain their existing save behavior.
+    if (plan.transport_trip_type === "local" || plan.transport_trip_type === "transfer") {
+      const cityCache = new Map<string, Promise<string>>();
+      const resolveCity = (name: string) => {
+        const key = name.trim().toLowerCase();
+        let pending = cityCache.get(key);
+        if (!pending) {
+          pending = getStoredLocationCity(tx, name).then(city => normalizeCityName(city));
+          cityCache.set(key, pending);
+        }
+        return pending;
+      };
+      const modeError = await validateTransportRoutePolicy(
+        plan.transport_trip_type, arrivalLocation, departureLocation, normalizedRoutes, resolveCity,
+      );
+      if (modeError) throw new BadRequestException(modeError);
+    }
 
  // If no routes, wipe existing and return.
     if (!totalRoutes) {

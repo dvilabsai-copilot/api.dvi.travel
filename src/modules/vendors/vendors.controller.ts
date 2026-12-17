@@ -1,3 +1,4 @@
+import { OneWayTariffService } from './one-way-tariff.service';
 import { VendorOwnershipGuard } from './vendor-ownership.guard';
 import { UseGuards } from '@nestjs/common';
 // FILE: src/modules/vendors/vendors.controller.ts
@@ -32,7 +33,7 @@ type DropdownItem = {
 @UseGuards(VendorOwnershipGuard)
 @Controller('vendors')
 export class VendorsController {
-  constructor(private readonly vendorsService: VendorsService) {}
+  constructor(private readonly vendorsService: VendorsService, private readonly oneWayTariffService: OneWayTariffService) {}
 
  /**
    * List vendors for the main Vendors grid.
@@ -239,6 +240,20 @@ async deleteVehicleTypeCost(
   }
 
  // --- Step 5: Pricebook ---
+  @Get(':id/pricebook/one-way/options')
+  async getOneWayOptions(@Param('id', ParseIntPipe) id:number) { return this.oneWayTariffService.options(id); }
+  @Post(':id/pricebook/one-way')
+  async createOneWayTariff(@Param('id', ParseIntPipe) id:number, @Body() body:Record<string,unknown>) { return this.oneWayTariffService.save(id,body); }
+  @Put(':id/pricebook/one-way/:rowId')
+  async updateOneWayTariff(@Param('id', ParseIntPipe) id:number,@Param('rowId', ParseIntPipe) rowId:number,@Body() body:Record<string,unknown>) { return this.oneWayTariffService.save(id,body,rowId); }
+  @Delete(':id/pricebook/one-way/:rowId')
+  async deleteOneWayTariff(@Param('id', ParseIntPipe) id:number,@Param('rowId', ParseIntPipe) rowId:number) { return this.oneWayTariffService.remove(id,rowId); }
+
+  @Get(':id/pricebook/one-way')
+  async getOneWayTariffs(@Param('id', ParseIntPipe) id: number) {
+    return this.oneWayTariffService.list(id);
+  }
+
 
   @Get(':id/pricebook/local')
   @ApiOperation({ summary: 'Get vendor local pricebook' })
