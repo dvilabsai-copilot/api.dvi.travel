@@ -55,8 +55,9 @@ function fixedLunch(route: dvi_itinerary_route_details, arrival: Date | null, is
 export class TripAdvisorContextService {
   constructor(@Inject(PrismaService) private readonly db: Prisma.TransactionClient) {}
 
-  private async loadPlan(quoteId: string) {
-    const plan = await this.db.dvi_itinerary_plan_details.findFirst({ where: { itinerary_quote_ID: quoteId, deleted: 0 },
+  private async loadPlan(quoteId: string, planId?: number) {
+    const plan = await this.db.dvi_itinerary_plan_details.findFirst({ where: { itinerary_quote_ID: quoteId, deleted: 0,
+      ...(planId !== undefined && { itinerary_plan_ID: planId }) },
       orderBy: { itinerary_plan_ID: 'desc' }, select: {
         itinerary_plan_ID: true, arrival_location: true, departure_location: true, trip_start_date_and_time: true,
         trip_end_date_and_time: true, pick_up_date_and_time: true, arrival_type: true, departure_type: true,
@@ -123,8 +124,8 @@ export class TripAdvisorContextService {
     };
   }
 
-  async load(quoteId: string) {
-    const plan = await this.loadPlan(quoteId);
+  async load(quoteId: string, expectedPlanId?: number) {
+    const plan = await this.loadPlan(quoteId, expectedPlanId);
     const planId = plan.itinerary_plan_ID;
     const [routes, timeline, vias, bookedActivities, hotels, catalogue] = await Promise.all([
       this.loadRoutes(planId),

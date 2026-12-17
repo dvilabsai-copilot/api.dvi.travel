@@ -513,7 +513,9 @@ const result = await this.svc.createPlan(
   shouldOptimizeRoute,
   type,
 );
-  await this.automaticOptimization.afterSave(Number(result?.planId), editor, 'save');
+  if (!result?.generationStrategy) {
+    await this.automaticOptimization.afterSave(Number(result?.planId), editor, 'save');
+  }
 
   this.logger.log(`[ITINERARY_CREATE_TIMING] response ${JSON.stringify({
         planId: (result as any)?.planId || null,

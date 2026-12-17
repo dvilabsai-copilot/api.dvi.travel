@@ -1,4 +1,7 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, NotFoundException, Param, ParseIntPipe, Post, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, NotFoundException, Param, ParseIntPipe, Post, Put, Req } from '@nestjs/common';
+import { PrismaService } from '../../prisma.service';
+import { WholeTripService } from './services/whole-trip.service';
+import { tripSettings } from './services/whole-trip-settings';
 import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
 import { ItineraryAccessService, type ItineraryViewer } from './services/itinerary-access.service';
 import { smartAddEnabled } from './services/itinerary-approval-state';
@@ -13,7 +16,8 @@ const roles: number[] = [SystemRole.ADMIN, SystemRole.STAFF, SystemRole.TRAVEL_E
 
 @Controller('itineraries/:planId')
 export class SmartAddController {
-  constructor(private readonly service: SmartAddService, private readonly access: ItineraryAccessService) {}
+  constructor(private readonly service: SmartAddService, private readonly access: ItineraryAccessService,
+    private readonly trips?: WholeTripService) {}
 
   private async scope(req: Request, planId: number, routeId?: number) {
     if (!smartAddEnabled()) throw new NotFoundException();
@@ -29,7 +33,19 @@ export class SmartAddController {
   async capability(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number) {
     if (!smartAddEnabled()) return { enabled: false };
     const { actor } = await this.scope(req, plan);
-    return this.service.capability(plan, actor);
+    const result = await this.service.capability(plan, actor);
+    return this.trips ? { ...result, wholeTrip: await this.trips.enabled() } : result;
+  }
+
+  @Post('whole-trip/preview')
+  @Header('Cache-Control', 'private, no-store')
+  async wholeTrip(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Body() body: { requestedId?: number; flexible?: boolean }) {
+    const scope = await this.scope(req, plan);
+    if (!this.trips || !await this.trips.enabled()) throw new NotFoundException();
+    if (!only(body, ['requestedId', 'flexible']) || (body.requestedId !== undefined && !id(body.requestedId)) ||
+        (body.flexible !== undefined && typeof body.flexible !== 'boolean')) throw new BadRequestException('Invalid preview options.');
+    return this.trips.preview(plan, { ...body, costs: scope.costs, admin: getRoleId(req.user) === SystemRole.ADMIN });
   }
 
   @Post('routes/:routeId/smart-add/suggestions')
@@ -71,5 +87,41 @@ export class SmartAddController {
     const scope = await this.scope(req, plan, route);
     if (!id(application) || !only(body, ['confirmed']) || body.confirmed !== true) throw new BadRequestException('Confirm undo.');
     return this.service.commit(scope, application, true);
+  }
+}
+
+@Controller('itineraries/whole-trip/settings')
+export class WholeTripSettingsController {
+  constructor(private readonly db: PrismaService) {}
+
+  private admin(req: Request) {
+    if (!smartAddEnabled()) throw new NotFoundException();
+    const actor = Number(req.user?.userId);
+    if (!id(actor) || req.user?.isImpersonating || getRoleId(req.user) !== SystemRole.ADMIN) throw new ForbiddenException();
+    return actor;
+  }
+
+  @Get('global')
+  @Header('Cache-Control', 'private, no-store')
+  global(@Req() req: Request) {
+    this.admin(req);
+    return tripSettings(this.db);
+  }
+
+  @Put('global')
+  updateGlobal(@Req() req: Request, @Body() body: unknown) {
+    return tripSettings(this.db, this.admin(req), undefined, body);
+  }
+
+  @Get('hotspot/:id')
+  @Header('Cache-Control', 'private, no-store')
+  hotspot(@Req() req: Request, @Param('id', ParseIntPipe) hotspotId: number) {
+    this.admin(req);
+    return tripSettings(this.db, undefined, hotspotId);
+  }
+
+  @Put('hotspot/:id')
+  updateHotspot(@Req() req: Request, @Param('id', ParseIntPipe) hotspotId: number, @Body() body: unknown) {
+    return tripSettings(this.db, this.admin(req), hotspotId, body);
   }
 }

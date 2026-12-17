@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { captureSelection, persistSelection, readSelection, selectionMetrics } from '../src/modules/itineraries/services/hotspot-selection-evidence';
+import { approvalHash } from '../src/modules/itineraries/services/itinerary-approval-state';
+import { TripAdvisorContextService } from '../src/modules/itineraries/services/trip-advisor-context';
+import { readLearnRouteMap, savedRouteStops } from '../src/modules/itineraries/services/learn-route-map';
+import { LUNCH_LABEL } from '../src/modules/itineraries/engines/helpers/timeline-lunch-policy';
+
+const at = (m:number) => new Date(m * 60_000);
+const row = (id:number, item_type:number, start:number, end:number, hotspot_ID=0, km?:string) => ({
+  item_type, route_hotspot_ID:id, itinerary_route_ID:9, hotspot_ID, hotspot_order:id, status:1, deleted:0,
+  hotspot_start_time:at(start), hotspot_end_time:at(end), hotspot_travelling_distance:km, allow_break_hours:0,
+});
+
+test('approval fingerprints before nullable selection columns still work, preserving actual evidence changes', () => {
+  const visit = row(2,4,550,610,1);
+  const saved = {...visit, selection_run_id:null, selection_source:null, selection_evidence:null, selection_score:null,
+    selection_locked:null, selection_reason:null, optimizer_version:null };
+  assert.equal(approvalHash({timeline:[visit]}), approvalHash({timeline:[saved]}));
+  assert.notEqual(approvalHash(visit), approvalHash({...saved, selection_locked:false}));
+  assert.notEqual(approvalHash(visit), approvalHash({...saved, hotspot_ID:3}));
+});
+
+test('saved route counts both travel halves around lunch without inventing a second hotel', () => {
+  const timeline = [row(1,5,690,780,0,'40'), {...row(2,3,780,825), allow_break_hours:1, via_location_name:LUNCH_LABEL},
+    row(3,5,825,930,0,'80'),row(4,6,930,930)] as any;
+  const stops = savedRouteStops({ routeId:9,route:{from:'Hotel A',to:'Hotel B'},points:[],vias:[] },timeline);
+  assert.equal(stops.length,2);
+  assert.deepEqual(stops[1].incoming,{start:690,end:930,km:120});
+  assert.deepEqual(selectionMetrics(timeline,950),{km:120,driveMinutes:195,waitingMinutes:0,arrival:930,marginMinutes:20});
+  assert.equal(timeline.length,4);
+});
+
+test('only changed final saves expose prior route and evidence is scoped to current visits', async t => {
+  const rows:any[]=[row(1,3,540,550,1,'2'),row(2,4,550,610,1),row(3,5,610,660,0,'20')];
+  let run:any;
+  const db:any={
+    dvi_itinerary_plan_details:{ findUnique:async()=>({itinerary_quote_ID:'QA'}), findFirst:async()=>({itinerary_plan_ID:3,itinerary_quote_ID:'QA'}) },
+    dvi_itinerary_route_details:{findFirst:async()=>({itinerary_route_ID:9,route_end_time:at(700)})},
+    dvi_itinerary_route_hotspot_details:{ findMany:async()=>rows, update:async({where,data}:any)=>Object.assign(rows.find(r=>r.route_hotspot_ID===where.route_hotspot_ID),data) },
+    dvi_destination_planning_runs:{
+      create:async({data}:any)=>run={...data,id:(run?.id??0)+1,created_at:new Date()},
+      findFirst:async({where}:any)=>where.kind==='selection'?run:null },
+    dvi_hotspot_place:{findMany:async()=>[{hotspot_ID:1,hotspot_name:'Beach'}]},
+  };
+  t.mock.method(TripAdvisorContextService.prototype,'load',async()=>({
+    endpointSources:[{routeId:9}],context:{travelDays:[{day:1,start:{name:'A',point:null},end:{name:'B',point:null},
+      routeDeadline:'11:40',waypoints:[],hotspots:[{id:1,name:'Beach',point:null},{id:2,name:'Garden',point:null}]}]}}));
+  const input={actor:3,source:'rules',version:'v1',days:[{day:1,selected:[{id:1,reason:'On the route',score:14}],
+    rejected:[{id:2,name:'Garden',reason:'Closed'}]}]};
+  assert.deepEqual((await readSelection(db,'QA',1))?.history,[]);
+  await persistSelection(db,3,null,input);
+  const first=await readSelection(db,'QA',1);
+  assert.equal(first?.history[0].changed,false);
+  assert.equal(first?.selected[0].score,14);
+  assert.equal(first?.rejected.length,1);
+  const before=await captureSelection(db,3);
+  rows[1].hotspot_start_time = at(555);
+  await persistSelection(db,3,before,input);
+  assert.equal((await readSelection(db,'QA',1))?.history[0].changed,false);
+  await assert.rejects(readLearnRouteMap(db,{} as any,'QA',1,{id:2,side:'before'}),/unavailable/);
+  rows[1].hotspot_ID=2;
+  await persistSelection(db,3,before,input);
+  const next=await readSelection(db,'QA',1);
+  assert.equal(next?.history[0].changed,true);
+  assert.equal(next?.rejected.length,0);
+  const previous=await readLearnRouteMap(db,{} as any,'QA',1,{id:3,side:'before'});
+  assert.equal(previous.stops[1].hotspotId,1);
+  rows[1].hotspot_ID=1;
+  assert.equal((await readSelection(db,'QA',1))?.runId,null);
+});

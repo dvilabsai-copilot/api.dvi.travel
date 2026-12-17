@@ -95,6 +95,6 @@ export class ItineraryScenarioSourceController {
     await this.assertLearnAccess(quoteId, req);
     const dayNo = day == null || String(day).trim() === '' ? undefined : Number(day);
     if (dayNo !== undefined && (!Number.isInteger(dayNo) || dayNo < 1 || dayNo > 60)) throw new BadRequestException('Invalid itinerary day.');
-    return this.sourceService.getScenarioMarkdown(quoteId, dayNo);
+    return this.sourceService.getScenarioMarkdown(quoteId, dayNo, true);
   }
 }
