@@ -62,6 +62,7 @@ async function mapped(input: WholeTripInput, trial: FlexibleMealDay, settings: T
 
 // Withdraw both sides of any move that did not survive directions and pricing.
 export function protectPairs(inputs: WholeTripInput[], trials: FlexibleMealDay[], winners: Map<number,Winner>) {
+  const count = winners.size;
   for (const [i,input] of inputs.entries()) for (const id of savedIds(input)) {
     if (!input.context.day.saved.stops.some(s => s.kind === 'visit' && s.ref === 'h'+id) ||
         trials[i].order.some(s => s.id === id)) continue;
@@ -73,6 +74,7 @@ export function protectPairs(inputs: WholeTripInput[], trials: FlexibleMealDay[]
       if (j >= 0) trials[j].reason ??= trials[i].reason;
     }
   }
+  if (winners.size < count) protectPairs(inputs,trials,winners);
 }
 
 function conditionalLunch(summary: Summary, meal: NonNullable<Winner['meal']>) {

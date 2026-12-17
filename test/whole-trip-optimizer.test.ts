@@ -156,3 +156,9 @@ test('rejects malformed rules and invalid lunch windows', () => {
   assert.throws(()=>parseSettings({...globalDefaults,create:1}));
   assert.deepEqual(parseSettings(placeDefaults,10),placeDefaults);
 });
+
+test('revisits a newly filled day to find a second linked insertion', () => {
+  const input = [sample(1,[],[1,2],125),sample(2,[],[1,3],125),sample(3,[],[3],125)];
+  const all = ids(optimizeWholeTrip(input)).flat();
+  assert.deepEqual(all.sort(),[1,2,3]);
+});

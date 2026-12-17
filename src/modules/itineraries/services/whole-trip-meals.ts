@@ -1,4 +1,4 @@
-import { optimizeWholeTrip, type WholeTripDay, type WholeTripInput } from './whole-trip-optimizer';
+import { planPass as optimizeWholeTrip, type WholeTripDay, type WholeTripInput } from './whole-trip-optimizer';
 import { validateDailyDraft } from './daily-optimization-scheduler';
 import type { DraftRoadContext } from './daily-optimization.types';
 

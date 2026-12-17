@@ -90,7 +90,7 @@ function prepare(input: WholeTripInput, budget: number) {
  * competes with moving an original visit and filling its vacancy. After assigning the
  * winning pairs, fill the remaining windows jointly across the trip, one visit at a time.
  */
-export function optimizeWholeTrip(inputs: WholeTripInput[], options: { requestedId?: number; onlyAdd?: boolean } = {}): WholeTripDay[] {
+export function planPass(inputs: WholeTripInput[], options: { requestedId?: number; onlyAdd?: boolean } = {}): WholeTripDay[] {
   const budget = Math.max(100, Math.min(1200, Math.floor(10000 / Math.max(1, inputs.length))));
   const days = inputs.map(input => prepare(input, budget));
   type Day = typeof days[number];
@@ -193,4 +193,30 @@ export function optimizeWholeTrip(inputs: WholeTripInput[], options: { requested
     const validation = validateDailyDraft(d.context, order, undefined, true);
     return { ...result, order, validation };
   });
+}
+
+// A placement can make a later cross-day swap possible. Rebuild the search state in
+// memory until stable. Keep only the final order and validate it against the original facts.
+export function optimizeWholeTrip(inputs: WholeTripInput[], options: Parameters<typeof planPass>[1] = {}): WholeTripDay[] {
+  const first = planPass(inputs,options);
+  if (options.onlyAdd || options.requestedId || inputs.length < 2) return first;
+  let working = inputs;
+  let pass = first;
+  const result = first.slice();
+  for (let round = 1; round < 8 && pass.some(d => d.validation); round++) {
+    working = working.map((input,i) => {
+      const next = pass[i].validation?.proposed;
+      if (!next) return input;
+      const day = input.context.day;
+      const stops = next.stops.flatMap(s => s.kind === 'end' ? [] : [{
+        ref:s.ref, name:s.name, start:s.start, end:s.end, kind:s.kind,
+      }]);
+      return {...input,context:{...input.context,day:{...day,saved:{...day.saved,stops,arrival:next.arrival}}}};
+    });
+    pass = planPass(working,options);
+    for (const [i,d] of pass.entries()) if (d.validation) {
+      result[i] = {...d,validation:validateDailyDraft(inputs[i].context,d.order,undefined,true)};
+    }
+  }
+  return result;
 }
