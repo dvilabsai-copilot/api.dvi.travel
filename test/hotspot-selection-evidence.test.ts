@@ -66,6 +66,13 @@ test('only changed final saves expose prior route and evidence is scoped to curr
   assert.equal(next?.rejected.length,0);
   const previous=await readLearnRouteMap(db,{} as any,'QA',1,{id:3,side:'before'});
   assert.equal(previous.stops[1].hotspotId,1);
+  const originalRead = db.dvi_destination_planning_runs.findFirst;
+  db.dvi_destination_planning_runs.findFirst = async (args:any) =>
+    args.where.id ? originalRead(args) : { id:4 };
+  const unchanged=await readSelection(db,'QA',1);
+  assert.equal(unchanged?.runId,3);
+  assert.equal(unchanged?.history[0].changed,false);
+  db.dvi_destination_planning_runs.findFirst = originalRead;
   rows[1].hotspot_ID=1;
   assert.equal((await readSelection(db,'QA',1))?.runId,null);
 });
