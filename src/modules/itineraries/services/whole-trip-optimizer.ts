@@ -8,6 +8,7 @@ export type WholeTripInput = {
   lockedIds: number[];
   maxKm: number;
   importance?: Record<number, number>;
+  checkInsertion?: (order: DraftStop[]) => boolean;
   preferredTime?: Record<number,string>;
   preferenceBonus?: Record<number, number>;
 };
@@ -78,7 +79,8 @@ function prepare(input: WholeTripInput, budget: number) {
     let best: Route | null = null;
     for (let pos = 0; pos <= order.length; pos++) {
       const trial = fit([...order.slice(0,pos), stop(candidate), ...order.slice(pos)]);
-      if (trial && (!best || trial.cost < best.cost)) best = trial;
+      if (trial && (!best || trial.cost < best.cost) &&
+          (!input.checkInsertion || input.checkInsertion(trial.order))) best = trial;
     }
     return best;
   }

@@ -1,4 +1,4 @@
-import { planPass as optimizeWholeTrip, type WholeTripDay, type WholeTripInput } from './whole-trip-optimizer';
+import { planPass, type WholeTripDay, type WholeTripInput } from './whole-trip-optimizer';
 import { validateDailyDraft } from './daily-optimization-scheduler';
 import type { DraftRoadContext } from './daily-optimization.types';
 
@@ -63,18 +63,27 @@ export function insertMeal(context: DraftRoadContext, validation: Validation, wi
   return options.sort((a,b) => a.score - b.score)[0] ?? null;
 }
 
-export function optimizeFlexibleMeals(inputs: WholeTripInput[], options: Parameters<typeof optimizeWholeTrip>[1] = {}): FlexibleMealDay[] {
+export function optimizeFlexibleMeals(inputs: WholeTripInput[], options: Parameters<typeof planPass>[1] = {},
+  window = { earliestLunch: 720, latestLunch: 900 }): FlexibleMealDay[] {
   const contexts = inputs.map(flexibleMealContext);
   // Reserve a complete meal while searching. Reevaluate every winner with its actual target.
-  const trials = optimizeWholeTrip(inputs.map((input, i) => {
+  const trials = planPass(inputs.map((input, i): WholeTripInput => {
     if (!allowed(input)) return { ...input, protectedReason: 'Keep the saved meal and transfer.' };
     const ctx = contexts[i];
-    return { ...input, context: { ...ctx, day: { ...ctx.day, deadline: ctx.day.deadline - mealMinutes } } };
+    // A fast order may leave no stationary lunch interval. Keep looking at
+    // alternative positions and paired moves instead of discarding the entire day.
+    const checked = new Map<string,boolean>();
+    return { ...input, context: { ...ctx, day: { ...ctx.day, deadline: ctx.day.deadline - mealMinutes } },
+      checkInsertion(order) {
+        const key = order.map(s => s.id).join();
+        if (!checked.has(key)) checked.set(key, !!insertMeal(ctx,validateDailyDraft(ctx,order,undefined,true),window));
+        return checked.get(key)!;
+      } };
   }), options);
   const results: FlexibleMealDay[] = trials.map((trial, i) => {
     if (!trial.validation) return trial;
     const context = contexts[i];
-    const fitted = insertMeal(context, validateDailyDraft(context, trial.order, undefined, true));
+    const fitted = insertMeal(context, validateDailyDraft(context, trial.order, undefined, true),window);
     if (!fitted) return { ...trial, validation: undefined, reason: 'No verified meal window at a scheduled stop.' };
     return { ...trial, ...fitted, start: context.day.start };
   });

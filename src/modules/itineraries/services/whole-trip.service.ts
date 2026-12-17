@@ -173,7 +173,7 @@ export class WholeTripService {
       inputs.push({context,lockedIds,protectedReason:reason,maxKm:rules.maxKm,importance,preferenceBonus,preferredTime});
     }
 
-    const trials: FlexibleMealDay[] = opts.flexible ? optimizeFlexibleMeals(inputs,opts) : optimizeWholeTrip(inputs,opts);
+    const trials: FlexibleMealDay[] = opts.flexible ? optimizeFlexibleMeals(inputs,opts,rules.settings) : optimizeWholeTrip(inputs,opts);
     const winners = new Map<number,Winner>();
     for (const [i,trial] of trials.entries()) {
       if (!trial.validation) continue;

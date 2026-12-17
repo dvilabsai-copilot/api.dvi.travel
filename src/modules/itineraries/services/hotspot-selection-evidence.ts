@@ -146,7 +146,11 @@ export async function readSelection(tx: Tx, quoteId: string, day: number) {
   const metrics = selectionMetrics(rows, time(route.route_end_time));
   if (run && result && saved && saved.current.timelineKey === timelineKey(rows) &&
       visits.every(r => r.selection_run_id === run.id)) {
-    const changed = routeChanged(saved.previous, saved.current);
+    // Keep the original explanations after a scoped edit on another day, but
+    // only show a comparison for the current save, matching the map endpoint.
+    const changed = routeChanged(saved.previous, saved.current) &&
+      (await tx.dvi_destination_planning_runs.findFirst({ where: { kind: 'selection', scope: plan.itinerary_quote_ID,
+        request: { path: '$.planId', equals: planId } }, orderBy: { id: 'desc' }, select: { id:true } }))?.id === run.id;
     return { runId: run.id, source: result.source, version: result.version, selected: saved.selected, rejected: saved.rejected,
       metrics, ...(changed && { previousMetrics: saved.previous!.metrics }),
       history: [{ id: run.id, createdAt: run.created_at.toISOString(), changed }] };
