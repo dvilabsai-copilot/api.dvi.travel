@@ -373,6 +373,9 @@ const main = (): void => {
   assert.deepEqual(findSameCityPolicyViolations({
     ...validation, fallbackHotspotByRoute: new Map([[sparseContext.routeId, 3]]),
   }).map(({ hotspotId }) => hotspotId), [5], "only the scheduler-admitted fallback may exceed the original day band");
+  assert.deepEqual(findSameCityPolicyViolations({
+    ...validation, verifiedGapHotspotsByRoute: new Map([[sparseContext.routeId, new Set([3])]]),
+  }).map(({ hotspotId }) => hotspotId), [5], "the exact road-verified additions may exceed the original day band");
 
   const maduraiPool = [
     [934, 1], [26, 1], [27, 2], [31, 3], [30, 4], [28, 5],

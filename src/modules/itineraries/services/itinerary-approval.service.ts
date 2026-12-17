@@ -27,6 +27,9 @@ import { TripAdvisorContextService } from './trip-advisor-context';
 import { planDestinationStay } from './destination-stay.optimizer';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
 import { proposedRoadShapes, type RoutedLeg } from './trip-advisor-road';
+import { validateMappedFit } from './mapped-sightseeing-fit';
+
+export { validateMappedFit } from './mapped-sightseeing-fit';
 
 type Tx = Prisma.TransactionClient;
 type Validation = ReturnType<typeof validateDailyDraft>;
@@ -40,27 +43,6 @@ const operation = { review: 'apply-review', applied: 'apply', rolledBack: 'apply
 const stale = (message: string) => new ConflictException(message);
 const valid = (result: Validation) => ['verified', 'provisional'].includes(result.status) &&
   !result.blockers.length && !result.skipped.length && result.proposed?.road && result.proposed.arrival <= result.policy.target;
-
-/** Apply directions only to the chosen legs. The remaining matrix still supports feasibility checks. */
-export function validateMappedFit(context: DraftRoadContext, original: Validation, legs: RoutedLeg[], preserveSavedOrder = false) {
-  const refs = ['start', ...(original.proposed?.stops.map(stop => stop.ref) ?? [])];
-  if (!context.roads || legs.length !== refs.length - 1) throw stale('The driving route is incomplete.');
-  const { matrix, refs: matrixRefs } = context.roads;
-  const updated = matrix.map(row => [...row]);
-  for (const [i, leg] of legs.entries()) {
-    const from = matrixRefs.indexOf(refs[i]), to = matrixRefs.indexOf(refs[i + 1]);
-    if (!matrix[from]?.[to]) throw stale('A scheduled road leg is unavailable.');
-    updated[from][to] = [leg.minutes, leg.km];
-  }
-  const fresh = validateDailyDraft({ ...context, roads: { refs: matrixRefs, matrix: updated } }, original.placed, undefined, preserveSavedOrder);
-  const stops = fresh.proposed?.stops ?? [];
-  if (!valid(fresh) || stops.length !== legs.length || stops.some((stop, i) =>
-    stop.ref !== refs[i + 1] || stop.km !== legs[i].km || stop.roadMinutes !== legs[i].minutes)) {
-    throw stale(['The mapped driving route does not fit the proposed stops and timing constraints.',
-      ...fresh.blockers, ...fresh.skipped.map(stop => stop.reason)].join(' '));
-  }
-  return fresh;
-}
 
 /** Review and apply must mark the same new active visits, never deleted history. */
 export function markNewManualVisits(planned: PlannedRebuild, before: RebuildRows, requested: readonly number[]) {
