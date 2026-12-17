@@ -4,8 +4,8 @@ import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved
 import type { DailyOptimizationContextService } from './daily-optimization-context';
 import type { DraftRoadContext, SavedDay } from './daily-optimization.types';
 import type { ApprovalDraft } from './itinerary-approval.service';
-import { loadAppliedItineraryDays, matchingAppliedDay } from './itinerary-approval-state';
-import { proposedRoadShapes, type RoutedLeg } from './trip-advisor-road';
+import { loadAppliedItineraryDays, matchingAppliedDay, smartAddEnabled } from './itinerary-approval-state';
+import { proposedRoadShapes, proposedSmartAddRoadShapes, type RoutedLeg } from './trip-advisor-road';
 import type { SelectionResult } from './hotspot-selection-evidence';
 import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
 
@@ -140,10 +140,15 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
     stops = savedRouteStops(day, rows);
     savedRoads = await matchingReviewedRoads(db, quote, planId, day, rows, stops);
   }
-  const legs = savedRoads?.length === stops.length - 1 ? savedRoads : await proposedRoadShapes(stops.map(stop => stop.point), undefined, true);
+  // Older quotes can store leg totals without polylines. Use only the saved
+  // pins, and identify current directions that differ from the saved totals.
+  const current = !revision && smartAddEnabled();
+  const points = stops.map(stop => stop.point);
+  const legs = savedRoads?.length === stops.length - 1 ? savedRoads :
+    current ? await proposedSmartAddRoadShapes(points) : await proposedRoadShapes(points, undefined, true);
   const matched = matchSavedRoadLegs(stops, legs);
   // Archived Smart Add runs saved stops and distances, but may lack the older road polylines.
-  if (estimateBefore && legs?.length === stops.length - 1 && matched) {
+  if ((estimateBefore || current) && legs?.length === stops.length - 1 && matched) {
     return { stops, legs: matched.map((leg, i) => leg ?? { ...legs[i], estimated: true }) };
   }
   return { stops, legs: matched };
