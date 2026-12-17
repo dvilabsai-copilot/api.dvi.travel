@@ -26,7 +26,7 @@ import { isTerminalLocation, normalizeRouteCityKey } from './same-city-cross-day
 import { TripAdvisorContextService } from './trip-advisor-context';
 import { planDestinationStay } from './destination-stay.optimizer';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
-import { proposedRoadShapes, type RoutedLeg } from './trip-advisor-road';
+import { proposedRoadShapes, proposedSmartAddRoadShapes, type RoutedLeg } from './trip-advisor-road';
 import { validateMappedFit } from './mapped-sightseeing-fit';
 
 export { validateMappedFit } from './mapped-sightseeing-fit';
@@ -306,8 +306,9 @@ export class ItineraryApprovalService {
     return Promise.all(loaded.freshDays.map(async ({ day, profile, validation, routeOnly }) => {
       const manual = loaded.manualFit;
       const detour = manual?.context.detour;
-      const roads = reviewing && loaded.smart ? loaded.smart.context : await loadDailyRoadContext(day, true, manual && detour
-        ? { explainDetoursFor: manual.selected, manualDetour: true } : undefined);
+      const roadOptions = loaded.smart ? { smartAdd: true } : manual && detour
+        ? { explainDetoursFor: manual.selected, manualDetour: true } : undefined;
+      const roads = reviewing && loaded.smart ? loaded.smart.context : await loadDailyRoadContext(day, true, roadOptions);
       if (detour && approvalHash(detour) !== approvalHash(roads.detour ?? null)) {
         throw stale('The measured detour changed. Review a fresh preview before confirming.');
       }
@@ -322,12 +323,18 @@ export class ItineraryApprovalService {
       let mappedLegs: RoutedLeg[] | null | undefined;
       if (loaded.manualIds) {
         const points = new Map(roads.day.points.map(p => [p.ref, p.point]));
-        mappedLegs = await proposedRoadShapes([points.get('start') ?? null,
-          ...fresh.proposed!.stops.map(stop => points.get(stop.ref) ?? null)]);
+        const routePoints = [points.get(START) ?? null, ...fresh.proposed!.stops.map(stop => points.get(stop.ref) ?? null)];
+        mappedLegs = await (loaded.smart ? proposedSmartAddRoadShapes(routePoints) : proposedRoadShapes(routePoints));
       }
       const checked = mappedLegs ? validateMappedFit(roads, fresh, mappedLegs, !!loaded.smart) : fresh;
-      if (loaded.smart && (!mappedLegs || !exactAdditions(day, checked, loaded.smart.selected))) {
-        throw stale('The complete mapped route could not be verified. Please review the selection again.');
+      if (loaded.smart) {
+        if (!mappedLegs) throw stale('Driving directions could not be loaded. Try the route preview again.');
+        if (!exactAdditions(day, checked, loaded.smart.selected)) {
+          throw stale('The complete mapped route could not be verified. Please review the selection again.');
+        }
+        if (day.departureKind && (day.departure === null || checked.proposed!.arrival > day.departure - checked.policy.minutes)) {
+          throw stale(`Day ${day.day} does not preserve the required margin before the saved departure.`);
+        }
       }
       return { day, routeOnly, proposed: checked.proposed!, policy: checked.policy, warnings: checked.warnings, validation: checked, roads, profile, mappedLegs };
     }));

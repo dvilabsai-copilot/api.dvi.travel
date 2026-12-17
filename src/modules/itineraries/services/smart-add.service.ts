@@ -83,7 +83,7 @@ export class SmartAddService {
     const { day } = await this.contexts.load(quote, index + 1, undefined, [], undefined, undefined, true);
     if (day.routeId !== routeId || day.date !== day.savedDate) throw expired();
     const routeOnly = assertApprovalEndpoints(day, trip.context.travelDays[index], plan.itinerary_preference, 'smart-add');
-    const [context, rows, prices] = await Promise.all([loadDailyRoadContext(day),
+    const [context, rows, prices] = await Promise.all([loadDailyRoadContext(day, false, { smartAdd: true }),
       readApprovedRebuildRows(this.db, planId, state.routes.map(r => r.itinerary_route_ID)),
       quoteVenuePrices(this.db, day.candidates.map(c => c.id))]);
     const baseline = approvalHash([state.hash, rows]);

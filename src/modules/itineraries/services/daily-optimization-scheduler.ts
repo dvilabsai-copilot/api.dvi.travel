@@ -15,17 +15,22 @@ const lunchEnd = LUNCH_END_SECONDS / 60;
 const roadCache = new Map<string, { expires: number; matrix: (RoadLeg | null)[][] }>();
 const pendingRoads = new Map<string, ReturnType<typeof tripAdvisorRoadTable>>();
 
-export async function loadDailyRoadContext(day: SavedDay, fresh = false, options?: { explainDetoursFor: number; manualDetour?: boolean }) {
+export async function loadDailyRoadContext(day: SavedDay, fresh = false,
+  options?: { explainDetoursFor?: number; manualDetour?: boolean; smartAdd?: boolean }) {
   const heldRefs = new Set(day.candidates.filter(candidate => candidate.routingHold).map(candidate => venueRef(candidate.id)));
   const points = day.points.flatMap(item => item.point && !heldRefs.has(item.ref) ? [{ ref: item.ref, point: item.point }] : []);
   const coordinates = points.map(item => item.point);
-  const key = JSON.stringify([process.env.ROUTE_OPT_OSRM_TABLE_URL, process.env.OSRM_BASE_URL, coordinates]);
+  const requiredRefs = options?.smartAdd ? new Set([START, END,
+    ...[...day.vias, ...day.fixed, ...day.saved.stops].map(stop => stop.ref)]) : undefined;
+  const optionalIndexes = requiredRefs ? points.flatMap((point, index) => requiredRefs.has(point.ref) ? [] : [index]) : undefined;
+  const key = JSON.stringify([process.env.ROUTE_OPT_OSRM_TABLE_URL, process.env.OSRM_BASE_URL, coordinates, optionalIndexes]);
   const cached = roadCache.get(key);
   let matrix: (RoadLeg | null)[][] | null = null;
   if (!fresh && cached && cached.expires > Date.now()) matrix = cached.matrix;
   if (!matrix) {
     const pending = fresh ? undefined : pendingRoads.get(key);
-    const request = pending ?? tripAdvisorRoadTable(coordinates, undefined, 2_000);
+    const request = pending ?? tripAdvisorRoadTable(coordinates, undefined, 2_000, false,
+      optionalIndexes && new Set(optionalIndexes));
     if (!pending && !fresh) pendingRoads.set(key, request);
     try {
       matrix = await request;
@@ -39,7 +44,7 @@ export async function loadDailyRoadContext(day: SavedDay, fresh = false, options
     }
   }
   return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null,
-    options?.explainDetoursFor, options?.manualDetour);
+    options?.explainDetoursFor, options?.manualDetour, options?.smartAdd);
 }
 
 export function arrivalPolicy(day: SavedDay) {
@@ -99,13 +104,16 @@ function explainDetourRejection(day: SavedDay, measured: Detour[], limits: { min
   return reasons.join(' ');
 }
 
-export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDetoursFor?: number, manualDetour = false): DraftRoadContext {
+export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDetoursFor?: number, manualDetour = false,
+  preserveSavedDetours = false): DraftRoadContext {
   let detour: DraftRoadContext['detour'];
   const travel = lookup(roads);
   const anchors = [START, ...day.vias.map(via => via.ref), END];
   const eligible: EligibleStop[] = [];
   const ineligible: DraftRoadContext['ineligible'] = [];
   const fixed = new Set(day.fixed.map(stop => stop.id));
+  const savedVisits = new Set(preserveSavedDetours
+    ? day.saved.stops.filter(stop => stop.kind === 'visit').map(stop => stop.ref) : []);
   const roadWindow = roadTotal(travel, anchors);
   const limits = (roadWindow?.km ?? Infinity) <= 65 ? { minutes: 70, km: 45 } : { minutes: 40, km: 25 };
   for (const candidate of day.candidates) {
@@ -140,8 +148,10 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
       return [{ index: i, minutes: Math.max(0, before[0] + after[0] - direct[0]),
         km: Math.max(0, Math.round((before[1] + after[1] - direct[1]) * 10) / 10) }];
     });
-    const detours = measuredDetours.filter(leg => leg.minutes <= limits.minutes && leg.km <= limits.km);
-    // Only a manually selected venue may exceed the cap. Never waive incomplete road data.
+    // Smart Add retains the existing route through saved visits even when they exceed the cap for additions.
+    const detours = savedVisits.has(ref) ? measuredDetours :
+      measuredDetours.filter(leg => leg.minutes <= limits.minutes && leg.km <= limits.km);
+    // A manually selected addition can exceed the cap when all relevant legs are measured.
     const exception = manualDetour && candidate.id === explainDetoursFor && !missingRoadLeg && !detours.length
       ? quickestDetour(measuredDetours) : undefined;
     if (exception) detours.push(exception);

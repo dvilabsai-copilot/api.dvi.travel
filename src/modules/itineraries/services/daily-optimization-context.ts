@@ -11,7 +11,7 @@ import { distanceFromRoute, tripPoint } from './trip-advisor-road';
 import { approvedVenueRestrictions, type VenueRestrictions } from './destination-intelligence.service';
 import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
-import { recoverSavedViaStops } from './saved-via-evidence';
+import { isSavedCityVia, recoverSavedViaStops } from './saved-via-evidence';
 import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
 const active = { status: 1, deleted: 0 };
@@ -116,17 +116,36 @@ export class DailyOptimizationContextService {
       ] },
       orderBy: [{ status: 'desc' }, { via_route_location_ID: 'asc' }],
     });
-    const cityViaRefs = new Set<string>();
-    const routeVias: RoutePoint[] = vias.map((via, index) => {
+    const viaDetails = vias.map(via => {
       const name = place(via.itinerary_via_location_name);
       const stored = namedPoints.find(item => item.via_route_location_ID === BigInt(via.itinerary_via_location_ID) && key(item.via_route_location) === key(name))
         ?? namedPoints.find(item => key(item.via_route_location) === key(name));
+      return { name, stored };
+    });
+    const stateLabels = preserveSavedVisits ? [...new Set(viaDetails.flatMap(({ name, stored }) => {
+      const stateLabel = name.split(',')[1]?.trim();
+      return stateLabel && stored?.via_route_location_city && !stored.via_route_location_state?.trim() ? [stateLabel] : [];
+    }))] : [];
+    const countryLabels = preserveSavedVisits ? [...new Set(viaDetails.flatMap(({ name }) => {
+      const countryLabel = name.split(',')[2]?.trim();
+      return countryLabel && key(countryLabel) !== 'india' ? [countryLabel] : [];
+    }))] : [];
+    const [states, countries] = await Promise.all([
+      stateLabels.length ? this.db.dvi_states.findMany({
+        where: { deleted: 0, name: { in: stateLabels } }, select: { name: true },
+      }) : [],
+      countryLabels.length ? this.db.dvi_countries.findMany({
+        where: { deleted: 0, name: { in: countryLabels } }, select: { name: true },
+      }) : [],
+    ]);
+    const knownViaStates = new Set(states.map(state => key(state.name)));
+    const knownViaCountries = new Set(['india', ...countries.map(country => key(country.name))]);
+    const cityViaRefs = new Set<string>();
+    const routeVias: RoutePoint[] = viaDetails.map(({ name, stored }, index) => {
       const advisorPoint = facts.waypoints.find(item => key(item.name) === key(name));
       const ref = viaRef(index);
-      const label = name.split(',').map(key);
-      const city = key(stored?.via_route_location_city);
-      const state = key(stored?.via_route_location_state);
-      if (city && city === label[0] && (label.length === 1 || (label.length <= 3 && state && state === label[1]))) {
+      if (preserveSavedVisits && isSavedCityVia(name, stored?.via_route_location_city, stored?.via_route_location_state,
+        knownViaStates, knownViaCountries)) {
         cityViaRefs.add(ref);
       }
       return { ref, name,
