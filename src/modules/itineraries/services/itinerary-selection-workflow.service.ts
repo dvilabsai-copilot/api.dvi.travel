@@ -487,6 +487,7 @@ export class ItinerarySelectionWorkflowService {
     const hotelMasterMargin = Number(hotelMaster?.hotel_margin || 0);
     const suppliedHotelMargin = Number(data.hotelMarginPercentage || 0);
     const hotelMarginPercentage = Math.max(
+      hasAllocatedTboNightPrice && Number.isFinite(requestedHotelMargin) ? requestedHotelMargin :
       providerForPricing === 'axisrooms'
         ? hotelMasterMargin > 0
           ? hotelMasterMargin
@@ -639,6 +640,7 @@ export class ItinerarySelectionWorkflowService {
     // base + margin = payable. Without this normalization the tooltip shows a
     // margin line but its Grand Total remains equal to the base amount.
     if (providerForPricing === 'tbo' &&
+      !hasAllocatedTboNightPrice &&
       !tboMapFallbackApplied &&
       (data.amountIncludesHotelMargin === true || data.pricingIncludesHotelMargin === true) &&
       authoritativeBaseTotal > 0 && hotelMarginRate > 0 &&

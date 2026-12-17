@@ -60,7 +60,93 @@ export function serviceMarginAmounts(base: number, margin: MarginRate) {
     ? halfUp(gross * BigInt(r.gstPercentage), BigInt(100 + r.gstPercentage))
     : halfUp(gross * BigInt(r.gstPercentage), 100n);
   const net = r.gstIncluded ? gross - tax : gross;
-  const total = BigInt(baseCents) + net + tax;
-  if (total > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Service-day total exceeds safe range.');
-  return { base: baseCents / 100, marginAmount: Number(net) / 100, marginGstAmount: Number(tax) / 100, sellingPrice: Number(total) / 100 };
+
+const total = BigInt(baseCents) + net + tax;
+
+if (total > BigInt(Number.MAX_SAFE_INTEGER)) {
+  throw new Error('Service-day total exceeds safe range.');
+}
+
+return {
+  base: baseCents / 100,
+  marginAmount: Number(net) / 100,
+  marginGstAmount: Number(tax) / 100,
+  sellingPrice: Number(total) / 100,
+};
+}
+
+export type ServiceDayCost = {
+  date: string;
+  baseAmount: number;
+};
+
+
+export function calculateDateWiseServiceMargins(
+  config: ServiceMarginConfig,
+  category: 'hotel' | 'transport',
+  serviceDays: ReadonlyArray<ServiceDayCost>,
+  hotelFallback: MarginRate = {
+    percentage: 0,
+    gstIncluded: false,
+    gstPercentage: 0,
+  },
+) {
+  let baseCents = 0n;
+  let marginCents = 0n;
+  let gstCents = 0n;
+
+  const dailyBreakdown = serviceDays.map((day) => {
+    const date = serviceDate(day.date);
+
+    const effectiveMargin = resolveServiceMargin(
+      config,
+      category,
+      date,
+      hotelFallback,
+    );
+
+    const amounts = serviceMarginAmounts(
+      day.baseAmount,
+      effectiveMargin,
+    );
+
+    baseCents += BigInt(Math.round(amounts.base * 100));
+
+    marginCents += BigInt(
+      Math.round(amounts.marginAmount * 100),
+    );
+
+    gstCents += BigInt(
+      Math.round(amounts.marginGstAmount * 100),
+    );
+
+    return {
+      date,
+      category,
+      percentage: effectiveMargin.percentage,
+      gstIncluded: effectiveMargin.gstIncluded,
+      gstPercentage: effectiveMargin.gstPercentage,
+      baseAmount: amounts.base,
+      marginAmount: amounts.marginAmount,
+      marginGstAmount: amounts.marginGstAmount,
+      sellingPrice: amounts.sellingPrice,
+    };
+  });
+
+  const totalCents =
+    baseCents + marginCents + gstCents;
+
+  if (totalCents > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(
+      'Total service price exceeds safe range.',
+    );
+  }
+
+  return {
+    baseAmount: Number(baseCents) / 100,
+    marginAmount: Number(marginCents) / 100,
+    marginGstAmount: Number(gstCents) / 100,
+    sellingPrice: Number(totalCents) / 100,
+    dailyBreakdown,
+  };
 }

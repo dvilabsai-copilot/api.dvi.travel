@@ -6446,8 +6446,11 @@ sightseeingDistance, // local sightseeing separately
         vendorMarginGstType === 2
           ? roundCurrency((vendorMarginAmount * vendorMarginGstPercentage) / 100)
           : 0;
-   const recalculatedGrandTotal = roundCurrency(
-  subtotal + vehicleGstAmount + vendorMarginAmount + vendorMarginGstAmount,
+const recalculatedGrandTotal = roundCurrency(
+  subtotal +
+  vehicleGstAmount +
+  vendorMarginAmount +
+  vendorMarginGstAmount,
 );
 
 // The saved eligible-row price is authoritative after Confirm Upgrade.

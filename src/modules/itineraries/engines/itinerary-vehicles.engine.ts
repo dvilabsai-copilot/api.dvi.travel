@@ -1,7 +1,15 @@
 // REPLACE-WHOLE-FILE
 // FILE: src/modules/itineraries/engines/itinerary-vehicles.engine.ts
 
-import { vehicleAmounts } from './helpers/approved-route-parking';
+import {
+  allocateTransportServiceDays,
+  vehicleAmountsWithDviMargin,
+} from './helpers/approved-route-parking';
+
+import {
+  DEFAULT_SERVICE_MARGIN_CONFIG,
+  validateServiceMarginConfig,
+} from '../../settings/global-settings/service-margin-config';
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
 import {
@@ -997,8 +1005,40 @@ const tAny: any = tx;
         no_of_days: true,
       },
     });
+if (!plan) return { planId, inserted: 0, reason: "Plan not found" };
 
-    if (!plan) return { planId, inserted: 0, reason: "Plan not found" };
+const confirmedPlan =
+  await tx.dvi_confirmed_itinerary_plan_details.findFirst({
+    where: {
+      itinerary_plan_ID: planId,
+      deleted: 0,
+      status: 1,
+    },
+    select: {
+      itinerary_plan_ID: true,
+    },
+  });
+
+if (confirmedPlan) {
+  return {
+    planId,
+    inserted: 0,
+    reason: "Confirmed itinerary pricing is protected",
+  };
+}
+
+const marginSettings = await tx.dvi_global_settings.findFirst({
+  where: { deleted: 0 },
+  orderBy: { global_settings_ID: "asc" },
+  select: { dvi_service_margin_config: true },
+});
+
+const marginConfig =
+  marginSettings?.dvi_service_margin_config == null
+    ? DEFAULT_SERVICE_MARGIN_CONFIG
+    : validateServiceMarginConfig(
+        marginSettings.dvi_service_margin_config
+      );
 
  // ---------------------------------------------------------------------
  // 1) Routes summary
@@ -3040,15 +3080,16 @@ const hasRealTravelForDisplay = Number(result.TOTAL_KM || 0) > 0;
     const { rows: eligibleRecords } = await filterActiveVendorCandidateRows<any>(tx, rawEligibleRecords);
     this.writeLog(`[vehiclesEngine] Found ${eligibleRecords.length} eligible records to update`);
 
-    const allVehicleDetailsRows = await tx.dvi_itinerary_plan_vendor_vehicle_details.findMany({
-      where: {
-        itinerary_plan_id: planId,
-        status: 1,
-        deleted: 0,
-      },
-      select: {
-        itinerary_plan_vendor_eligible_ID: true,
-        time_limit_id: true,
+const allVehicleDetailsRows = await tx.dvi_itinerary_plan_vendor_vehicle_details.findMany({
+  where: {
+    itinerary_plan_id: planId,
+    status: 1,
+    deleted: 0,
+  },
+  select: {
+    itinerary_plan_vendor_eligible_ID: true,
+    itinerary_route_date: true,
+    time_limit_id: true,
         kms_limit_id: true,
         total_pickup_km: true,
         total_running_km: true,
@@ -3264,9 +3305,31 @@ const hasRealTravelForDisplay = Number(result.TOTAL_KM || 0) > 0;
                                totalBefore6amDriver + totalBefore6amVehicle +
                                totalAfter8pmDriver + totalAfter8pmVehicle;
 
-      const { vehicle_total_amount: vehicleTotalAmount, vehicle_gst_amount: vehicleGstAmount,
-        vendor_margin_amount: vendorMarginAmount, vendor_margin_gst_amount: vendorMarginGstAmount,
-        vehicle_grand_total: vehicleGrandTotalNum } = vehicleAmounts(vehicleBaseTotal, eligible);
+
+const serviceDays = allocateTransportServiceDays(
+  vehicleBaseTotal, eligible, vehicleDetailsRecords,
+  totalExtraOutstationKmsCharge, allowedKmPerDay,
+);
+
+// Apply the saved Global Settings date-wise DVI margin.
+const {
+  vehicle_total_amount: vehicleTotalAmount,
+  vehicle_gst_amount: vehicleGstAmount,
+  vendor_margin_amount: vendorMarginAmount,
+  vendor_margin_gst_amount: vendorMarginGstAmount,
+
+  // DVI date-wise margin breakdown
+  dviMarginAmount,
+  dviMarginGstAmount,
+  dailyBreakdown,
+
+  vehicle_grand_total: vehicleGrandTotalNum,
+} = vehicleAmountsWithDviMargin(
+  vehicleBaseTotal,
+  eligible,
+  marginConfig,
+  serviceDays,
+);
 
  // Update eligible_list record with correct toll/permit charges and recalculated totals
 

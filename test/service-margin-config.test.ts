@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { validateServiceMarginConfig, resolveServiceMargin, serviceMarginAmounts, serviceDate, DEFAULT_SERVICE_MARGIN_CONFIG } from '../src/modules/settings/global-settings/service-margin-config';
+import { calculateDateWiseServiceMargins, validateServiceMarginConfig, resolveServiceMargin, serviceMarginAmounts, serviceDate, DEFAULT_SERVICE_MARGIN_CONFIG } from '../src/modules/settings/global-settings/service-margin-config';
 const fallback = { percentage: 7, gstIncluded: true, gstPercentage: 5 };
 const rate = { percentage: 10, gstIncluded: false, gstPercentage: 5 };
 const rule = { fromDate: '2027-01-02', toDate: '2027-02-01', ...rate };
@@ -38,4 +38,14 @@ test('cross-period dates calculate from each authoritative daily base',()=>{
 });
 test('round half up and reject invalid service cost',()=>{
   assert.equal(serviceMarginAmounts(0.05,rate).marginAmount,0.01); assert.throws(()=>serviceMarginAmounts(-1,rate)); assert.throws(()=>serviceMarginAmounts(Infinity,rate));
+});
+
+ test('hotel nights spanning rules reconcile net margin and GST without compounding', () => {
+  const config = cfg([rule, {...rule, fromDate: '2027-02-02', toDate: '2027-02-10', percentage: 20, gstIncluded: true}]);
+  const days = [{date: '2027-02-01', baseAmount: 1000}, {date: '2027-02-02', baseAmount: 2000}];
+  const result = calculateDateWiseServiceMargins(config, 'hotel', days, fallback);
+  assert.equal(result.baseAmount, 3000);
+  assert.equal(result.sellingPrice, 3505);
+  assert.equal(result.marginAmount + result.marginGstAmount, 505);
+  assert.deepEqual(calculateDateWiseServiceMargins(config, 'hotel', days, fallback), result);
 });

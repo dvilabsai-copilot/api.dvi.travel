@@ -8343,9 +8343,16 @@ const vsrPricing =
     // VSR allInAmount is the supplier fare before DVI markup, even when the
     // option's scalar total has already been projected. Always price from
     // those room-night lines and apportion the rounded margin across nights.
-    const prices = allocateTboRouteNightPricing(dates.map((date, index) => ({
-      routeId: index + 1, routeDate: date, breakdown, marginPercentage, mealPlanAmount,
-    })));
+    const dateRates = await this.hotelPricingService.resolveHotelMarginRatesByDate(option, dates);
+    const rateFor = (date: string) => {
+      const resolved = dateRates.get(date);
+      return resolved?.configured ? resolved.rate : undefined;
+    };
+    const prices = allocateTboRouteNightPricing(dates.map((date, index) => {
+      const rate = rateFor(date);
+      return { routeId: index + 1, routeDate: date, breakdown, mealPlanAmount,
+        marginPercentage: rate ? rate.percentage * (rate.gstIncluded ? 1 : 1 + rate.gstPercentage / 100) : marginPercentage };
+    }));
     if (!prices) return undefined;
 
     const nightlyRates = [...prices.values()].filter((price) => coveredDates.includes(price.routeDate)).map((price) => ({
@@ -8367,9 +8374,9 @@ const vsrPricing =
         hotelMealPlanCost: mealPlanAmount,
         totalHotelMealPlanCost: mealPlanAmount,
       } : {}),
-      marginPercentage,
+      marginPercentage: rateFor(price.routeDate)?.percentage ?? marginPercentage,
       marginAmount: price.hotelMarginAmount,
-      hotelMarginPercentage: marginPercentage,
+      hotelMarginPercentage: rateFor(price.routeDate)?.percentage ?? marginPercentage,
       hotelMarginAmount: price.hotelMarginAmount,
       sellAmount: price.totalPrice,
       pricingIncludesHotelMargin: true,
@@ -8402,7 +8409,7 @@ const vsrPricing =
         hotelMealPlanCost: mealPlanTotal,
         totalHotelMealPlanCost: mealPlanTotal,
       } : {}),
-      hotelMarginPercentage: marginPercentage,
+      hotelMarginPercentage: firstNight.marginPercentage,
       hotelMarginBaseAmount: this.money(baseTotalPrice + mealPlanTotal),
       hotelMarginAmount,
       hotelMarginTotalAmount: hotelMarginAmount,

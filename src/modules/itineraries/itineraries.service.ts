@@ -10,6 +10,7 @@ import { describeSplitVsrFareUpdates, persistApprovedSplitVsrFares, type SplitVs
 import { TBO_SEARCH_SESSION_VALIDITY_MS } from '../hotels/utils/tbo-search-session';
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../../prisma.service";
+import { HotelPricingService } from "./hotels/hotel-pricing.service";
 import { findDuplicateHotelRecommendationPackage } from "./utils/tbo-recommendation-package-identity.util";
 import { Optional } from "@nestjs/common";
 import { AccountsComponentSyncService } from "../accounts-manager/accounts-component-sync.service";
@@ -3621,6 +3622,21 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       selectedByRoute.push({ ...pricedSelected, itineraryRouteId: routeId, routeId, date: routeDate });
     }
 
+    // Resolve the active date rule before preview and persistence of VSR nights.
+    const dateWiseVsrRates = provider === 'tbo'
+      ? await new HotelPricingService(this.prisma).resolveHotelMarginRatesByDate(
+          {}, selectedByRoute.map(row => String(row.date).slice(0, 10)),
+        )
+      : undefined;
+    const vsrRule = (row: any) => {
+      const resolved = dateWiseVsrRates?.get(String(row.date).slice(0, 10));
+      return resolved?.configured ? resolved.rate : undefined;
+    };
+    const vsrAllocationPercentage = (row: any, fallback: number) => {
+      const rate = vsrRule(row);
+      return rate ? rate.percentage * (rate.gstIncluded ? 1 : 1 + rate.gstPercentage / 100) : fallback;
+    };
+
     if (stay.nights > 1 && provider !== 'offline' && !resetTboCandidates) {
       // HOTEL intent has no explicit rate-option anchor. Use the freshly
       // selected supplier option for continuity validation; otherwise the
@@ -3700,10 +3716,8 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
             routeDate: String(selection.date || '').slice(0, 10),
             breakdown: selection.tboRoomNightBreakdown,
             mealPlanAmount: selection.tboMapFallbackApplied ? Number(selection.tboMapFallbackDinnerPerNight || 0) : 0,
-            marginPercentage: Math.max(
-              Number(selection.hotelMarginPercentage ?? selection.marginPercentage ?? previewMarginPercentage),
-              0,
-            ),
+            marginPercentage: vsrAllocationPercentage(selection, Math.max(
+              Number(selection.hotelMarginPercentage ?? selection.marginPercentage ?? previewMarginPercentage), 0)),
           })))
         : undefined;
       return {
@@ -3726,11 +3740,11 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
           const isBaseRate =
             selection.amountIncludesHotelMargin !== true &&
             selection.pricingIncludesHotelMargin !== true;
-          const selectionMarginPercentage = Number(
+          const selectionMarginPercentage = vsrRule(selection)?.percentage ?? (Number(
             selection.hotelMarginPercentage ?? selection.marginPercentage ?? 0,
           ) > 0
             ? Number(selection.hotelMarginPercentage ?? selection.marginPercentage)
-            : previewMarginPercentage;
+            : previewMarginPercentage);
           const payablePricePerNight = routeTboPricing?.totalPrice ?? (isBaseRate && rawPricePerNight > 0
             ? Number((rawPricePerNight * (1 + selectionMarginPercentage / 100)).toFixed(2))
             : rawPricePerNight);
@@ -3839,8 +3853,8 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
           routeDate: String(selection.date || '').slice(0, 10),
           breakdown: selection.tboRoomNightBreakdown,
           mealPlanAmount: selection.tboMapFallbackApplied ? Number(selection.tboMapFallbackDinnerPerNight || 0) : 0,
-          marginPercentage: Math.max(Number(selection.hotelMarginPercentage ||
-            (allocateTboStayMargin ? configuredHotelMargin : 0)), 0),
+          marginPercentage: vsrAllocationPercentage(selection, Math.max(Number(selection.hotelMarginPercentage ||
+            (allocateTboStayMargin ? configuredHotelMargin : 0)), 0)),
         })))
       : undefined;
 
@@ -3854,7 +3868,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       const routeTboPricing = selectedProvider === 'tbo'
         ? tboNightPricingByRoute?.get(Number(selected.routeId))
         : undefined;
-      const preserveAllocatedTboNightPricing = Boolean(routeTboPricing && allocateTboStayMargin);
+      const preserveAllocatedTboNightPricing = Boolean(routeTboPricing && (allocateTboStayMargin || vsrRule(selected)));
       const requestedBasePricePerNight = Number(data.basePricePerNight ?? data.base_price_per_night ?? 0);
       const requestedPayablePricePerNight = Number(data.pricePerNight ?? data.price_per_night ?? 0);
       const routeNight = Array.isArray(selected.nightlyRates)
@@ -3878,7 +3892,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
           ? requestedBasePricePerNight
           : selected.baseTotalPrice ?? 0),
       );
-      const hotelMarginPercentage = Number(
+      const hotelMarginPercentage = vsrRule(selected)?.percentage ?? Number(
         routeScopedOffline?.marginPercentage ??
         (preserveAllocatedTboNightPricing
           ? selected.hotelMarginPercentage || configuredHotelMargin
@@ -3931,7 +3945,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       // margin percentage/amount. Normalize the payload before persistence so
       // the database and read-after-write response satisfy base + margin =
       // payable for every route night.
-      if (selectedProvider === 'tbo' && hotelMarginPercentage > 0 && totalPrice > 0 &&
+      if (selectedProvider === 'tbo' && !preserveAllocatedTboNightPricing && hotelMarginPercentage > 0 && totalPrice > 0 &&
         Math.abs((baseTotalPrice + hotelMarginAmount) - totalPrice) > 0.01) {
         baseTotalPrice = Number((totalPrice / (1 + hotelMarginPercentage / 100)).toFixed(2));
         basePricePerNight = Number((baseTotalPrice / Math.max(Number(data.roomCount || selected.roomCount || 1), 1)).toFixed(2));

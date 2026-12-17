@@ -1,7 +1,13 @@
-// FILE: src/modules/itineraries/services/hotel-persist.service.ts
+// FILE: src/modules/itineraries/hotels/hotel-persist.service.ts
 import { Injectable, Logger } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
 import { HotelPricingService } from "./hotel-pricing.service";
+import {
+  DEFAULT_SERVICE_MARGIN_CONFIG,
+  validateServiceMarginConfig,
+  resolveServiceMargin,
+  serviceMarginAmounts,
+} from "../../settings/global-settings/service-margin-config";
 
 export interface PersistHotelInput {
   itinerary_plan_id: number;
@@ -70,9 +76,29 @@ export class HotelPersistService {
     );
 
     const hotel_id = Number(hotel?.hotel_id ?? 0);
-    const marginPct = this.pricing.getHotelMarginPercentage(hotel);
-    const marginGstType = Number(hotel?.hotel_margin_gst_type ?? 0);
-    const marginGstPct = Number(hotel?.hotel_margin_gst_percentage ?? 0);
+    const settings = await this.prisma.dvi_global_settings.findFirst({
+      where: { deleted: 0, status: 1 },
+      orderBy: { global_settings_ID: "asc" },
+      select: { dvi_service_margin_config: true, hotel_margin: true },
+    });
+    const config = settings?.dvi_service_margin_config == null
+      ? DEFAULT_SERVICE_MARGIN_CONFIG
+      : validateServiceMarginConfig(settings.dvi_service_margin_config);
+    const legacyHotelMargin = Number(hotel?.hotel_margin ?? 0);
+    const globalMargin = Number(settings?.hotel_margin ?? 0);
+    const fallbackPercentage = legacyHotelMargin > 0
+      ? legacyHotelMargin
+      : globalMargin > 0
+        ? globalMargin
+        : this.pricing.getHotelMarginPercentage(hotel);
+    const effectiveMargin = resolveServiceMargin(config, "hotel", routeDateStr, {
+      percentage: fallbackPercentage,
+      gstIncluded: Number(hotel?.hotel_margin_gst_type ?? 0) === 1,
+      gstPercentage: Number(hotel?.hotel_margin_gst_percentage ?? 0),
+    });
+    const marginPct = hotel_id ? effectiveMargin.percentage : 0;
+    const marginGstType = effectiveMargin.gstIncluded ? 1 : 2;
+    const marginGstPct = effectiveMargin.gstPercentage;
 
     this.log.debug(
       `hotelPick -> id=${hotel_id} city='${(hotel as any)?.hotel_city ?? ""}' marginPct=${marginPct} gstType=${marginGstType} gstPct=${marginGstPct}`,
@@ -152,13 +178,8 @@ export class HotelPersistService {
  // base = 4146, grossMargin = 497.52
  // marginTax = 497.52 * 18% = 89.5536
     const marginBase = money(total_room_cost + mealCost);
-    const grossMargin = money((marginBase * marginPct) / 100);
-
-    const { amount: marginRate, tax: marginRateGst } = this.pricing.splitGST(
-      grossMargin,
-      marginGstPct,
-      marginGstType,
-    );
+    const { marginAmount: marginRate, marginGstAmount: marginRateGst } =
+      serviceMarginAmounts(marginBase, { ...effectiveMargin, percentage: marginPct });
 
  // 6) Insert hotel details (totals row)
     const details = await this.prisma.dvi_itinerary_plan_hotel_details.create({
