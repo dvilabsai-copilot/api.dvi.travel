@@ -458,16 +458,24 @@ const engineResult = await this.hotspotEngine.rebuildRouteHotspots(
         return p;
       };
       const measure = async (from: string, to: string, viaIds: number[]) => {
-        const parent = await tx.dvi_stored_locations.findFirst({
-          where: { source_location: from, destination_location: to, deleted: 0, status: 1 },
+        const lookup = (source: string, destination: string) => tx.dvi_stored_locations.findFirst({
+          where: { source_location: source, destination_location: destination, deleted: 0, status: 1 },
           orderBy: { location_ID: 'asc' },
         });
+        const direct = await lookup(from, to);
+        const reverse = viaIds.length && from !== to ? await lookup(to, from) : null;
+        const parent = direct ?? (reverse ? { ...reverse,
+          source_location_lattitude: reverse.destination_location_lattitude,
+          source_location_longitude: reverse.destination_location_longitude,
+          destination_location_lattitude: reverse.source_location_lattitude,
+          destination_location_longitude: reverse.source_location_longitude } : null);
+        const corridorIds = [direct?.location_ID, reverse?.location_ID].filter((id): id is bigint => id != null);
         if (!parent) {
           if (!viaIds.length && normalize(from) === normalize(to)) return { km: 0, selected: [] as Array<{ id: number; name: string }> };
           throw new BadRequestException('The stored Source → Destination route is unavailable.');
         }
         const records = viaIds.length ? await tx.dvi_stored_location_via_routes.findMany({
-          where: { location_id: parent.location_ID, via_route_location_ID: { in: viaIds.map((id) => BigInt(id)) }, deleted: 0, status: 1 },
+          where: { location_id: { in: corridorIds }, via_route_location_ID: { in: viaIds.map((id) => BigInt(id)) }, deleted: 0, status: 1 },
         }) : [];
         const ordered = viaIds.map((id) => {
           const row = records.find((item) => item.via_route_location_ID === BigInt(id));

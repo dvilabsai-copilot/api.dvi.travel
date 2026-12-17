@@ -1,6 +1,12 @@
 import { Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { HotelPricingService } from "../hotels/hotel-pricing.service";
+import {
+  DEFAULT_SERVICE_MARGIN_CONFIG,
+  validateServiceMarginConfig,
+  resolveServiceMargin,
+  serviceMarginAmounts,
+} from "../../settings/global-settings/service-margin-config";
 
 type Tx = Prisma.TransactionClient;
 
@@ -98,6 +104,15 @@ export class HotelEngineService {
     userId: number,
   ) {
  console.log('[HOTEL-ENGINE] rebuildPlanHotels started for planId:', planId);
+
+    const marginSettings = await tx.dvi_global_settings.findFirst({
+      where: { deleted: 0, status: 1 },
+      orderBy: { global_settings_ID: "asc" },
+      select: { dvi_service_margin_config: true },
+    });
+    const marginConfig = marginSettings?.dvi_service_margin_config == null
+      ? DEFAULT_SERVICE_MARGIN_CONFIG
+      : validateServiceMarginConfig(marginSettings.dvi_service_margin_config);
 
  /* ---------------- PHASE 0: HARD RESET ---------------- */
     let opStart = Date.now();
@@ -493,10 +508,19 @@ export class HotelEngineService {
           const totalRoomCost = Number(agg._sum.total_room_cost || 0);
           const totalBreakfastCost = Number(agg._sum.total_breafast_cost || 0);
 
- // Calculate hotel margin (12% of room + breakfast costs)
+          // Resolve margin for this actual hotel night.
           const baseCost = totalRoomCost + totalBreakfastCost;
- const marginRate = baseCost * 0.12; // 12%
- const marginTaxAmt = marginRate * 0.18; // 18% GST on margin
+          if (!r.itinerary_route_date) {
+            throw new Error("Hotel service date is missing.");
+          }
+          const effectiveMargin = resolveServiceMargin(
+            marginConfig,
+            "hotel",
+            new Date(r.itinerary_route_date).toISOString().slice(0, 10),
+            { percentage: 12, gstIncluded: false, gstPercentage: 18 },
+          );
+          const { marginAmount: marginRate, marginGstAmount: marginTaxAmt } =
+            serviceMarginAmounts(baseCost, effectiveMargin);
 
           const header = await (tx as any)
             .dvi_itinerary_plan_hotel_details.create({
@@ -511,9 +535,9 @@ export class HotelEngineService {
                 hotel_category_id: preferredCategory,
                 hotel_id: hotelId,
 
-              hotel_margin_percentage: 12,
-              hotel_margin_gst_type: 2,
-              hotel_margin_gst_percentage: 18,
+              hotel_margin_percentage: effectiveMargin.percentage,
+              hotel_margin_gst_type: effectiveMargin.gstIncluded ? 1 : 2,
+              hotel_margin_gst_percentage: effectiveMargin.gstPercentage,
               hotel_margin_rate: marginRate,
               hotel_margin_rate_tax_amt: marginTaxAmt,
 
@@ -529,7 +553,7 @@ export class HotelEngineService {
 
               total_room_cost: totalRoomCost,
               total_room_gst_amount: 0,
-              total_hotel_cost: totalRoomCost + totalBreakfastCost,
+              total_hotel_cost: this.hotelPricing.money(totalRoomCost + totalBreakfastCost + marginRate),
 
               total_hotel_meal_plan_cost: totalBreakfastCost,
               total_hotel_meal_plan_cost_gst_amount: 0,
@@ -540,7 +564,7 @@ export class HotelEngineService {
 
               total_amenities_cost: 0,
               total_amenities_gst_amount: 0,
-              total_hotel_tax_amount: 0,
+              total_hotel_tax_amount: marginTaxAmt,
 
               createdby: userId,
               createdon: new Date(),

@@ -213,6 +213,22 @@ if (item_type === 5 && namesDiffer) {
     const distanceKm = Number(distanceResult.distanceKm);
     // A verified zero-length road leg can still have scheduled travel time.
     const hasVerifiedZeroDistance = opts.scheduledRoadLeg?.distanceKm === 0;
+    if (
+  !Number.isFinite(distanceKm) ||
+  distanceKm < 0 ||
+  (distanceKm === 0 && !hasVerifiedZeroDistance)
+) {
+  console.warn('[DAILY_KM_DEBUG]', {
+    routeId,
+    item_type,
+    sourceLocationName,
+    destinationLocationName,
+    rawDistance: distanceResult.distanceKm,
+    travelTime: distanceResult.travelTime,
+    bufferTime: distanceResult.bufferTime,
+    hasVerifiedZeroDistance,
+  });
+}
 
     const row: HotspotDetailRow = {
       itinerary_plan_ID: planId,
