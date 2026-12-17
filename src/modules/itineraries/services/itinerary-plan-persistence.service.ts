@@ -1589,6 +1589,7 @@ const shouldRebuildTimeline =
           )
         : oldRoutes;
 
+let retimedRouteId: number | undefined;
 if (!shouldRebuildRouteData && itineraryStartTimeChanged) {
   const firstRoute = await tx.dvi_itinerary_route_details.findFirst({
     where: {
@@ -1607,6 +1608,7 @@ if (!shouldRebuildRouteData && itineraryStartTimeChanged) {
   });
 
   if (firstRoute && persistedStartTime) {
+    retimedRouteId = firstRoute.itinerary_route_ID;
     await tx.dvi_itinerary_route_details.update({
       where: {
         itinerary_route_ID: firstRoute.itinerary_route_ID,
@@ -1638,6 +1640,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
   });
 
   if (lastRoute && persistedEndTime) {
+    retimedRouteId = lastRoute.itinerary_route_ID;
     const [endHour, endMinute, endSecond] =
       persistedEndTime.split(':').map((value) => Number(value || 0));
 
@@ -2163,7 +2166,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       const timeOnly = protectingEdit && !shouldRebuildRouteData && !shouldRebuildHotelRows &&
         !exploreDestinationEdit && !earlyArrivalChanged && !vehicleSelectionChanged &&
         itineraryStartTimeChanged !== itineraryEndTimeChanged;
-      const timeRoute = timeOnly ? routes[itineraryStartTimeChanged ? 0 : routes.length - 1] : undefined;
+      const timeRouteId = timeOnly ? retimedRouteId : undefined;
       let airportPickupWarnings: string[] = [];
       if (shouldRebuildTimeline) {
         hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
@@ -2176,7 +2179,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
           {
             osrmRouteCache: hotspotBuild.osrmRouteCache,
             acceptedVisits,
-            ...(timeRoute ? { scopeToRouteId: timeRoute.itinerary_route_ID } : {}),
+            ...(timeRouteId ? { scopeToRouteId: timeRouteId } : {}),
             allowAirportPickupWarnings: true,
             ...(scopedExploreRouteId ? {
               scopeToRouteId: scopedExploreRouteId,
@@ -2222,7 +2225,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
         const { recordReasons } = generation;
         // A full timeline rebuild also replaces rows outside the days eligible for
         // optimization. Record what happened on every rebuilt day, including retained visits.
-        const rebuiltAllDays = !timeRoute && !scopedExploreRouteId;
+        const rebuiltAllDays = !timeRouteId && !scopedExploreRouteId;
         // A hotel reset replaces the very endpoints the optimizer needs. Do not score
         // placeholder hotels or expose the intermediate timeline in Learn.
         if (hotelGeneration && !airportPickupWarnings.length && allowed.length && hotelsRequired && Number(dto.plan.no_of_nights) > 0 &&
