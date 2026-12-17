@@ -4,7 +4,7 @@ import { PrismaService } from '../../../prisma.service';
 import { persistApprovedHotspotRebuild } from '../engines/helpers/approved-hotspot-rebuild';
 import { destinationStayIndexes } from './destination-stay.service';
 import { captureSelection, persistSelection, type SelectionSnapshot } from './hotspot-selection-evidence';
-import { smartAddEnabled } from './itinerary-approval-state';
+import { approvalHash, smartAddEnabled } from './itinerary-approval-state';
 import { loadSettings } from './whole-trip-settings';
 import { WholeTripService } from './whole-trip.service';
 import { CreateItineraryDto } from '../dto/create-itinerary.dto';
@@ -300,9 +300,21 @@ export function generationDays(previous: any[], next: any[], startChanged: boole
   return [...days].sort((a,b) => a - b);
 }
 
+// Request-local only. Never serialize an edit snapshot or a deferred action in the API result.
+export type HotelGeneration = {
+  finish?: () => Promise<{ strategy: 'base' | 'whole-trip'; changed: boolean }>;
+};
+
+export async function generationKey(tx: Prisma.TransactionClient, planId: number) {
+  const where = { itinerary_plan_ID: planId, status: 1, deleted: 0 };
+  const routes = await tx.dvi_itinerary_route_details.findMany({ where, orderBy: { itinerary_route_ID: 'asc' } });
+  const timeline = await tx.dvi_itinerary_route_hotspot_details.findMany({ where, orderBy: { route_hotspot_ID: 'asc' } });
+  return approvalHash([routes,timeline]);
+}
+
 export async function applyGeneration(tx: Prisma.TransactionClient, planId: number, actor: number,
   allowedDays: number[], routes: { itinerary_route_ID: number }[], before: SelectionSnapshot | null,
-  recordReasons: boolean, started: number, logger: Pick<Logger,'warn'>) {
+  recordReasons: boolean, started: number, logger: Pick<Logger,'warn'>, onRebuild?: () => void) {
   // 120s interactive transaction. Reserve time for writes and final validations.
   if (!allowedDays.length || Date.now() - started > 65_000) return 'base';
   const lockedByDay = Object.fromEntries((before?.days ?? []).map(d => [d.day, d.lockedIds ?? []]));
@@ -319,7 +331,10 @@ export async function applyGeneration(tx: Prisma.TransactionClient, planId: numb
   if (Date.now() - started > 105_000) return 'base';
   // Once writes begin, any error must roll back the entire save.
   const { routeIds, planned, evidence } = calculated;
-  if (routeIds.length) await persistApprovedHotspotRebuild(tx, planId, routeIds, planned);
+  if (routeIds.length) {
+    await persistApprovedHotspotRebuild(tx, planId, routeIds, planned);
+    onRebuild?.();
+  }
   if (recordReasons) await persistSelection(tx, planId, before, evidence, allowedDays);
   return 'whole-trip';
 }
@@ -712,6 +727,7 @@ export class ItineraryPlanPersistenceService {
       rootQuoteId: string;
     },
     captureRevisionPrices?: (quoteId: string) => Promise<RevisionPriceSnapshot>,
+    hotelGeneration?: HotelGeneration,
   ) {
     const hasNoVehicle = (dto?.routes ?? []).some(route => route.vehicle_usage === 'STANDBY');
     const allowStationaryDraft = localStationaryNoVehicleEnabled(process.env) && !shouldOptimizeRoute && [2, 3].includes(Number(dto?.plan?.itinerary_preference)) && (!(dto?.plan as any)?.continue_from_plan_id || Boolean(continuation)) && !(dto?.plan as any)?.route_variant_index;
@@ -2193,8 +2209,28 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
         const allowed = affected.filter(day => !normaliseViaSelectedHotspotIds(
           dto.routes?.[day-1]?.via_selected_hotspot_ids ?? oldRoutes[day-1]?.via_selected_hotspot_ids).length &&
           !before?.days.find(d => d.day === day)?.stops.some(stop => stop.manual));
-        generationStrategy = await applyGeneration(tx, planId, userId, allowed, routes, before,
-          generation.recordReasons, txStart, this.logger);
+        const { recordReasons } = generation;
+        // A hotel reset replaces the very endpoints the optimizer needs. Do not score
+        // placeholder hotels or expose the intermediate timeline in Learn.
+        if (hotelGeneration && !airportPickupWarnings.length && allowed.length && hotelsRequired && Number(dto.plan.no_of_nights) > 0 &&
+            (!isPlanUpdate || reasons.length > 0)) {
+          const expected = await generationKey(tx, planId);
+          hotelGeneration.finish = () => this.prisma.$transaction(async finalTx => {
+            await finalTx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${planId} FOR UPDATE`;
+            if (expected !== await generationKey(finalTx, planId)) {
+              throw new ConflictException('The itinerary changed during hotel selection. Reopen it before optimizing.');
+            }
+            let changed = false;
+            const strategy = await applyGeneration(finalTx, planId, userId, allowed, routes, before,
+              recordReasons, Date.now(), this.logger, () => { changed = true; });
+            await assertManualHotspotsPreserved(finalTx, planId, preserveManualRouteIds, expectedManualHotspots);
+            await this.routeVehicleRestrictions.assertPersistedPlan(planId, 'create-itinerary-timeline', finalTx);
+            return { strategy, changed };
+          }, { timeout: 120000, maxWait: 20000 });
+        } else {
+          generationStrategy = await applyGeneration(tx, planId, userId, allowed, routes, before,
+            recordReasons, txStart, this.logger);
+        }
         await assertManualHotspotsPreserved(tx, planId, preserveManualRouteIds, expectedManualHotspots);
       }
       await this.routeVehicleRestrictions.assertPersistedPlan(planId, 'create-itinerary-timeline', tx);
@@ -2361,7 +2397,7 @@ const shouldRebuildVehicleRates = shouldBuildVehicles && (
  // Step 10: Persist a reusable template snapshot for this itinerary shape.
     createPlanStage = 'post_transaction_template_snapshot';
     try {
-      if (!hasNoVehicle) await this.saveReusableTemplateFromPlan(result.planId, userId);
+      if (!hasNoVehicle && !hotelGeneration?.finish) await this.saveReusableTemplateFromPlan(result.planId, userId);
     } catch (templateError) {
  console.error('[ItinerariesService] Failed to persist reusable template:', templateError);
     }

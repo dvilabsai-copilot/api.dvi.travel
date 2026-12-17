@@ -142,6 +142,7 @@ import { ItineraryVehicleBuildService } from './services/itinerary-vehicle-build
 import { VehicleUpgradePricingService } from '../itinerary-dropdowns/vehicle-upgrade-pricing.service';
 import {
   getHotelAvailabilityResetReason,
+  type HotelGeneration,
   ItineraryPlanPersistenceService,
 } from './services/itinerary-plan-persistence.service';
 import { TransportEarlyArrivalValidationService } from './validation/transport-early-arrival-validation.service';
@@ -1709,6 +1710,7 @@ if (isNewPlan && continueFromPlanId > 0) {
   }
 }
 
+const hotelGeneration: HotelGeneration = {};
 const result =
   await this.planPersistenceService.createPlan(
     dto,
@@ -1732,7 +1734,32 @@ const result =
         hotels: JSON.parse(JSON.stringify(hotels)),
       };
     },
+    hotelGeneration,
   );
+
+  let finalizing = false;
+  const finishGeneration = async () => {
+    if (!hotelGeneration.finish) return;
+    finalizing = true;
+    try {
+      const { strategy, changed } = await hotelGeneration.finish();
+      result.generationStrategy = strategy;
+      if (changed) await this.forceRebuildVehiclePricingAfterHotspotChange(result.planId);
+    } catch (error) {
+      if (error instanceof ConflictException) throw error;
+      console.error('Hotel-based itinerary finalization failed', { planId: result.planId, message: (error as Error)?.message });
+      throw new UnprocessableEntityException({
+        message: 'Hotels were saved. Review the itinerary and vehicle pricing before confirming.',
+        planId: result.planId, quoteId: result.quoteId, creationStatus: 'PARTIAL', code: 'ITINERARY_FINALIZATION_FAILED',
+      });
+    }
+    try {
+      await this.planPersistenceService.saveReusableTemplate({ planId: result.planId }, Number(req.user.userId));
+    } catch {
+      console.warn('Could not save the optimized itinerary template', { planId: result.planId });
+    }
+    finalizing = false;
+  };
 
 if (
   isNewPlan &&
@@ -1832,6 +1859,7 @@ timingStepStartedAt =
             );
         await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
         await this.reconcileAirportPickupAfterSave(result);
+        await finishGeneration();
         if (result.revisionCreated) {
           const details = await this.itineraryDetails.getItineraryDetails(String(result.quoteId));
           await publishItineraryRevision(this.prisma, result.planId, hotelSearch.searchRunId, String(details.overallCost));
@@ -1865,7 +1893,7 @@ timingStepStartedAt =
             code: 'ITINERARY_REVISION_HOTEL_SEARCH_FAILED',
           });
         }
-        if (error instanceof AirportPricingFailure) throw error;
+        if (error instanceof AirportPricingFailure || finalizing) throw error;
         // The itinerary transaction is already committed. Return the same
         // recoverable partial-save contract used by initial itinerary create,
         // so the UI opens the saved itinerary and can explicitly retry hotel
@@ -1932,6 +1960,7 @@ timingStepStartedAt =
       );
       await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
       await this.reconcileAirportPickupAfterSave(result);
+      await finishGeneration();
       timingStepStartedAt = this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'hotel-availability-reset',
@@ -1965,7 +1994,7 @@ timingStepStartedAt =
         },
       };
     } catch (error) {
-      if (error instanceof AirportPricingFailure) throw error;
+      if (error instanceof AirportPricingFailure || finalizing) throw error;
       throw new UnprocessableEntityException({
         message: 'Itinerary saved, but the initial hotel availability search failed. Open the saved itinerary to retry automatically.',
         planId: result.planId,
