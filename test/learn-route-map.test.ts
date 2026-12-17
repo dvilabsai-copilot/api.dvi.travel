@@ -125,3 +125,31 @@ test('Before shows the previous matching review as of that edit, without borrowi
   rollback.id = 501;
   assert.equal((await before()).legs, null);
 });
+
+test('Learn draws current estimates without replacing saved distances', async t => {
+  const env = { BASE_URL:'https://staging.dvi.travel', ITINERARY_SMART_ADD_ENABLED:'true',
+    ROUTE_OPT_OSRM_ROUTE_URL:'http://127.0.0.1/route/v1/driving' };
+  for (const [k,v] of Object.entries(env)) {
+    const previous = process.env[k];
+    process.env[k] = v;
+    t.after(() => { if (previous === undefined) delete process.env[k]; else process.env[k] = previous; });
+  }
+  const day = {routeId:8,route:{from:'Start',to:'Hotel'},vias:[],
+    points:['start','h2','end'].map((ref,i)=>({ref,name:ref,point:{lat:9+i,lon:78}}))};
+  const rows = [3,4,5,6].map((item_type,i)=>({item_type,itinerary_route_ID:8,status:1,deleted:0,
+    hotspot_ID:i<2?2:0,hotspot_start_time:new Date(100000*i),hotspot_end_time:new Date(100000*(i+1)),
+    hotspot_travelling_distance:['4.10','0','347.75','0'][i]}));
+  const db = {dvi_itinerary_route_hotspot_details:{findMany:async()=>rows},
+    dvi_destination_planning_runs:{findMany:async()=>[]}} as any;
+  const context = {load:async()=>({planId:1,day})} as any;
+  const legs = [4100,299100].map((distance,i)=>({distance,duration:120,
+    steps:[{geometry:{type:'LineString',coordinates:[[78,9+i],[78,10+i]]}}]}));
+  t.mock.method(globalThis,'fetch',async()=>({ok:true,json:async()=>({code:'Ok',routes:[{legs}]})}));
+  const result = await readLearnRouteMap(db,context,'QA',1);
+  assert.equal(result.stops[2].incoming?.km,347.75);
+  assert.deepEqual(result.legs?.map(leg=>leg?.km),[4.1,299.1]);
+  assert(!('estimated' in result.legs![0]!));
+  assert.equal((result.legs![1] as any).estimated,true);
+  day.points.pop();
+  assert.equal((await readLearnRouteMap(db,context,'QA',1)).legs,null);
+});
