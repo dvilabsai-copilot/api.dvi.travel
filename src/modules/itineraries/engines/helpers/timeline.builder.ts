@@ -418,7 +418,8 @@ export class TimelineBuilder {
   /** Internal bounded retry; never change saved Via checkbox selections. */
   suppressOptionalSightseeingRouteIds?: readonly number[];
   /** Internal retry exclusions; never change persisted checkbox selections. */
-  omitOptionalViaHotspotsByRoute?: ReadonlyMap<number, ReadonlySet<number>>;
+  omitOptionalHotspotsByRoute?: ReadonlyMap<number, ReadonlySet<number>>;
+  skipSameCityFallbackRouteIds?: ReadonlySet<number>;
 
   /**
    * Existing active sightseeing hotspots that must survive a route-scoped
@@ -438,10 +439,12 @@ export class TimelineBuilder {
     parkingRows: ParkingChargeRow[];
     routeRejectionSummaryByRoute: Record<number, RouteRejectionSummary>;
     sameCityPriorityDecisions: Map<number, SameCityPriorityDecision | null>;
+    fallbackHotspotByRoute: Map<number, number>;
     verifiedAirportRouteId?: number;
   }> {
     this.rejectionPolicyService.clear();
     const sameCityPriorityDecisions = new Map<number, SameCityPriorityDecision | null>();
+    const fallbackHotspotByRoute = new Map<number, number>();
 
     const buildStart = Date.now();
     this.logTimeline('[TIMELINE] buildTimelineForPlan started for planId:', planId, existingHotspots ? `with ${existingHotspots.length} pre-loaded hotspots` : '');
@@ -451,7 +454,7 @@ export class TimelineBuilder {
     this.logTimeline('[TIMELINE] Fetch plan:', Date.now() - opStart, 'ms');
 
     if (!plan) {
-      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions };
+      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions, fallbackHotspotByRoute };
     }
 
     this.currentQuoteId = String(
@@ -470,7 +473,7 @@ export class TimelineBuilder {
     this.logTimeline('[TIMELINE] Fetch routes:', Date.now() - opStart, 'ms, count:', routes.length);
 
     if (!routes.length) {
-      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions };
+      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions, fallbackHotspotByRoute };
     }
 
  // When scoped to a single route (preview mode), skip all other routes.
@@ -492,6 +495,7 @@ export class TimelineBuilder {
     parkingRows: [],
     routeRejectionSummaryByRoute: {},
     sameCityPriorityDecisions,
+    fallbackHotspotByRoute,
   };
 }
 
@@ -666,8 +670,10 @@ const reservedSameCityHotspotIdsByRoute =
     const addedHotspotIds = new Set<number>();
     const reservedHotspotIds = new Set([...reservedExplicitViaIdToRoute.keys(), ...protectedScopedHotspotIds]);
     const preservedHotspotIds = new Set<number>();
+    const savedHotspotIds = new Set<number>();
     for (const row of existingHotspots ?? []) {
       if (Number(row.item_type) !== 4 || Number(row.deleted) !== 0 || Number(row.status) !== 1) continue;
+      savedHotspotIds.add(Number(row.hotspot_ID));
       if (isManualRouteHotspot(row)) reservedHotspotIds.add(Number(row.hotspot_ID));
       if (options?.scopeToRouteId && options.preserveExistingHotspots !== false &&
           Number(row.itinerary_route_ID) === Number(options.scopeToRouteId)) {
@@ -788,6 +794,7 @@ for (const route of scopedRoutes) {
     sameCityRoutePolicyContexts.get(Number(route.itinerary_route_ID || 0));
   let sameCityStrictPriorityLimit = 3;
   let sameCityDailySoftTarget: number | null = null;
+  const sameCityFallback = new Map<number, SelectedHotspot>();
   const unavailableSameCityHotspotIds = new Set([
     ...addedHotspotIds,
     ...(reservedSameCityHotspotIdsByRoute.get(route.itinerary_route_ID) || []),
@@ -938,6 +945,9 @@ for (const route of scopedRoutes) {
         : null;
 
     if (sameCityHotspotPolicyConfig.enabled && sameCityRoutePolicyContext?.eligible) {
+      for (const candidate of result.fallback as SelectedHotspot[]) {
+        sameCityFallback.set(Number(candidate.hotspot_ID), candidate);
+      }
       priorityLimitsByRoute.set(route.itinerary_route_ID, result.limit);
       this.logBookingRule({
         rule: 'SAME_CITY_PRIORITY_POOL',
@@ -2202,7 +2212,7 @@ if (viaSelectedIds.length > 0) {
   if (unavailable.length > 0) {
     throw new BadRequestException(`Day ${(route as any).no_of_days || routeIndex + 1}: selected hotspot master records are unavailable.`);
   }
-  const kmOmittedViaIds = options?.omitOptionalViaHotspotsByRoute?.get(Number(route.itinerary_route_ID));
+  const kmOmittedViaIds = options?.omitOptionalHotspotsByRoute?.get(Number(route.itinerary_route_ID));
   selectedHotspots = viaSelectedIds.filter(id => !kmOmittedViaIds?.has(id)).map((id, index) => {
     const master = hotspotMap.get(id) as any;
     return {
@@ -3761,7 +3771,10 @@ const strictHotspots = (
           !hasExplicitViaRouteOnCurrentRoute &&
           !viaSelectedIds.length && !routeDesiredMovableSet.size &&
           !selectedHotspots.some(h => h.isManualSelection || h.isManual || isScopedProtectedHotspot(h.hotspot_ID));
-        if (automaticDay && automaticHotels && selectedHotspots.length) {
+        const canTrySameCityFallback = automaticDay && sameCityFallback.size > 0 &&
+          !options?.scopeToRouteId && !options?.sameCityAllocationPlan && !options?.protectedHotspotIds?.length &&
+          !options?.skipSameCityFallbackRouteIds?.has(route.itinerary_route_ID) && !forceNoSightseeingOnThisRoute;
+        if (automaticDay && automaticHotels && (selectedHotspots.length || canTrySameCityFallback)) {
           const previous = previousRouteByRouteId.get(Number(route.itinerary_route_ID));
           const hasMoved = hotspotRows.some(row => row.itinerary_route_ID === route.itinerary_route_ID &&
             ([4, 5, 7].includes(row.item_type) || row.item_type === 3 && !row.allow_break_hours));
@@ -6441,7 +6454,27 @@ if (!sharedFeasibility.feasible) {
 
         const cycle4PrefilterRejects: Array<{ hotspotId: number; reason: string }> = [];
 
-        const cycle4Candidates = (selectedHotspots as Array<SelectedHotspot>)
+        const normalCandidateIds = new Set(selectedHotspots.map(({ hotspot_ID }) => Number(hotspot_ID)));
+        // The priority band can be empty when its first choice is already assigned to another day.
+        const fallbackCandidates = canTrySameCityFallback && !routePlannedHotspotIds.size
+          ? [...sameCityFallback.values()].filter(({ hotspot_ID }) => {
+            const id = Number(hotspot_ID);
+            return !normalCandidateIds.has(id) && !savedHotspotIds.has(id) && !reservedHotspotIds.has(id) &&
+              !unavailableSameCityHotspotIds.has(id) && !findReviewedSightseeingAlias(id, savedHotspotIds) &&
+              !options?.omitOptionalHotspotsByRoute?.get(route.itinerary_route_ID)?.has(id);
+          }).sort((a, b) => Number(a.hotspot_priority) - Number(b.hotspot_priority) || a.hotspot_ID - b.hotspot_ID)
+          : [];
+        const fallbackSet = new Set(fallbackCandidates);
+        const primaryGapFillCandidates = [...selectedHotspots].sort((a, b) => {
+          const ap = Number(a.hotspot_priority ?? 0);
+          const bp = Number(b.hotspot_priority ?? 0);
+          if (ap !== bp) return bp - ap;
+          const ad = Number((a as any).hotspot_distance ?? Number.POSITIVE_INFINITY);
+          const bd = Number((b as any).hotspot_distance ?? Number.POSITIVE_INFINITY);
+          if (ad !== bd) return ad - bd;
+          return a.hotspot_ID - b.hotspot_ID;
+        });
+        const cycle4Candidates = [...primaryGapFillCandidates, ...fallbackCandidates]
           .filter((h) => {
             const hotspotId = Number((h as any).hotspot_ID || 0);
             if (hotspotId <= 0) return false;
@@ -6466,15 +6499,6 @@ if (!sharedFeasibility.feasible) {
               return false;
             }
             return true;
-          })
-          .sort((a, b) => {
-            const ap = Number((a as any).hotspot_priority ?? 0);
-            const bp = Number((b as any).hotspot_priority ?? 0);
-            if (ap !== bp) return bp - ap;
-            const ad = Number((a as any).hotspot_distance ?? Number.POSITIVE_INFINITY);
-            const bd = Number((b as any).hotspot_distance ?? Number.POSITIVE_INFINITY);
-            if (ad !== bd) return ad - bd;
-            return Number((a as any).hotspot_ID || 0) - Number((b as any).hotspot_ID || 0);
           });
 
         this.logBookingRule({
@@ -6490,7 +6514,10 @@ if (!sharedFeasibility.feasible) {
           candidateCount: cycle4Candidates.length,
         });
 
+        let fallbackRoads: typeof roadLeg;
         for (const sh of cycle4Candidates) {
+          const isFallback = fallbackSet.has(sh);
+          if (isFallback && routePlannedHotspotIds.size) break;
           if (automaticVenueConflict(Number(sh.hotspot_ID), sh) !== undefined) continue;
           let cycle4CurrentSeconds = timeToSeconds(currentTime);
           if (cycle4CurrentSeconds < routeStartSeconds) {
@@ -6603,7 +6630,12 @@ if (!sharedFeasibility.feasible) {
                 )
               : currentTime;
 
- const cycle4RoadLeg = roadLeg?.(currentCoords, destCoords);
+          if (isFallback && !fallbackRoads) {
+            fallbackRoads = await loadSightseeingLegs([currentCoords, ...fallbackCandidates.map(directionCoords),
+              automaticHotelPoint ?? destCityCoords]);
+          }
+ const cycle4RoadLeg = (isFallback ? fallbackRoads : roadLeg)?.(currentCoords, destCoords);
+          if (isFallback && (!cycle4RoadLeg || !fallbackRoads?.(destCoords, automaticHotelPoint ?? destCityCoords))) continue;
  const sharedCycle4Feasibility =
   await this.evaluateCandidateInsertion({
     scheduledTravelTime: cycle4RoadLeg?.travelTime,
@@ -6935,6 +6967,13 @@ if (!sharedCycle4Feasibility.feasible) {
             hotspotId: Number((sh as any).hotspot_ID || 0),
             visitTime: `${timeAfterTravel} - ${timeAfterSightseeing}`,
           });
+          if (isFallback) {
+            fallbackHotspotByRoute.set(route.itinerary_route_ID, Number(sh.hotspot_ID));
+            roadLeg = fallbackRoads;
+            this.logBookingRule({ rule: 'SAME_CITY_PRIORITY_FIT_FALLBACK', planId,
+              routeId: route.itinerary_route_ID, hotspotId: sh.hotspot_ID, priority: sh.hotspot_priority });
+            break;
+          }
         }
       } else if (optimizationCycle === MAX_SCHEDULER_OPTIMIZATION_CYCLES) {
         this.logBookingRule({
@@ -9177,6 +9216,7 @@ if (
         protectedHotspotIds: protectedScopedHotspotIds,
         routeOnlyHotspotIdsByRoute,
         priorityLimitsByRoute,
+        fallbackHotspotByRoute,
         hotspotLocationMatchesCity: (location: string, cityKey: string) =>
           this.hotspotLocationMatchesCity(location, cityKey),
       });
@@ -9214,7 +9254,7 @@ if (
         });
       }
     }
-    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions, verifiedAirportRouteId };
+    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions, fallbackHotspotByRoute, verifiedAirportRouteId };
   }
 
  /**
