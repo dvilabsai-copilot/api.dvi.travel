@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { proposedRoadShapes, tripAdvisorRoadTable } from '../src/modules/itineraries/services/trip-advisor-road';
+import { proposedRoadShapes, proposedSmartAddRoadShapes, tripAdvisorRoadTable } from '../src/modules/itineraries/services/trip-advisor-road';
 
 const points = [{ lon: 76, lat: 8 }, { lon: 76.01, lat: 8.1 }, { lon: 76.1, lat: 8.2 }];
 const step = (coordinates: number[][]) => ({ geometry: { type: 'LineString', coordinates } });
@@ -70,5 +70,50 @@ test('missing points, incomplete legs and invalid road shapes cannot create inve
   assert.equal(calls, 0);
   for (const result of [[], [legs[0]], [legs[0], { distance: 7, steps: [step([[181, 20]])] }]]) {
     assert.equal(await proposedRoadShapes(points, async () => Response.json({ code: 'Ok', routes: [{ legs: result }] })), null);
+  }
+});
+
+test('Smart Add uses the sightseeing directions graph before general providers', async () => {
+  const previous = process.env.ROUTE_OPT_OSRM_ROUTE_URL;
+  process.env.ROUTE_OPT_OSRM_ROUTE_URL = 'http://sightseeing.invalid/route/v1/driving/';
+  try {
+    const hosts: string[] = [];
+    const mapped = await proposedSmartAddRoadShapes(points, async url => {
+      const path = new URL(String(url));
+      hosts.push(path.host);
+      assert.equal(path.searchParams.get('radiuses'), '2000;2000;2000');
+      return Response.json({ code: 'Ok', routes: [{ legs }] });
+    });
+    assert.deepEqual(hosts, ['sightseeing.invalid']);
+    assert.equal(mapped?.length, points.length - 1);
+    assert.deepEqual(mapped?.[1].coordinates.at(-1), [76.1, 8.2]);
+  } finally {
+    if (previous === undefined) delete process.env.ROUTE_OPT_OSRM_ROUTE_URL;
+    else process.env.ROUTE_OPT_OSRM_ROUTE_URL = previous;
+  }
+});
+
+test('Smart Add falls back after a directions failure without dropping missing legs', async () => {
+  const previous = process.env.ROUTE_OPT_OSRM_ROUTE_URL;
+  const generic = process.env.ROUTE_OPT_OSRM_TABLE_URL;
+  process.env.ROUTE_OPT_OSRM_ROUTE_URL = 'http://sightseeing.invalid/route/v1/driving';
+  process.env.ROUTE_OPT_OSRM_TABLE_URL = 'http://secondary.invalid/table/v1/driving';
+  try {
+    const hosts: string[] = [];
+    const request: typeof fetch = async url => {
+      const host = new URL(String(url)).host;
+      hosts.push(host);
+      if (host === 'sightseeing.invalid') return new Response(null, { status: 502 });
+      return Response.json({ code: 'Ok', routes: [{ legs }] });
+    };
+    assert.equal((await proposedSmartAddRoadShapes(points, request))?.length, 2);
+    assert.deepEqual(hosts, ['sightseeing.invalid', 'secondary.invalid']);
+    assert.equal(await proposedSmartAddRoadShapes(points, async () =>
+      Response.json({ code: 'Ok', routes: [{ legs: [legs[0]] }] })), null);
+  } finally {
+    if (previous === undefined) delete process.env.ROUTE_OPT_OSRM_ROUTE_URL;
+    else process.env.ROUTE_OPT_OSRM_ROUTE_URL = previous;
+    if (generic === undefined) delete process.env.ROUTE_OPT_OSRM_TABLE_URL;
+    else process.env.ROUTE_OPT_OSRM_TABLE_URL = generic;
   }
 });

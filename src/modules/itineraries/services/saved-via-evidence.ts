@@ -1,17 +1,47 @@
 import type { dvi_hotspot_place } from '@prisma/client';
+import { normalizeCityAlias } from '../utils/city-normalization.util';
 import { hotspotBelongsToSelectedVia } from '../utils/via-selected-hotspot-mode';
 import type { RoutePoint, SavedStop } from './daily-optimization.types';
 import { distanceFromRoute } from './trip-advisor-road';
 
+type VenueLocation = Pick<dvi_hotspot_place, 'hotspot_location' | 'hotspot_to_location'>;
 type ViaEvidence = {
   visits: ReadonlySet<SavedStop>;
   cityViaRefs: ReadonlySet<string>;
   points: RoutePoint[];
-  locations: ReadonlyMap<number, Pick<dvi_hotspot_place, 'hotspot_location' | 'hotspot_to_location'>>;
+  locations: ReadonlyMap<number, VenueLocation>;
 };
 
 // A location tag alone can include outlying venues. Require a visit near the configured pin.
 const waypointVicinityKm = 5;
+const locationKey = (value?: string | null) => String(value ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+const facilityLabelSuffix = /\b(?:airport|railway station|bus stand|terminal|fort|palace|temple|church|mosque|museum|beach)$/;
+
+export function isSavedCityVia(name: string, city: string | null | undefined, state: string | null | undefined,
+  knownStates: ReadonlySet<string>, knownCountries: ReadonlySet<string>) {
+  const [label, region, country, ...extra] = name.split(',').map(locationKey);
+  const normalizedCity = normalizeCityAlias(city);
+  if (!normalizedCity || normalizeCityAlias(label) !== normalizedCity || extra.length ||
+      facilityLabelSuffix.test(label) || region === '' || (country !== undefined && !knownCountries.has(country))) return false;
+  if (region === undefined) return true;
+  const recordedState = locationKey(state);
+  return recordedState ? recordedState === region : knownStates.has(region);
+}
+
+function visitBelongsToCityVia(location: VenueLocation, name: string) {
+  if (hotspotBelongsToSelectedVia(location, [name])) return true;
+  const [label, state, country] = name.split(',').map(locationKey);
+  const city = normalizeCityAlias(label);
+  if (!city) return false;
+  return [location.hotspot_location, location.hotspot_to_location].some(value => value?.split('|').some(tag => {
+    const [first, middle, last, ...extra] = tag.split(',').map(locationKey);
+    if (extra.length) return false;
+    if (normalizeCityAlias(first) === city && (middle === undefined || (middle === state && last === country))) return true;
+    // The master also uses tags such as "Katpadi, Railway Station, Vellore".
+    return !!first && /^(?:railway station|rail station|airport|bus stand)$/.test(middle ?? '') &&
+      normalizeCityAlias(last) === city;
+  }));
+}
 
 export function recoverSavedViaStops(stops: SavedStop[], vias: RoutePoint[],
   { visits, cityViaRefs, points, locations }: ViaEvidence) {
@@ -28,7 +58,7 @@ export function recoverSavedViaStops(stops: SavedStop[], vias: RoutePoint[],
       const location = locations.get(Number(stop.ref.slice(1)));
       const point = byRef.get(stop.ref);
       if (!location || !point) return false;
-      const matches = cityVias.filter(candidate => candidate.point && hotspotBelongsToSelectedVia(location, [candidate.name]) &&
+      const matches = cityVias.filter(candidate => candidate.point && visitBelongsToCityVia(location, candidate.name) &&
         distanceFromRoute(point, [candidate.point]) <= waypointVicinityKm);
       return matches.length === 1 && matches[0] === via;
     });
