@@ -9,6 +9,17 @@ export type Ranking = { ranked: number[]; orders: number[][] };
 const original = (day: SavedDay) => day.saved.stops.filter(s => s.kind !== 'via').map(s => Number(s.ref.slice(1)));
 export const flexible = (day: SavedDay) => original(day).filter(id => !day.fixed.some(s => s.id === id));
 const unique = (ids: number[]) => ids.every(id => Number.isSafeInteger(id) && id > 0) && new Set(ids).size === ids.length;
+const eligibleGroup = (saved: number[], added: number[], venues: ReadonlyMap<number, SavedDay['candidates'][number]>) =>
+  unique(added) && added.every(id => !saved.includes(id)) && !visitsRepeatVenue([...new Set(saved), ...added], venues);
+
+function unsupportedRepeat(day: SavedDay) {
+  return original(day).some((id, i, all) => {
+    if (all.indexOf(id) === i) return false;
+    const refs = day.saved.stops.filter(stop => stop.ref === venueRef(id));
+    return refs.some((stop, n) => stop.kind !== 'fixed' || stop.start == null || stop.end == null ||
+      (n > 0 && (refs[n - 1].end ?? Infinity) >= stop.start));
+  });
+}
 
 export function decodeRanking(reply: Record<string, unknown>, day: SavedDay, ids: number[]): Ranking | null {
   const { ranked, orders } = reply ?? {};
@@ -33,8 +44,8 @@ function retains(day: SavedDay, visits: Visits, additions: number[]) {
 
 export function exactAdditions(day: SavedDay, validation: Validation, ids: number[]) {
   const all = [...original(day), ...ids];
-  return ids.length > 0 && ids.length <= 8 && unique(all) && all.length <= MAX_DRAFT_STOPS &&
-    !visitsRepeatVenue(all, new Map(day.candidates.map(c => [c.id, c]))) &&
+  return ids.length > 0 && ids.length <= 8 && all.length <= MAX_DRAFT_STOPS && !unsupportedRepeat(day) &&
+    eligibleGroup(original(day), ids, new Map(day.candidates.map(c => [c.id, c]))) &&
     !validation.skipped.length && !validation.blockers.length && !!validation.proposed?.road &&
     validation.proposed.arrival <= validation.policy.target && retains(day, validation.proposed.stops, ids);
 }
@@ -65,7 +76,8 @@ export function smartChoices(context: DraftRoadContext, protectedConflict?: stri
   const base = validateDailyDraft(context, flexible(day).map(id => ({ id, preference: null })), undefined, true);
   const conflicts = [...(protectedConflict ? [protectedConflict] : []), ...base.blockers, ...base.skipped.map(s =>
     (day.candidates.find(c => c.id === s.id)?.name || '#' + s.id) + ' — ' + s.reason)];
-  if (!unique(ids) || ids.length >= MAX_DRAFT_STOPS) conflicts.push('The saved visits repeat or reach the daily stop limit.');
+  if (unsupportedRepeat(day)) conflicts.push('The repeated saved visits need distinct, verified time slots.');
+  if (ids.length >= MAX_DRAFT_STOPS) conflicts.push('The saved day has reached the daily stop limit.');
   if (!base.saved.road) conflicts.push('The saved route needs complete road and via evidence.');
   if (day.fixed.some(f => !day.candidates.find(c => c.id === f.id && (c.windows.length || c.bookedAdmission)))) {
     conflicts.push('A fixed visit needs a verified window.');
@@ -77,12 +89,30 @@ export function smartChoices(context: DraftRoadContext, protectedConflict?: stri
   const available: typeof candidates = [];
   const venues = new Map(day.candidates.map(c => [c.id, c]));
   if (!conflicts.length) for (const c of candidates) {
-    if (visitsRepeatVenue([...ids, ...available.map(a => a.id), c.id], venues)) continue;
+    if (!eligibleGroup(ids, [...available.map(a => a.id), c.id], venues)) continue;
     if (planSmart(context, [c.id], 1).selected.length) available.push(c);
     if (available.length === 8) break;
   }
   if (!available.length && !conflicts.length) conflicts.push('No additional visit fits the saved stops, opening hours and arrival margin on this date.');
   return { available, conflicts, base };
+}
+
+export function smartGroupConstraint(context: DraftRoadContext, ids: number[], target: number) {
+  const { day } = context;
+  if (original(day).length + ids.length > MAX_DRAFT_STOPS) return `The selection exceeds the daily limit of ${MAX_DRAFT_STOPS} sightseeing stops.`;
+  const venue = new Map(day.candidates.map(candidate => [candidate.id, candidate]));
+  const fixedMinutes = day.saved.stops.filter(stop => stop.kind === 'fixed' && stop.start != null && stop.end != null)
+    .reduce((minutes, stop) => minutes + stop.end! - stop.start!, 0);
+  const editable = [...flexible(day), ...ids];
+  if (fixedMinutes + editable.reduce((minutes, id) => minutes + (venue.get(id)?.duration ?? 0), 0) > target - day.start) {
+    return 'Visit time alone exceeds the available day before the arrival target.';
+  }
+  const stops = (visits: number[]) => visits.map(id => ({ id, preference: venue.get(id)?.preference ?? null }));
+  const end = createDailyScheduleEvaluator(context, new Set(), true)(stops(flexible(day)), stops(ids), ids.length, day.deadline);
+  if (end && end.arrival > target && retains(day, end.visits, ids)) {
+    return `A route fits before the cutoff but uses the protected arrival margin. It reaches the destination ${end.arrival - target} minutes after the target.`;
+  }
+  return 'No order met the saved stops, opening windows, road legs and arrival target during the search.';
 }
 
 // Keep a small frontier for each number of insertions. Only a complete final validation can become a review.
@@ -107,8 +137,7 @@ export function planSmart(context: DraftRoadContext, ids: number[], target: numb
       seen.add(key);
       remaining--;
       const selected = order.filter(id => ids.includes(id));
-      if (selected.length !== depth || !unique([...saved, ...selected]) ||
-        visitsRepeatVenue([...saved, ...selected], catalogue)) return;
+      if (selected.length !== depth || !eligibleGroup(saved, selected, catalogue)) return;
       const result = evaluate(asStops(order));
       if (!result?.road || !retains(day, result.visits, selected)) return;
       const stability = result.visits.reduce((total,v) => {
@@ -129,25 +158,11 @@ export function planSmart(context: DraftRoadContext, ids: number[], target: numb
     best = frontier[0];
   }
   const targetCount = Math.min(target, ids.length, MAX_DRAFT_STOPS - saved.length);
-  if (targetCount > (best?.selected.length ?? 0) && targetCount <= 8) {
-    // A useful temporary detour can be pruned from the small beam. Try the selected IDs jointly
-    // before falling back to a subset. Limit shortlist combinations so suggestions stay responsive.
-    const combinations: number[][] = [];
-    function collect(offset: number, group: number[]) {
-      if (combinations.length >= 12) return;
-      if (group.length === targetCount) {
-        combinations.push(group);
-        return;
-      }
-      for (let i = offset; i <= ordered.length - (targetCount - group.length); i++) {
-        collect(i + 1, [...group, ordered[i]]);
-      }
-    }
-    collect(0, []);
-    for (const selected of combinations) {
-      if (!unique([...saved, ...selected]) || visitsRepeatVenue([...saved, ...selected], catalogue)) continue;
-      const fit = evaluate(asStops(keep), asStops(selected));
-      if (!fit?.road || !retains(day, fit.visits, selected)) continue;
+  if (targetCount > (best?.selected.length ?? 0) && ordered.length <= 8 && eligibleGroup(saved, ordered, catalogue)) {
+    // Search the whole shortlist at once so lower-ranked groups can share the same route search.
+    const fit = evaluate(asStops(keep), asStops(ordered), targetCount);
+    const selected = ordered.filter(id => fit?.visits.some(stop => stop.id === id));
+    if (fit?.road && selected.length === targetCount && retains(day, fit.visits, selected)) {
       const order = fit.visits.filter(stop => stop.kind === 'visit').map(stop => stop.id!);
       const checked = validateDailyDraft(context, asStops(order), undefined, true);
       if (exactAdditions(day, checked, selected)) return { validation: checked, selected };

@@ -21,6 +21,15 @@ const place = (name: string | null | undefined) => String(name ?? '').split('|')
 const key = (name: string | null | undefined) => place(name).toLowerCase().replace(/\s+/g, ' ');
 const needsAdmission = /\b(safari|boat(?:ing| ride| cruise)|show|performance|sound and light|kathakali|kalaripayattu|ropeway|trek)\b/i;
 
+type LinkedBooking = { route_hotspot_ID: number; hotspot_ID: number; activity_start_time: Date | null; activity_end_time: Date | null };
+export function nestedBookingMatches(visit: Pick<dvi_itinerary_route_hotspot_details,
+  'route_hotspot_ID' | 'hotspot_ID' | 'hotspot_start_time' | 'hotspot_end_time'>, booking: LinkedBooking) {
+  if (visit.route_hotspot_ID !== booking.route_hotspot_ID || visit.hotspot_ID !== booking.hotspot_ID) return false;
+  const from = clock(visit.hotspot_start_time), to = clock(visit.hotspot_end_time);
+  const starts = clock(booking.activity_start_time), ends = clock(booking.activity_end_time);
+  return from !== null && to !== null && starts !== null && ends !== null && from <= starts && starts < ends && ends <= to;
+}
+
 export function withVenueRestrictions(day: SavedDay, restrictions: VenueRestrictions): SavedDay {
   const blocked = day.fixed.filter(stop => restrictions.get(stop.id)?.routingHold);
   return { ...day, blockers: [...new Set([...day.blockers, ...blocked.map(stop => `Coordinates for saved commitment ${stop.name} need review.`)])],
@@ -76,7 +85,7 @@ export class DailyOptimizationContextService {
 
     const date = previewDate ?? facts.date;
     const routeKey = hotspotRouteKey(route.location_name, route.next_visiting_location);
-    const [rows, vias, catalogue, storedRoute, vehicles, prior] = await Promise.all([
+    const [rows, vias, catalogue, storedRoute, vehicles, prior, linkedBookings] = await Promise.all([
       this.db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_route_ID: evidence.routeId, itinerary_plan_ID: planId, ...active },
         orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }] }),
       this.db.dvi_itinerary_via_route_details.findMany({ where: { itinerary_route_ID: evidence.routeId, itinerary_plan_ID: planId, ...active },
@@ -89,6 +98,12 @@ export class DailyOptimizationContextService {
       this.db.dvi_stored_locations.findUnique({ where: { location_ID: route.location_id } }),
       this.db.dvi_itinerary_plan_vehicle_details.count({ where: { itinerary_plan_id: planId, ...active } }),
       this.db.dvi_approved_hotspot_day_plans.findUnique({ where: { route_key: routeKey } }),
+      preserveSavedVisits && date === facts.date && facts.savedActivities.length
+        ? this.db.dvi_itinerary_route_activity_details.findMany({
+          where: { itinerary_plan_ID: planId, itinerary_route_ID: evidence.routeId, ...active },
+          select: { route_hotspot_ID: true, hotspot_ID: true, activity_ID: true, activity_start_time: true, activity_end_time: true },
+        })
+        : [],
     ]);
     const approved = vias.length ? [] : approvedStops(prior?.stops) ?? [];
     const approvedPreferences = new Map(approved.flatMap(stop =>
@@ -166,7 +181,10 @@ export class DailyOptimizationContextService {
 
     const master = new Map(catalogue.map(item => [item.hotspot_ID, item]));
     const nameFor = (id: number) => place(master.get(id)?.hotspot_name) || `Hotspot ${id}`;
-    const savedIds = new Set(rows.filter(row => row.item_type === 4 && row.hotspot_ID > 0).map(row => row.hotspot_ID));
+    const savedVisits = rows.filter(row => row.item_type === 4 && row.hotspot_ID > 0);
+    const savedIds = new Set(savedVisits.map(row => row.hotspot_ID));
+    const repeatedIds = new Set(savedVisits.filter((row, index) =>
+      savedVisits.findIndex(other => other.hotspot_ID === row.hotspot_ID) !== index).map(row => row.hotspot_ID));
     const fixed: FixedStop[] = [];
     function lock(id: number, name: string, from: number | null, to: number | null) {
       if (id < 1 || from === null || to === null || from >= to) {
@@ -176,15 +194,15 @@ export class DailyOptimizationContextService {
       if (preserveSavedVisits && fixed.some(stop => stop.id === id && stop.start === from && stop.end === to)) return;
       fixed.push({ ref: venueRef(id), id, name, start: from, end: to });
     }
-    for (const row of rows.filter(row => row.item_type === 4 && row.hotspot_plan_own_way === 1)) {
+    for (const row of savedVisits.filter(row => row.hotspot_plan_own_way === 1 || (preserveSavedVisits && repeatedIds.has(row.hotspot_ID)))) {
       lock(row.hotspot_ID, nameFor(row.hotspot_ID), clock(row.hotspot_start_time), clock(row.hotspot_end_time));
     }
     for (const activity of facts.savedActivities) {
       const from = wallClock(activity.start), to = wallClock(activity.end);
-      const covering = preserveSavedVisits && from !== null && to !== null && from < to
-        ? rows.filter(row => row.item_type === 4 && row.hotspot_ID === activity.hotspotId &&
-          row.hotspot_start_time && row.hotspot_end_time && clock(row.hotspot_start_time)! <= from && clock(row.hotspot_end_time)! >= to)
-        : [];
+      const covering = preserveSavedVisits ? savedVisits.filter(visit => linkedBookings.some(booking =>
+        booking.activity_ID === activity.activityId && booking.hotspot_ID === activity.hotspotId &&
+        clock(booking.activity_start_time) === from && clock(booking.activity_end_time) === to &&
+        nestedBookingMatches(visit, booking))) : [];
       const visit = covering.length === 1 ? covering[0] : undefined;
       lock(activity.hotspotId, visit ? nameFor(activity.hotspotId) : activity.name || nameFor(activity.hotspotId),
         visit ? clock(visit.hotspot_start_time) : from, visit ? clock(visit.hotspot_end_time) : to);
@@ -236,8 +254,13 @@ export class DailyOptimizationContextService {
       const needsBooking = needsAdmission.test(`${row.hotspot_name ?? ''} ${row.hotspot_type ?? ''}`);
       const bookings = facts.savedActivities.filter(activity => activity.hotspotId === id &&
         wallClock(activity.start) !== null && wallClock(activity.end) !== null);
-      const bookedAdmission = recordedAdmissions.has(id) || (date === facts.date && bookings.length > 0 && fixed.filter(stop => stop.id === id)
-        .every(stop => bookings.some(activity => wallClock(activity.start)! <= stop.start && wallClock(activity.end)! >= stop.end)));
+      const kept = fixed.filter(stop => stop.id === id);
+      const verifiedNestedAdmission = preserveSavedVisits && kept.length > 0 && kept.every(stop =>
+        savedVisits.some(visit => visit.hotspot_ID === id && clock(visit.hotspot_start_time) === stop.start &&
+          clock(visit.hotspot_end_time) === stop.end && linkedBookings.some(booking => nestedBookingMatches(visit, booking))));
+      const bookedAdmission = recordedAdmissions.has(id) || verifiedNestedAdmission ||
+        (date === facts.date && bookings.length > 0 && kept.every(stop =>
+          bookings.some(activity => wallClock(activity.start)! <= stop.start && wallClock(activity.end)! >= stop.end)));
       const option = shortlist.find(item => item.candidate.hotspotId === id);
       const preference = approvedPreferences.get(id) ??
         (windows.length && windows.every(w => w.end <= 720) ? 'morning' :
