@@ -5,6 +5,7 @@ import { SmartAddController } from '../src/modules/itineraries/smart-add.control
 import { commitmentConflict, decodeRanking, exactAdditions, planSmart, smartChoices } from '../src/modules/itineraries/services/smart-add-planner';
 import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import { smartAddEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
+import { recoverSavedViaStops } from '../src/modules/itineraries/services/saved-via-evidence';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 import { ItineraryApprovalService } from '../src/modules/itineraries/services/itinerary-approval.service';
 
@@ -48,6 +49,58 @@ test('missing roads, closures, split windows, last entry, unconfirmed admission,
   day.candidates[6].routingHold = true;
   assert.deepEqual(smartChoices(dailyRoadEligibility(day, roads)).available.map(c=>c.id), [8]);
   assert.equal(smartChoices(dailyRoadEligibility(day, null)).available.length, 0);
+});
+
+test('a saved visit at a via verifies the waypoint without dropping saved visits or the arrival target', () => {
+  const { day, roads } = fixture();
+  const via = { ref: 'via1', name: 'Kanchipuram, Tamil Nadu, India', point: day.points[1].point };
+  day.vias = [via];
+  day.points.push(via);
+  roads.refs.push(via.ref);
+  roads.matrix.forEach(row => row.push([8, 3]));
+  roads.matrix.push(roads.refs.map((_, index) => index === roads.refs.length - 1 ? [0, 0] : [8, 3]));
+  const original = day.saved.stops;
+  const locations = new Map([[1, { hotspot_location: null, hotspot_to_location: 'Railway Station| KANCHIPURAM, Tamil Nadu, India' }]]);
+  const recover = () => recoverSavedViaStops(original, day.vias,
+    { visits: new Set(original), cityViaRefs: new Set([via.ref]), points: day.points, locations });
+  assert.match(smartChoices(dailyRoadEligibility(day, roads)).conflicts.join(), /complete road and via/);
+  const result = recover();
+  assert.deepEqual(result, recover());
+  assert.deepEqual(result.stops.map(stop => stop.ref), ['via1', 'h1', 'h2']);
+  assert.equal(result.stops[0].start, null);
+  assert.match(result.warnings.join(), /Kanchipuram/);
+  const context = dailyRoadEligibility({ ...day, saved: { ...day.saved, stops: result.stops } }, roads);
+  assert.ok(smartChoices(context).available.some(candidate => candidate.id === 3));
+  const fit = planSmart(context, [3], 1);
+  assert.ok(exactAdditions(context.day, fit.validation, [3]));
+  assert.deepEqual(fit.validation.proposed!.stops.filter(stop => stop.ref !== 'h3').map(stop => stop.ref), ['via1', 'h1', 'h2', 'end']);
+  assert.ok(fit.validation.proposed!.arrival <= fit.validation.policy.target);
+  assert.deepEqual(original.map(stop => stop.ref), ['h1', 'h2']);
+});
+
+test('via recovery requires nearby, unambiguous saved visits in configured order', () => {
+  const { day } = fixture();
+  const saved = day.saved.stops;
+  const [first, second, far] = [day.points[1], day.points[2], day.points[8]];
+  const via1 = { ...first, ref: 'via1', name: 'First city' };
+  const via2 = { ...second, ref: 'via2', name: 'Second city' };
+  const locations = new Map([
+    [1, { hotspot_location: via1.name, hotspot_to_location: null }],
+    [2, { hotspot_location: null, hotspot_to_location: via2.name }],
+  ]);
+  const recover = (vias: typeof day.vias, evidence = new Set(saved), stops = saved,
+    cityViaRefs = new Set(vias.map(via => via.ref))) =>
+    recoverSavedViaStops(stops, vias, { visits: evidence, cityViaRefs, points: day.points, locations });
+  assert.deepEqual(recover([via1, via2]).stops.map(stop => stop.ref), ['via1', 'h1', 'via2', 'h2']);
+  assert.equal(recover([via2, via1]).stops, saved);
+  assert.equal(recover([via1, { ...via1, ref: 'via2' }]).stops, saved);
+  assert.equal(recover([{ ...via1, point: far.point }]).stops, saved);
+  assert.equal(recover([{ ...via1, point: null }]).stops, saved);
+  assert.equal(recover([via1], new Set(saved), saved, new Set()).stops, saved);
+  assert.equal(recover([via1], new Set()).stops, saved);
+  const explicit = [{ ref: 'via1', name: via1.name, kind: 'via' as const, start: 550, end: 550 }, ...saved];
+  assert.equal(recover([via1], new Set(saved), explicit).stops, explicit);
+  assert.deepEqual(recover([via1, via2], new Set(saved), explicit).stops.map(stop => stop.ref), ['via1', 'h1', 'via2', 'h2']);
 });
 
 test('fixed visit stays put and a feasible subset never validates for the full request', () => {
