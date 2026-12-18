@@ -127,7 +127,8 @@ function prepare(input: WholeTripInput, budget: number) {
  * competes with moving an original visit and filling its vacancy. After assigning the
  * winning pairs, fill the remaining windows jointly across the trip, one visit at a time.
  */
-export function planPass(inputs: WholeTripInput[], options: { requestedId?: number; onlyAdd?: boolean } = {}): WholeTripDay[] {
+export function planPass(inputs: WholeTripInput[], options: { requestedId?: number; onlyAdd?: boolean } = {},
+  originalInputs = inputs): WholeTripDay[] {
   const budget = Math.max(100, Math.min(1200, Math.floor(10000 / Math.max(1, inputs.length))));
   const days = inputs.map(input => prepare(input, budget));
   type Day = typeof days[number];
@@ -137,6 +138,8 @@ export function planPass(inputs: WholeTripInput[], options: { requestedId?: numb
   }
   const identity = (id: number) => venueIds.get(id) ?? reviewedSightseeingVenue(id) ?? id;
   const used = new Set(days.flatMap(d => [...d.ids, ...d.day.fixed.map(s => s.id)]).map(identity));
+  const movable = (d: Day, id: number) => !d.locked.has(id) &&
+    !days.some(other => other !== d && other.ids.some(v => identity(v) === identity(id)));
   const dates = new Map<number, Day[]>();
   for (const d of days) if (!d.reason) for (const c of d.market) {
     if (!dates.has(c.id)) dates.set(c.id, []);
@@ -158,12 +161,13 @@ export function planPass(inputs: WholeTripInput[], options: { requestedId?: numb
 
   // Reserve opportunities on days that cannot accept a visit without moving one away.
   const initial = new Map(days.map(d => [d, d.saved ? additions(d,d.saved) : []]));
-  const moves: { from: Day; to: Day; receive: Route; release: Route; gain: number; addition?: number }[] = [];
+  type Move = { from: Day; to: Day; receive: Route; release: Route; gain: number; addition?: number };
+  const moves: Move[] = [];
   if (!options.onlyAdd) for (const from of days) {
     if (from.reason) continue;
     for (const { id } of from.original) {
       // A saved repeat may have distinct commitments. Never collapse those records onto one date.
-      if (from.locked.has(id) || days.some(d => d !== from && d.ids.some(other => identity(other) === identity(id)))) continue;
+      if (!movable(from,id)) continue;
       const remaining = from.original.filter(s => s.id !== id);
       const released = from.fit(remaining);
       if (!released) continue;
@@ -192,6 +196,48 @@ export function planPass(inputs: WholeTripInput[], options: { requestedId?: numb
       }
     }
   }
+  // At a local optimum, an exchange can make room for one more visit even
+  // when neither day can accept a one-way move. Both halves must pass fit()
+  // and the same mapped validation as ordinary moves. Never exchange just to
+  // reorder visits. Keep the existing per-day evaluation budget.
+  if (!moves.length && !options.onlyAdd && !options.requestedId &&
+      !inputs.some(input => input.checkInsertion) && !days.some(d => initial.get(d)!.length)) {
+    const exchanges = new Map<string,Move & {displaced: number}>();
+    const datesBefore = new Map(originalInputs.flatMap(({context:{day}}) =>
+      day.saved.stops.filter(s => s.kind === 'visit').map(s => [identity(Number(s.ref.slice(1))),day.day] as const)));
+    const displaced = (d: Day, route: Route) => route.order.filter(s => {
+      const prior = datesBefore.get(identity(s.id));
+      return prior != null && prior !== d.day.day;
+    }).length;
+    for (const from of days) {
+      if (!from.saved || !from.market.some(c => !used.has(identity(c.id)))) continue;
+      for (const {id} of from.original) {
+        if (!movable(from,id)) continue;
+        const targets = (dates.get(id) ?? []).filter(d => d !== from && d.saved && !d.locked.has(id))
+          .sort((a,b) => Math.abs(a.day.day-from.day.day) - Math.abs(b.day.day-from.day.day));
+        for (const to of targets.slice(0,8)) for (const other of to.original) {
+          if (from.locked.has(other.id) || !movable(to,other.id)) continue;
+          const swapped = from.insert(from.original.filter(s => s.id !== id),other.id);
+          if (!swapped) continue;
+          const receive = to.insert(to.original.filter(s => s.id !== other.id),id);
+          if (!receive) continue;
+          const change = additions(from,swapped)[0];
+          if (!change) continue;
+          const gain = change.gain + from.saved.cost + to.saved!.cost - swapped.cost - receive.cost - 12;
+          if (gain <= 0) continue;
+          // For the same added venue and pair of dates, prefer changing fewer
+          // original visit dates. A stop added in a trial is not a commitment.
+          const key = [from.day.day,to.day.day,identity(change.id)].join('/');
+          const move = {from,to,receive,release:change.route,gain,addition:change.id,
+            displaced:displaced(from,change.route) + displaced(to,receive)};
+          const best = exchanges.get(key);
+          if (!best || move.displaced < best.displaced || (move.displaced === best.displaced && gain > best.gain))
+            exchanges.set(key,move);
+        }
+      }
+    }
+    moves.push(...exchanges.values());
+  }
   const paired = new Set<Day>();
   for (const m of moves.sort((a,b) => b.gain - a.gain)) {
     if (paired.has(m.from) || paired.has(m.to) || (m.addition != null && used.has(identity(m.addition)))) continue;
@@ -216,7 +262,11 @@ export function planPass(inputs: WholeTripInput[], options: { requestedId?: numb
   }
   return days.map(d => {
     const result = { day: d.day.day, order: d.original, skipped: d.skipped(d.current) };
-    if (!d.current || key(d.current.order) === key(d.original)) {
+    // A base rebuild can leave a long estimated transfer. When the measured
+    // schedule meets the target, verify it even if the visit order is unchanged.
+    const retime = d.day.saved.arrival != null && d.day.saved.arrival > d.base.policy.target &&
+      d.original.some(s => !d.locked.has(s.id)) && !options.onlyAdd && !options.requestedId;
+    if (!d.current || (!retime && key(d.current.order) === key(d.original))) {
       const {direct,policy} = d.base;
       const blocked = d.base.skipped[0];
       const visit = blocked && d.day.candidates.find(c => c.id === blocked.id);
@@ -255,7 +305,7 @@ export function optimizeWholeTrip(inputs: WholeTripInput[], options: Parameters<
       }]);
       return {...input,context:{...input.context,day:{...day,saved:{...day.saved,stops,arrival:next.arrival}}}};
     });
-    pass = planPass(working,options);
+    pass = planPass(working,options,inputs);
     for (const [i,d] of pass.entries()) if (d.validation) {
       result[i] = {...d,validation:validateDailyDraft(inputs[i].context,d.order,undefined,true)};
     }

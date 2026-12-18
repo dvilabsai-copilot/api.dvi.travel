@@ -1577,7 +1577,7 @@ const shouldRebuildTimeline =
           )
         : oldRoutes;
 
-let retimedRouteId: number | undefined;
+const retimedRouteIds = new Set<number>();
 if (!shouldRebuildRouteData && itineraryStartTimeChanged) {
   const firstRoute = await tx.dvi_itinerary_route_details.findFirst({
     where: {
@@ -1596,7 +1596,7 @@ if (!shouldRebuildRouteData && itineraryStartTimeChanged) {
   });
 
   if (firstRoute && persistedStartTime) {
-    retimedRouteId = firstRoute.itinerary_route_ID;
+    retimedRouteIds.add(firstRoute.itinerary_route_ID);
     await tx.dvi_itinerary_route_details.update({
       where: {
         itinerary_route_ID: firstRoute.itinerary_route_ID,
@@ -1628,7 +1628,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
   });
 
   if (lastRoute && persistedEndTime) {
-    retimedRouteId = lastRoute.itinerary_route_ID;
+    retimedRouteIds.add(lastRoute.itinerary_route_ID);
     const [endHour, endMinute, endSecond] =
       persistedEndTime.split(':').map((value) => Number(value || 0));
 
@@ -2163,39 +2163,41 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       opStart2 = Date.now();
 
       const acceptedVisits = generation?.recordReasons ? new Map<string,string>() : undefined;
-      // A change to one travel time only invalidates that endpoint's base timeline.
-      // Rebuilding every day here would discard decisions outside the optimizer's scope.
+      // Retiming both endpoints still leaves the intervening timelines intact.
+      // Rebuild each affected route once, then run one coordinated optimization.
       const timeOnly = protectingEdit && !shouldRebuildRouteData && !shouldRebuildHotelRows &&
         !exploreDestinationEdit && !earlyArrivalChanged && !vehicleSelectionChanged &&
-        itineraryStartTimeChanged !== itineraryEndTimeChanged;
-      const scopeToRouteId = scopedExploreRouteId ?? (timeOnly ? retimedRouteId : undefined);
+        retimedRouteIds.size > 0;
+      const rebuildScopes = timeOnly ? [...retimedRouteIds] : [scopedExploreRouteId];
       let airportPickupWarnings: string[] = [];
       if (shouldRebuildTimeline) {
         hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
-        const rebuild = await this.hotspotEngine.rebuildRouteHotspots(
-          tx,
-          planId,
-          scopedExploreRouteId ? existingHotspotsWithDates.filter(row =>
-            row.itinerary_route_ID !== scopedExploreRouteId || row.hotspot_plan_own_way === 1,
-          ) : existingHotspotsWithDates,
-          {
-            osrmRouteCache: hotspotBuild.osrmRouteCache,
-            acceptedVisits,
-            scopeToRouteId,
-            allowAirportPickupWarnings: true,
-            ...(scopedExploreRouteId ? { preserveExistingHotspots: false } : {}),
-          },
-        ).catch((error: unknown) => {
-          const lastSavedQuoteId = String(previousRoutePlan?.itinerary_quote_ID ?? '').trim();
-          if (!(error instanceof ItineraryLunchConflict) || !isPlanUpdate || !lastSavedQuoteId ||
-            previousRoutePlan.deleted !== 0 || previousRoutePlan.status !== 1 || previousRoutePlan.quotation_status !== 0) {
-            throw error;
-          }
-          throw new ItineraryLunchConflict(error.message, { planId: existingPlanId, quoteId: lastSavedQuoteId });
-        });
-        airportPickupWarnings = rebuild.warnings
-          .filter(warning => warning.code === 'AIRPORT_PICKUP_WARNING')
-          .map(warning => warning.message);
+        for (const scopeToRouteId of rebuildScopes) {
+          const rebuild = await this.hotspotEngine.rebuildRouteHotspots(
+            tx,
+            planId,
+            scopedExploreRouteId ? existingHotspotsWithDates.filter(row =>
+              row.itinerary_route_ID !== scopedExploreRouteId || row.hotspot_plan_own_way === 1,
+            ) : existingHotspotsWithDates,
+            {
+              osrmRouteCache: hotspotBuild.osrmRouteCache,
+              acceptedVisits,
+              scopeToRouteId,
+              allowAirportPickupWarnings: true,
+              ...(scopedExploreRouteId ? { preserveExistingHotspots: false } : {}),
+            },
+          ).catch((error: unknown) => {
+            const lastSavedQuoteId = String(previousRoutePlan?.itinerary_quote_ID ?? '').trim();
+            if (!(error instanceof ItineraryLunchConflict) || !isPlanUpdate || !lastSavedQuoteId ||
+              previousRoutePlan.deleted !== 0 || previousRoutePlan.status !== 1 || previousRoutePlan.quotation_status !== 0) {
+              throw error;
+            }
+            throw new ItineraryLunchConflict(error.message, { planId: existingPlanId, quoteId: lastSavedQuoteId });
+          });
+          airportPickupWarnings.push(...rebuild.warnings
+            .filter(warning => warning.code === 'AIRPORT_PICKUP_WARNING')
+            .map(warning => warning.message));
+        }
         const cleanedManualVisitCount = await finalizeRebuiltHotspotVisits(
           tx,
           planId,
@@ -2213,7 +2215,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       }
       if (generation && shouldRebuildTimeline && !viaSelectionChanged && !vehicleUsageRouteIds.length &&
           !houseboatPreferenceRouteIds.length) {
-        const affected = generationDays(routes, scopeToRouteId);
+        const affected = generationDays(routes, rebuildScopes.length === 1 ? rebuildScopes[0] : undefined);
         // Explicit Via choices specify the exact set. Do not add to or move from these days.
         const allowed = affected.filter(day => !normaliseViaSelectedHotspotIds(
           dto.routes?.[day-1]?.via_selected_hotspot_ids ?? oldRoutes[day-1]?.via_selected_hotspot_ids).length &&

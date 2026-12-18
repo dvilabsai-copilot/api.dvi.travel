@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { dailyRoadEligibility, validateDailyDraft } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import { flexibleMealContext, insertMeal, optimizeFlexibleMeals } from '../src/modules/itineraries/services/whole-trip-meals';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
-import { optimizeWholeTrip, type WholeTripInput } from '../src/modules/itineraries/services/whole-trip-optimizer';
+import { optimizeWholeTrip, planPass, type WholeTripInput } from '../src/modules/itineraries/services/whole-trip-optimizer';
 
 function sample(n: number, saved: number[], ids: number[], minutes: number, edit?: (d: SavedDay) => void): WholeTripInput {
   const refs = ['start', ...ids.map(id => 'h' + id), 'end'];
@@ -222,4 +222,48 @@ test('Learn includes stops excluded before routing without expanding the road ma
   const trial=optimizeWholeTrip([input])[0];
   assert.deepEqual(skippedVisits(input,[[],[1]],1,trial,false,760),input.context.day.skippedBeforeRouting);
   assert.deepEqual(input.context.roads?.refs,['start','h1','end']);
+});
+
+test('a two-way exchange must unlock an additional visit and respect locks on either day', () => {
+  const durations = (d: SavedDay) => {
+    for(const c of d.candidates) c.duration = c.id === 1 ? 90 : 45;
+  };
+  const a = sample(1,[1],[1,2,3],157,durations);
+  const b = sample(2,[2],[1,2],157,durations);
+  const run = () => ids(optimizeWholeTrip([a,b])).map(day => day.sort());
+  assert.deepEqual(run(),[[2,3],[1]]);
+  assert.deepEqual(run(),[[2,3],[1]]);
+  assert.deepEqual(ids(optimizeWholeTrip([a,b],{onlyAdd:true})),[[1],[2]]);
+  a.lockedIds=[1];
+  assert.deepEqual(run(),[[1],[2]]);
+  a.lockedIds=[];
+  b.lockedIds=[2];
+  assert.deepEqual(run(),[[1],[2]]);
+  b.lockedIds=[];
+  b.protectedReason='Manual selection';
+  assert.deepEqual(run(),[[1],[2]]);
+  assert.deepEqual(ids(optimizeWholeTrip([sample(1,[1],[1,2],157,durations),
+    sample(2,[2],[1,2],157,durations)])),[[1],[2]]);
+});
+
+test('a late estimate with unchanged order needs a measured fit and a movable visit', () => {
+  const day = sample(1,[1],[1],180,d => { d.saved.arrival=d.deadline; });
+  const retimed = optimizeWholeTrip([day])[0].validation;
+  assert.ok(retimed?.proposed && retimed.proposed.arrival <= retimed.policy.target);
+  day.lockedIds=[1];
+  assert.equal(optimizeWholeTrip([day])[0].validation,undefined);
+  day.lockedIds=[];
+  day.context.day.saved.arrival=600;
+  assert.equal(optimizeWholeTrip([day])[0].validation,undefined);
+});
+
+test('equivalent exchanges move the trial addition before displacing a second saved visit', () => {
+  const durations = (d: SavedDay) => {
+    for (const c of d.candidates) c.duration = c.id === 1 ? 90 : 45;
+  };
+  const a = sample(1,[1],[1,2,3,4],157,durations);
+  const original = sample(2,[2],[1,2,4],200,durations);
+  const trial = sample(2,[2,4],[1,2,4],200,durations);
+  const result = planPass([a,trial],{},[a,original]);
+  assert.deepEqual(ids(result).map(day => day.sort()),[[3,4],[1,2]]);
 });
