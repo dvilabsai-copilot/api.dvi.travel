@@ -139,7 +139,8 @@ export function proposedSmartAddRoadShapes(points: (TripPoint | null)[], request
 
 // Saved maps can display independent sections. Never use this for a proposed
 // schedule: approval requires a complete route through every required stop.
-export async function savedRoadShapes(points: (TripPoint | null)[], smart: boolean, request: typeof fetch = fetch) {
+export async function savedRoadShapes(points: (TripPoint | null)[], smart: boolean, request: typeof fetch = fetch,
+  unavailable?: (index: number) => void) {
   if (points.length < 2 || points.length > 60) return null;
   const dedicated = sightseeingRouteEndpoint();
   const routes = dedicated ? [dedicated, ...(smart ? defaultRouteEndpoints() : [])] : defaultRouteEndpoints();
@@ -162,6 +163,7 @@ export async function savedRoadShapes(points: (TripPoint | null)[], smart: boole
     if (shapes) result.splice(from, shapes.length, ...shapes);
     else if (missing !== undefined && missing >= 0 && from + missing < to) {
       const gap = from + missing;
+      unavailable?.(gap);
       if (gap - from >= 2) pending.push([from, gap]);
       if (to - gap > 2) pending.push([gap + 1, to]);
     }
