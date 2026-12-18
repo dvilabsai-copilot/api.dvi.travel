@@ -16,7 +16,7 @@ import { optimizeWholeTrip, type WholeTripInput } from './whole-trip-optimizer';
 import { flexibleMealContext, insertMeal, optimizeFlexibleMeals, type FlexibleMealDay } from './whole-trip-meals';
 import { tripCommitment, tripDay, tripRules, tripScope } from './whole-trip-policy';
 import { loadSettings, type TripSettings } from './whole-trip-settings';
-import type { SelectionInput } from './hotspot-selection-evidence';
+import { protectedSelectionDays, type SelectionInput } from './hotspot-selection-evidence';
 
 type Options = { costs: boolean; admin?: boolean; requestedId?: number; flexible?: boolean;
   generation?: boolean; allowedDays?: number[]; lockedByDay?: Record<number,number[]> };
@@ -176,6 +176,10 @@ export class WholeTripService {
     const excluded = new Set(state.routes.filter(r => r.status && !r.deleted)
       .flatMap(r => Array.isArray(r.excluded_hotspot_ids) ? r.excluded_hotspot_ids.map(n => identity(Number(n))) : []));
     const saved = all.timeline.filter(r => r.status === 1 && !r.deleted && r.item_type === 4);
+    // Generation has a pre-rebuild snapshot (empty on Create). Its newly built
+    // automatic rows have no source yet and must not be mistaken for legacy data.
+    const protection = opts.generation && opts.lockedByDay ? [] :
+      await protectedSelectionDays(this.db,trip,all.timeline.filter(r => r.status === 1 && !r.deleted));
     const preferred = [...new Set([...saved.map(r => r.hotspot_ID),...(opts.requestedId ? [opts.requestedId] : [])])];
     for (const fact of trip.context.travelDays) {
       checkTime();
@@ -197,8 +201,14 @@ export class WholeTripService {
       if (plan.transport_trip_type === 'transfer') reason = 'This transfer does not include sightseeing.';
       routeOnly.push(vehicleOnly);
       const context = await loadDailyRoadContext(day,false,{smartAdd:true,explainAll:opts.generation});
-      const lockedIds = [...(opts.lockedByDay?.[day.day] ?? []), ...here.filter(r =>
-        r.hotspot_plan_own_way || r.selection_locked).map(r => r.hotspot_ID),...day.fixed.map(f => f.id)];
+      if (here.some(r => r.hotspot_plan_own_way)) reason = 'Keeping the manually scheduled visits on this day.';
+      const locked = new Set([...(opts.lockedByDay?.[day.day] ?? []),
+        ...(protection.find(d => d.routeId === day.routeId)?.lockedIds ?? []),
+        ...here.filter(r => r.hotspot_plan_own_way || r.selection_locked).map(r => r.hotspot_ID),
+        ...day.fixed.map(f => f.id)].map(identity));
+      const lockedIds = day.candidates.filter(c => locked.has(identity(c.id))).map(c => c.id);
+      for (const row of here) if (locked.has(identity(row.hotspot_ID)) && !lockedIds.includes(row.hotspot_ID))
+        lockedIds.push(row.hotspot_ID);
       const preferredTime: Record<number,string> = {};
       const importance: Record<number,number> = {}, preferenceBonus: Record<number,number> = {};
       context.eligible = context.eligible.filter(c => {
@@ -274,11 +284,10 @@ export class WholeTripService {
       evidence.days.push({day:day.day,selected:final[i].map(id => {
         const c = context.eligible.find(v => v.id === id);
         const place = c ?? day.candidates.find(v => v.id === id);
-        const previous = original.findIndex(list => list.includes(id));
         const locked = lockedIds.includes(id);
         const area = place?.membership.includes('destination') ? 'at the destination' : 'along the route';
-        const why = locked ? 'Kept this fixed visit to protect its reserved place in the schedule.' : movedIn.includes(id) ?
-          'Moved from Day ' + (previous+1) + ' because the new slot fits both days while preserving the other visits.' :
+        const why = locked ? 'Kept this protected visit on its scheduled day.' : movedIn.includes(id) ?
+          'Placed on Day ' + day.day + ' because the full visit fits while preserving the other visits.' :
           added.includes(id) ? 'Added ' + area + ' because the full visit fits around the scheduled stops.' :
           'Kept the existing Day ' + day.day + ' visit ' + area + ' to preserve the scheduled stops.';
         const facts = visitFacts(place,c?.detourMinutes);

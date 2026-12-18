@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { approvalHash } from './itinerary-approval-state';
 import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
+import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { savedRouteStops } from './learn-route-map';
 import { TripAdvisorContextService } from './trip-advisor-context';
 
@@ -55,14 +56,13 @@ async function savedRows(tx: Tx, planId: number, routeId?: number) {
     orderBy: [{ itinerary_route_ID: 'asc' }, { hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }] });
 }
 
-/** Capture the committed schedule once before regeneration. Do not capture search trials. */
-export async function captureSelection(tx: Tx, planId: number, includeReasons = false): Promise<SelectionSnapshot | null> {
-  const plan = await tx.dvi_itinerary_plan_details.findUnique({ where: { itinerary_plan_ID: planId }, select: { itinerary_quote_ID: true } });
-  const quote = plan?.itinerary_quote_ID;
-  if (!quote) return null;
-  const rows = await savedRows(tx, planId);
-  if (!rows.length) return null;
-  const trip = await new TripAdvisorContextService(tx).load(quote, planId);
+type Trip = Awaited<ReturnType<TripAdvisorContextService['load']>>;
+const automaticSources = new Set(['auto','automatic','whole-trip','retained','moved']);
+export function automaticVisit(row: Pick<Row,'hotspot_plan_own_way'|'selection_locked'|'selection_source'>) {
+  return !row.hotspot_plan_own_way && !row.selection_locked && automaticSources.has(row.selection_source ?? '');
+}
+
+function snapshotDays(trip: Trip, rows: Row[]) {
   const days = trip.context.travelDays.flatMap((facts,i) => {
     const endpoints = trip.endpointSources[i];
     const routeId = endpoints.routeId;
@@ -76,11 +76,44 @@ export async function captureSelection(tx: Tx, planId: number, includeReasons = 
     const vias = facts.waypoints.map((v,j) => ({ ref: 'via' + (j+1), name: v.name ?? '', point: v.point }));
     const stops = savedRouteStops({ routeId, points, vias, route: { from: facts.from, to: facts.to } }, routeRows);
     const deadline = facts.routeDeadline ? Number(facts.routeDeadline.slice(0,2)) * 60 + Number(facts.routeDeadline.slice(3,5)) : null;
-    // An older visit without recorded origin is not safe to redistribute during an edit.
     const lockedIds = routeRows.filter(r => r.item_type === 4 && r.hotspot_ID > 0 &&
-      (r.hotspot_plan_own_way || r.selection_locked || !r.selection_source)).map(r => r.hotspot_ID);
+      !automaticVisit(r)).map(r => r.hotspot_ID);
     return [{ day: facts.day, routeId, lockedIds, timelineKey: timelineKey(routeRows), metrics: selectionMetrics(routeRows, deadline), stops }];
   });
+  return days;
+}
+
+// Resolve the same pre-rebuild locks for Edit and the read-only whole-trip preview.
+// A missing origin is only recoverable from an exact, unlocked parent selection.
+export async function protectedSelectionDays(tx: Tx, trip: Trip, rows: Row[]) {
+  const days = snapshotDays(trip, rows);
+  for (const current of days) {
+    const date = trip.context.travelDays.find(d => d.day === current.day)?.date;
+    if (!date || !current.lockedIds.length) continue;
+    const dayRows = rows.filter(r => r.itinerary_route_ID === current.routeId);
+    const visits = dayRows.filter(r => r.item_type === 4 && r.hotspot_ID > 0);
+    if (visits.some(v => v.selection_run_id || v.selection_source)) continue;
+    const prior = await inheritedDecisions(tx,trip.planId,current.day,new Date(date),dayRows,current);
+    if (!prior || prior.source !== 'whole-trip') continue;
+    current.lockedIds = visits.filter(row => {
+      const matches = prior.saved.selected.filter(s => s.id === row.hotspot_ID);
+      return matches.length !== 1 || matches[0].locked !== false ||
+        !automaticVisit({...row,selection_source:matches[0].source}) ||
+        !prior.automatic.has(row.hotspot_ID);
+    }).map(row => row.hotspot_ID);
+  }
+  return days;
+}
+
+/** Capture the committed schedule once before regeneration. Do not capture search trials. */
+export async function captureSelection(tx: Tx, planId: number, includeReasons = false): Promise<SelectionSnapshot | null> {
+  const plan = await tx.dvi_itinerary_plan_details.findUnique({ where: { itinerary_plan_ID: planId }, select: { itinerary_quote_ID: true } });
+  const quote = plan?.itinerary_quote_ID;
+  if (!quote) return null;
+  const rows = await savedRows(tx, planId);
+  if (!rows.length) return null;
+  const trip = await new TripAdvisorContextService(tx).load(quote, planId);
+  const days = includeReasons ? await protectedSelectionDays(tx,trip,rows) : snapshotDays(trip,rows);
   const snapshot: SelectionSnapshot = { quote, planId, days };
   if (includeReasons) {
     const reasons = new Map<string,string>();
@@ -135,6 +168,54 @@ function selectionFor(row: Row, name: string, decision?: Decision, source?: stri
     score: Number.isFinite(decision?.score) ? decision!.score! : null, evidence: decision?.evidence };
 }
 
+const venueId = (id: number) => reviewedSightseeingVenue(id) ?? id;
+
+// Describe only a genuine change of day between two saved routes. The base
+// generator's intermediate order is not a previously accepted itinerary.
+export function recordMoves(before: SelectionSnapshot, days: SelectionDay[]) {
+  const prior = before.days.flatMap(day => day.stops.flatMap(stop =>
+    stop.kind === 'visit' && stop.hotspotId ? [{venue:venueId(stop.hotspotId),day,stop}] : []));
+  const selected = days.flatMap(day => day.selected.map(visit => ({venue:venueId(visit.id),day,visit})));
+  for (const {venue,day,visit} of selected) {
+    if (visit.locked || selected.filter(v => v.venue === venue).length !== 1) continue;
+    const origins = prior.filter(v => v.venue === venue);
+    if (origins.length !== 1) continue;
+    const {day:origin,stop} = origins[0];
+    const from = days.find(d => d.day === origin.day);
+    const toBefore = before.days.find(d => d.day === day.day);
+    if (!from || from === day || !toBefore || stop.manual ||
+        origin.lockedIds?.some(id => venueId(id) === venue)) continue;
+    const oldArrival = origin.metrics.arrival, arrival = from.current.metrics.arrival;
+    const wait = toBefore.metrics.waitingMinutes, remaining = day.current.metrics.waitingMinutes;
+    const target = from.selected[0]?.evidence?.target;
+    const facts: string[] = [];
+    if (oldArrival != null && arrival != null && arrival < oldArrival) {
+      facts.push('Day ' + from.day + ' arrival is ' + (oldArrival-arrival) + ' min earlier (' +
+        clock(oldArrival) + ' to ' + clock(arrival) + ').');
+      if (typeof target === 'number' && arrival <= target && target < oldArrival)
+        facts.push('This restores the arrival margin before the ' + clock(target) + ' target.');
+    }
+    if (wait > remaining) facts.push('Day ' + day.day + ' waiting time falls from ' + wait + ' to ' + remaining + ' min.');
+    const end = day.current.metrics.arrival;
+    if (end != null && end === toBefore.metrics.arrival)
+      facts.push('Day ' + day.day + ' arrival stays at ' + clock(end) + '.');
+    const toTarget = visit.evidence?.target;
+    const meetsTargets = typeof target === 'number' && arrival != null && arrival <= target &&
+      typeof toTarget === 'number' && end != null && end <= toTarget;
+    const basis = 'Moved from Day ' + from.day + ' to Day ' + day.day +
+      (meetsTargets ? ' because the visit fits the new day and both routes meet their arrival targets.'
+        : ' in the revised schedule.');
+    const reason = [basis,...facts].join(' ');
+    visit.source = 'moved';
+    visit.reason = reason + (visit.evidence?.facts ?? '');
+    visit.evidence = {...visit.evidence,basis:'Kept the visit previously moved from Day ' + from.day + '.',
+      movement:{from:from.day,to:day.day,oldArrival,arrival,wait,remaining}};
+    const omitted = from.rejected.find(r => venueId(r.id) === venue);
+    if (omitted) omitted.reason = reason;
+    else from.rejected.push({id:stop.hotspotId!,name:stop.name,reason});
+  }
+}
+
 /** Caller owns the transaction. Only final active visit rows receive provenance. */
 export async function persistSelection(tx: Tx, planId: number, before: SelectionSnapshot | null, input: SelectionInput,
   allowedDays?: number[], acceptedVisits?: ReadonlyMap<string,string>) {
@@ -161,9 +242,10 @@ export async function persistSelection(tx: Tx, planId: number, before: Selection
         visits.push({ rowId: row.route_hotspot_ID, decision });
         return decision;
       });
-    const rejected = evidence?.rejected.filter(r => !selected.some(s => s.id === r.id)) ?? [];
+    const rejected = evidence?.rejected.filter(r => !selected.some(s => s.id === r.id)).map(r => ({...r})) ?? [];
     return { day: current.day, current, selected, rejected, ...(routeChanged(previous,current) ? { previous } : {}) };
   });
+  if (before && input.source === 'whole-trip') recordMoves(before,days);
   const result: SelectionResult = { source: input.source, version: input.version, days };
   const run = await tx.dvi_destination_planning_runs.create({ data: { kind: 'selection', scope: after.quote, actor_id: input.actor,
     context_hash: approvalHash(after), request: { planId }, result: JSON.parse(JSON.stringify(result)) }, select: { id: true } });
@@ -278,7 +360,7 @@ async function explainVisits(tx: Tx, selected: Selected[], rows: Row[], routeId:
 
 // An older revision could rebuild a day without copying its decision rows. Only reuse
 // evidence from the direct parent for the identical date, timeline, pins and manual flags.
-async function inheritedDecisions(tx: Tx, planId: number, day: number, date: Date, rows: Row[]) {
+async function inheritedDecisions(tx: Tx, planId: number, day: number, date: Date, rows: Row[], snapshot?: SelectionRoute) {
   const revision = await tx.dvi_itinerary_quote_revision.findUnique({where:{plan_id:planId},
     select:{parent_plan_id:true,original_plan_id:true,status:true}});
   if (!revision?.parent_plan_id || revision.status !== 'READY') return;
@@ -294,13 +376,15 @@ async function inheritedDecisions(tx: Tx, planId: number, day: number, date: Dat
   if (!id || !visits.every(v => v.selection_run_id === id) || timelineKey(priorRows) !== timelineKey(rows)) return;
   const run = await tx.dvi_destination_planning_runs.findFirst({where:{id,kind:'selection',scope:parent.quote_id,
     request:{path:'$.planId',equals:parent.plan_id}},select:{result:true}});
-  const saved = (run?.result as unknown as SelectionResult | undefined)?.days.find(d => d.day === day &&
+  const result = run?.result as unknown as SelectionResult | undefined;
+  const saved = result?.days.find(d => d.day === day &&
     d.current.routeId === previous.itinerary_route_ID && d.current.timelineKey === timelineKey(rows));
   if (!saved) return;
-  const current = (await captureSelection(tx,planId))?.days.find(d => d.day === day);
+  const current = snapshot ?? (await captureSelection(tx,planId))?.days.find(d => d.day === day);
   if (!current || current.stops.length < 2 || routeChanged(saved.current,current) || saved.current.stops.length < 2 ||
       current.stops.some((stop,i) => !!stop.manual !== !!saved.current.stops[i]?.manual)) return;
-  return {saved,quote:parent.quote_id,runId:id};
+  return {saved,quote:parent.quote_id,runId:id,source:result?.source,
+    automatic:new Set(visits.filter(automaticVisit).map(row => row.hotspot_ID))};
 }
 
 /** Read the latest matching save only. A subsequent manual rebuild invalidates its explanations. */

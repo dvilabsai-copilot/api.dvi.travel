@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { captureSelection, persistSelection, readSelection, selectionMetrics } from '../src/modules/itineraries/services/hotspot-selection-evidence';
+import { automaticVisit, captureSelection, persistSelection, protectedSelectionDays, readSelection, recordMoves, selectionMetrics } from '../src/modules/itineraries/services/hotspot-selection-evidence';
 import { approvalHash } from '../src/modules/itineraries/services/itinerary-approval-state';
 import { TripAdvisorContextService } from '../src/modules/itineraries/services/trip-advisor-context';
 import { readLearnRouteMap, savedRouteStops } from '../src/modules/itineraries/services/learn-route-map';
@@ -185,4 +185,77 @@ test('card and travel display use the reviewed name without changing saved route
   assert.equal(rows[0].name,raw);
   assert.equal(displayVenueSegments(rows,masters,(_,name)=>name),rows);
   assert.deepEqual(displayVenueSegments([],[],(_,name)=>name),[]);
+});
+
+test('a legacy visit is movable only with a matching unlocked automatic parent decision', async () => {
+  const trip:any={planId:3,endpointSources:[{routeId:9}],context:{travelDays:[{
+    day:1,date:'2026-12-26',start:{name:'A'},end:{name:'B'},waypoints:[],hotspots:[{id:34,name:'Temple'}],
+  }]}};
+  const rows:any[]=[row(1,3,540,550,34,'2'),row(2,4,550,610,34),row(3,5,610,660,0,'20')];
+  const parent=rows.map(r=>({...r,itinerary_route_ID:8,selection_run_id:77,selection_source:'retained',selection_locked:false}));
+  const decision={id:34,locked:false,source:'retained'};
+  let result:any, revision:any;
+  const db:any={
+    dvi_itinerary_quote_revision:{findUnique:async({where}:any)=>where.plan_id===3?revision:
+      {plan_id:2,original_plan_id:2,quote_id:'PARENT',status:'READY'}},
+    dvi_itinerary_route_details:{findFirst:async({where}:any)=>{
+      assert.equal(where.itinerary_route_date.toISOString().slice(0,10),'2026-12-26');
+      return {itinerary_route_ID:8};
+    }},
+    dvi_itinerary_route_hotspot_details:{findMany:async()=>parent},
+    dvi_destination_planning_runs:{findFirst:async({where}:any)=>{
+      assert.equal(where.scope,'PARENT'); assert.equal(where.id,77);
+      return {result};
+    }},
+  };
+  const current=async()=>(await protectedSelectionDays(db,trip,rows))[0];
+  const saved=await current();
+  assert.deepEqual(saved.lockedIds,[34]);
+  revision={status:'READY',original_plan_id:2,parent_plan_id:2};
+  result={source:'whole-trip',days:[{day:1,current:{...saved,routeId:8},selected:[decision]}]};
+  assert.deepEqual((await current()).lockedIds,[]);
+  for(const [obj,key,value] of [
+    [revision,'original_plan_id',4],[revision,'status','PENDING'],[decision,'locked',true],
+    [decision,'source','manual'],[result,'source','smart-add'],[rows[1],'selection_locked',true],
+    [rows[1],'hotspot_plan_own_way',1],[parent[1],'selection_locked',true],
+    [rows[1],'hotspot_start_time',at(555)],[trip.context.travelDays[0].hotspots[0],'point',{lat:9,lon:78}],
+  ] as const){
+    const old=obj[key]; obj[key]=value;
+    assert.deepEqual((await current()).lockedIds,[34],key);
+    obj[key]=old;
+  }
+  assert.deepEqual((await current()).lockedIds,[]);
+});
+
+test('manual, requested, unknown and explicitly locked rows stay protected', () => {
+  const auto={selection_locked:false,hotspot_plan_own_way:0,selection_source:'whole-trip'};
+  assert(automaticVisit(auto));
+  assert(!automaticVisit({...auto,selection_locked:true}));
+  assert(!automaticVisit({...auto,hotspot_plan_own_way:1}));
+  for(const source of [null,'requested','unknown','manual','fixed'])
+    assert(!automaticVisit({...auto,selection_source:source}));
+});
+
+test('Learn records both sides of a real move, without treating repeats as moves', () => {
+  const temple={kind:'visit',hotspotId:34,name:'Temple'};
+  const before:any={days:[
+    {day:1,stops:[temple],metrics:{arrival:1200}},
+    {day:2,stops:[],metrics:{waitingMinutes:77,arrival:1147}},
+  ]};
+  const days:any[]=[
+    {day:1,current:{metrics:{arrival:1128}},selected:[{id:1,evidence:{target:1180}}],rejected:[{id:34,reason:'Scheduled on Day 2.'}]},
+    {day:2,current:{metrics:{arrival:1147,waitingMinutes:1}},selected:[{id:34,evidence:{target:1180,facts:' 60 min.'}}],rejected:[]},
+  ];
+  for(const original of [[],[temple,temple],[{...temple,manual:true}]]){
+    const old=structuredClone(before);
+    old.days[0].stops=original;
+    recordMoves(old,days);
+    assert.equal(days[0].rejected[0].reason,'Scheduled on Day 2.');
+  }
+  recordMoves(before,days);
+  const reason=days[0].rejected[0].reason;
+  assert.match(reason,/Moved from Day 1 to Day 2.*72 min earlier.*19:40.*77 to 1 min.*19:07/);
+  assert.equal(days[1].selected[0].reason,reason+' 60 min.');
+  assert.equal(days[1].selected[0].source,'moved');
+  assert.equal(days[0].rejected.length,1);
 });
