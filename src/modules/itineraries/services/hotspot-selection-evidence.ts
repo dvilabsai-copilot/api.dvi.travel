@@ -36,7 +36,7 @@ function timelineKey(rows: Row[]) {
 
 export type SelectionRoute = { day: number; routeId: number; timelineKey: string; lockedIds?: number[];
   metrics: ReturnType<typeof selectionMetrics>; stops: ReturnType<typeof savedRouteStops> };
-export type SelectionSnapshot = { quote: string; planId: number; days: SelectionRoute[] };
+export type SelectionSnapshot = { quote: string; planId: number; days: SelectionRoute[]; priorReasons?: Map<string,string> };
 type Selected = Omit<Decision, 'score'> & { name: string; score: number | null; source: string; locked: boolean };
 export type SelectionDay = { day: number; previous?: SelectionRoute; current: SelectionRoute; selected: Selected[];
   rejected: SelectionInput['days'][number]['rejected'] };
@@ -56,7 +56,7 @@ async function savedRows(tx: Tx, planId: number, routeId?: number) {
 }
 
 /** Capture the committed schedule once before regeneration. Do not capture search trials. */
-export async function captureSelection(tx: Tx, planId: number): Promise<SelectionSnapshot | null> {
+export async function captureSelection(tx: Tx, planId: number, includeReasons = false): Promise<SelectionSnapshot | null> {
   const plan = await tx.dvi_itinerary_plan_details.findUnique({ where: { itinerary_plan_ID: planId }, select: { itinerary_quote_ID: true } });
   const quote = plan?.itinerary_quote_ID;
   if (!quote) return null;
@@ -81,7 +81,50 @@ export async function captureSelection(tx: Tx, planId: number): Promise<Selectio
       (r.hotspot_plan_own_way || r.selection_locked || !r.selection_source)).map(r => r.hotspot_ID);
     return [{ day: facts.day, routeId, lockedIds, timelineKey: timelineKey(routeRows), metrics: selectionMetrics(routeRows, deadline), stops }];
   });
-  return { quote, planId, days };
+  const snapshot: SelectionSnapshot = { quote, planId, days };
+  if (includeReasons) {
+    const reasons = new Map<string,string>();
+    const missing = new Set<string>();
+    for (const row of rows) {
+      if (row.item_type !== 4 || !row.selection_run_id || row.hotspot_plan_own_way) continue;
+      const key = row.itinerary_route_ID + '/' + row.hotspot_ID;
+      const reason = selectionBasis(row.selection_reason, row.selection_evidence);
+      if (reason) reasons.set(key,reason);
+      else missing.add(key);
+    }
+    // Older scoped edits overwrote the row with a retention placeholder. Only
+    // recover a documented decision from the same quote, plan, route and venue.
+    if (missing.size) {
+      const history = await tx.dvi_destination_planning_runs.findMany({ where: { kind:'selection',scope:quote,
+        request:{path:'$.planId',equals:planId} }, orderBy:{id:'desc'}, take:20, select:{result:true} });
+      for (const run of history) {
+        for (const d of (run.result as unknown as SelectionResult).days) for (const stop of d.selected) {
+          const key = d.current.routeId + '/' + stop.id;
+          const reason = typeof stop.evidence?.basis === 'string' ? stop.evidence.basis : selectionBasis(stop.reason);
+          if (reason && missing.delete(key)) reasons.set(key,reason);
+        }
+        if (!missing.size) break;
+      }
+    }
+    snapshot.priorReasons = reasons;
+  }
+  return snapshot;
+}
+
+// Carry the decision, never a previous arrival margin, wait or drive estimate.
+function selectionBasis(raw?: string | null, evidence?: string | null) {
+  if (evidence) {
+    try {
+      const basis = JSON.parse(evidence)?.basis;
+      if (typeof basis === 'string' && basis.trim()) return basis.replace(' The schedule allows time for the venue to open.', '');
+    } catch { /* Earlier rows may only have the human-readable reason. */ }
+  }
+  if (!raw || raw.startsWith('Retained from the planned itinerary.')) return;
+  const basis = raw.split(' Mapped arrival ')[0]
+    .replace(' The schedule allows time for the venue to open.', '');
+  if (basis === 'Added a destination visit.') return 'Kept the destination visit added by the optimizer to preserve the existing schedule.';
+  if (basis === 'Added a visit along the route.') return 'Kept the en-route visit added by the optimizer to preserve the existing schedule.';
+  return basis;
 }
 
 function selectionFor(row: Row, name: string, decision?: Decision, source?: string): Selected {
@@ -108,7 +151,12 @@ export async function persistSelection(tx: Tx, planId: number, before: Selection
         const decision = selectionFor(row, name, evidence?.selected.find(s => s.id === row.hotspot_ID), input.source);
         if (decision.source === 'retained' && !decision.locked) {
           const accepted = acceptedVisits?.get(current.routeId + '/' + row.hotspot_ID);
-          if (accepted) decision.reason = accepted;
+          const prior = previous && before?.priorReasons?.get(previous.routeId + '/' + row.hotspot_ID);
+          const basis = accepted ?? prior;
+          if (basis) {
+            decision.reason = basis + (decision.evidence?.facts ?? '');
+            if (decision.evidence) decision.evidence = {...decision.evidence,basis};
+          }
         }
         visits.push({ rowId: row.route_hotspot_ID, decision });
         return decision;
@@ -159,11 +207,18 @@ async function explainVisits(tx: Tx, selected: Selected[], rows: Row[], routeId:
       }
       const venue = venues.find(v => v.hotspot_ID === visit.id);
       if (venue && date && end > start) {
-        const hours = sightseeingOperatingWindows(venue,timings.filter(t => t.hotspot_ID === visit.id),
-          date.toISOString().slice(0,10),verified.find(v => v.hotspot_id === visit.id));
-        const window = hours.windows.find(w => start >= w.start && end <= w.end);
+        const dateKey = date.toISOString().slice(0,10);
+        // The whole-trip planner also applies approved destination reviews. Keep the
+        // effective windows with the decision so Learn evaluates the same schedule.
+        const recorded = visit.evidence?.hours as {date:string; source:string;
+          windows:{start:number;end:number;lastEntry?:number}[]} | undefined;
+        const hours = recorded?.date === dateKey && Array.isArray(recorded.windows)
+          ? {windows:recorded.windows,closed:recorded.source === 'closed'}
+          : sightseeingOperatingWindows(venue,timings.filter(t => t.hotspot_ID === visit.id),
+            dateKey,verified.find(v => v.hotspot_id === visit.id));
+        const window = hours.windows.find(w => start >= w.start && end <= w.end && start <= (w.lastEntry ?? w.end));
         if (hours.closed || (!window && hours.windows.length)) {
-          fit = 'The saved visit falls outside the hours currently listed. Check the venue before confirming.';
+          fit = 'The saved visit falls outside the available hours. Check the venue before confirming.';
         } else if (window) {
           const hoursLabel = clock(window.start) + '–' + clock(window.end);
           if (window.start === 0 && window.end === 1440) fit = 'The venue is listed as open all day.';

@@ -16,7 +16,7 @@ const roadCache = new Map<string, { expires: number; matrix: (RoadLeg | null)[][
 const pendingRoads = new Map<string, ReturnType<typeof tripAdvisorRoadTable>>();
 
 export async function loadDailyRoadContext(day: SavedDay, fresh = false,
-  options?: { explainDetoursFor?: number; manualDetour?: boolean; smartAdd?: boolean }) {
+  options?: { explainDetoursFor?: number; manualDetour?: boolean; smartAdd?: boolean; explainAll?: boolean }) {
   const heldRefs = new Set(day.candidates.filter(candidate => candidate.routingHold).map(candidate => venueRef(candidate.id)));
   const points = day.points.flatMap(item => item.point && !heldRefs.has(item.ref) ? [{ ref: item.ref, point: item.point }] : []);
   const coordinates = points.map(item => item.point);
@@ -44,7 +44,7 @@ export async function loadDailyRoadContext(day: SavedDay, fresh = false,
     }
   }
   return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null,
-    options?.explainDetoursFor, options?.manualDetour, options?.smartAdd);
+    options?.explainDetoursFor, options?.manualDetour, options?.smartAdd, options?.explainAll);
 }
 
 export function arrivalPolicy(day: SavedDay) {
@@ -105,7 +105,7 @@ function explainDetourRejection(day: SavedDay, measured: Detour[], limits: { min
 }
 
 export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDetoursFor?: number, manualDetour = false,
-  preserveSavedDetours = false): DraftRoadContext {
+  preserveSavedDetours = false, explainAll = false): DraftRoadContext {
   let detour: DraftRoadContext['detour'];
   const travel = lookup(roads);
   const anchors = [START, ...day.vias.map(via => via.ref), END];
@@ -157,8 +157,8 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
     if (exception) detours.push(exception);
     if (!detours.length) {
       let reason = 'Road travel is unavailable.';
-      if (roads) {
-        reason = candidate.id === explainDetoursFor
+      if (roads || explainAll) {
+        reason = explainAll || candidate.id === explainDetoursFor
           ? explainDetourRejection(day, measuredDetours, limits, missingRoadLeg)
           : 'There is no routed insertion within the day’s detour limits.';
       }

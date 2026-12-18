@@ -172,3 +172,28 @@ test('lunch comparisons respect the configured window during the search', () => 
   approved.checkInsertion = order => order[0].id === 1;
   assert.deepEqual(ids(optimizeWholeTrip([approved])), [[1,2]]);
 });
+
+test('Learn explains the actual attempted positions and deduplicates reviewed venue IDs', async () => {
+  const { skippedVisits } = await import('../src/modules/itineraries/services/whole-trip.service');
+  const input = sample(1,[1],[1,2,3,4],130,d => {
+    for (const c of d.candidates) if ([1,4].includes(c.id)) c.physicalVenueId = 1;
+  });
+  const [trial] = optimizeWholeTrip([input]);
+  assert.deepEqual(trial.order.map(s=>s.id),[1]);
+  const skipped = skippedVisits(input,[[1],[3]],0,trial,false,650);
+  assert.deepEqual(skipped.map(s=>s.id),[2,3]);
+  assert.match(skipped[0].reason,/2 positions.*60 min visit.*priority 2.*10:50/);
+  assert.equal(skipped[1].reason,'Scheduled on Day 2.');
+  assert.equal(skippedVisits(input,[[1],[],[3]],0,trial,false,650)[1].reason,'Scheduled on Day 3.');
+});
+
+test('explain-all names missing road legs without relaxing eligibility or changing Smart Add defaults', () => {
+  const {day} = sample(1,[],[7],300).context;
+  const normal = dailyRoadEligibility(day,null);
+  const detailed = dailyRoadEligibility(day,null,undefined,false,true,true);
+  assert.deepEqual(normal.eligible,detailed.eligible);
+  assert.equal(normal.ineligible[0].reason,'Road travel is unavailable.');
+  assert.match(detailed.ineligible[0].reason,/from start to h7/);
+  const roads = {refs:['start','h7','end'],matrix:[[[0,0],[50,40],[10,5]],[[50,40],[0,0],[50,40]],[[10,5],[50,40],[0,0]]]} as any;
+  assert.match(dailyRoadEligibility(day,roads,undefined,false,true,true).ineligible[0].reason,/90 min.*75 km/);
+});

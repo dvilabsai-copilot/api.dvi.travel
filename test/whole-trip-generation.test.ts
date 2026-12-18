@@ -123,3 +123,25 @@ test('hotel Create and route Edit finish once after the selected stay is availab
   await run(false,false);
   await run(false,true,true);
 });
+
+test('vehicle-only create finalizes after vehicle setup and refreshes pricing before template capture', async () => {
+  const { ItinerariesService } = await import('../src/modules/itineraries/itineraries.service');
+  const events:string[]=[];
+  const svc=Object.assign(Object.create(ItinerariesService.prototype),{
+    logItineraryApiTiming:()=>0,
+    planPersistenceService:{
+      createPlan:async(...args:any[])=>{
+        events.push('vehicle');
+        args[6].finish=async()=>{events.push('optimize');return {strategy:'whole-trip',changed:true}};
+        return {planId:9,quoteId:'QA',generationStrategy:'base'};
+      },
+      saveReusableTemplate:async()=>events.push('template'),
+    },
+    reconcileHouseboatTimelineAfterSave:async()=>{},
+    forceRebuildVehiclePricingAfterHotspotChange:async()=>events.push('price'),
+  });
+  const result=await svc.createPlan({plan:{itinerary_plan_id:0,itinerary_preference:2,no_of_nights:2}},
+    {user:{userId:2}},false,'itineary_basic_info');
+  assert.equal(result.generationStrategy,'whole-trip');
+  assert.deepEqual(events,['vehicle','optimize','price','template']);
+});

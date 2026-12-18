@@ -38,6 +38,46 @@ export function matchesStops(points: (TripPoint | null)[], legs: RoutedLeg[]) {
     (!i || distanceFromRoute(at(legs[i-1].coordinates.at(-1)!),[at(leg.coordinates[0])]) <= .01));
 }
 
+function visitFacts(place?: WholeTripInput['context']['day']['candidates'][number], detour?: number) {
+  if (!place) return '';
+  const facts = [place.duration && place.duration + ' min visit',
+    place.priority > 0 && place.priority < 9999 && 'priority ' + place.priority,
+    detour != null && detour + ' min minimum detour'].filter(Boolean);
+  return facts.length ? ' Visit details — ' + facts.join(', ') + '.' : '';
+}
+
+/** Only describe the committed order. A reviewed alternate entrance is not a second visit. */
+export function skippedVisits(input: WholeTripInput, final: number[][], index: number,
+  trial: FlexibleMealDay, mappedWinner: boolean, target: number) {
+  const { day, eligible, ineligible } = input.context;
+  const venues = new Map(day.candidates.map(c => [c.id,c.physicalVenueId]));
+  const key = (id: number) => venues.get(id) ?? identity(id);
+  const seen = new Set(final[index].map(key));
+  const skipped: SelectionInput['days'][number]['rejected'] = [];
+  for (const candidate of [...eligible,...ineligible]) {
+    const {id,name} = candidate;
+    const venue = key(id);
+    if (seen.has(venue)) continue;
+    seen.add(venue);
+    const other = final.findIndex(ids => ids.some(v => key(v) === venue));
+    let reason: string;
+    if (other !== -1) reason = 'Scheduled on Day ' + (other+1) + '.';
+    else if ('reason' in candidate) reason = candidate.reason;
+    else {
+      const failedMapping = trial.validation && !mappedWinner;
+      const constraint = input.protectedReason === 'This date is outside the edited stay.'
+        ? 'Day ' + day.day + ' was kept unchanged because this edit only recalculated other dates.'
+        : input.protectedReason ?? (failedMapping ? trial.reason : trial.skipped?.get(id)) ??
+          trial.reason ?? 'No route containing this visit was verified before the search ended.';
+      const windows = candidate.windows.map(w => clock(w.start) + '–' + clock(w.end)).join(', ');
+      reason = constraint + visitFacts(candidate,candidate.detourMinutes) +
+        (windows ? ' Available ' + windows + '.' : '') + ' Arrival target ' + clock(target) + '.';
+    }
+    skipped.push({id,name,reason});
+  }
+  return skipped;
+}
+
 async function mapped(input: WholeTripInput, trial: FlexibleMealDay, settings: TripSettings): Promise<Winner> {
   const context = trial.meal ? flexibleMealContext(input) : input.context;
   const { day } = context;
@@ -149,7 +189,7 @@ export class WholeTripService {
         reason = 'Verify the transport date and time before changing this day.';
       if (plan.transport_trip_type === 'transfer') reason = 'This transfer does not include sightseeing.';
       routeOnly.push(vehicleOnly);
-      const context = await loadDailyRoadContext(day,false,{smartAdd:true});
+      const context = await loadDailyRoadContext(day,false,{smartAdd:true,explainAll:opts.generation});
       const lockedIds = [...(opts.lockedByDay?.[day.day] ?? []), ...here.filter(r =>
         r.hotspot_plan_own_way || r.selection_locked).map(r => r.hotspot_ID),...day.fixed.map(f => f.id)];
       const preferredTime: Record<number,string> = {};
@@ -192,7 +232,7 @@ export class WholeTripService {
     }) : {timeline:[],entries:[],parking:[]};
 
     const names = new Map(inputs.flatMap(({context}) => context.day.candidates.map(c => [c.id,c.name] as const)));
-    const evidence: SelectionInput = {source:'whole-trip',version:'1',actor,days:[]};
+    const evidence: SelectionInput = {source:'whole-trip',version:'2',actor,days:[]};
     const original = inputs.map(savedIds);
     const final = inputs.map((_,i) => winners.has(i) ? ids(winners.get(i)!) : original[i]);
     const days = [];
@@ -226,26 +266,25 @@ export class WholeTripService {
         added,movedIn,movedOut,reason,status:winner?.status ?? (input.protectedReason || tight || trials[i].validation ? 'protected' : 'unchanged')});
       evidence.days.push({day:day.day,selected:final[i].map(id => {
         const c = context.eligible.find(v => v.id === id);
+        const place = c ?? day.candidates.find(v => v.id === id);
         const previous = original.findIndex(list => list.includes(id));
         const locked = lockedIds.includes(id);
-        const why = locked ? 'Kept the fixed visit or reservation.' : movedIn.includes(id) ?
-          'Moved from Day ' + (previous+1) + ' after checking both schedules.' : added.includes(id) ?
-          (c?.membership.includes('destination') ? 'Added a destination visit.' : 'Added a visit along the route.') :
-          'Retained from the planned itinerary.';
+        const area = place?.membership.includes('destination') ? 'at the destination' : 'along the route';
+        const why = locked ? 'Kept this fixed visit to protect its reserved place in the schedule.' : movedIn.includes(id) ?
+          'Moved from Day ' + (previous+1) + ' because the new slot fits both days while preserving the other visits.' :
+          added.includes(id) ? 'Added ' + area + ' because the full visit fits around the scheduled stops.' :
+          'Kept the existing Day ' + day.day + ' visit ' + area + ' to preserve the scheduled stops.';
+        const facts = visitFacts(place,c?.detourMinutes);
         const arrival = winner?.proposed.arrival ?? saved.arrival;
         const margin = arrival == null ? null : policy.target - arrival;
         const timing = winner ? ' Mapped arrival ' + clock(arrival!) + ' leaves ' + margin + ' min before the target.' : '';
-        return {id,locked,reason:why+timing,source:locked?'fixed':movedIn.includes(id)?'moved':
-          added.includes(id)?'whole-trip':'retained',evidence:{priority:c?.priority,importance:input.importance?.[id],
+        return {id,locked,reason:why+facts+timing,source:locked?'fixed':movedIn.includes(id)?'moved':
+          added.includes(id)?'whole-trip':'retained',evidence:{priority:place?.priority,basis:why,facts,
+          hours:place && {date:day.date,source:place.hours,windows:place.windows},importance:input.importance?.[id],
           arrival,margin,target:policy.target,roadKm:winner?.proposed.road?.km ?? day.saved.recordedKm,
           waitingMinutes:winner?.proposed.waitingMinutes,minimumDetour:c?.detourMinutes,
           consideredOn:inputs.filter(v => v.context.eligible.some(s => s.id === id)).map(v => v.context.day.day)}};
-      }),rejected:[...context.ineligible.map(({id,name,reason}) => ({id,name,reason})),
-        ...context.eligible.filter(c => !final[i].includes(c.id)).map(({id,name}) => {
-          const other = final.findIndex(list => list.some(v => identity(v) === identity(id)));
-          return {id,name,reason:other >= 0 ? 'Scheduled on Day ' + (other+1) + '.' :
-            input.protectedReason ?? reason ?? 'The chosen combination ranked higher within the search limit.'};
-        })]});
+      }), rejected: skippedVisits(input,final,i,trials[i],!!winner,policy.target)});
     }
     if (opts.requestedId && !days.some(d => d.added.includes(opts.requestedId!)))
       warnings.push('The requested stop could not be added while preserving the existing commitments.');

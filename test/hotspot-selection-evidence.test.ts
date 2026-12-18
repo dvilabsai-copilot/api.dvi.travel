@@ -105,6 +105,18 @@ test('Learn separates recorded scheduling decisions from a saved timeline and cu
   assert.equal(current?.selected[0].reason,rows[1].selection_reason);
   assert.equal(current?.selected[0].originalReasonMissing,false);
   assert.deepEqual(current?.selected[0].details.slice(-2),['Priority 1','Minimum detour 14 min']);
+  const before=await captureSelection(db,3,true);
+  Object.assign(input.days[0].selected[0].evidence,{hours:{date:'2026-12-26',source:'official',windows:[{start:960,end:1080}]}});
+  await persistSelection(db,3,before,input);
+  const edited=await readSelection(db,'QA',1);
+  assert.equal(rows[1].selection_reason,'Reserved an opening slot.');
+  assert.equal(edited?.selected[0].reason,rows[1].selection_reason);
+  assert.match(edited!.selected[0].fit!,/right at opening/);
+  const historical=run;
+  rows[1].selection_reason='Retained from the planned itinerary.';
+  db.dvi_destination_planning_runs.findMany=async()=>[historical];
+  const recovered=await captureSelection(db,3,true);
+  assert.equal(recovered!.priorReasons!.get('9/1'),'Reserved an opening slot.');
   rows[1].hotspot_plan_own_way=1;
   await persistSelection(db,3,null,input,undefined,new Map([['9/1','Wrong reason']]));
   assert.equal(rows[1].selection_reason,'Manually selected on this route.');
