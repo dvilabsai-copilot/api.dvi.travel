@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { localPackageWriteData, calculateExplicitLocalFare, calculateExplicitOneWayFare, resolveExplicitLocalRate, resolveExplicitOneWayRate } from '../src/modules/itineraries/transport-booking-pricing';
+import { localPackageWriteData, calculateExplicitLocalFare, allocateExplicitLocalFare, calculateExplicitOneWayFare, resolveExplicitLocalRate, resolveExplicitOneWayRate } from '../src/modules/itineraries/transport-booking-pricing';
 const scope = { vendorId: 1, branchId: 2, vendorVehicleTypeId: 3, date: '2026-12-17' };
 const selected = { hours: 8, km: 80 };
+test('Local shares the daily package and rounds cumulative overages across routes', () => {
+  const first = allocateExplicitLocalFare(selected, 2000, undefined, 5, 50, 200, 15);
+  const second = allocateExplicitLocalFare(selected, 2000, first.usage, 4.1, 40.2, 200, 15);
+  assert.equal(first.baseFare + second.baseFare, 2000);
+  assert.equal(second.extraHourCharge, 300);
+  assert.equal(second.extraKmCharge, 165);
+  const third = allocateExplicitLocalFare(selected, 2000, second.usage, 0.1, 0.1, 200, 15);
+  assert.equal(third.baseFare, 0);
+  assert.equal(third.extraHourCharge, 0);
+  assert.equal(third.extraKmCharge, 0);
+});
 test('package write preserves legacy omissions and clears on mode switch', () => {
   assert.deepEqual(localPackageWriteData(undefined,undefined,undefined), {});
   assert.deepEqual(localPackageWriteData('local',8,80), {transport_local_package_hours:8,transport_local_package_km:80});
