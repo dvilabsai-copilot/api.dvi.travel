@@ -178,8 +178,45 @@ export async function persistSelection(tx: Tx, planId: number, before: Selection
 
 const clock = (minute: number) => [Math.floor(minute / 60),minute % 60].map(n => String(n).padStart(2,'0')).join(':');
 
+// Replays are separate evidence. Never rewrite a historical run, infer a
+// choice from current opening hours or invoke the optimizer on a Learn read.
+export function replayKey(runId: number, current: SelectionRoute, date: Date) {
+  return approvalHash({runId, date:date.toISOString().slice(0,10), current});
+}
+
+const placeholder = (visit: Selected) => visit.reason.startsWith('Retained from the planned itinerary.');
+function replayable(visit: Selected) {
+  return visit.source === 'retained' && !visit.locked && placeholder(visit);
+}
+
+export function matchedReplayReasons(saved: SelectionDay, replay?: SelectionDay) {
+  if (!replay || replay.day !== saved.day || replay.current?.timelineKey !== saved.current.timelineKey ||
+      !Array.isArray(replay.current.stops) || !Array.isArray(replay.selected) ||
+      replay.selected.length !== saved.selected.length ||
+      approvalHash(replay.current.stops) !== approvalHash(saved.current.stops)) return;
+  const stops = replay.current.stops.filter(s=>s.kind==='visit');
+  if (!stops.length || stops.length !== saved.selected.length ||
+      stops.some((s,i)=>s.manual || s.hotspotId !== saved.selected[i].id ||
+        s.hotspotId !== replay.selected[i]?.id || !replayable(saved.selected[i]))) return;
+  const reasons = replay.selected.map(stop=>stop.evidence?.basis);
+  if (!reasons.every((basis,i): basis is string => typeof basis === 'string' && !!basis.trim() &&
+      replay.selected[i].source === 'retained' && !replay.selected[i].locked &&
+      typeof replay.selected[i].reason === 'string' && !placeholder(replay.selected[i]) && replay.selected[i].reason.startsWith(basis))) return;
+  return reasons;
+}
+
 // Compare saved times with today's catalogue without presenting today's hours as historical evidence.
-async function explainVisits(tx: Tx, selected: Selected[], rows: Row[], routeId: number, date: Date | null) {
+async function explainVisits(tx: Tx, selected: Selected[], rows: Row[], routeId: number, date: Date | null,
+  origin?: {quote: string; runId: number; saved: SelectionDay}) {
+  let replay: string[] | undefined;
+  if (origin && date && selected.length && selected.every(replayable) &&
+      rows.every(row=>row.item_type !== 4 || (!row.hotspot_plan_own_way && !row.selection_locked))) {
+    const record = await tx.dvi_destination_planning_runs.findFirst({
+      where:{kind:'selection-replay',scope:origin.quote,context_hash:replayKey(origin.runId,origin.saved.current,date)},
+      orderBy:{id:'desc'},select:{result:true},
+    });
+    replay = matchedReplayReasons(origin.saved,record?.result as unknown as SelectionDay | undefined);
+  }
   const visits = savedRouteStops({routeId, points: [], vias: [], route: {from:'',to:''}},rows)
     .filter(s => s.kind === 'visit');
   const ids = selected.map(v => v.id);
@@ -233,9 +270,9 @@ async function explainVisits(tx: Tx, selected: Selected[], rows: Row[], routeId:
     const detour = visit.evidence?.minimumDetour;
     if (typeof priority === 'number' && priority > 0 && priority < 9999) details.push('Priority ' + priority);
     if (typeof detour === 'number' && detour >= 0) details.push('Minimum detour ' + detour + ' min');
-    const retained = visit.reason.startsWith('Retained from the planned itinerary.');
-    const reason = retained ? '' : visit.reason;
-    return {...visit, reason, details, fit, originalReasonMissing: retained || !reason};
+    const retained = placeholder(visit);
+    const reason = replay?.[i] ?? (retained ? '' : visit.reason);
+    return {...visit, reason, details, fit, originalReasonMissing: retained || !reason, ...(replay && {replayed:true})};
   });
 }
 
@@ -263,7 +300,7 @@ async function inheritedDecisions(tx: Tx, planId: number, day: number, date: Dat
   const current = (await captureSelection(tx,planId))?.days.find(d => d.day === day);
   if (!current || current.stops.length < 2 || routeChanged(saved.current,current) || saved.current.stops.length < 2 ||
       current.stops.some((stop,i) => !!stop.manual !== !!saved.current.stops[i]?.manual)) return;
-  return saved;
+  return {saved,quote:parent.quote_id,runId:id};
 }
 
 /** Read the latest matching save only. A subsequent manual rebuild invalidates its explanations. */
@@ -294,14 +331,14 @@ export async function readSelection(tx: Tx, quoteId: string, day: number) {
     const changed = routeChanged(saved.previous, saved.current) &&
       (await tx.dvi_destination_planning_runs.findFirst({ where: { kind: 'selection', scope: plan.itinerary_quote_ID,
         request: { path: '$.planId', equals: planId } }, orderBy: { id: 'desc' }, select: { id:true } }))?.id === run.id;
-    return { runId: run.id, source: result.source, version: result.version, selected: await explainVisits(tx,saved.selected,rows,route.itinerary_route_ID,route.itinerary_route_date), rejected: saved.rejected,
+    return { runId: run.id, source: result.source, version: result.version, selected: await explainVisits(tx,saved.selected,rows,route.itinerary_route_ID,route.itinerary_route_date, {saved,quote:plan.itinerary_quote_ID, runId:run.id}), rejected: saved.rejected,
       metrics, ...(changed && { previousMetrics: saved.previous!.metrics }),
       history: [{ id: run.id, createdAt: run.created_at.toISOString(), changed }] };
   }
   const inherited = !runId && visits.length && route.itinerary_route_date && visits.every(v => !v.selection_run_id)
     ? await inheritedDecisions(tx,planId,day,route.itinerary_route_date,rows) : undefined;
-  if (inherited) return {runId:null, source:'inherited', version:null, metrics, history:[], rejected:inherited.rejected,
-    selected:await explainVisits(tx,inherited.selected,rows,route.itinerary_route_ID,route.itinerary_route_date)};
+  if (inherited) return {runId:null, source:'inherited', version:null, metrics, history:[], rejected:inherited.saved.rejected,
+    selected:await explainVisits(tx,inherited.saved.selected,rows,route.itinerary_route_ID,route.itinerary_route_date,inherited)};
   const names = await tx.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: visits.map(r => r.hotspot_ID) } },
     select: { hotspot_ID: true, hotspot_name: true } });
   const selected = visits.map(row => selectionFor(row,

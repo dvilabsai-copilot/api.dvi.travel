@@ -34,6 +34,40 @@ export async function learnVenueNames(db: Prisma.TransactionClient, ids: number[
   return (id:number, fallback:string) => names.get(reviewedSightseeingVenue(id) ?? id) || fallback;
 }
 
+// Apply only to the final display projection. Routing, exclusions, prices and
+// opening hours must continue to use the saved entrance, not the primary ID.
+export function displayVenueSegments(segments: Record<string, any>[],
+  masters: { hotspot_ID: number; hotspot_name: string | null }[],
+  display: (id: number, fallback: string) => string) {
+  const aliases = new Map<string,string>();
+  for (const row of masters) {
+    const raw = row.hotspot_name?.trim();
+    if (!raw) continue;
+    const name = display(row.hotspot_ID,raw);
+    if (name !== raw) aliases.set(raw,name);
+  }
+  if (!aliases.size) return segments;
+  return segments.map(segment => {
+    if (segment.type === 'attraction') {
+      const name = display(segment.hotspotId,segment.name);
+      return name === segment.name ? segment : {...segment,name};
+    }
+    if (segment.type !== 'travel') return segment;
+    const copy = {...segment};
+    for (const field of ['from','to','fromName','toName','displayFromName','displayToName']) {
+      if (typeof copy[field] !== 'string') continue;
+      for (const [raw,name] of aliases) {
+        if (copy[field] === raw) copy[field] = name;
+        else if (copy[field] === 'Lunch stop (en route to ' + raw + ')') copy[field] = 'Lunch stop (en route to ' + name + ')';
+      }
+    }
+    if (segment.text === 'Travelling from ' + segment.from + ' to ' + segment.to) {
+      copy.text = 'Travelling from ' + copy.from + ' to ' + copy.to;
+    }
+    return copy;
+  });
+}
+
 /** Find a different catalogue record for the same reviewed venue. */
 export function findReviewedSightseeingAlias(id: number, occupiedIds: Iterable<number>): number | undefined {
   const venue = reviewedSightseeingVenue(id);

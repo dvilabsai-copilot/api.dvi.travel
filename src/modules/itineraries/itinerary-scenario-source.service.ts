@@ -68,7 +68,7 @@ export class ItineraryScenarioSourceService {
     const saved = await readSelection(this.prisma, quoteId, dayNo);
     if (!saved) return this.getScenarioMarkdown(quoteId, dayNo);
     const selection = await learnDayHistory(this.prisma,saved);
-    const lines = selection.selected.map((s,i) => `${i+1}. **${safe(s.name)}** · ${[s.reason,s.fit ?? '',...s.details].filter(Boolean).map(safe).join(' · ')}`);
+    const lines = selection.selected.map((s,i) => `${i+1}. **${safe(s.name)}** · ${[s.replayed ? 'Planner replay — ' + s.reason : s.reason,s.fit ?? '',...s.details].filter(Boolean).map(safe).join(' · ')}`);
     if (selection.rejected.length) lines.push('', '### Not selected on Day ' + dayNo,
       ...selection.rejected.map(s => '- **' + safe(s.name) + '** · ' + safe(s.reason)));
     return { quoteId, dayNo, heading: `Learn · Day ${dayNo}`, sourceFile: 'saved-route-selection',

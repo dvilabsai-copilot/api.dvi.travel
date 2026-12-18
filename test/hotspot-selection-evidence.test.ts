@@ -143,3 +143,46 @@ test('Learn counts the physical venue once and displays the exact archived skip 
   assert.equal(result.selected[0].id,934);
   assert.equal(saved.rejected.length,10);
 });
+
+test('retained stops use only an exact replay and never overwrite the original reasons', async () => {
+  const { matchedReplayReasons, replayKey } = await import('../src/modules/itineraries/services/hotspot-selection-evidence');
+  const date = new Date('2026-12-26');
+  const ids=[27,934];
+  const saved:any={day:1,current:{routeId:9,timelineKey:'key',stops:ids.map(hotspotId=>({
+    kind:'visit',hotspotId,start:960,point:{lat:9,lon:78},manual:false,
+  }))},selected:ids.map(id=>({id,source:'retained',reason:'Retained from the planned itinerary.'}))};
+  const reasons=['Scheduled a priority visit.','Reserved an opening slot.'];
+  const replay={...saved,selected:ids.map((id,i)=>({id,source:'retained',reason:reasons[i],evidence:{basis:reasons[i]}}))};
+  assert.deepEqual(matchedReplayReasons(saved,replay),reasons);
+  assert.equal(saved.selected[0].reason,'Retained from the planned itinerary.');
+  const key=replayKey(863,saved.current,date);
+  assert.notEqual(key,replayKey(864,saved.current,date));
+  assert.notEqual(key,replayKey(863,saved.current,new Date('2026-12-27')));
+  for (const mutate of [
+    (r:any)=>r.selected.reverse(),(r:any)=>r.selected.pop(),(r:any)=>r.day++,
+    (r:any)=>r.current.stops[0].point.lon++,(r:any)=>r.current.stops[0].start++,
+    (r:any)=>r.current.stops[0].manual=true,(r:any)=>r.current.timelineKey='other',
+    (r:any)=>r.selected[1].evidence={},(r:any)=>r.selected[1].locked=true,
+  ]) {
+    const other=structuredClone(replay); mutate(other);
+    assert.equal(matchedReplayReasons(saved,other),undefined);
+  }
+  saved.selected[0].reason='Original saved decision.';
+  assert.equal(matchedReplayReasons(saved,replay),undefined);
+  assert.equal(matchedReplayReasons(saved),undefined);
+});
+
+test('card and travel display use the reviewed name without changing saved route inputs',async()=>{
+  const {displayVenueSegments}=await import('../src/modules/itineraries/services/sightseeing-venue-identity');
+  const raw='Temple (QA4 east approach)';
+  const masters=[{hotspot_ID:934,hotspot_name:raw}];
+  const rows=[{type:'attraction',hotspotId:934,name:raw,amount:42},{type:'travel',from:raw,to:'Museum',
+    displayFromName:raw,text:'Travelling from '+raw+' to Museum',distance:'4 km'},{type:'attraction',hotspotId:7,name:'Park (east)'}];
+  const clean=displayVenueSegments(rows,masters,(id,name)=>id===934?'Temple':name);
+  assert.deepEqual(clean[0],{...rows[0],name:'Temple'});
+  assert.deepEqual(clean[1],{...rows[1],from:'Temple',displayFromName:'Temple',text:'Travelling from Temple to Museum'});
+  assert.equal(clean[2],rows[2]);
+  assert.equal(rows[0].name,raw);
+  assert.equal(displayVenueSegments(rows,masters,(_,name)=>name),rows);
+  assert.deepEqual(displayVenueSegments([],[],(_,name)=>name),[]);
+});
