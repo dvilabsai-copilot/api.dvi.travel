@@ -16,6 +16,7 @@ export type WholeTripDay = {
   day: number;
   order: DraftStop[];
   validation?: ReturnType<typeof validateDailyDraft>;
+  skipped?: Map<number,string>;
   reason?: string;
 };
 
@@ -46,12 +47,15 @@ function prepare(input: WholeTripInput, budget: number) {
       'The saved visits need distinct, verified locations.' : undefined);
   const evaluate = createDailyScheduleEvaluator(context, new Set(), true);
   const cache = new Map<string, Route | null>();
+  const overDistance = new Map<string, number>();
+  const gains = new Map<string, number>();
   function fit(order: DraftStop[]) {
     const ref = key(order);
     if (cache.has(ref)) return cache.get(ref);
     if (reason || cache.size >= budget || order.length + day.fixed.length > MAX_DRAFT_STOPS ||
         order.some(s => !eligible.has(s.id))) return null;
     const plan = evaluate(order);
+    if (plan?.road && maxKm > 0 && plan.road.km > maxKm) overDistance.set(ref, plan.road.km);
     const valid = plan?.road && (maxKm <= 0 || plan.road.km <= maxKm) &&
       plan.arrival <= base.policy.target &&
       day.fixed.every(f => plan.visits.some(s => s.kind === 'fixed' && s.ref === f.ref && s.start === f.start && s.end === f.end)) &&
@@ -84,7 +88,38 @@ function prepare(input: WholeTripInput, budget: number) {
     }
     return best;
   }
-  return { day, original, ids, locked, context, reason, saved, current: saved, insert, fit, value, market, base };
+  // Inspect the actual cached trials for the final order. Never run another search or
+  // attribute a failure on an intermediate route to the saved one.
+  function skipped(route: Route | null) {
+    const reasons = new Map<number,string>();
+    if (!route || reason) return reasons;
+    const { order } = route;
+    for (const c of market) {
+      if (order.some(s => s.id === c.id)) continue;
+      if (order.length + day.fixed.length >= MAX_DRAFT_STOPS) {
+        reasons.set(c.id, 'The day already reached its limit of ' + MAX_DRAFT_STOPS + ' stops.');
+        continue;
+      }
+      const keys = Array.from({length: order.length + 1}, (_,pos) =>
+        key([...order.slice(0,pos),stop(c),...order.slice(pos)]));
+      const tried = keys.filter(k => cache.has(k));
+      const distances = tried.flatMap(k => overDistance.has(k) ? [overDistance.get(k)!] : []);
+      const gain = gains.get(key(order) + '/' + c.id);
+      if (gain != null && gain <= 0) {
+        reasons.set(c.id, 'A time slot was available, but the net gain after travel and scheduling costs was ' + gain.toFixed(1) + ' points. Additions must improve the score.');
+      } else if (tried.some(k => cache.get(k))) {
+        continue;
+      } else if (tried.length < keys.length) {
+        reasons.set(c.id, 'The search limit was reached after checking ' + tried.length + ' of ' + keys.length + ' positions without verifying a fit.');
+      } else if (distances.length) {
+        reasons.set(c.id, 'The shortest timed route found was ' + Math.min(...distances) + ' km, above the daily limit of ' + maxKm + ' km.');
+      } else {
+        reasons.set(c.id, 'None of the ' + keys.length + ' positions fit the opening hours, existing stops and arrival target together.');
+      }
+    }
+    return reasons;
+  }
+  return { day, original, ids, locked, context, reason, saved, current: saved, insert, fit, value, market, base, skipped, gains };
 }
 
 /**
@@ -115,6 +150,7 @@ export function planPass(inputs: WholeTripInput[], options: { requestedId?: numb
       if (!trial) continue;
       const scarce = dates.get(c.id)?.length === 1 ? 12 : 0;
       const gain = d.value(c) + scarce + route.cost - trial.cost - route.order.length * 3;
+      d.gains.set(key(route.order) + '/' + c.id, gain);
       if (gain > 0) result.push({ id: c.id, gain, route: trial });
     }
     return result.sort((a,b) => b.gain - a.gain || a.id - b.id);
@@ -179,7 +215,7 @@ export function planPass(inputs: WholeTripInput[], options: { requestedId?: numb
     available.set(day, additions(day, change.route));
   }
   return days.map(d => {
-    const result = { day: d.day.day, order: d.original };
+    const result = { day: d.day.day, order: d.original, skipped: d.skipped(d.current) };
     if (!d.current || key(d.current.order) === key(d.original)) {
       const {direct,policy} = d.base;
       const impossible = direct && direct.arrival > policy.target ?

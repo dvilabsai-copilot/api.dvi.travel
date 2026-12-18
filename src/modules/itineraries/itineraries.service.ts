@@ -1747,9 +1747,9 @@ const result =
       if (changed) await this.forceRebuildVehiclePricingAfterHotspotChange(result.planId);
     } catch (error) {
       if (error instanceof ConflictException) throw error;
-      console.error('Hotel-based itinerary finalization failed', { planId: result.planId, message: (error as Error)?.message });
+      console.error('Itinerary finalization failed', { planId: result.planId, message: (error as Error)?.message });
       throw new UnprocessableEntityException({
-        message: 'Hotels were saved. Review the itinerary and vehicle pricing before confirming.',
+        message: 'The draft was saved. Review the itinerary and vehicle pricing before confirming.',
         planId: result.planId, quoteId: result.quoteId, creationStatus: 'PARTIAL', code: 'ITINERARY_FINALIZATION_FAILED',
       });
     }
@@ -1939,6 +1939,7 @@ timingStepStartedAt =
 
     if (!isNewPlan || !hotelsRequired || !hasHotelNights || !result?.quoteId) {
       await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
+      if (!hotelsRequired || !hasHotelNights) await finishGeneration();
       this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'create-plan-complete-no-hotel-search',
