@@ -86,6 +86,34 @@ test('measured schedule needs both early and late changes and keeps the operatio
   assert.deepEqual(result.value.data.validation.proposed!.stops.filter(stop => stop.id).map(stop => stop.id), [1, 2]);
 });
 
+test('T05 · measured Whole Stay keeps an automatic early temple and late garden together or on separate days', () => {
+  const { day, roads } = dayAndRoads();
+  day.candidates[0].name = 'Early temple';
+  day.candidates[1].name = 'Late garden';
+  day.candidates[1].type = 'garden';
+  const days = [day, { ...day, routeId: 23, day: 3, date: '2099-01-03', savedDate: '2099-01-03' }];
+  const contexts = new Map(days.map(item => [item.routeId, {
+    day: item, roads: dailyRoadEligibility(item, roads, undefined, false, true, true),
+  }]));
+  for (const split of [false, true]) {
+    const result = solveElasticStay({
+      ...common(), routeIds: [22, 23], requested: [], saved: [auto(1, 1), auto(2, 2, 22, split ? [23] : [22])],
+      evaluate: (sequence, normalOnly) => {
+        const ctx = contexts.get(sequence.routeId)!;
+        const ids = sequence.stops.map(stop => stop.venueId);
+        return elasticAtBounds(ctx.roads, ctx.day, ids, [], ids, { earliest: 450, latest: 1140 }, 450, normalOnly, Infinity);
+      },
+    });
+    const option = result.options[0];
+    assert.ok(option);
+    assert.deepEqual(option.removed, []);
+    const newOrder = option.order.map(item => item.stops.map(stop => stop.venueId));
+    assert.deepEqual(newOrder, split ? [[1], [2]] : [[1, 2], []]);
+    assert.ok(option.days[0].earlyMinutes > 0);
+    assert.ok(option.days[split ? 1 : 0].lateMinutes > 0);
+  }
+});
+
 test('the explicit detour allowance cannot override hard kilometres or flight hours', () => {
   const { day, roads } = dayAndRoads();
   roads.matrix[0][2] = [80, 40];

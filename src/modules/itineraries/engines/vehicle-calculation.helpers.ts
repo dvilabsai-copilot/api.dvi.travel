@@ -2586,22 +2586,6 @@ export async function calculateRouteVehicleDetails(
   let TOTAL_PICKUP_DURATION: string | null = null;
   let TOTAL_DROP_KM = '0';
   let TOTAL_DROP_DURATION: string | null = null;
-  let vehicle_cost_for_the_day = 0;
-  let time_limit_id = 0;
-  let kms_limit_id = 0;
-  let TOTAL_LOCAL_EXTRA_KM = 0;
-  let TOTAL_LOCAL_EXTRA_KM_CHARGES = 0;
-  let TOTAL_LOCAL_EXTRA_HOURS = 0;
-  let TOTAL_LOCAL_EXTRA_HOUR_CHARGES = 0;
-  let TOTAL_ALLOWED_LOCAL_KM = 0;
-  let TOTAL_ALLOWED_OUTSTATION_KM = 0;
-  let chargeable_time_limit_id: number | undefined;
-  let chargeable_slab_title: string | undefined;
-  let chargeable_slab_hours_limit = 0;
-  let chargeable_slab_km_limit = 0;
-  let slab_upgraded = false;
-  let original_slab_title: string | undefined;
-
   const hotspotMetrics = await getRouteHotspotMetrics(
     prisma,
     itinerary_plan_ID,
@@ -3140,11 +3124,6 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
   TOTAL_RUNNING_KM = String(effectiveRunningKm.toFixed(2));
   SIGHT_SEEING_TRAVELLING_KM = String(effectiveSightseeingKm.toFixed(2));
   SIGHT_SEEING_TRAVELLING_TIME = secondsToHms(effectiveSightseeingTimeSeconds);
-  const hasActualSightseeingOnEdgeRoute =
-    travel_type === 1 &&
-    isItineraryEdgeTransferRoute &&
-    toNum(SIGHT_SEEING_TRAVELLING_KM) > 0;
-
 // Total KM includes pickup + running + sightseeing + drop.
 const totalKmNum =
   toNum(TOTAL_PICKUP_KM) +
@@ -3323,6 +3302,59 @@ if (debugInsert) {
     cache,
   );
   const permit_charges = permitCharges;
+
+  return priceRouteVehicleUsage(ctx, route, route_count, total_routes, {
+    travel_type, routeServiceHours, TOTAL_RUNNING_KM, TOTAL_TRAVELLING_TIME, SIGHT_SEEING_TRAVELLING_KM,
+    SIGHT_SEEING_TRAVELLING_TIME, TOTAL_PICKUP_KM, TOTAL_PICKUP_DURATION, TOTAL_DROP_KM, TOTAL_DROP_DURATION,
+    TOTAL_KM, TOTAL_TIME, VEHICLE_TOLL_CHARGE, VEHICLE_PARKING_CHARGE, permit_charges, tollBreakup, PICKUP_DEBUG: pickupDebug,
+  });
+}
+
+export type VehicleTariffContext = Pick<VehicleCalculationContext,
+  'prisma' | 'itinerary_plan_ID' | 'vehicle_type_id' | 'vendor_id' | 'vendor_vehicle_type_ID' | 'vendor_branch_id' |
+  'extra_km_charge' | 'extra_hour_charge' | 'selected_time_limit_id' | 'get_kms_limit' | 'driver_batta' | 'food_cost' |
+  'accomodation_cost' | 'extra_cost' | 'driver_early_morning_charges' | 'driver_evening_charges' |
+  'early_morning_charges' | 'evening_charges' | 'transport_trip_type' | 'transport_local_package_hours' |
+  'transport_local_package_km' | 'explicitLocalDailyUsage' | 'draftQuote'
+>;
+
+type VehicleTariffUsage = Pick<RouteCalculationResult,
+  'travel_type' | 'TOTAL_RUNNING_KM' | 'TOTAL_TRAVELLING_TIME' | 'SIGHT_SEEING_TRAVELLING_KM' |
+  'SIGHT_SEEING_TRAVELLING_TIME' | 'TOTAL_PICKUP_KM' | 'TOTAL_PICKUP_DURATION' | 'TOTAL_DROP_KM' |
+  'TOTAL_DROP_DURATION' | 'TOTAL_KM' | 'TOTAL_TIME' | 'VEHICLE_TOLL_CHARGE' | 'VEHICLE_PARKING_CHARGE' |
+  'permit_charges' | 'PICKUP_DEBUG'
+> & { routeServiceHours: number; tollBreakup: RouteCalculationResult['TOLL_BREAKUP'] };
+
+/** Price measured service usage without regenerating fleet eligibility or querying routing providers. */
+export async function priceRouteVehicleUsage(
+  ctx: VehicleTariffContext, route: RouteData, route_count: number, total_routes: number, usage: VehicleTariffUsage,
+): Promise<RouteCalculationResult> {
+  const { prisma, itinerary_plan_ID, vehicle_type_id, vendor_id, vendor_vehicle_type_ID, vendor_branch_id } = ctx;
+  const { travel_type, routeServiceHours, TOTAL_RUNNING_KM, TOTAL_TRAVELLING_TIME, SIGHT_SEEING_TRAVELLING_KM,
+    SIGHT_SEEING_TRAVELLING_TIME, TOTAL_PICKUP_KM, TOTAL_PICKUP_DURATION, TOTAL_DROP_KM, TOTAL_DROP_DURATION,
+    TOTAL_KM, TOTAL_TIME, VEHICLE_TOLL_CHARGE, VEHICLE_PARKING_CHARGE, permit_charges, tollBreakup, PICKUP_DEBUG: pickupDebug } = usage;
+  const totalKmNum = toNum(TOTAL_KM);
+  const explicitLocal = ctx.transport_trip_type === 'local';
+  const plannedRouteKm = toNum(route.no_of_km);
+  const isItineraryEdgeTransferRoute = route_count === 1 || route_count === total_routes;
+  const hasActualSightseeingOnEdgeRoute = travel_type === 1 && isItineraryEdgeTransferRoute && toNum(SIGHT_SEEING_TRAVELLING_KM) > 0;
+  const debugVehicleTrace = process.env.DEBUG_DVI20260594_INSERT === 'true' || process.env.DEBUG_VEHICLE_DUPLICATE_TRACE === 'true';
+  const isMuvTrace = vehicle_type_id === 23;
+  let vehicle_cost_for_the_day = 0;
+  let time_limit_id = 0;
+  let kms_limit_id = 0;
+  let TOTAL_LOCAL_EXTRA_KM = 0;
+  let TOTAL_LOCAL_EXTRA_KM_CHARGES = 0;
+  let TOTAL_LOCAL_EXTRA_HOURS = 0;
+  let TOTAL_LOCAL_EXTRA_HOUR_CHARGES = 0;
+  let TOTAL_ALLOWED_LOCAL_KM = 0;
+  let TOTAL_ALLOWED_OUTSTATION_KM = 0;
+  let chargeable_time_limit_id: number | undefined;
+  let chargeable_slab_title: string | undefined;
+  let chargeable_slab_hours_limit = 0;
+  let chargeable_slab_km_limit = 0;
+  let slab_upgraded = false;
+  let original_slab_title: string | undefined;
 
  // Extract day, month, year from route date
   const routeDate = new Date(route.itinerary_route_date);

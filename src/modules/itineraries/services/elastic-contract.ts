@@ -95,7 +95,8 @@ export type ElasticReviewResponse = ElasticProofInput & {
   expiresAt: string;
   days: ElasticPreviewDay[];
   maps?: { routeId: number; legs: { coordinates: [number, number][]; km: number; minutes: number }[] }[];
-  price?: { entryBefore: number; entryAfter: number; parkingBefore: number; parkingAfter: number };
+  price?: { entryBefore: number; entryAfter: number; parkingBefore: number; parkingAfter: number;
+    vehicleBefore?: number; vehicleAfter?: number };
 };
 export type ElasticUsageTotals = {
   attempts: number; localReuses: number; adopted: number; unknown: number; knownNanoUsd: string;

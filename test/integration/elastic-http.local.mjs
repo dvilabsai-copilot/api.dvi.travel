@@ -27,12 +27,219 @@ const edit = (fixture, draft, actions, mutationId = randomUUID(), identity, rout
 const preview = async (fixture, draft, more = {}, route = fixture.routes[0]) =>
   wire(path(fixture, route, 'drafts/' + draft.id + '/preview'),
     { mode: 'day', version: draft.version, stateHash: draft.stateHash, ...more });
-const review = async (fixture, draft, preview, route = fixture.routes[0]) => {
-  const selected = preview.options.find(item => item.included.length === draft.requests.length && item.status !== 'provisional');
+const review = async (fixture, draft, preview, route = fixture.routes[0], option) => {
+  const selected = option ?? preview.options.find(item => item.included.length === draft.requests.length && item.status !== 'provisional');
   assert.ok(selected, JSON.stringify(preview.reasons));
   return wire(path(fixture, route, 'options/' + selected.optionId + '/review'),
     { draftId: draft.id, previewId: preview.previewId, version: draft.version, stateHash: draft.stateHash });
 };
+
+test('T14 T18 · exact vehicle mileage, timing, tariff freshness, atomic save and Undo', async () => {
+  const fixture = await seed('?conditional=true&priced=true');
+  const route = fixture.routes[1];
+  const baseline = await fixture.state();
+  const editor = (await open(fixture, route, 'day')).draft;
+  const draft = accepted(await edit(fixture, editor, [{ type: 'add', venueId: fixture.places[12] },
+    { type: 'add', venueId: fixture.places[13] }], undefined, undefined, route));
+  const quote = async () => accepted(await review(fixture, draft, accepted(await preview(fixture, draft, {}, route)), route));
+  const stale = await quote();
+  assert.equal(stale.price.vehicleBefore, 3300);
+  assert.ok(stale.price.vehicleAfter > stale.price.vehicleBefore);
+  assert.ok(stale.required.some(approval => approval.type === 'PRICE'));
+  assert.equal((await wire(path(fixture, route, 'reviews/' + stale.reviewId + '/confirm'), consent(stale), 'impersonated')).status, 403);
+  await wire('/fixture/mutate?kind=tariff&plan=' + fixture.plan, {});
+  assert.equal((await confirm(fixture, stale, consent(stale), route)).status, 409);
+  assert.deepEqual((await fixture.state()).fleet, baseline.fleet);
+  const exact = await quote();
+  assert.equal(exact.price.vehicleAfter - stale.price.vehicleAfter, 125);
+  const body = consent(exact);
+  const fail = enabled => wire('/fixture/fail-save?enabled=' + enabled + '&plan=' + fixture.plan, {});
+  await fail(true);
+  try {
+    assert.equal((await confirm(fixture, exact, body, route)).status, 500);
+    const unchanged = await fixture.state();
+    assert.deepEqual(unchanged.fleet, baseline.fleet);
+    assert.deepEqual(unchanged.rows, baseline.rows);
+  } finally {
+    await fail(false);
+  }
+  const applied = accepted(await confirm(fixture, exact, body, route));
+  assert.deepEqual(accepted(await confirm(fixture, exact, body, route)), { id: applied.id, duplicate: true });
+  const saved = await fixture.state();
+  const day = saved.fleet.vehicleDays.find(row => row.itinerary_route_id === route);
+  const previousDay = baseline.fleet.vehicleDays.find(row => row.itinerary_route_id === route);
+  const [vendor] = saved.fleet.vendors;
+  assert.equal(day.vehicle_rental_charges, 1125);
+  assert.equal(day.total_pickup_km, previousDay.total_pickup_km);
+  assert.equal(day.total_pickup_duration, previousDay.total_pickup_duration);
+  assert.ok(Number(day.total_travelled_km) > Number(previousDay.total_travelled_km));
+  assert.ok(day.before_6_am_charges_for_driver > 0 && day.before_6_am_charges_for_vehicle > 0);
+  assert.ok(vendor.total_extra_kms_charge > 0);
+  assert.equal(vendor.vehicle_grand_total, exact.price.vehicleAfter);
+  assert.deepEqual(saved.fleet.vehicleDays.filter(row => row.itinerary_route_id !== route),
+    baseline.fleet.vehicleDays.filter(row => row.itinerary_route_id !== route));
+  accepted(await wire(fixture.path(route) + 'applications/' + applied.id + '/undo', { confirmed: true }));
+  const restored = await fixture.state();
+  assert.deepEqual(restored.fleet, baseline.fleet);
+  assert.deepEqual(restored.rows, baseline.rows);
+  console.log(JSON.stringify({ vehicleBefore: exact.price.vehicleBefore, vehicleAfter: exact.price.vehicleAfter,
+    km: day.total_travelled_km, extraMileage: vendor.total_extra_kms_charge, earlyDriver: day.before_6_am_charges_for_driver,
+    earlyVehicle: day.before_6_am_charges_for_vehicle }));
+});
+
+test('T14 · changed road evidence and saved visit invalidate independent review receipts', async () => {
+  const fixture = await seed();
+  const original = (await open(fixture)).draft;
+  const draft = accepted(await edit(fixture, original, [{ type: 'add', venueId: fixture.places[8] }]));
+  const quote = async () => accepted(await review(fixture, draft, accepted(await preview(fixture, draft))));
+  const first = await quote();
+  await wire('/fixture/roads?missing=true', {});
+  try {
+    assert.equal((await confirm(fixture, first, consent(first))).status, 409);
+  } finally {
+    await wire('/fixture/roads?missing=false', {});
+  }
+  const second = await quote();
+  await wire('/fixture/mutate?kind=hours&plan=' + fixture.plan, {});
+  assert.equal((await confirm(fixture, second, consent(second))).status, 409);
+  const third = await quote();
+  await wire('/fixture/mutate?kind=saved&plan=' + fixture.plan, {});
+  const mutated = await fixture.state();
+  assert.equal((await confirm(fixture, third, consent(third))).status, 409);
+  assert.deepEqual((await fixture.state()).rows, mutated.rows);
+});
+
+test('T06 T18 · measured cross-day move preserves a legacy visit and reprices both days; Undo works with AI off', async () => {
+  const fixture = await seed('?conditional=true&cross=true&priced=true');
+  const before = await fixture.state();
+  const editor = (await open(fixture)).draft;
+  const day2 = fixture.routes[1];
+  const [peerA, peerB] = fixture.places.slice(9,11);
+  const rankingDraft = accepted(await edit(fixture, editor, [
+    { type: 'add', venueId: peerA }, { type: 'add', venueId: peerB },
+    { type: 'preference', value: 'less-driving' },
+  ], undefined, undefined, day2));
+  const ranking = accepted(await preview(fixture, rankingDraft, {}, day2));
+  assert.ok(ranking.options.length > 1);
+  await wire('/fixture/ai?mode=shadow', {});
+  try {
+    accepted(await wire(path(fixture, day2, 'drafts/' + rankingDraft.id + '/recommend'), {
+      previewId: ranking.previewId, version: rankingDraft.version, stateHash: rankingDraft.stateHash,
+    }));
+  } finally {
+    await wire('/fixture/ai?mode=off', {});
+  }
+  const billed = (await fixture.state()).usage;
+  assert.equal(billed[0]?.known_nano_usd, '425000');
+  const draft = accepted(await edit(fixture, rankingDraft, [
+    { type: 'remove', venueId: peerA }, { type: 'remove', venueId: peerB },
+    { type: 'add', venueId: fixture.places[12] },
+    { type: 'preference', value: 'neutral' },
+  ]));
+  const selection = accepted(await preview(fixture, draft, { mode: 'stay', alternatives: true }));
+  const movable = selection.options.find(item => item.status !== 'provisional' && item.included.includes(fixture.places[12]) &&
+    item.removed.length === 0 && item.moves.some(move => move.fromRouteId === fixture.routes[0] && move.toRouteId === fixture.routes[1]));
+  assert.ok(movable, JSON.stringify(selection));
+  assert.ok(movable.moves.every(move => move.venueId !== fixture.places[0]));
+  const exact = accepted(await review(fixture, draft, selection, fixture.routes[0], movable));
+  assert.ok(fixture.routes.slice(0, 2).every(route => exact.maps.some(map => map.routeId === route && map.legs.length > 0)));
+  assert.ok(exact.required.some(approval => approval.type === 'MOVE'));
+  const applied = accepted(await confirm(fixture, exact, consent(exact)));
+  const after = await fixture.state();
+  const legacy = after.rows.timeline.find(row => row.hotspot_ID === fixture.places[0] && row.item_type === 4);
+  assert.equal(legacy.itinerary_route_ID, fixture.routes[0]);
+  assert.equal(legacy.selection_source, 'legacy-manual');
+  const moved = after.rows.timeline.find(row => row.hotspot_ID === movable.moves[0].venueId && row.item_type === 4);
+  assert.equal(moved.itinerary_route_ID, fixture.routes[1]);
+  assert.match(moved.selection_reason, /mov/i);
+  for (const route of fixture.routes.slice(0, 2)) {
+    assert.notDeepEqual(after.fleet.vehicleDays.find(row => row.itinerary_route_id === route),
+      before.fleet.vehicleDays.find(row => row.itinerary_route_id === route));
+  }
+  accepted(await wire('/fixture/ai?mode=off', {}), 200);
+  accepted(await wire(fixture.path(fixture.routes[0]) + 'applications/' + applied.id + '/undo', { confirmed: true }));
+  const restored = await fixture.state();
+  assert.deepEqual(restored.fleet, before.fleet);
+  assert.deepEqual(restored.rows, before.rows);
+  assert.deepEqual(restored.usage, billed);
+});
+
+test('T16 · mocked malformed, timed-out and stale paid recommendations retain verified rules', async () => {
+  const fixture = await seed();
+  const editor = (await open(fixture)).draft;
+  const draft = accepted(await edit(fixture, editor, [
+    { type: 'add', venueId: fixture.places[8] }, { type: 'add', venueId: fixture.places[9] },
+    { type: 'preference', value: 'less-driving' },
+  ]));
+  const before = await fixture.state();
+  const ai = fault => wire('/fixture/ai?mode=assist&fault=' + fault, {});
+  const recommend = rules => wire(path(fixture, fixture.routes[0], 'drafts/' + draft.id + '/recommend'),
+    { previewId: rules.previewId, version: draft.version, stateHash: draft.stateHash });
+  const rulesOnly = (results, rules) => {
+    assert.equal(results.previewId, rules.previewId);
+    assert.equal(results.recommendedOptionId, rules.recommendedOptionId);
+    assert.equal(results.source, 'rules');
+  };
+  try {
+    for (const fault of ['unknown', 'partial', 'evidence', 'timeout']) {
+      await ai(fault);
+      const rules = accepted(await preview(fixture, draft));
+      assert.ok(rules.options.length > 1);
+      rulesOnly(accepted(await recommend(rules)), rules);
+    }
+    await ai('pause');
+    const rules = accepted(await preview(fixture, draft));
+    const pending = recommend(rules);
+    try {
+      const deadline = Date.now() + 3000;
+      while (!accepted(await wire('/fixture/ai-gate'), 200).waiting) {
+        assert.ok(Date.now() < deadline, 'The recommendation never reached the mock provider.');
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      accepted(await edit(fixture, draft, [{ type: 'preference', value: 'neutral' }]));
+    } finally {
+      await wire('/fixture/ai-gate', {});
+    }
+    const reply = await pending;
+    if (reply.status === 201) rulesOnly(accepted(reply), rules);
+    else assert.equal(reply.status, 409, JSON.stringify(reply.data));
+    const after = await fixture.state();
+    assert.deepEqual(after.rows, before.rows);
+    assert.deepEqual(after.usage.map(row => row.outcome).sort(), ['invalid', 'invalid', 'invalid', 'stale', 'timeout']);
+    assert.ok(after.usage.every(row => row.adopted === false));
+    assert.ok(after.usage.filter(row => row.outcome !== 'timeout').every(row => row.known_nano_usd === '425000'));
+  } finally {
+    await wire('/fixture/ai?mode=off', {});
+  }
+});
+
+test('T09 · clearing displaced visits restores the original automatic priorities and reselecting advances FIFO', async () => {
+  const fixture = await seed('?fifo=true');
+  const route = fixture.routes[0];
+  const before = await fixture.state();
+  const opened = (await open(fixture, route, 'day')).draft;
+  const [a, b] = fixture.places.slice(8,10);
+  const draft = accepted(await edit(fixture, opened, [{ type: 'add', venueId: a }, { type: 'add', venueId: b }]));
+  const proposal = accepted(await preview(fixture, draft));
+  assert.equal(proposal.options[0].removed.length, 2);
+  const first = accepted(await review(fixture, draft, proposal));
+  accepted(await confirm(fixture, first, consent(first)));
+  const active = (await open(fixture, route, 'day')).draft;
+  const highestSequence = Math.max(...active.requests.map(item => item.sequence));
+  const cleared = accepted(await edit(fixture, active, [{ type: 'remove', venueId: b }, { type: 'remove', venueId: a }]));
+  const restoredPreview = accepted(await preview(fixture, cleared));
+  const restoration = accepted(await review(fixture, cleared, restoredPreview));
+  accepted(await confirm(fixture, restoration, consent(restoration)));
+  const state = await fixture.state();
+  const ids = rows => rows.timeline.filter(row => row.itinerary_route_ID === route && row.item_type === 4).map(row => row.hotspot_ID).sort();
+  assert.deepEqual(ids(state.rows), ids(before.rows));
+  assert.ok(state.learn.selected.filter(item => /Restored from/.test(item.reason)).length >= 2);
+  const resumed = (await open(fixture, route, 'day')).draft;
+  const reselected = accepted(await edit(fixture, resumed, [{ type: 'add', venueId: a }]));
+  assert.ok(reselected.requests[0].sequence > highestSequence);
+  assert.equal(accepted(await preview(fixture, reselected)).options[0].removed.length, 1);
+  assert.deepEqual(ids((await fixture.state()).rows), ids(before.rows));
+});
 const consent = ticket => ({
   mutationId: randomUUID(), confirmed: true, fingerprint: ticket.fingerprint, version: ticket.version, approvals: ticket.required,
 });
@@ -152,7 +359,14 @@ test('T02 T19 · date gap bounds the canonical stay and an expired preview never
   assert.equal(resumed.stateHash, selected.stateHash);
   const replacement = accepted(await preview(fixture, resumed));
   assert.notEqual(replacement.previewId, checked.previewId);
-  assert.equal((await review(fixture, resumed, replacement)).status, 201);
+  const ticket = accepted(await review(fixture, resumed, replacement));
+  const revision = accepted(await wire('/fixture/revision?plan=' + fixture.plan, {}), 200);
+  const prefix = '/api/v1/itineraries/' + revision.plan + '/routes/' + revision.routes[0] + '/smart-add/elastic/';
+  assert.equal((await wire(prefix + 'open', { mode: 'stay', resumeId: resumed.id })).status, 404);
+  assert.equal((await wire(prefix + 'reviews/' + ticket.reviewId + '/confirm', consent(ticket))).status, 404);
+  const newDraft = accepted(await wire(prefix + 'open', { mode: 'stay' })).draft;
+  assert.deepEqual(newDraft.requests, []);
+  assert.equal((await open(fixture)).draft.stateHash, selected.stateHash);
 });
 
 test('T03 T04 T05 T09 · hotel day needs both boundaries, refusal is read-only, clear restores prior timing', async () => {
@@ -224,6 +438,15 @@ test('T17 T21 · mocked ranking can choose a verified equal-priority route and s
     assert.equal(usage.revision.attempts, 2);
     assert.equal(usage.revision.localReuses, 1);
     assert.equal(usage.revision.knownNanoUsd, '850000');
+    const earlier = accepted(await edit(fixture, draft, [{ type: 'preference', value: 'earlier-return' }]));
+    const earlierRules = accepted(await preview(fixture, earlier));
+    assert.ok(earlierRules.options.length > 1);
+    const earlierRecommendation = accepted(await wire(path(fixture, fixture.routes[0], 'drafts/' + draft.id + '/recommend'), {
+      previewId: earlierRules.previewId, version: earlier.version, stateHash: earlier.stateHash,
+    }));
+    assert.equal(earlierRecommendation.recommendedOptionId, earlierRules.recommendedOptionId);
+    assert.notEqual(earlierRecommendation.recommendedOptionId, recommendation.recommendedOptionId);
+    assert.equal(accepted(await wire(path(fixture, fixture.routes[0], 'usage')), 200).revision.attempts, 3);
     assert.deepEqual((await fixture.state()).rows, before.rows);
   } finally {
     await ai('off');

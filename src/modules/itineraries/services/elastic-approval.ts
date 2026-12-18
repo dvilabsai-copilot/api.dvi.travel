@@ -7,7 +7,6 @@ import {
   approvedRowsEvidence, approvedWallClock, planApprovedHotspotRebuild, readApprovedRebuildRows,
   type ApprovedDay, type PlannedRebuild, type RebuildRows,
 } from '../engines/helpers/approved-hotspot-rebuild';
-import { previewApprovedRouteParking, syncApprovedRouteParking } from '../engines/helpers/approved-route-parking';
 import { TimeConverter } from '../engines/helpers/time-converter';
 import { lockItineraryForRebuild, withRebuildTransactionRetry } from '../utils/rebuild-transaction.util';
 import type { DailyOptimizationContextService } from './daily-optimization-context';
@@ -23,7 +22,7 @@ import { venueKey } from './smart-add-remaining';
 import type { Scope } from './smart-add.service';
 import { policyHash, stayReservations, type prepareStay } from './smart-stay';
 import { proposedSmartAddRoadShapes, type RoutedLeg } from './trip-advisor-road';
-import { assertElasticScopedVehiclePricing } from './elastic-vehicle-policy';
+import { planElasticVehiclePrices, writeElasticVehiclePrices, type ElasticVehiclePrices } from './elastic-vehicle-policy';
 import { changesPolicy } from './smart-arrangement';
 
 type Stay = Awaited<ReturnType<typeof prepareStay>>;
@@ -91,6 +90,7 @@ export type ElasticUndoSnapshot = {
   draftVersion: number;
   appliedVersion: number;
   timeRows: SavedRouteTiming[];
+  vehiclePrices?: ElasticVehiclePrices;
 };
 
 function onRoutes(all: RebuildRows, ids: number[], include = true): RebuildRows {
@@ -98,15 +98,17 @@ function onRoutes(all: RebuildRows, ids: number[], include = true): RebuildRows 
     parking: all.parking.filter(row => ids.includes(row.itinerary_route_ID) === include),
     entries: all.entries.filter(row => ids.includes(row.itinerary_route_id) === include) };
 }
-async function quotedPrices(db: Prisma.TransactionClient, planId: number, routeIds: number[], before: RebuildRows, after: PlannedRebuild) {
+async function quotedPrices(db: Prisma.TransactionClient, state: State, parts: ElasticPart[], before: RebuildRows, after: PlannedRebuild) {
   const total = (rows: PlannedRebuild) => ({
     entry: rows.timeline.reduce((sum, row) => sum + (row.item_type === 4 && row.status === 1 && row.deleted === 0 ? Number(row.hotspot_amout ?? 0) : 0), 0),
     parking: rows.parking.reduce((sum, row) => sum + (row.status === 1 && row.deleted === 0 ? Number(row.parking_charges_amt ?? 0) : 0), 0),
   });
   const old = total(before), next = total(after);
-  const vehicles = await previewApprovedRouteParking(db, planId, routeIds, after.parking);
-  return { price: { entryBefore: old.entry, entryAfter: next.entry, parkingBefore: old.parking, parkingAfter: next.parking },
-    vehicles, changed: old.entry !== next.entry || old.parking !== next.parking || vehicles.some(row => row.before !== row.after) };
+  const vehicles = await planElasticVehiclePrices(db, state, parts, after);
+  return { price: { entryBefore: old.entry, entryAfter: next.entry, parkingBefore: old.parking, parkingAfter: next.parking,
+    vehicleBefore: vehicles.selectedBefore, vehicleAfter: vehicles.selectedAfter },
+    vehicles, changed: old.entry !== next.entry || old.parking !== next.parking ||
+      vehicles.vendors.some(row => row.before.vehicle_grand_total?.toFixed(2) !== row.after.vehicle_grand_total?.toFixed(2)) };
 }
 
 async function reviewedVenueFacts(db: Prisma.TransactionClient, ids: number[]) {
@@ -180,7 +182,6 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     maps.push({ routeId: day.routeId, legs });
   }
   if (!fresh.length) throw new ConflictException('This option does not change the saved itinerary.');
-  assertElasticScopedVehiclePricing(state, fresh);
   const routeIds = fresh.map(part => part.context.day.routeId);
   const final = new Map<number, number[]>();
   for (const part of fresh) for (const stop of part.validation.proposed!.stops) {
@@ -206,7 +207,7 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   }
   const before = onRoutes(stay.rows, routeIds);
   const planned = await planApprovedHotspotRebuild(db, plan, scope.actor, appliedDays(fresh), before);
-  const costs = await quotedPrices(db, scope.planId, routeIds, before, planned);
+  const costs = await quotedPrices(db, state, fresh, before, planned);
   if (costs.changed && !scope.costs) throw new ForbiddenException('An authorized staff member must approve the changed charges.');
   const selectedOption = selected.option;
   const required: ElasticApproval[] = [
@@ -354,14 +355,14 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
     const lockedPolicy = await changesPolicy(tx, beforeState, allBefore.timeline);
     stayReservations(beforeState, lockedPolicy, stay.trip.context.travelDays);
     if (policyHash(lockedPolicy) !== policyHash(stay.policy)) throw elasticStale();
-    assertElasticScopedVehiclePricing(beforeState, computed.fresh);
     const ids = stopIds(computed.fresh);
     const priceHash = approvalHash(await quoteVenuePrices(tx, ids));
     if (priceHash !== ticket.priceHash || await reviewedVenueFacts(tx, ids) !== ticket.venueHash) throw elasticStale();
     const oldSelection = await captureSelection(tx, scope.planId, true);
     const currentRows = await planApprovedHotspotRebuild(tx, plan, scope.actor, appliedDays(computed.fresh), computed.before);
+    const lockedCosts = await quotedPrices(tx, beforeState, computed.fresh, computed.before, currentRows);
     if (approvalHash(approvedRowsEvidence(currentRows)) !== approvalHash(approvedRowsEvidence(computed.planned)) ||
-      approvalHash(await quotedPrices(tx, scope.planId, computed.routeIds, computed.before, currentRows)) !== approvalHash(computed.costs)) throw elasticStale();
+      approvalHash(lockedCosts) !== approvalHash(computed.costs)) throw elasticStale();
     const timeRows: SavedRouteTiming[] = [];
     for (const change of computed.selectedOption.timeChanges) {
       const route = beforeState.routes.find(route => route.itinerary_route_ID === change.routeId);
@@ -377,7 +378,7 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
     if (approvalHash(approvedRowsEvidence(saved)) !== approvalHash(approvedRowsEvidence({ ...currentRows, entries: expectedEntries }))) throw elasticStale();
     if (!await persistSelection(tx, scope.planId, oldSelection, evidence(scope, computed),
         computed.fresh.map(part => part.context.day.day))) throw elasticStale();
-    const parkingPrices = await syncApprovedRouteParking(tx, scope.planId, computed.routeIds);
+    await writeElasticVehiclePrices(tx, lockedCosts.vehicles, 'after');
     const allAfter = await readApprovedRebuildRows(tx, scope.planId, allIds);
     if (approvalHash(onRoutes(allBefore, computed.routeIds, false)) !== approvalHash(onRoutes(allAfter, computed.routeIds, false))) throw elasticStale();
     const afterState = await protectedItineraryState(tx, scope.planId);
@@ -400,13 +401,13 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
     } });
     const elastic: ElasticUndoSnapshot = { draftId: draft.id,
       state: { ...prior, requests: prior.savedRequests ?? prior.requests }, baselineId: draft.baseline_id,
-      draftVersion: draft.version, appliedVersion: draft.version + 1, timeRows };
+      draftVersion: draft.version, appliedVersion: draft.version + 1, timeRows, vehiclePrices: lockedCosts.vehicles };
     const result = await tx.dvi_destination_planning_runs.create({ data: {
       kind: 'apply', scope: quote, actor_id: scope.actor, context_hash: applicationKey,
       request: destinationJson({ planId: scope.planId, draft: { kind: 'smart-add', actor: scope.actor, routeId: scope.routeId },
         elasticReviewId: reviewId, confirmHash: approvalHash(input) }),
       snapshot: destinationJson({ before: computed.before, after: saved, afterHash: approvalHash(allAfter),
-        protectedHash: afterState.hash, routeIds: computed.routeIds, parkingPrices, elastic }),
+        protectedHash: afterState.hash, routeIds: computed.routeIds, elastic }),
       result: destinationJson({ days: computed.fresh.map(({ context: { day }, validation }) => ({
         day: day.day, routeId: day.routeId, date: day.date, policy: validation.policy, proposed: validation.proposed,
         roadKm: validation.proposed?.road?.km,
@@ -430,6 +431,7 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
 }
 
 export async function restoreElasticApproval(tx: Prisma.TransactionClient, planId: number, application: number, undo: ElasticUndoSnapshot) {
+  if (undo.vehiclePrices) await writeElasticVehiclePrices(tx, undo.vehiclePrices, 'before');
   for (const route of undo.timeRows) {
     await tx.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: route.routeId }, data: {
       route_start_time: route.start === null ? null : new Date(route.start), route_end_time: route.end === null ? null : new Date(route.end),
