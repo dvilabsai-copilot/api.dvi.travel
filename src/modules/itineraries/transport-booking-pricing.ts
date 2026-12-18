@@ -58,6 +58,27 @@ export function calculateExplicitLocalFare(selected: LocalPackage, basePrice: nu
   const extraKmCharge = money(extraKm * (extraKm ? positive(extraKmRate, 'extra-KM rate') : nonnegative(extraKmRate, 'extra-KM rate')));
   return { baseFare, includedHours: selected.hours, includedKm: selected.km, extraHours, extraKm, extraHourCharge, extraKmCharge, rentalFare: money(baseFare + extraHourCharge + extraKmCharge) };
 }
+/** Allocate one package per service day across its route rows. */
+export function allocateExplicitLocalFare(
+  selected: LocalPackage, basePrice: number,
+  previous: { hours: number; km: number } | undefined,
+  hours: number, km: number, extraHourRate: number, extraKmRate: number,
+) {
+  const prior = previous ?? { hours: 0, km: 0 };
+  const usage = { hours: prior.hours + nonnegative(hours, 'hours'), km: prior.km + nonnegative(km, 'kilometres') };
+  const current = calculateExplicitLocalFare(selected, basePrice, usage.hours, usage.km, extraHourRate, extraKmRate);
+  const before = previous
+    ? calculateExplicitLocalFare(selected, basePrice, prior.hours, prior.km, extraHourRate, extraKmRate)
+    : null;
+  return {
+    usage,
+    baseFare: previous ? 0 : current.baseFare,
+    extraHours: current.extraHours - (before?.extraHours ?? 0),
+    extraKm: current.extraKm - (before?.extraKm ?? 0),
+    extraHourCharge: Math.round((current.extraHourCharge - (before?.extraHourCharge ?? 0)) * 100) / 100,
+    extraKmCharge: Math.round((current.extraKmCharge - (before?.extraKmCharge ?? 0)) * 100) / 100,
+  };
+}
 /** One Way has an independent directional, date-effective fixed tariff. */
 export async function resolveExplicitOneWayRate(prisma: any, scope: RateScope, pickupCityId: number, dropCityId: number) {
   const date = validateScope(scope);
