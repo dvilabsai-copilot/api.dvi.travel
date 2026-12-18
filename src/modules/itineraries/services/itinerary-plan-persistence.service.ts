@@ -6,6 +6,7 @@ import { captureSelection, persistSelection, type SelectionSnapshot } from './ho
 import { approvalHash, smartAddEnabled } from './itinerary-approval-state';
 import { loadSettings } from './whole-trip-settings';
 import { WholeTripService } from './whole-trip.service';
+import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { CreateItineraryDto } from '../dto/create-itinerary.dto';
 import { getDailyVehicleUsageBookingError, hasDailyVehicleUsageChanged, resolveDailyVehicleUsage, localStationaryNoVehicleEnabled } from '../utils/daily-vehicle-usage.util';
 import { assertNoVehicleDraftChainEligible } from '../utils/no-vehicle-draft-chain.util';
@@ -284,6 +285,24 @@ function routeShapeSignature(route: any, includeExploreDestination = true): stri
 export function generationDays(routes: readonly { itinerary_route_ID: number }[], scopeToRouteId?: number) {
   return routes.flatMap((route, i) =>
     scopeToRouteId === undefined || route.itinerary_route_ID === scopeToRouteId ? [i + 1] : []);
+}
+
+// Retiming can remove an automatic visit before the trip planner sees it.
+// Let the planner find another day only when a verified visit was displaced.
+export async function displacedByRetime(tx: Prisma.TransactionClient, planId: number,
+  prior: SelectionSnapshot['days'][number] | undefined) {
+  if (!prior?.lockedIds || prior.stops.some(s => s.manual || s.kind === 'via')) return false;
+  const venue = (id: number) => reviewedSightseeingVenue(id) ?? id;
+  const locked = new Set(prior.lockedIds.map(venue));
+  const visits = prior.stops.flatMap(s => s.kind === 'visit' && s.hotspotId && !locked.has(venue(s.hotspotId))
+    ? [venue(s.hotspotId)] : []);
+  if (!visits.length) return false;
+  const active = await tx.dvi_itinerary_route_hotspot_details.findMany({
+    where: { itinerary_plan_ID: planId, itinerary_route_ID: prior.routeId, status: 1, deleted: 0, item_type: 4 },
+    select: { hotspot_ID: true },
+  });
+  const retained = new Set(active.map(row => venue(row.hotspot_ID)));
+  return visits.some(id => !retained.has(id));
 }
 
 // Request-local only. Never serialize an edit snapshot or a deferred action in the API result.
@@ -2215,7 +2234,10 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       }
       if (generation && shouldRebuildTimeline && !viaSelectionChanged && !vehicleUsageRouteIds.length &&
           !houseboatPreferenceRouteIds.length) {
-        const affected = generationDays(routes, rebuildScopes.length === 1 ? rebuildScopes[0] : undefined);
+        const scope = rebuildScopes.length === 1 ? rebuildScopes[0] : undefined;
+        const displaced = timeOnly && scope !== undefined && !scopedExploreRouteId &&
+          await displacedByRetime(tx,planId,before?.days.find(d => d.routeId === scope));
+        const affected = generationDays(routes, displaced ? undefined : scope);
         // Explicit Via choices specify the exact set. Do not add to or move from these days.
         const allowed = affected.filter(day => !normaliseViaSelectedHotspotIds(
           dto.routes?.[day-1]?.via_selected_hotspot_ids ?? oldRoutes[day-1]?.via_selected_hotspot_ids).length &&

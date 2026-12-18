@@ -94,7 +94,7 @@ async function mapped(input: WholeTripInput, trial: FlexibleMealDay, settings: T
   const pins = [points.get('start') ?? null, ...proposal.stops.map(s => points.get(s.ref) ?? null)];
   const roads = await proposedSmartAddRoadShapes(pins);
   if (!roads || !matchesStops(pins,roads)) throw new ConflictException('Driving directions could not verify every leg.');
-  const checked = validateMappedFit(context,trial.validation,roads,true);
+  const checked = validateMappedFit(context,trial.validation,roads,!trial.reordered);
   const meal = trial.meal ? insertMeal(context,checked,settings) : null;
   if (trial.meal && !meal) throw new ConflictException('The mapped journey has no complete lunch window.');
   const { proposed, policy, warnings, status } = meal?.validation ?? checked;
