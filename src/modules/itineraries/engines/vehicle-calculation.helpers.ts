@@ -2,7 +2,7 @@
 // Helper functions to match PHP vehicle calculation logic
 
 import { PrismaClient } from '@prisma/client';
-import { calculateExplicitLocalFare, calculateExplicitOneWayFare, isLocalPackage, resolveExplicitLocalRate, resolveExplicitOneWayRate } from '../transport-booking-pricing';
+import { allocateExplicitLocalFare, calculateExplicitOneWayFare, isLocalPackage, resolveExplicitLocalRate, resolveExplicitOneWayRate } from '../transport-booking-pricing';
 
 /** A candidate without an explicit configured rate must not become a payable quote. */
 export class ExplicitTransportPricingError extends Error {}
@@ -316,6 +316,7 @@ export interface VehicleCalculationContext {
   transport_trip_type?: import('../transport-trip-type').TransportTripType;
   transport_local_package_hours?: number | null;
   transport_local_package_km?: number | null;
+  explicitLocalDailyUsage?: Map<string, { hours: number; km: number }>;
   draftQuote?: boolean;
   buildCache?: VehicleCalcRunCache;
 }
@@ -3259,7 +3260,7 @@ if (debugInsert) {
 
  // Duty time should use pickup + timed route/hotspot usage + drop.
   let routeServiceHours = totalRouteSeconds / 3600;
-  if ((travel_type !== 1 || noVehicle) && route.route_start_time && route.route_end_time) {
+  if ((travel_type !== 1 || noVehicle || explicitLocal) && route.route_start_time && route.route_end_time) {
     const parseTimeToSeconds = (value: any): number | null => {
       if (!value) return null;
       if (value instanceof Date) {
@@ -3349,7 +3350,10 @@ if (debugInsert) {
     if (!isLocalPackage(selected.hours,selected.km)) throw new ExplicitTransportPricingError('Local rental package is required.');
     try {
       const rate = await resolveExplicitLocalRate(prisma,{vendorId:vendor_id,branchId:vendor_branch_id,vendorVehicleTypeId:vendor_vehicle_type_ID,date:routeDate.toISOString().slice(0,10)},selected);
-      const fare = calculateExplicitLocalFare(selected,rate.price,routeServiceHours,totalKmNum,ctx.extra_hour_charge,ctx.extra_km_charge);
+      const dayKey = routeDate.toISOString().slice(0,10);
+      const usage = ctx.explicitLocalDailyUsage ??= new Map();
+      const fare = allocateExplicitLocalFare(selected,rate.price,usage.get(dayKey),routeServiceHours,totalKmNum,ctx.extra_hour_charge,ctx.extra_km_charge);
+      usage.set(dayKey, fare.usage);
       time_limit_id = chargeable_time_limit_id = rate.timeLimitId;
       chargeable_slab_title = selected.hours+' Hrs / '+selected.km+' KM';
       chargeable_slab_hours_limit = selected.hours;
