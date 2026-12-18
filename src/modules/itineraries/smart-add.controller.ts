@@ -9,6 +9,11 @@ import type { StayQuery } from './services/smart-stay';
 import { parseStayRequest, type Consent, type StayRequest } from './services/smart-stay-options';
 import type { ArrangementRequest } from './services/smart-arrangement';
 import { SmartAddService, type Selection } from './services/smart-add.service';
+import { ELASTIC_CONTRACT_VERSION } from './services/elastic-contract';
+import { elasticSmartAddEnabled, parseElasticDiscard, parseElasticEvents, parseElasticOpen } from './services/elastic-draft';
+import { parseElasticPreview } from './services/elastic-preview';
+import { parseElasticConfirm, parseElasticReview } from './services/elastic-approval';
+import { parseElasticRecommendation } from './services/elastic-recommend';
 
 type Request = { user?: ItineraryViewer & { userId?: number; isImpersonating?: boolean } };
 const id = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
@@ -35,10 +40,76 @@ export class SmartAddController {
   @Header('Cache-Control', 'private, no-store')
   async capability(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number) {
     if (!smartAddEnabled()) return { enabled: false };
-    const { actor } = await this.scope(req, plan);
+    const { actor, costs } = await this.scope(req, plan);
     const result = await this.service.capability(plan, actor);
     return { ...result, ...(this.trips && { wholeTrip: await this.trips.enabled() }),
-      ...(staySmartAddEnabled() && { staySmartAddV2: true }) };
+      ...(staySmartAddEnabled() && { staySmartAddV2: true }),
+      ...(elasticSmartAddEnabled() && { elasticSmartAddV3: ELASTIC_CONTRACT_VERSION, ...(costs && { elasticUsage: true }) }) };
+  }
+
+  @Get('routes/:routeId/smart-add/elastic/usage')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticUsage(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    const scope = await this.scope(req, plan, route);
+    if (!scope.costs) throw new ForbiddenException();
+    return this.service.elasticUsage(scope);
+  }
+
+  @Post('routes/:routeId/smart-add/elastic/open')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticOpen(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Body() body: unknown) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    return this.service.elasticOpen(await this.scope(req, plan, route), parseElasticOpen(body));
+  }
+
+  @Post('routes/:routeId/smart-add/elastic/drafts/:id/events')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticEvents(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Param('id') id: string, @Body() body: unknown) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    return this.service.elasticMutate(await this.scope(req, plan, route), id, parseElasticEvents(body));
+  }
+
+  @Post('routes/:routeId/smart-add/elastic/drafts/:id/discard')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticDiscard(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Param('id') id: string, @Body() body: unknown) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    return this.service.elasticMutate(await this.scope(req, plan, route), id, parseElasticDiscard(body));
+  }
+
+  @Post('routes/:routeId/smart-add/elastic/drafts/:id/preview')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticPreview(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Param('id') id: string, @Body() body: unknown) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    return this.service.elasticPreview(await this.scope(req, plan, route), id, parseElasticPreview(body));
+  }
+
+  @Post('routes/:routeId/smart-add/elastic/options/:id/review')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticReview(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Param('id') id: string, @Body() body: unknown) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    return this.service.elasticReview(await this.scope(req, plan, route), id, parseElasticReview(body));
+  }
+
+  @Post('routes/:routeId/smart-add/elastic/drafts/:id/recommend')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticRecommend(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Param('id') id: string, @Body() body: unknown) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    return this.service.elasticRecommend(await this.scope(req, plan, route), id, parseElasticRecommendation(body));
+  }
+
+  @Post('routes/:routeId/smart-add/elastic/reviews/:id/confirm')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticConfirm(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Param('id') id: string, @Body() body: unknown) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    return this.service.elasticConfirm(await this.scope(req, plan, route), id, parseElasticConfirm(body));
   }
 
   @Post('routes/:routeId/smart-add/stay/suggestions')

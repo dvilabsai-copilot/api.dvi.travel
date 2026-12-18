@@ -1,0 +1,232 @@
+import { randomUUID } from 'node:crypto';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import type { PrismaService } from '../../../prisma.service';
+import { destinationJson } from './destination-intelligence.service';
+import {
+  ELASTIC_CONTRACT_VERSION, ELASTIC_PREFERENCES,
+  type ElasticAction, type ElasticDecline, type ElasticDiscardInput, type ElasticDraft,
+  type ElasticEventsInput, type ElasticOpenInput, type ElasticPreference, type ElasticRequest,
+} from './elastic-contract';
+import { approvalHash, staySmartAddEnabled } from './itinerary-approval-state';
+import { arrangementsEnabled } from './smart-arrangement';
+import type { Scope } from './smart-add.service';
+import type { prepareStay } from './smart-stay';
+
+type Stay = Awaited<ReturnType<typeof prepareStay>>;
+export type ElasticDraftState = {
+  requests: ElasticRequest[]; preference: ElasticPreference; declined: ElasticDecline[]; nextSequence: number;
+  confirmed?: number[];
+  savedRequests?: ElasticRequest[];
+  displaced?: { venueId: number; entranceId: number; routeId: number; priority: number }[];
+};
+type State = ElasticDraftState;
+type DraftRow = Pick<Prisma.dvi_elastic_draftGetPayload<{}>, 'id' | 'version' | 'saved_hash' | 'state'>;
+type Context = { stayKey: string; savedHash: string; routeIds: number[]; allowed: Set<number> };
+const duration = 7 * 24 * 60 * 60 * 1000;
+const empty: State = { requests: [], preference: 'neutral', declined: [], nextSequence: 1 };
+const expiration = () => new Date(Date.now() + duration);
+const conflict = () => new ConflictException('The Elastic draft or saved itinerary changed. Reopen the draft to reconcile.');
+const invalid = () => new BadRequestException('Invalid Elastic Smart Add request.');
+export const elasticDraftId = (v: unknown): v is string =>
+  typeof v === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(v);
+export function elasticId(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= 2147483647;
+}
+export function elasticOnly(v: unknown, keys: string[]): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every(k => keys.includes(k));
+}
+function nonnegative(v: unknown): v is number { return v === 0 || elasticId(v); }
+
+export function elasticSmartAddEnabled() {
+  return staySmartAddEnabled() && arrangementsEnabled() && process.env.ITINERARY_ELASTIC_SMART_ADD_ENABLED === 'true';
+}
+export function elasticBatchLimit() {
+  const value = Number(process.env.ITINERARY_ELASTIC_BATCH_LIMIT ?? 5);
+  return Number.isInteger(value) && value >= 1 && value <= 5 ? value : 5;
+}
+
+export function parseElasticOpen(body: unknown): ElasticOpenInput {
+  if (!elasticOnly(body, ['mode', 'resumeId', 'search', 'offset', 'limit']) ||
+      (body.mode !== undefined && body.mode !== 'day' && body.mode !== 'stay') ||
+      (body.resumeId !== undefined && !elasticDraftId(body.resumeId)) ||
+      (body.search !== undefined && (typeof body.search !== 'string' || body.search.length > 80)) ||
+      (body.offset !== undefined && !nonnegative(body.offset)) ||
+      (body.limit !== undefined && (!elasticId(body.limit) || body.limit > 50))) throw invalid();
+  return body as ElasticOpenInput;
+}
+
+function isAction(v: unknown): v is ElasticAction {
+  if (!elasticOnly(v, ['type', 'venueId', 'value', 'routeId', 'boundary', 'declined'])) return false;
+  switch (v.type) {
+    case 'add':
+    case 'remove': return elasticOnly(v, ['type', 'venueId']) && elasticId(v.venueId);
+    case 'preference': return elasticOnly(v, ['type', 'value']) && ELASTIC_PREFERENCES.includes(v.value as ElasticPreference);
+    case 'decline': return elasticOnly(v, ['type', 'routeId', 'boundary', 'declined']) && elasticId(v.routeId) &&
+      (v.boundary === 'EARLY_START' || v.boundary === 'LATE_RETURN') && typeof v.declined === 'boolean';
+    default: return false;
+  }
+}
+export function parseElasticEvents(body: unknown): ElasticEventsInput {
+  if (!elasticOnly(body, ['expectedVersion', 'mutationId', 'actions']) || !nonnegative(body.expectedVersion) ||
+    !elasticDraftId(body.mutationId) || !Array.isArray(body.actions) || !body.actions.length ||
+    body.actions.length > 20 || !body.actions.every(isAction)) throw invalid();
+  return body as ElasticEventsInput;
+}
+export function parseElasticDiscard(body: unknown): ElasticDiscardInput {
+  if (!elasticOnly(body, ['expectedVersion', 'mutationId']) || !nonnegative(body.expectedVersion) ||
+    !elasticDraftId(body.mutationId)) throw invalid();
+  return body as ElasticDiscardInput;
+}
+
+export function elasticDraftView(row: DraftRow): ElasticDraft {
+  const { requests, preference, declined } = row.state as unknown as State;
+  return { id: row.id, version: row.version, requests, preference, declined,
+    confirmed: (row.state as unknown as State).confirmed ?? [],
+    stateHash: approvalHash([ELASTIC_CONTRACT_VERSION, row.id, row.version, row.saved_hash, row.state]) };
+}
+
+export function advanceElasticState(state: State, actions: ElasticAction[], context: Pick<Context, 'allowed' | 'routeIds'>,
+  limit: number, confirmed: ReadonlySet<number> = new Set()): State {
+  const next: State = structuredClone(state);
+  for (const action of actions) {
+    if (action.type === 'preference') {
+      next.preference = action.value;
+    } else if (action.type === 'decline') {
+      if (!context.routeIds.includes(action.routeId)) throw invalid();
+      next.declined = next.declined.filter(d => d.routeId !== action.routeId || d.boundary !== action.boundary);
+      if (action.declined) next.declined.push({ routeId: action.routeId, boundary: action.boundary });
+    } else if (action.type === 'remove') {
+      next.requests = next.requests.filter(r => r.venueId !== action.venueId);
+    } else if (!next.requests.some(r => r.venueId === action.venueId)) {
+      if (!context.allowed.has(action.venueId) && !confirmed.has(action.venueId)) throw new ConflictException('This venue is unavailable in the current stay.');
+      if (next.requests.filter(r => !confirmed.has(r.venueId)).length >= limit) {
+        throw new BadRequestException('The limit for this batch of new requests was reached.');
+      }
+      next.requests.push({ venueId: action.venueId, sequence: next.nextSequence++ });
+    }
+  }
+  return next;
+}
+
+export function elasticContext(stay: Stay): Context {
+  const routeIds = stay.days.map(item => item.day.routeId);
+  const stayKey = approvalHash(stay.days.map(({ day }) => [day.routeId, day.date]));
+  return { routeIds, stayKey, savedHash: stay.snapshot.baseline,
+    allowed: new Set(stay.all.filter(venue => venue.requestable).map(venue => venue.id)) };
+}
+
+function owner(scope: Scope, context: Context) {
+  return { actor_id: scope.actor, baseline: { plan_id: scope.planId, stay_key: context.stayKey } };
+}
+
+export async function openElasticDraft(db: PrismaService, scope: Scope, stay: Stay, body: ElasticOpenInput) {
+  const context = elasticContext(stay);
+  const where = owner(scope, context);
+  const now = new Date();
+  let row = await db.dvi_elastic_draft.findFirst({
+    where: { ...where, discarded_at: null, expires_at: { gt: now }, ...(body.resumeId ? { id: body.resumeId } : {}) },
+    orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+  });
+  if (body.resumeId && !row) throw new NotFoundException('Elastic draft not found.');
+  const warnings: string[] = [];
+  if (!row || row.saved_hash !== context.savedHash) {
+    const prior = row;
+    const state = structuredClone(prior ? prior.state as unknown as State : empty);
+    state.requests = state.requests.filter(request => context.allowed.has(request.venueId));
+    if (prior) {
+      state.declined = [];
+      warnings.push(state.requests.length === (prior.state as unknown as State).requests.length
+        ? 'The itinerary changed. The draft was refreshed and any earlier approvals expired.'
+        : 'The itinerary changed. Unavailable requests were dropped and earlier approvals expired.');
+    }
+    const key = { plan_id: scope.planId, stay_key: context.stayKey, saved_hash: context.savedHash };
+    let baseline = await db.dvi_elastic_baseline.findUnique({ where: { plan_id_stay_key_saved_hash: key } });
+    if (!baseline) {
+      try {
+        baseline = await db.dvi_elastic_baseline.create({ data: { ...key, id: randomUUID(), snapshot: destinationJson({
+          routes: stay.response.beforeDays.map(({ entry, parking, ...day }) => day),
+        }) } });
+      } catch (error) {
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+        baseline = await db.dvi_elastic_baseline.findUniqueOrThrow({ where: { plan_id_stay_key_saved_hash: key } });
+      }
+    }
+    row = await db.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM dvi_elastic_baseline WHERE id = ${baseline.id} FOR UPDATE`;
+      const latest = await tx.dvi_elastic_draft.findFirst({
+        where: { baseline_id: baseline.id, actor_id: scope.actor, discarded_at: null, expires_at: { gt: now } },
+        orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+      });
+      if (latest) return latest;
+      return tx.dvi_elastic_draft.create({ data: {
+        id: randomUUID(), baseline_id: baseline.id, saved_hash: context.savedHash, actor_id: scope.actor,
+        state: destinationJson(state), expires_at: expiration(),
+      } });
+    });
+  }
+  const draft = elasticDraftView(row);
+  const dayOnly = body.mode === 'day';
+  const beforeDays = stay.response.beforeDays.filter(day => !dayOnly || day.routeId === scope.routeId);
+  const requestedIds = new Set(draft.requests.map(request => request.venueId));
+  const selectable = stay.visibleCatalogue.filter(venue => venue.availability.some(slot =>
+    (!dayOnly || slot.routeId === scope.routeId) && slot.requestable)).length;
+  const counts = {
+    remaining: stay.visibleCatalogue.filter(venue => venue.availability.some(slot => !dayOnly || slot.routeId === scope.routeId)).length,
+    selectable,
+    requested: requestedIds.size,
+  };
+  const catalogue = stay.response.candidates
+    .filter(venue => !dayOnly || venue.availability.some(slot => slot.routeId === scope.routeId))
+    .map(venue => ({
+      ...venue,
+      availability: venue.availability.filter(slot => !dayOnly || slot.routeId === scope.routeId),
+      requestable: venue.availability.some(slot => (!dayOnly || slot.routeId === scope.routeId) && slot.requestable),
+    }));
+  return {
+    version: ELASTIC_CONTRACT_VERSION, draft, mode: body.mode ?? 'stay', beforeDays, counts, catalogue, warnings,
+    requestedVenues: stay.all.filter(venue => requestedIds.has(venue.id)).map(({ id, name }) => ({ id, name })),
+    aiAvailable: ['shadow', 'assist'].includes(process.env.ITINERARY_ELASTIC_AI_MODE ?? ''),
+    paging: { total: stay.response.matching, offset: body.offset ?? 0, limit: body.limit ?? 25 },
+    selectionLimit: elasticBatchLimit(), expiresAt: row.expires_at.toISOString(),
+  };
+}
+
+export async function readElasticDraft(db: Prisma.TransactionClient, scope: Scope, context: Context, id: string) {
+  if (!elasticDraftId(id)) throw invalid();
+  const row = await db.dvi_elastic_draft.findFirst({ where: { ...owner(scope, context), id }, include: { baseline: true } });
+  if (!row) throw new NotFoundException('Elastic draft not found.');
+  return row;
+}
+
+export async function mutateElasticDraft(db: PrismaService, scope: Scope, context: Context, id: string,
+  request: ElasticEventsInput | ElasticDiscardInput) {
+  return db.$transaction(async tx => {
+    if (!elasticDraftId(id)) throw invalid();
+    await tx.$queryRaw`SELECT id FROM dvi_elastic_draft WHERE id = ${id} AND actor_id = ${scope.actor} FOR UPDATE`;
+    const row = await readElasticDraft(tx, scope, context, id);
+    const requestHash = approvalHash(request);
+    const prior = await tx.dvi_elastic_event.findUnique({ where: { draft_id_mutation_id: { draft_id: id, mutation_id: request.mutationId } } });
+    if (prior) {
+      if (prior.request_hash !== requestHash) throw conflict();
+      return prior.response as unknown as ElasticDraft;
+    }
+    if (row.discarded_at || row.expires_at <= new Date() || row.version !== request.expectedVersion ||
+      row.saved_hash !== context.savedHash) throw conflict();
+    const actions = 'actions' in request ? request.actions : null;
+    const state = actions
+      ? advanceElasticState(row.state as unknown as State, actions, context, elasticBatchLimit(),
+        new Set((row.state as unknown as State).confirmed ?? []))
+      : row.state;
+    const updated = await tx.dvi_elastic_draft.update({ where: { id }, data: {
+      version: { increment: 1 }, state: destinationJson(state), expires_at: expiration(),
+      ...(!actions && { discarded_at: new Date() }),
+    } });
+    const response = elasticDraftView(updated);
+    await tx.dvi_elastic_event.create({ data: {
+      draft_id: id, version: updated.version, mutation_id: request.mutationId, request_hash: requestHash,
+      actions: destinationJson(actions ?? [{ type: 'discard' }]), response: destinationJson(response),
+    } });
+    return response;
+  });
+}

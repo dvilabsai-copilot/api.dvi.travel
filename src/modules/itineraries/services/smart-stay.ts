@@ -51,7 +51,7 @@ type StayBaseline = Omit<Before, 'entry' | 'parking'> & Partial<Pick<Before, 'en
   controls: (Policy['controls'][number] & { name: string })[];
 };
 type AvailabilityCode = 'protected' | 'closed' | 'pin' | 'admission' | 'duration' | 'hours' | 'window' | 'unchecked' | 'earlier';
-function availability({ day, protectedBy }: InventoryDay, c: Candidate, hasPin: boolean) {
+function availability({ day, protectedBy }: InventoryDay, c: Candidate, hasPin: boolean, elastic = false) {
   const info = { day: day.day, routeId: day.routeId, date: day.date, entranceId: c.id,
     membership: c.membership, duration: c.duration, windows: c.windows, hours: c.hours,
     pin: c.routingHold ? 'review' : hasPin ? 'available' : 'missing' } as const;
@@ -67,24 +67,30 @@ function availability({ day, protectedBy }: InventoryDay, c: Candidate, hasPin: 
     const start = Math.max(from, w.start);
     return start <= (w.lastEntry ?? w.end) && start + c.duration! <= Math.min(target, w.end);
   });
-  if (!fits(day.start)) return earlierAllowed(day) && fits(stayStartFloor())
-    ? result('earlier', 'An earlier departure would be required. Check pickup availability separately.')
-    : result('window', 'No full visit window between departure and the arrival target.');
+  if (!fits(day.start)) {
+    if (earlierAllowed(day) && fits(stayStartFloor())) {
+      return result('earlier', 'An earlier departure would be required. Check pickup availability separately.');
+    }
+    return elastic
+      ? result('unchecked', 'Opening window outside the saved schedule. Timing and road checks are required.')
+      : result('window', 'No full visit window between departure and the arrival target.');
+  }
   return result('unchecked', 'Opening window available. Driving time and combined fit still need checking.');
 }
 
 // Keep the physical venue as the selector key and preserve the actual entrance on each date.
 // Never combine one entrance's hours with a different entrance's map pin.
 export function stayCatalogue(days: InventoryDay[], occupied: Set<number>, excluded: Set<number>,
-  pins: ReadonlySet<number>) {
+  pins: ReadonlySet<number>, elastic = false, showOtherDays = false) {
   type Slot = ReturnType<typeof availability>;
   const venues = new Map<number, { id: number; name: string; type: string; priority: number; availability: Slot[] }>();
   for (const item of days) {
     const seen = new Map<number, Slot>();
     for (const candidate of item.day.candidates) {
       const id = venueKey(candidate.id);
-      if (occupied.has(id) || excluded.has(id) || candidate.venueScheduledElsewhere) continue;
-      const slot = availability(item, candidate, pins.has(candidate.id));
+      if (occupied.has(id) || excluded.has(id) || (candidate.venueScheduledElsewhere && !showOtherDays)) continue;
+      const checked = availability(item, candidate, pins.has(candidate.id), elastic);
+      const slot = candidate.venueScheduledElsewhere ? { ...checked, requestable: false, reason: 'Already scheduled on another day.' } : checked;
       const prior = seen.get(id);
       if (!prior || Number(slot.requestable) > Number(prior.requestable) ||
         (prior.requestable === slot.requestable && (candidate.id === id ||
@@ -180,7 +186,7 @@ export function stayReservations(state: State, policy: Policy,
 
 export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdvisorContextService,
   contexts: DailyOptimizationContextService, scope: Scope, query: StayQuery, quote: string,
-  state: State, plan: NonNullable<State['plan']>) {
+  state: State, plan: NonNullable<State['plan']>, elastic = false, elasticView?: 'day' | 'stay') {
   if (!staySmartAddEnabled()) throw new NotFoundException();
   const { planId, routeId, actor } = scope;
   const { mode = 'stay', offset = 0, limit = 25, sessionId } = query;
@@ -206,7 +212,8 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
     const fact = facts[index], route = trip.endpointSources[index]?.routeId;
     const saved = state.routes.find(r => r.itinerary_route_ID === route && r.status === 1 && !r.deleted);
     if (!saved || saved.itinerary_route_date?.toISOString().slice(0, 10) !== fact.date || fact.day !== index + 1) throw expired();
-    const input = await contexts.load(quote, index + 1, undefined, [], undefined, undefined, true, trip, [],
+    const input = await contexts.load(quote, index + 1, undefined, [], undefined, undefined, true, trip,
+      elastic ? policy.controls.map(control => control.id) : [],
       { catalogue, restrictions: policy.rules.restrictions, deadlineMs:discoveryDeadline }, plan.transport_trip_type !== 'transfer');
     if (!input.inventory || input.planId !== planId || input.day.routeId !== route ||
       input.day.date !== fact.date || input.day.savedDate !== fact.date) throw expired();
@@ -226,7 +233,14 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
       roadDiscovery:input.roadDiscovery, corridorWarning: day.warnings.find(w => w.startsWith('Road corridor')), protectedBy, controls });
   }
   const pins = new Set(catalogue.filter(c => tripPoint(c.hotspot_latitude, c.hotspot_longitude)).map(c => c.hotspot_ID));
-  const all = stayCatalogue(days, occupied, policy.excluded, pins);
+  const all = stayCatalogue(days, occupied, policy.excluded, pins, elastic);
+  const visibleCatalogue = elasticView === 'day' ? stayCatalogue(days.filter(({ day }) => day.routeId === routeId),
+    new Set(policy.controls.filter(control => control.route === routeId).map(control => venueKey(control.id))),
+    policy.excluded, pins, elastic, true).map(venue => occupied.has(venue.id) ? {
+      ...venue, requestable: false, availability: venue.availability.map(slot => ({
+        ...slot, requestable: false, reason: 'Already reserved or scheduled on another day.',
+      })),
+    } : venue) : all;
   const ids = new Set(days.flatMap(d => d.day.candidates.map(c => c.id)));
   const prices = await quoteVenuePrices(db, [...ids]);
   const snapshot = { version: 2, planId, routeId, mode, baseline, prices, canSwap,
@@ -241,13 +255,13 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
   // Freeze display order and measured hints for this short-lived session. Hints
   // are advisory only and never used to authorize a comparison or a save.
   const hints = prior?.request as unknown as Awaited<ReturnType<typeof recommendations>> | null ??
-    (prior || !canSwap ? { recommendedIds: snapshot.candidates.slice(0, 5).map(c => c.id), recommendedFitCount: 0, checks: [] }
+    (prior || !canSwap || elastic ? { recommendedIds: snapshot.candidates.slice(0, 5).map(c => c.id), recommendedFitCount: 0, checks: [] }
       : await recommendations(days, all, policy, catalogue));
-  const run = prior ?? await runs.create({ data: { ...key, context_hash, snapshot: destinationJson(snapshot),
-    request: destinationJson(hints) }, select: { id: true, created_at: true } });
+  const run = prior ?? (elastic ? { id: 0, created_at: new Date() } : await runs.create({ data: { ...key, context_hash, snapshot: destinationJson(snapshot),
+    request: destinationJson(hints) }, select: { id: true, created_at: true } }));
   const order = new Map(hints.recommendedIds.map((id,i) => [id,i]));
   const search = query.search?.trim().toLowerCase() ?? '';
-  const filtered = all.filter(c => c.name.toLowerCase().includes(search))
+  const filtered = visibleCatalogue.filter(c => c.name.toLowerCase().includes(search))
     .sort((a,b) => (order.get(a.id) ?? 5) - (order.get(b.id) ?? 5));
   const page = filtered.slice(offset, offset + limit);
   const galleryIds = (v: typeof all[number]) => [...new Set([v.id, ...v.availability.map(a => a.entranceId)])];
@@ -267,7 +281,7 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
       .flatMap(p => p.hotspot_gallery_name ? [p.hotspot_gallery_name] : []).slice(0, 10) })),
     selectionLimit: 5, recommendedIds: hints.recommendedIds, recommendedFitCount: hints.recommendedFitCount,
     source: 'rules', actions: { compare: canSwap, confirm: false } };
-  return { response, snapshot, policy, trip, rows, all, days };
+  return { response, snapshot, policy, trip, rows, all, visibleCatalogue, days };
 }
 
 export async function discoverStay(...args: Parameters<typeof prepareStay>) {

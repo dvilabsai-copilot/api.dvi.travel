@@ -1,0 +1,199 @@
+import type { ElasticCoverage, ElasticPreference } from './elastic-contract';
+
+export type ElasticVisit = {
+  venueId: number;
+  rowId?: number;
+  routeId?: number;
+  source: 'auto' | 'manual' | 'protected';
+  manualSequence?: number;
+  /** Priority 1 is highest. Missing priorities are ordered last. */
+  priority: number;
+  entrances: ReadonlyMap<number, number>;
+};
+export type ElasticSequence = { routeId: number; stops: ElasticVisit[] };
+export type ElasticDayResult<T> = { data: T; extraMinutes: number; earlyMinutes: number; lateMinutes: number;
+  waiting: number; driving: number; km: number };
+type Outcome<T> = { status: 'fit'; value: ElasticDayResult<T> } | { status: 'no_fit' | 'limited' | 'missing_data' };
+type Solution<T> = { days: ElasticDayResult<T>[]; order: ElasticSequence[]; omitted: number[];
+  removed: ElasticVisit[]; tier: number; fifoAlternative: boolean; disruption: number };
+type Input<T> = {
+  routeIds: number[];
+  saved: ElasticVisit[];
+  requested: ElasticVisit[];
+  evaluate: (sequence: ElasticSequence, normalOnly: boolean) => Outcome<T>;
+  deadline: number;
+  maxChecks: number;
+  preference: ElasticPreference;
+  alternatives?: boolean;
+  canAllocate?: (routeId: number, stops: readonly ElasticVisit[]) => boolean;
+};
+const compare = (a: readonly number[], b: readonly number[]) => {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const difference = (a[i] ?? 0) - (b[i] ?? 0);
+    if (difference) return difference;
+  }
+  return 0;
+};
+function score<T>(solution: Solution<T>, preference: ElasticPreference) {
+  const sum = (key: keyof Omit<ElasticDayResult<T>, 'data'>) =>
+    solution.days.reduce((amount, day) => amount + day[key], 0);
+  const preferred = preference === 'earlier-return' ? sum('lateMinutes') :
+    preference === 'avoid-early' ? sum('earlyMinutes') :
+    preference === 'less-waiting' ? sum('waiting') :
+    preference === 'less-driving' ? sum('driving') : 0;
+  return [solution.omitted.length, solution.tier, Number(!solution.fifoAlternative), solution.removed.length, sum('extraMinutes'), preferred,
+    solution.disruption, sum('waiting'), sum('driving'), sum('km'),
+    ...solution.order.flatMap(day => [day.routeId, ...day.stops.map(stop => stop.venueId)])];
+}
+
+/** Enumerate interleaved route assignments and orders without materializing the search tree. */
+function* allocations(routeIds: number[], visits: ElasticVisit[], takeNode: () => boolean,
+  canAllocate?: Input<unknown>['canAllocate']): Generator<ElasticSequence[]> {
+  const ordered = [...visits].sort((a, b) => a.entrances.size - b.entrances.size);
+  const slots: ElasticSequence[] = routeIds.map(routeId => ({ routeId, stops: [] }));
+  function* insert(position: number): Generator<ElasticSequence[]> {
+    if (position === ordered.length) {
+      yield slots.map(day => ({ routeId: day.routeId, stops: [...day.stops] }));
+      return;
+    }
+    const visit = ordered[position];
+    for (const day of slots) {
+      if (!visit.entrances.has(day.routeId)) continue;
+      for (let i = day.stops.length; i >= 0; i--) {
+        if (!takeNode()) return;
+        day.stops.splice(i, 0, visit);
+        if (!canAllocate || canAllocate(day.routeId, day.stops)) yield* insert(position + 1);
+        day.stops.splice(i, 1);
+      }
+    }
+  }
+  yield* insert(0);
+}
+
+function* subsets<T>(values: readonly T[]): Generator<T[]> {
+  for (let count = values.length - 1; count > 0; count--) {
+    function* choose(index: number, chosen: T[]): Generator<T[]> {
+      if (chosen.length === count) yield chosen;
+      else for (let i = index; i <= values.length - count + chosen.length; i++) {
+        yield* choose(i + 1, [...chosen, values[i]]);
+      }
+    }
+    yield* choose(0, []);
+  }
+}
+
+export function solveElasticStay<T>(input: Input<T>) {
+  const memo = new Map<string, Outcome<T>>();
+  const checks = { states: 0, evaluated: 0, cached: 0 };
+  let nodes = 0;
+  const expired = () => checks.states >= input.maxChecks || nodes >= input.maxChecks * 32 || Date.now() >= input.deadline;
+  const takeNode = () => { nodes++; return !expired(); };
+  const byPreference = (a: Solution<T>, b: Solution<T>) => compare(score(a, input.preference), score(b, input.preference));
+  let coverage: ElasticCoverage = 'complete';
+  const options: Solution<T>[] = [];
+  const updateCoverage = (status: ElasticCoverage) => {
+    if (coverage === 'complete' || status === 'missing_data') coverage = status;
+  };
+
+  function search(removed: ElasticVisit[], wanted: ElasticVisit[], tier: number, recordAlternatives = false) {
+    const omitted = input.requested.filter(visit => !wanted.includes(visit)).map(visit => visit.venueId);
+    const fifoAlternative = input.requested.slice(0, omitted.length).every((visit, index) => visit.venueId === omitted[index]);
+    const removedVenues = new Set(removed.map(visit => visit.venueId));
+    const kept = input.saved.filter(visit => !removedVenues.has(visit.venueId));
+    const wantedVenues = new Set(wanted.map(visit => visit.venueId));
+    const visits = [...kept.filter(visit => !wantedVenues.has(visit.venueId)), ...wanted];
+    const normalAndExpanded: [Solution<T>[], Solution<T>[]] = [[], []];
+    let status: ElasticCoverage = 'complete';
+    const seen = new Set<string>();
+    for (const order of allocations(input.routeIds, visits, takeNode, input.canAllocate)) {
+      if (expired()) { if (status === 'complete') status = 'limited'; break; }
+      checks.states++;
+      const allocation = order.map(day => day.routeId + ':' + day.stops.map(stop => stop.venueId).join(',')).join('|');
+      if (seen.has(allocation)) continue;
+      seen.add(allocation);
+      for (const normalOnly of [true, false]) {
+        const days: ElasticDayResult<T>[] = [];
+        for (const day of order) {
+          const key = [day.routeId, normalOnly ? 'normal' : 'elastic', ...day.stops.map(stop => stop.venueId)].join(':');
+          let outcome = memo.get(key);
+          if (!outcome) {
+            outcome = input.evaluate(day, normalOnly);
+            memo.set(key, outcome);
+            checks.evaluated++;
+          } else checks.cached++;
+          if (outcome.status !== 'fit') {
+            if (outcome.status === 'missing_data') status = 'missing_data';
+            else if (outcome.status === 'limited' && status === 'complete') status = 'limited';
+            break;
+          }
+          days.push(outcome.value);
+        }
+        if (days.length !== order.length) continue;
+        const disruption = order.reduce((sum, day) => sum + day.stops.reduce((count, visit, index) =>
+          count + Number(visit.routeId !== undefined && (visit.routeId !== day.routeId ||
+            kept.filter(v => v.routeId === day.routeId)[index]?.venueId !== visit.venueId)), 0), 0);
+        const candidate = { days, order, omitted, removed, tier, fifoAlternative, disruption };
+        const index = days.some(day => day.extraMinutes > 0) ? 1 : 0;
+        const bucket = normalAndExpanded[index];
+        const signature = (solution: Solution<T>) => solution.order.map(day =>
+          day.routeId + ':' + day.stops.map(stop => stop.venueId).join(',')).join('|') + '/' +
+          solution.days.map(day => day.extraMinutes + ',' + day.earlyMinutes).join(';');
+        if (!bucket.some(existing => signature(existing) === signature(candidate))) {
+          bucket.push(candidate);
+          bucket.sort(byPreference);
+          if (bucket.length > 3) bucket.pop();
+        }
+        if (normalOnly && !recordAlternatives) break;
+      }
+      if (normalAndExpanded[0][0]?.disruption === 0 && !recordAlternatives) break;
+    }
+    if (status === 'complete' && expired()) status = 'limited';
+    if (status !== 'complete') updateCoverage(status);
+    options.push(...normalAndExpanded.flat());
+    return { found: normalAndExpanded.some(bucket => bucket.length > 0), status };
+  }
+
+  const result = search([], input.requested, 0, true);
+  const removed: ElasticVisit[] = [];
+  let exhausted = !result.found && result.status === 'complete';
+  if (exhausted) {
+    const autos = input.saved.filter(visit => visit.source === 'auto')
+      .sort((a, b) => (b.priority || Infinity) - (a.priority || Infinity) || (a.rowId ?? 0) - (b.rowId ?? 0));
+    for (const auto of autos) {
+      removed.push(auto);
+      const next = search([...removed], input.requested, 1);
+      exhausted = !next.found && next.status === 'complete';
+      if (!exhausted) break;
+    }
+  }
+  if (exhausted) {
+    // A previously confirmed Elastic request can also be in the saved set.
+    const newest = input.requested.at(-1);
+    const oldestFirst = input.requested.filter(visit => visit !== newest && visit.source === 'manual' && visit.manualSequence !== undefined)
+      .sort((a, b) => a.manualSequence! - b.manualSequence!);
+    const manual: ElasticVisit[] = [];
+    for (const visit of oldestFirst) {
+      manual.push(visit);
+      const next = search([...removed, ...manual], input.requested.filter(item => !manual.includes(item)), 2);
+      if (next.found || next.status !== 'complete') break;
+    }
+  }
+  if (input.alternatives || !options.length) {
+    let subsetCounter = 0;
+    for (const subset of subsets(input.requested)) {
+      if (expired() || ++subsetCounter > 31) break;
+      search([], subset, 3);
+    }
+  }
+  const unique = new Set<string>();
+  return {
+    coverage: coverage as ElasticCoverage, checks,
+    options: options.sort(byPreference).filter(option => {
+      const key = JSON.stringify([option.order.map(day => day.stops.map(stop => stop.venueId)), option.omitted,
+        option.removed.map(visit => visit.venueId), option.days.map(day => [day.earlyMinutes, day.lateMinutes])]);
+      if (unique.has(key)) return false;
+      unique.add(key);
+      return true;
+    }),
+  };
+}
