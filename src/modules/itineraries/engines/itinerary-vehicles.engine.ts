@@ -2776,7 +2776,7 @@ const hasRealTravelForDisplay = Number(result.TOTAL_KM || 0) > 0;
             routeLocationName === routeNextLocationName;
 
           const shouldPreserveZeroCostRoute =
-            isEdgeLocalTransferRoute || isOutstationRowWithoutRate || isLocalHotelStayRoute;
+            plan.transport_trip_type === "local" || isEdgeLocalTransferRoute || isOutstationRowWithoutRate || isLocalHotelStayRoute;
 
  // Preserve visible travel rows even when rate setup is missing.
  // We want the UI to show "Rates not available", not silently remove the day.
@@ -3237,7 +3237,13 @@ const allVehicleDetailsRows = await tx.dvi_itinerary_plan_vendor_vehicle_details
           : 0;
       this.writeLog(`[vehiclesEngine] Allowed KM per day: ${allowedKmPerDay}, Total allowed KMs: ${totalAllowedKms}`);
 
+      const localAllowanceDays = new Set<string>();
       const totalAllowedLocalKms = localRecords.reduce((sum: number, r: any) => {
+        if (plan.transport_trip_type === "local") {
+          const day = new Date(r.itinerary_route_date).toISOString().slice(0, 10);
+          if (localAllowanceDays.has(day)) return sum;
+          localAllowanceDays.add(day);
+        }
         return sum + Number(localKmByTimeLimit.get(Number(r.time_limit_id || 0)) || 0);
       }, 0);
       const totalExtraLocalKms = localRecords.reduce((sum: number, record: any) => {
