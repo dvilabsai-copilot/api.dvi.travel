@@ -7,7 +7,8 @@ import { TimelineManualPlacementOrderingService } from '../src/modules/itinerari
 test('engine retains individual manual positions unless an explicit route anchor was supplied', async () => {
   const manual = [743,671,90,675].map((id,i)=>({itinerary_route_ID:23112,hotspot_ID:id,hotspot_order:i+2,item_type:4,deleted:0,hotspot_plan_own_way:1}));
   const model = {count:async()=>0,findMany:async()=>[],deleteMany:async()=>{throw Error('empty range must not be deleted');}};
-  const tx = {$queryRaw:async()=>[],dvi_itinerary_route_hotspot_details:model,dvi_itinerary_route_hotspot_parking_charge:model} as any;
+  const tx = {$queryRaw:async()=>[],dvi_global_settings:{findFirst:async()=>null},dvi_itinerary_route_details:model,
+    dvi_itinerary_route_hotspot_details:model,dvi_itinerary_route_hotspot_parking_charge:model} as any;
   const original = TimelineBuilder.prototype.buildTimelineForPlan;
   const stop = new Error('inspected builder boundary');
   try {
