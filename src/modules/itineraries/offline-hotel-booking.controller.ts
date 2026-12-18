@@ -253,12 +253,14 @@ export class OfflineHotelBookingController {
       // DVI SCRUM-466 selected primary recipient and preview notes
       const savedRecipients = [...new Map(details.emails.map((email) => [email.trim().toLowerCase(), email.trim()])).values()].filter(Boolean);
       const selectedEmail = stay.recipientEmail?.trim();
-      const selectedRecipient = selectedEmail ? savedRecipients.find(email => email.toLowerCase() === selectedEmail.toLowerCase()) : undefined;
-      if (selectedEmail && !selectedRecipient) {
+      const explicitRecipients = stay.recipientEmails ?? (selectedEmail ? [selectedEmail] : undefined);
+      const selectedKeys = new Set(explicitRecipients?.map(email => email.trim().toLowerCase()));
+      const selectedRecipients = savedRecipients.filter(email => selectedKeys.has(email.toLowerCase()));
+      if (explicitRecipients && (!selectedKeys.size || selectedRecipients.length !== selectedKeys.size)) {
         results.push({ key, status: 'skipped', message: 'Selected email is not saved for this hotel. Reopen Offline Booking.' });
         continue;
       }
-      const recipients = selectedRecipient ? [selectedRecipient] : savedRecipients;
+      const recipients = explicitRecipients ? selectedRecipients : savedRecipients;
       if (!recipients.length) {
         results.push({ key, status: 'skipped', message: 'No hotel email is saved for this stay.' });
         continue;
@@ -276,8 +278,8 @@ export class OfflineHotelBookingController {
           recipients,
           { ...message, voucherPdf: { html: branded.html, filename: 'Hotel-Voucher-' + voucher.quote.replace(/[^a-zA-Z0-9_-]/g, '_') + '.pdf', logoUrl: voucher.logoUrl } },
           assignedExpertEmail,
-          Boolean(selectedRecipient || confirmationUrl),
-          selectedRecipient ? undefined : assignedExpertEmail,
+          Boolean(explicitRecipients || confirmationUrl),
+          explicitRecipients ? undefined : assignedExpertEmail,
           'intended-recipients',
         );
         results.push({ key, status: outcome.partial ? 'partial' : outcome.demo ? 'demo' : 'sent' });
