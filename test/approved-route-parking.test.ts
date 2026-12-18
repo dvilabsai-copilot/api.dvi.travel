@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Prisma } from '@prisma/client';
-import { restoreApprovedRouteParking, savedRouteParking, syncApprovedRouteParking, vehicleAmounts } from '../src/modules/itineraries/engines/helpers/approved-route-parking';
+import { previewApprovedRouteParking, restoreApprovedRouteParking, savedRouteParking, syncApprovedRouteParking, vehicleAmounts } from '../src/modules/itineraries/engines/helpers/approved-route-parking';
 
 const active = { status: 1, deleted: 0, vehicle_type_id: 1 };
 const vehicle = { ...active, vehicle_count: 1 };
@@ -48,6 +48,9 @@ test('includes a single unit parking charge, applies saved GST and margin, and p
     dvi_itinerary_plan_vendor_eligible_list: { findMany: async () => vendors, update: ({ where, data }: any) =>
       Object.assign(vendors.find(row => row.itinerary_plan_vendor_eligible_ID === where.itinerary_plan_vendor_eligible_ID)!, data) },
   } as unknown as Prisma.TransactionClient;
+  const preview = await previewApprovedRouteParking(tx,3,[8],charges);
+  assert.deepEqual({vendors,days},snapshot);
+  assert.deepEqual(preview.map(v=>v.after),[82580.80,82580.80]);
   const before = await syncApprovedRouteParking(tx, 3, [8]);
   assert.deepEqual(days.map(day => day.vehicle_parking_charges), [100, 20, 100, 20]);
   assert.deepEqual(days.map(day => day.total_vehicle_amount), [7300, 7200, 7300, 7200]);
