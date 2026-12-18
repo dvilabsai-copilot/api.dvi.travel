@@ -1,8 +1,8 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mode';
-import { readSightseeingCatalogue, type DailyOptimizationContextService } from './daily-optimization-context';
+import { readSightseeingCatalogue, type RoadDiscovery, type DailyOptimizationContextService } from './daily-optimization-context';
 import { admissionUnconfirmed, arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import type { Candidate, SavedDay } from './daily-optimization.types';
 import { cityKey, destinationJson, stagingPinHolds } from './destination-intelligence.service';
@@ -16,7 +16,7 @@ import type { Scope } from './smart-add.service';
 import { arrangementsEnabled, changesPolicy, type Policy } from './smart-arrangement';
 import type { TripAdvisorContextService } from './trip-advisor-context';
 import { tripPoint } from './trip-advisor-road';
-import { earlierAllowed, recommendStay, type StayTarget } from './smart-stay-search';
+import { earlierAllowed, stayStartFloor, recommendStay, type StayTarget } from './smart-stay-search';
 export { earlierAllowed } from './smart-stay-search';
 import { tripDay } from './whole-trip-policy';
 
@@ -41,14 +41,13 @@ export function stayIndexes(days: DateRoute[], anchor: number, mode: 'stay' | 'd
   let first = anchor, last = anchor;
   while (indexes.has(first - 1) && connected(days[first - 1], days[first])) first--;
   while (indexes.has(last + 1) && connected(days[last], days[last + 1])) last++;
-  if (last - first >= 12) throw new BadRequestException('Choose a stay of at most 12 travel days.');
   return Array.from({ length: last - first + 1 }, (_, index) => first + index);
 }
 
-type InventoryDay = { day: SavedDay; protectedBy: string[] };
+type InventoryDay = { graph?:string; day: SavedDay; protectedBy: string[] };
 type Before = ReturnType<typeof previewRows>[number];
 type StayBaseline = Omit<Before, 'entry' | 'parking'> & Partial<Pick<Before, 'entry' | 'parking'>> & {
-  routeId: number; start: number; spareMinutes: number | null; protectedBy: string[]; corridorWarning?: string;
+  routeId: number; start: number; spareMinutes: number | null; protectedBy: string[]; corridorWarning?: string; roadDiscovery?:RoadDiscovery;
   controls: (Policy['controls'][number] & { name: string })[];
 };
 type AvailabilityCode = 'protected' | 'closed' | 'pin' | 'admission' | 'duration' | 'hours' | 'window' | 'unchecked' | 'earlier';
@@ -68,7 +67,7 @@ function availability({ day, protectedBy }: InventoryDay, c: Candidate, hasPin: 
     const start = Math.max(from, w.start);
     return start <= (w.lastEntry ?? w.end) && start + c.duration! <= Math.min(target, w.end);
   });
-  if (!fits(day.start)) return earlierAllowed(day) && fits(300)
+  if (!fits(day.start)) return earlierAllowed(day) && fits(stayStartFloor())
     ? result('earlier', 'An earlier departure would be required. Check pickup availability separately.')
     : result('window', 'No full visit window between departure and the arrival target.');
   return result('unchecked', 'Opening window available. Driving time and combined fit still need checking.');
@@ -105,7 +104,7 @@ export function stayCatalogue(days: InventoryDay[], occupied: Set<number>, exclu
 export const policyHash = (policy: Policy) => approvalHash([policy.rules.settings, policy.rules.maxKm,
   [...policy.rules.places].sort(([a],[b]) => a-b), [...policy.rules.entries].sort(([a],[b]) => a-b),
   [...policy.rules.restrictions].sort(([a],[b]) => a-b), process.env.DVI_DAILY_ADMISSION_REQUIRED_IDS,
-  process.env.DVI_SIGHTSEEING_VENUE_ALIASES]);
+  process.env.DVI_SIGHTSEEING_VENUE_ALIASES, stayStartFloor()]);
 export const routingHash = () => approvalHash([process.env.ROUTE_OPT_OSRM_TABLE_URL, process.env.OSRM_BASE_URL,
   process.env.ROUTE_OPT_OSRM_ROUTE_URL]);
 
@@ -116,7 +115,7 @@ async function recommendations(days: InventoryDay[], all: ReturnType<typeof stay
   const deadline = Date.now() + 4000;
   const pins = new Map(catalogue.map(c => [c.hotspot_ID, tripPoint(c.hotspot_latitude, c.hotspot_longitude)]));
   const targets: StayTarget[] = [];
-  for (const { day, protectedBy } of days) {
+  for (const { day, protectedBy, graph } of days) {
     if (protectedBy.length || Date.now() >= deadline) continue;
     const required = new Set(['start', 'end', ...[...day.vias, ...day.fixed, ...day.saved.stops].map(s => s.ref)]);
     const anchors = day.points.filter(p => required.has(p.ref));
@@ -126,7 +125,7 @@ async function recommendations(days: InventoryDay[], all: ReturnType<typeof stay
     const candidates = day.candidates.filter(c => required.has('h' + c.id) || allowed.includes(c.id));
     const points = [...anchors.slice(0,-1), ...candidates.filter(c => allowed.includes(c.id))
       .map(c => ({ ref: 'h' + c.id, name: c.name, point: pins.get(c.id) ?? null })), anchors.at(-1)!];
-    const context = await loadDailyRoadContext({ ...day, candidates, points }, false, { smartAdd:true, explainAll:true });
+    const context = await loadDailyRoadContext({ ...day, candidates, points }, false, { smartAdd:true, explainAll:true, stayGraph:graph ?? 'auto', deadlineMs:deadline });
     targets.push({ context, allowed, canStartEarlier: earlierAllowed(day) });
   }
   return recommendStay(targets, policy, all.filter(c => c.requestable).map(c => c.id), deadline);
@@ -202,17 +201,18 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
   const days: InventoryDay[] = [];
   const canSwap = arrangementsEnabled();
   const beforeDays: StayBaseline[] = [];
+  const discoveryDeadline = Date.now() + 4_000;
   for (const index of indexes) {
     const fact = facts[index], route = trip.endpointSources[index]?.routeId;
     const saved = state.routes.find(r => r.itinerary_route_ID === route && r.status === 1 && !r.deleted);
     if (!saved || saved.itinerary_route_date?.toISOString().slice(0, 10) !== fact.date || fact.day !== index + 1) throw expired();
     const input = await contexts.load(quote, index + 1, undefined, [], undefined, undefined, true, trip, [],
-      { catalogue, restrictions: policy.rules.restrictions }, plan.transport_trip_type !== 'transfer');
+      { catalogue, restrictions: policy.rules.restrictions, deadlineMs:discoveryDeadline }, plan.transport_trip_type !== 'transfer');
     if (!input.inventory || input.planId !== planId || input.day.routeId !== route ||
       input.day.date !== fact.date || input.day.savedDate !== fact.date) throw expired();
     const day = tripDay({ ...input.day, candidates: input.inventory }, policy.rules);
     const { protectedBy, routeOnly } = stayProtection(day, fact, plan, rows.timeline, viaRoutes.has(route));
-    days.push({ day, protectedBy });
+    days.push({ day, protectedBy, graph:input.corridorGraph });
     const names = new Map(day.candidates.map(c => [c.id, c.name]));
     const controls = policy.controls.filter(c => c.route === route).map(c => {
       const locked = !canSwap || !!protectedBy.length || c.locked || !c.auto || day.fixed.some(f => f.id === c.id);
@@ -223,14 +223,14 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
     const { entry, parking, ...publicDay } = before;
     beforeDays.push({ ...publicDay, ...(scope.costs && { entry, parking }), routeId: route, start: day.start,
       spareMinutes: day.saved.arrival === null ? null : before.target - day.saved.arrival,
-      corridorWarning: day.warnings.find(w => w.startsWith('Road corridor')), protectedBy, controls });
+      roadDiscovery:input.roadDiscovery, corridorWarning: day.warnings.find(w => w.startsWith('Road corridor')), protectedBy, controls });
   }
   const pins = new Set(catalogue.filter(c => tripPoint(c.hotspot_latitude, c.hotspot_longitude)).map(c => c.hotspot_ID));
   const all = stayCatalogue(days, occupied, policy.excluded, pins);
   const ids = new Set(days.flatMap(d => d.day.candidates.map(c => c.id)));
   const prices = await quoteVenuePrices(db, [...ids]);
   const snapshot = { version: 2, planId, routeId, mode, baseline, prices, canSwap,
-    corridors: days.map(({day}) => ({ route: day.routeId, ids: day.candidates.filter(c => c.membership.includes('road-corridor')).map(c => c.id) })),
+    corridors: days.map(({day,graph}) => ({ ...(graph && {graph}), route: day.routeId, ids: day.candidates.filter(c => c.membership.includes('road-corridor')).map(c => c.id) })),
     routes: beforeDays.map(d => ({ routeId: d.routeId, date: d.date, protectedBy: d.protectedBy, controls: d.controls })),
     policy: policyHash(policy), routingConfig: routingHash(),
     evidence: approvalHash([days, all, catalogue.filter(c => ids.has(c.hotspot_ID))]),
@@ -259,7 +259,10 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
     total: all.length, matching: filtered.length, offset, limit, requestable: snapshot.candidates.length,
     candidates: page.map(v => ({ ...v, availability: v.availability.map(a => {
       const hint = hints.checks.find(h => h.routeId === a.routeId && h.entranceId === a.entranceId);
-      return !hint ? a : { ...a, fit: hint.status, reason: hint.reason, detourKm: hint.detourKm, detourMinutes: hint.detourMinutes };
+      const roadCode = hint?.status === 'unavailable' ? 'ROAD_UNAVAILABLE' :
+        !hint && a.requestable ? 'SHORTLIST_NOT_EVALUATED' :
+        a.membership.includes('road-corridor') ? 'ROAD_CORRIDOR' : undefined;
+      return !hint ? { ...a, roadCode } : { ...a, roadCode, fit: hint.status, reason: hint.reason, detourKm: hint.detourKm, detourMinutes: hint.detourMinutes };
     }), gallery: photos.filter(p => galleryIds(v).includes(p.hotspot_ID))
       .flatMap(p => p.hotspot_gallery_name ? [p.hotspot_gallery_name] : []).slice(0, 10) })),
     selectionLimit: 5, recommendedIds: hints.recommendedIds, recommendedFitCount: hints.recommendedFitCount,

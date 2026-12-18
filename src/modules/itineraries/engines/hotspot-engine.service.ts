@@ -2707,18 +2707,18 @@ if (missingTravelLegRows.length > 0) {
    * Rebuild ONLY parking charges for a plan (called after vendor vehicles are created).
    * This is needed because parking charge builder requires vendor vehicle details.
  */
-  async rebuildParkingCharges(planId: number, userId: number): Promise<void> {
+  async rebuildParkingCharges(planId: number, userId: number, routeIds?: readonly number[]): Promise<void> {
+    const scope = routeIds ? { itinerary_route_ID: { in: [...routeIds] } } : {};
     await withRebuildTransactionRetry(() => this.prisma.$transaction(async (tx: Tx) => {
       await lockItineraryForRebuild(tx, planId);
  // Delete existing parking charges
       await deleteExistingRebuildRows(
-        tx.dvi_itinerary_route_hotspot_parking_charge, { itinerary_plan_ID: planId }, 'itinerary_hotspot_parking_charge_ID',
+        tx.dvi_itinerary_route_hotspot_parking_charge, { itinerary_plan_ID: planId, ...scope }, 'itinerary_hotspot_parking_charge_ID',
       );
 
- // Get all route hotspot details for this plan
       const hotspotDetails = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
         where: {
-          itinerary_plan_ID: planId,
+          itinerary_plan_ID: planId, ...scope,
  item_type: 4, // Only actual hotspot visits (not travel segments)
           deleted: 0,
           status: 1,

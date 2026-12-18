@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
+import { proposedSmartAddRoadShapes, stayRoadGraphs } from '../src/modules/itineraries/services/trip-advisor-road';
+import { dailyRoadEligibility, loadDailyRoadContext } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 import { assertBatch, type Policy } from '../src/modules/itineraries/services/smart-arrangement';
-import { omissionReason } from '../src/modules/itineraries/services/smart-stay-options';
+import { compareStay, omissionReason, readOption, stayReasonCode } from '../src/modules/itineraries/services/smart-stay-options';
 import { recommendStay, individualStayFit, searchStay, type StayTarget } from '../src/modules/itineraries/services/smart-stay-search';
 
 function date(number: number, visits: number[] = [], deadline = 1200, length = 45) {
@@ -165,6 +166,120 @@ test('earlier start rechecks the whole request and never changes the saved picku
   target.canStartEarlier = true;
   a.day.day = 1;
   assert.equal(run().results[0].status, 'no-fit');
+});
+
+test('earlier start combined with a move or release stays conditional', t => {
+  const prev = process.env;
+  t.after(() => { process.env = prev; });
+  process.env = { ...prev, SMART_STAY_EARLIEST_START_MINUTES:'300' };
+  const first = date(2,[1,2],720), later = date(3);
+  first.day.candidates[2].windows = [{start:300,end:400}];
+  for (const visit of first.day.candidates.slice(0,2)) visit.windows = [{start:600,end:675}];
+  const days = [{...first.target([3]),canStartEarlier:true}, later.target([2])];
+  const policy = controls([1,2]);
+  policy.controls[0].locked = true;
+  const search = (move:boolean) => searchStay(days,policy,[3],{allowProposedMoves:move,exploreEarlierStart:true,
+    allowAutoReplacement:!move,allowedReleaseRowIds:move?[]:[202]}).results[0];
+  const moved = search(true);
+  assert.equal(moved.status,'conditional');
+  assert.equal(stayReasonCode(moved),'EARLIER_START');
+  assert.deepEqual(moved.moves.map(m=>m.rowId),[202]);
+  assert.deepEqual(moved.removedRowIds,[]);
+  assert.equal(moved.starts[0].from,540);
+  const replaced = search(false);
+  assert.equal(replaced.status,'conditional');
+  assert.deepEqual(replaced.removedRowIds,[202]);
+  process.env.SMART_STAY_EARLIEST_START_MINUTES='420';
+  assert.equal(stayReasonCode(search(true)),'NO_FIT');
+  assert.equal(first.day.start,540);
+});
+
+test('shorter drive and earlier arrival offer distinct options for the same request', () => {
+  const a = date(2), b = date(3);
+  a.day.candidates[0].windows = [{start:960,end:1200}];
+  b.roads.matrix[0][1] = [12,6];
+  const options = searchStay([a.target(),b.target()],controls(),[1]).results;
+  assert.equal(options.length,2);
+  assert.equal(options[1].variant,'earlier-arrival');
+  assert.deepEqual(options.map(o=>o.batch!.parts[0].context.day.day),[2,3]);
+  assert.ok(options.every(o=>o.status==='provisional' && o.included.join()==='1'));
+  assert.equal(searchStay([date(2).target(),b.target()],controls(),[1]).results.length,1);
+});
+
+test('long connected stays retain late eligibility within the same solve budget', () => {
+  const days = Array.from({length:16},(_,i)=>date(i+2).target(i===15?[3]:[]));
+  const result = searchStay(days,controls(),[3]);
+  assert.equal(result.results[0].batch!.parts[0].context.day.day,17);
+  assert.ok(result.checks<=420 && result.assignments<=256);
+});
+
+test('alternative IDs reopen distinct frozen routes without recomputing the winner', async t => {
+  const env = process.env;
+  t.after(()=>{process.env=env;});
+  process.env = {...env, NODE_ENV:'production', BASE_URL:'https://staging.dvi.travel',
+    ITINERARY_SMART_ADD_ENABLED:'true', ITINERARY_SMART_STAY_V2_ENABLED:'true', ITINERARY_SMART_SWAPS_ENABLED:'true',
+    ROUTE_OPT_OSRM_TABLE_URL:'https://variant.invalid/table/v1/driving'};
+  const a = date(2), b = date(3);
+  a.day.candidates[0].windows = [{start:960,end:1200}];
+  b.day.points[1].point = {lat:11,lon:78};
+  const days = [a.day,b.day];
+  const routes = days.map(day=>({routeId:day.routeId,entranceId:1}));
+  let record:unknown;
+  const db = {dvi_destination_planning_runs:{
+    create:async ({data}:{data:unknown}) => {record=data;return {id:90};},
+    findFirst:async () => record,
+  }} as unknown as Parameters<typeof compareStay>[0];
+  const contexts = {load:async (_:string,i:number)=>({planId:1,day:days[i-2]})} as unknown as Parameters<typeof compareStay>[1];
+  const scope = {planId:1,routeId:52,actor:2,costs:false};
+  const stay = {snapshot:{corridors:days.map(d=>({route:d.routeId,ids:[]})),candidates:[{id:1,routes}]},
+    days:days.map(day=>({day})),policy:{...controls(),rules:{entries:new Map(),places:new Map(),maxKm:450}},
+    response:{beforeDays:days.map(d=>({...d,controls:[],protectedBy:[],timeline:[]}))}} as unknown as Parameters<typeof compareStay>[4];
+  t.mock.method(globalThis,'fetch', async (url:string)=>{
+    const {matrix} = url.includes('78.000000,11.000000') ? b.roads : a.roads;
+    return {ok:true,json:async()=>({code:'Ok',durations:matrix.map(r=>r.map(([m])=>m*60)),distances:matrix.map(r=>r.map(([,km])=>km*1000))})};
+  });
+  b.roads.matrix[0][1] = [12,6];
+  const result = await compareStay(db,contexts,scope,'QA',stay,
+    {sessionId:99,requestVersion:4,requestedIds:[1],mode:'stay',release:[],allowMoves:false,earlier:false});
+  assert.equal(result.options.length,2);
+  assert.equal(new Set(result.options.map(o=>o.optionId)).size,2);
+  for (const option of result.options) {
+    const cached = await readOption(db,scope,'QA',option.optionId,99,4);
+    const {batch,proof} = cached.materialize(stay);
+    assert.equal(batch.parts[0].context.day.day,option.days[0].day);
+    assert.equal(proof.consent.optionId,option.optionId);
+    assert.equal(option.reasonCode,'TRIAL');
+    assert.equal(option.limited,false);
+  }
+});
+
+test('V2 measures repeated points once, preserves distinct refs and pins the responding graph', async t => {
+  const prev = process.env;
+  t.after(()=>{process.env=prev;});
+  process.env = {...prev,ROUTE_OPT_OSRM_TABLE_URL:'https://first.invalid/table/v1/driving',
+    OSRM_BASE_URL:'https://second.invalid/route/v1/driving'};
+  const f = date(3);
+  f.day.points[2].point=f.day.points[1].point;
+  const calls:string[] = [];
+  t.mock.method(globalThis,'fetch', async (url:string)=>{
+    calls.push(url);
+    if (!url.startsWith('https://second.invalid/table/')) return {ok:false};
+    const n = url.split('?')[0].split(';').length;
+    const values = Array.from({length:n},(_,i)=>Array.from({length:n},(_,j)=>i===j?0:300));
+    return {ok:true,json:async()=>({code:'Ok',durations:values,distances:values})};
+  });
+  const context = await loadDailyRoadContext(f.day,true,{smartAdd:true,stayGraph:'auto'});
+  assert.equal(context.roads!.graph,stayRoadGraphs()[1]);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].split('?')[0].split(';').length,f.day.points.length-1);
+  assert.deepEqual(context.roads!.refs,f.roads.refs);
+  assert.deepEqual(context.roads!.matrix[1],context.roads!.matrix[2]);
+  await proposedSmartAddRoadShapes(f.day.points.map(p=>p.point),undefined,context.roads!.graph);
+  assert.equal(calls.length,3);
+  assert.ok(calls[2].startsWith('https://second.invalid/route/'));
+  const missing = await loadDailyRoadContext(f.day,true,{smartAdd:true,stayGraph:'not-a-configured-graph'});
+  assert.equal(missing.roads,null);
+  assert.equal(calls.length,3);
 });
 
 test('missing roads, reservation, excess detour and hard fleet km cannot become verified', () => {

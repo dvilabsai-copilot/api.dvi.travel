@@ -225,3 +225,28 @@ test('marking manual visits leaves existing active and unrelated historical visi
   assert.equal(visit.hotspot_plan_own_way, 0);
   assert.equal(historical.hotspot_plan_own_way, 0);
 });
+
+test('only the latest exact approval in this actor, quote and stay session is current', async () => {
+  const {assertCurrentStayReview} = await import('../src/modules/itineraries/services/itinerary-approval.service');
+  const now = new Date();
+  const reviews = [
+    {id:17, session:1, actor:42, scope:'QA', created_at:now},
+    {id:18, session:1, actor:42, scope:'QA', created_at:now},
+    {id:19, session:2, actor:42, scope:'QA', created_at:now},
+    {id:20, session:1, actor:43, scope:'QA', created_at:now},
+    {id:21, session:1, actor:42, scope:'Other', created_at:now},
+    {id:22, session:3, actor:42, scope:'QA', created_at:new Date(+now-15*60000)},
+  ];
+  const db = {dvi_destination_planning_runs:{findFirst: async ({where,orderBy}: {where:{kind:string;scope:string;actor_id:number;request:{path:string;equals:number}};orderBy:{id:string}})=>{
+    assert.deepEqual(orderBy,{id:'desc'});
+    assert.equal(where.kind,'apply-review');
+    assert.equal(where.request.path,'$.staySessionId');
+    return reviews.slice().reverse().find(r=>r.session===where.request.equals &&
+      r.actor===where.actor_id && r.scope===where.scope);
+  }}} as unknown as Prisma.TransactionClient;
+  await assertCurrentStayReview(db,'QA',42,1,18);
+  await assertCurrentStayReview(db,'QA',42,2,19);
+  for(const [session,id] of [[1,17],[3,22],[4,23],[1,21],[1,20]]) {
+    await assert.rejects(assertCurrentStayReview(db,'QA',42,session,id),/replaced or expired/);
+  }
+});

@@ -6,7 +6,7 @@ import { secondsToTime } from '../engines/helpers/time.helper';
 import { visitOptions } from './automatic-hotspot-preview.optimizer';
 import { END, MAX_DRAFT_STOPS, START, venueRef, type DraftRoadContext, type DraftRoads, type DraftStop, type EligibleStop, type FixedStop, type SavedDay } from './daily-optimization.types';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
-import { tripAdvisorRoadTable, type RoadLeg } from './trip-advisor-road';
+import { stayRoadGraphs, tripAdvisorRoadTable, type RoadLeg } from './trip-advisor-road';
 
 const slots = new TimelineSlotPolicyService();
 const hours = new TimelineOperatingHoursService();
@@ -16,21 +16,59 @@ const roadCache = new Map<string, { expires: number; matrix: (RoadLeg | null)[][
 const pendingRoads = new Map<string, ReturnType<typeof tripAdvisorRoadTable>>();
 
 export async function loadDailyRoadContext(day: SavedDay, fresh = false,
-  options?: { explainDetoursFor?: number; manualDetour?: boolean; smartAdd?: boolean; explainAll?: boolean }) {
+  options?: { explainDetoursFor?: number; manualDetour?: boolean; smartAdd?: boolean; explainAll?: boolean; stayGraph?: string; deadlineMs?: number }) {
   const heldRefs = new Set(day.candidates.filter(candidate => candidate.routingHold).map(candidate => venueRef(candidate.id)));
   const points = day.points.flatMap(item => item.point && !heldRefs.has(item.ref) ? [{ ref: item.ref, point: item.point }] : []);
   const coordinates = points.map(item => item.point);
   const requiredRefs = options?.smartAdd ? new Set([START, END,
     ...[...day.vias, ...day.fixed, ...day.saved.stops].map(stop => stop.ref)]) : undefined;
   const optionalIndexes = requiredRefs ? points.flatMap((point, index) => requiredRefs.has(point.ref) ? [] : [index]) : undefined;
+  if (options?.stayGraph) {
+    // Deduplicate only the matrix request. Keep every physical stop and reference.
+    // A shared coordinate is mandatory if any one of its stops is mandatory.
+    const groups = new Map<string, number>();
+    const unique: typeof coordinates = [];
+    let positions = coordinates.map(point => {
+      const key = point.lon.toFixed(6) + ',' + point.lat.toFixed(6);
+      if (!groups.has(key)) { groups.set(key, unique.length); unique.push(point); }
+      return groups.get(key)!;
+    });
+    // A single point cannot be snapped by the table endpoint.
+    if (unique.length === 1 && coordinates.length > 1) {
+      positions = positions.map((_,i) => i ? 1 : 0);
+      unique.push(unique[0]);
+    }
+    const mandatory = new Set(positions.filter((_, i) => !optionalIndexes?.includes(i)));
+    const optional = unique.flatMap((_,i) => mandatory.has(i) ? [] : [i]);
+    const graphs = options.stayGraph === 'auto' ? stayRoadGraphs() : [options.stayGraph];
+    for (const graph of graphs) {
+      const remaining = (options.deadlineMs ?? Infinity) - Date.now();
+      if (remaining <= 0) break;
+      const key = JSON.stringify([graph, unique, optional]);
+      const request: typeof fetch = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(
+        Math.max(1, Math.min(4200,(options.deadlineMs ?? Infinity) - Date.now()))) });
+      const table = await readTable(key, () => tripAdvisorRoadTable(unique, request, 2_000, false, new Set(optional), graph), fresh);
+      if (!table) continue;
+      const matrix = positions.map(i => positions.map(j => table[i][j]));
+      return dailyRoadEligibility(day, {refs:points.map(p => p.ref), matrix, graph},
+        options.explainDetoursFor, options.manualDetour, options.smartAdd, options.explainAll);
+    }
+    return dailyRoadEligibility(day,null,options.explainDetoursFor,options.manualDetour,options.smartAdd,options.explainAll);
+  }
   const key = JSON.stringify([process.env.ROUTE_OPT_OSRM_TABLE_URL, process.env.OSRM_BASE_URL, coordinates, optionalIndexes]);
+  const matrix = await readTable(key, () => tripAdvisorRoadTable(coordinates, undefined, 2_000, false,
+    optionalIndexes && new Set(optionalIndexes)), fresh);
+  return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null,
+    options?.explainDetoursFor, options?.manualDetour, options?.smartAdd, options?.explainAll);
+}
+
+async function readTable(key: string, load: () => ReturnType<typeof tripAdvisorRoadTable>, fresh: boolean) {
   const cached = roadCache.get(key);
   let matrix: (RoadLeg | null)[][] | null = null;
   if (!fresh && cached && cached.expires > Date.now()) matrix = cached.matrix;
   if (!matrix) {
     const pending = fresh ? undefined : pendingRoads.get(key);
-    const request = pending ?? tripAdvisorRoadTable(coordinates, undefined, 2_000, false,
-      optionalIndexes && new Set(optionalIndexes));
+    const request = pending ?? load();
     if (!pending && !fresh) pendingRoads.set(key, request);
     try {
       matrix = await request;
@@ -43,8 +81,7 @@ export async function loadDailyRoadContext(day: SavedDay, fresh = false,
       if (!pending && !fresh) pendingRoads.delete(key);
     }
   }
-  return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null,
-    options?.explainDetoursFor, options?.manualDetour, options?.smartAdd, options?.explainAll);
+  return matrix;
 }
 
 export function arrivalPolicy(day: SavedDay) {

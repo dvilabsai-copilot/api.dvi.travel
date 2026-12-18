@@ -1,4 +1,4 @@
-import { distanceFromRoute, proposedRoadShapes, type RoutedLeg, type TripPoint } from './trip-advisor-road';
+import { distanceFromRoute, proposedSmartAddRoadShapes, stayRoadGraphs, type RoutedLeg, type TripPoint } from './trip-advisor-road';
 
 // A corridor is a discovery filter only. Neither offsets nor geometry supply scheduled driving minutes.
 export function corridorDistance(anchors: TripPoint[], legs: RoutedLeg[] | null) {
@@ -29,17 +29,23 @@ export function corridorDistance(anchors: TripPoint[], legs: RoutedLeg[] | null)
   };
 }
 
-const cache = new Map<string, { until: number; distance: ReturnType<typeof corridorDistance> }>();
-export async function routeCorridor(anchors: TripPoint[]) {
-  const key = JSON.stringify([process.env.ROUTE_OPT_OSRM_TABLE_URL, process.env.OSRM_BASE_URL, anchors]);
-  const cached = cache.get(key);
-  if (cached && cached.until > Date.now()) return cached.distance;
-  const timeout = AbortSignal.timeout(2800);
-  const legs = await proposedRoadShapes(anchors, (url, init) => fetch(url, { ...init, signal: timeout }));
-  const distance = corridorDistance(anchors, legs);
-  if (distance) {
+type Corridor = NonNullable<ReturnType<typeof corridorDistance>> & {graph:string};
+const cache = new Map<string, {until:number; distance:Corridor}>();
+export async function routeCorridor(anchors: TripPoint[], deadlineMs = Infinity) {
+  const deadline = Math.min(Date.now() + 2800, deadlineMs);
+  for (const graph of stayRoadGraphs()) {
+    const key = JSON.stringify([graph,anchors]);
+    const cached = cache.get(key);
+    if (cached && cached.until > Date.now()) return cached.distance;
+    const ms = deadline - Date.now();
+    if (ms <= 0) break;
+    const signal = AbortSignal.timeout(ms);
+    const legs = await proposedSmartAddRoadShapes(anchors, (url, init) => fetch(url, { ...init, signal }), graph);
+    const measure = corridorDistance(anchors, legs);
+    if (!measure) continue;
+    const distance = Object.assign(measure, {graph});
     if (cache.size >= 32) cache.delete(cache.keys().next().value!);
     cache.set(key, { until: Date.now() + 120000, distance });
+    return distance;
   }
-  return distance;
 }

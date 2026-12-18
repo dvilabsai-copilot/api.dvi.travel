@@ -40,11 +40,24 @@ type Validation = ReturnType<typeof validateDailyDraft>;
 type ApplyOutcome = { state: 'applied' | 'blocked' | 'no-change'; id: number; duplicate: boolean; apiRequests: number;
   baseline?: string; source?: AutomaticApplyEvidence['source']; reason?: string; templateIds?: number[] };
 export type ApprovalDraft = { kind: 'smart-add'; id: number; day: number; routeId: number; actor: number } | { kind: 'manual-fit'; id: number; day: number } | { kind: 'daily'; id: number; day: number } | { kind: 'stay'; id: number };
-type ReviewTicket = { removals?: number[]; consent?: Consent; draft: ApprovalDraft; planId: number; fingerprint: string };
+type ReviewTicket = { staySessionId?: number; removals?: number[]; consent?: Consent; draft: ApprovalDraft; planId: number; fingerprint: string };
 type ApplicationSnapshot = { before: RebuildRows; after: RebuildRows; afterHash: string; protectedHash: string; routeIds: number[]; parkingPrices?: ParkingPriceSnapshot };
 const REVIEW_MINUTES = 15;
 const operation = { review: 'apply-review', applied: 'apply', rolledBack: 'apply-rollback' };
 const stale = (message: string) => new ConflictException(message);
+// V2 sessions can have several exact option previews with an identical plan
+// baseline. Recheck the active ticket under the same lock as the rebuild.
+export async function assertCurrentStayReview(db: Tx, quote: string, actor: number, sessionId: number, reviewId: number) {
+  const latest = await db.dvi_destination_planning_runs.findFirst({
+    where: { kind: operation.review, scope: quote, actor_id: actor,
+      request: { path: '$.staySessionId', equals: sessionId } },
+    orderBy: { id: 'desc' }, select: { id: true, created_at: true },
+  });
+  if (latest?.id !== reviewId || Date.now() - latest.created_at.getTime() >= REVIEW_MINUTES * 60000) {
+    throw stale('This review was replaced or expired. Review your selected option again.');
+  }
+}
+
 const valid = (result: Validation) => ['verified', 'provisional'].includes(result.status) &&
   !result.blockers.length && !result.skipped.length && result.proposed?.road && result.proposed.arrival <= result.policy.target;
 
@@ -322,7 +335,8 @@ export class ItineraryApprovalService {
         ? { explainDetoursFor: manual.selected, manualDetour: true } : undefined;
       const part = loaded.smart?.batch?.parts.find(p=>p.context.day.routeId===day.routeId);
       const preserve = !!loaded.smart && !part?.reorder;
-      const roads = reviewing && loaded.smart ? part?.context ?? loaded.smart.context : await loadDailyRoadContext(day, true, roadOptions);
+      const roads = reviewing && loaded.smart ? part?.context ?? loaded.smart.context : await loadDailyRoadContext(day, true,
+        loaded.smart?.stay ? { ...roadOptions, stayGraph: part?.context.roads?.graph } : roadOptions);
       if (detour && approvalHash(detour) !== approvalHash(roads.detour ?? null)) {
         throw stale('The measured detour changed. Review a fresh preview before confirming.');
       }
@@ -338,7 +352,7 @@ export class ItineraryApprovalService {
       if (loaded.manualIds) {
         const points = new Map(roads.day.points.map(p => [p.ref, p.point]));
         const routePoints = [points.get(START) ?? null, ...fresh.proposed!.stops.map(stop => points.get(stop.ref) ?? null)];
-        mappedLegs = await (loaded.smart ? proposedSmartAddRoadShapes(routePoints) : proposedRoadShapes(routePoints));
+        mappedLegs = await (loaded.smart ? proposedSmartAddRoadShapes(routePoints, undefined, loaded.smart.stay ? roads.roads?.graph : undefined) : proposedRoadShapes(routePoints));
       }
       const checked = mappedLegs ? validateMappedFit(roads, fresh, mappedLegs, preserve) : fresh;
       if (loaded.smart) {
@@ -414,7 +428,7 @@ export class ItineraryApprovalService {
     const fingerprint = approvalHash([loaded.fingerprint, approvedRowsEvidence(planned), ...(vehicleCosts?[vehicleCosts]:[])]);
     const review = await this.db.dvi_destination_planning_runs.create({ data: { kind: operation.review, scope: quote, actor_id: actor,
       context_hash: fingerprint, request: destinationJson({ draft, planId: loaded.plan.itinerary_plan_ID, fingerprint,
-        consent:loaded.smart?.stay?.consent,removals:loaded.smart?.batch?.parts.flatMap(p=>p.rowIds) }),
+        staySessionId:loaded.smart?.stay?.sessionId,consent:loaded.smart?.stay?.consent,removals:loaded.smart?.batch?.parts.flatMap(p=>p.rowIds) }),
       ...(days[0]?.mappedLegs && { snapshot: destinationJson({ mappedLegs: loaded.smart?.batch ? days.map(d=>d.mappedLegs) : days[0].mappedLegs }) }) } });
     return { state: 'review', id: review.id, expiresAt: new Date(review.created_at.getTime() + REVIEW_MINUTES * 60000),
       ...(loaded.smart && { roads: days[0].mappedLegs, allRoads: days.map(d=>d.mappedLegs), vehicleCosts, fingerprint }),
@@ -445,6 +459,10 @@ export class ItineraryApprovalService {
     } })) throw stale('This batch was undone. Start a new review.');
     if (previous) return { state: 'applied', id: previous.id, duplicate: true, apiRequests: 0 };
     if (Date.now() - review.created_at.getTime() >= REVIEW_MINUTES * 60000) throw stale('The approval review expired. Review the draft again.');
+    if (ticket.consent) {
+      if (!ticket.staySessionId) throw stale('Reopen Smart Add and review the selected option.');
+      await assertCurrentStayReview(this.db,quote,actor,ticket.staySessionId,reviewId);
+    }
     const mapped = (review.snapshot as unknown as { mappedLegs?: RoutedLeg[] } | null)?.mappedLegs;
     return this.applyDraft(quote, ticket.draft, ticket.planId, actor, { id: reviewId, fingerprint: ticket.fingerprint,
       ...(mapped && { roadHash: approvalHash(mapped) }) });
@@ -489,6 +507,10 @@ export class ItineraryApprovalService {
       if (prior) return { state: 'applied', id: prior.id, duplicate: true, apiRequests: 0, baseline: undefined };
       const loaded = await this.load(tx, quote, draft, planId, Boolean(automatic));
       if (loaded.fingerprint !== observed.fingerprint) throw stale('The quotation changed during fresh routing.');
+      if (loaded.smart?.stay) {
+        if (!review) throw stale('Review the selected option before saving.');
+        await assertCurrentStayReview(tx,quote,actor,loaded.smart.stay.sessionId,review.id);
+      }
       const rebuildScope = review ? `approved-rebuild:${review.id}` : `automatic-rebuild:${automatic!.runId}`;
       await this.restrictions.assertPersistedPlan(planId, rebuildScope, tx);
       const winningEvidence = automatic && decision?.selection.choice

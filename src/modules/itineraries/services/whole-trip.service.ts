@@ -1,3 +1,4 @@
+import { skippedDecision } from './sightseeing-skip-evidence';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { planApprovedHotspotRebuild, readApprovedRebuildRows, type ApprovedDay, type PlannedRebuild } from '../engines/helpers/approved-hotspot-rebuild';
@@ -314,7 +315,12 @@ export class WholeTripService {
           arrival,margin,target:policy.target,roadKm:winner?.proposed.road?.km ?? day.saved.recordedKm,
           waitingMinutes:winner?.proposed.waitingMinutes,minimumDetour:c?.detourMinutes,
           consideredOn:inputs.filter(v => v.context.eligible.some(s => s.id === id)).map(v => v.context.day.day)}};
-      }), rejected: skippedVisits(input,final,i,trials[i],!!winner,policy.target)});
+      }), rejected: skippedVisits(input,final,i,trials[i],!!winner,policy.target).map(row=>{
+        const scheduledDays = final.flatMap((ids,j)=>j!==i && ids.some(id=>identity(id)===identity(row.id)) ? [j+1] : []);
+        return skippedDecision(context,row,scheduledDays.length ? 'OTHER_DAY' :
+          input.protectedReason ? 'PROTECTED' : undefined, {target:policy.target,scheduledDays,
+            protectedBy:input.protectedReason});
+      })});
     }
     if (opts.requestedId && !days.some(d => d.added.includes(opts.requestedId!)))
       warnings.push('The requested stop could not be added while preserving the existing commitments.');

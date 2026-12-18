@@ -36,6 +36,7 @@ export type StayResult = {
   removedRowIds: number[];
   starts: Start[];
   limited: boolean;
+  variant?: 'shorter-drive' | 'earlier-arrival';
 };
 
 type Assignment = { visits: Map<number, number[]>; moves: Move[]; removed: number[] };
@@ -74,15 +75,21 @@ function* allocate(choices: Destination[][]): Generator<Assignment> {
   yield* next([]);
 }
 
+// Operators can tighten the preview floor, never authorize an earlier pickup.
+export function stayStartFloor() {
+  const value = Number(process.env.SMART_STAY_EARLIEST_START_MINUTES);
+  return Number.isInteger(value) && value >= 300 && value < 1440 ? value : 300;
+}
+
 export const earlierAllowed = (day: DraftRoadContext['day']) => day.day > 1 && day.arrival == null &&
   !day.departureKind && !day.fixed.length && day.sightseeingAllowed && day.vehicle === 'active' &&
-  day.start > 300 && !day.blockers.length;
+  day.start > stayStartFloor() && !day.blockers.length;
 
 function earlierContexts(target: StayTarget) {
   const { day, roads } = target.context;
   const variants: DraftRoadContext[] = [];
   if (!target.canStartEarlier || !earlierAllowed(day) || !roads) return variants;
-  const floor = Math.max(300, target.earliestStart ?? 300);
+  const floor = Math.max(stayStartFloor(), target.earliestStart ?? 300);
   for (let start = day.start - 30; start >= floor; start -= 30) {
     const lunch = requiresLunch({ isArrivalDay: false, isDepartureDay: false, arrivalSeconds: 0,
       routeStartSeconds: start * 60, routeEndSeconds: day.deadline * 60 });
@@ -181,7 +188,7 @@ export function searchStay(targets: StayTarget[], policy: Policy, requested: num
   const days = [...targets].sort((a, b) => a.context.day.day - b.context.day.day ||
     a.context.day.routeId - b.context.day.routeId);
   const byRoute = new Map(days.map(d => [d.context.day.routeId, d]));
-  if (!wanted.length || wanted.length > 5 || duplicate(wanted) || days.length > 12 || byRoute.size !== days.length ||
+  if (!wanted.length || wanted.length > 5 || duplicate(wanted) || byRoute.size !== days.length ||
       wanted.some(id => !Number.isSafeInteger(id) || id <= 0 || occupied.has(id) || policy.excluded.has(id))) {
     throw new BadRequestException('Choose one to five distinct new attractions in this stay.');
   }
@@ -261,6 +268,12 @@ export function searchStay(targets: StayTarget[], policy: Policy, requested: num
       return allowed(t) && eligible.some(c => c.id === entrance) ? [{ route: day.routeId, entrance }] : [];
     }));
     let normal: Winner | undefined, conditional: Winner | undefined;
+    // Keep the least-impact choice and a distinct, nondominated travel alternative.
+    // Compare only the changed distance and arrival impact, not arrival clock sums
+    // that would penalize a schedule solely because it spans more days.
+    const frontier: Winner[] = [];
+    const dominates = (a: Winner, b: Winner) => a.score.every((value,i) => value <= b.score[i]);
+
     const attempt = (assignment: Assignment, early: boolean) => {
       const { moves, removed, visits } = assignment;
       assignments++;
@@ -284,11 +297,17 @@ export function searchStay(targets: StayTarget[], policy: Policy, requested: num
         starts.reduce((n, s) => n + s.from - s.to, 0),
         parts.reduce((n, p) => n + p.removed.reduce((m, id) => m + 1 / (p.context.day.candidates.find(c => c.id === id)?.priority || 9999), 0), 0),
         parts.reduce((n, p) => n + p.validation.proposed!.road!.km - p.validation.saved.road!.km, 0),
-        parts.reduce((n, p) => n + p.validation.proposed!.arrival, 0)];
+        parts.reduce((n, p) => n + p.validation.proposed!.arrival - (p.context.day.saved.arrival ?? p.validation.policy.target), 0)];
       const candidate = { batch: { parts, release: sorted(removed) }, moves, starts, score };
       if (starts.length) {
         if (!conditional || better(score, conditional.score)) conditional = candidate;
-      } else if (!normal || better(score, normal.score)) normal = candidate;
+      } else if (!frontier.some(w => dominates(w, candidate))) {
+        for (let i = frontier.length - 1; i >= 0; i--) {
+          if (dominates(candidate, frontier[i])) frontier.splice(i, 1);
+        }
+        frontier.push(candidate);
+        if (!normal || better(score, normal.score)) normal = candidate;
+      }
     };
 
     // Explore edits only on the date that failed. A move removes the exact
@@ -311,13 +330,16 @@ export function searchStay(targets: StayTarget[], policy: Policy, requested: num
       work.sort(actionOrder);
       queued.add(key);
     };
+    const shifts = index === 0 && earlier.size > 0;
     const tryChanges = (a: Assignment, route: number) => {
       if (!swaps) return;
       for (const c of flexible) {
         if (c.route !== route || a.moves.some(m => m.rowId === c.rowId) || a.removed.includes(c.rowId)) continue;
         if (options.allowProposedMoves) for (const t of days) {
           const to = t.context.day.routeId;
-          if (to === route || !allowed(t) || !t.allowed.includes(c.id) || !t.context.eligible.some(v => v.id === c.id)) continue;
+          if (to === route || !allowed(t) || !t.allowed.includes(c.id)) continue;
+          if (!t.context.eligible.some(v => v.id === c.id) &&
+            !(shifts && earlier.get(to)?.some(ctx => ctx.eligible.some(v => v.id === c.id)))) continue;
           const next = new Map(a.visits);
           next.set(to, [...(next.get(to) ?? []), c.id]);
           enqueue({ ...a, visits: next, moves: [...a.moves, { id: c.id, rowId: c.rowId, fromRouteId: route, toRouteId: to }] });
@@ -327,7 +349,6 @@ export function searchStay(targets: StayTarget[], policy: Policy, requested: num
     };
     const out = () => limited || assignments >= stopAssignments || Date.now() >= deadline;
     const edits = swaps && flexible.length > 0 && (options.allowProposedMoves || options.allowAutoReplacement && release.length > 0);
-    const shifts = index === 0 && earlier.size > 0;
     // Avoid exhausting this group's entire share on plain allocations
     // before checking whether a move or shifted departure changes the answer.
     const plainEnd = assignments + Math.ceil(capacity / (1 + Number(!!edits) + Number(shifts)));
@@ -348,7 +369,8 @@ export function searchStay(targets: StayTarget[], policy: Policy, requested: num
       for (const a of allocate(possible)) {
         if (out()) { limited = true; break; }
         if (assignments >= shiftEnd) { truncated = true; break; }
-        attempt(a, true);
+        const failed = attempt(a, true);
+        if (edits && failed !== undefined && !limited) tryChanges(a, failed);
       }
     }
     if (!normal && !limited && edits) {
@@ -357,13 +379,13 @@ export function searchStay(targets: StayTarget[], policy: Policy, requested: num
         if (normal && (a.removed.length > normal.batch.release.length ||
           a.removed.length === normal.batch.release.length && a.moves.length > normal.moves.length)) break;
         if (out()) { limited = true; break; }
-        const failed = attempt(a, false);
+        const failed = attempt(a, shifts);
         if (failed !== undefined && !limited) tryChanges(a, failed);
       }
     }
 
     limited ||= truncated;
-    const add = (winner?: Winner) => {
+    const add = (winner?: Winner, variant?: StayResult['variant']) => {
       const status = winner ? winner.starts.length ? 'conditional' : 'provisional' :
         limited ? 'limited' : unavailable ? 'unavailable' : 'no-fit';
       const reasons = winner ? [] : [...diagnostics];
@@ -373,11 +395,20 @@ export function searchStay(targets: StayTarget[], policy: Policy, requested: num
       if (!winner && !limited && !unavailable && (!reasons.length || choices.every(c => c.length))) {
         reasons.unshift('No tested order fits the visits, opening hours, driving limits and arrival margin.');
       }
-      results.push({ included, missing, status, reasons, limited, batch: winner?.batch,
+      results.push({ included, missing, status, reasons, limited, ...(variant && {variant}), batch: winner?.batch,
         moves: winner?.moves ?? [], starts: winner?.starts ?? [], removedRowIds: winner?.batch.release ?? [] });
     };
     if (normal || !conditional) add(normal);
-    if (conditional && (!normal || normal.batch.release.length)) add(conditional);
+    if (normal && !options.fullGroupOnly && frontier.length > 1) {
+      const byTravel = [...frontier].sort((a,b) => a.score[5]-b.score[5] || a.score[6]-b.score[6]);
+      const faster = frontier.reduce((a,b) => a.score[6] <= b.score[6] ? a : b);
+      if (byTravel[0].score[5] < normal.score[5] - 0.01) add(byTravel[0], 'shorter-drive');
+      else if (faster.score[6] < normal.score[6]) add(faster, 'earlier-arrival');
+    }
+    if (conditional && (!normal || conditional.batch.release.length < normal.batch.release.length ||
+      (conditional.batch.release.length === normal.batch.release.length && conditional.moves.length < normal.moves.length))) {
+      add(conditional);
+    }
   }
   return { results, checks, assignments, limited: results.some(r => r.limited) };
 }

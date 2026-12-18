@@ -320,7 +320,7 @@ export class SmartAddService {
         const changes = await Promise.all(parts.map(async (part,i)=>{
           const d = part.context.day;
           const stops = savedRouteStops(d,rows.timeline);
-          const beforeRoads = await proposedSmartAddRoadShapes(stops.map(s=>s.point)).catch(()=>null);
+          const beforeRoads = await proposedSmartAddRoadShapes(stops.map(s=>s.point),undefined,part.context.roads?.graph).catch(()=>null);
           const after = visible(review.after[i],scope.costs);
           const before = {...visible(review.before[i],scope.costs),mapStops:stops};
           const names = new Map(d.candidates.map(c=>[c.id,c.name]));
