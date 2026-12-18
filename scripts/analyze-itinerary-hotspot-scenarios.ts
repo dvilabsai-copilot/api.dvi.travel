@@ -147,7 +147,7 @@ function canonicalCityKey(name: string): string {
   return normalizeCityName(raw);
 }
 
-function hotspotLocationMatchesCity(
+export function hotspotLocationMatchesCity(
   hotspotLocation: string | null | undefined,
   targetCity: string | null | undefined,
 ): boolean {

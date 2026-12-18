@@ -1,6 +1,6 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma, dvi_itinerary_route_hotspot_details } from '@prisma/client';
-import { buildCandidateMap } from '../../../../scripts/analyze-itinerary-hotspot-scenarios';
+import { buildCandidateMap, hotspotLocationMatchesCity } from '../../../../scripts/analyze-itinerary-hotspot-scenarios';
 import { PrismaService } from '../../../prisma.service';
 import { resolveHouseboatSightseeingDay } from '../engines/helpers/timeline-travel-data.service';
 import { approvedStops, hotspotRouteKey } from './automatic-hotspot-reuse';
@@ -73,7 +73,7 @@ export class DailyOptimizationContextService {
   constructor(@Inject(PrismaService) private readonly db: Prisma.TransactionClient, private readonly advisor: TripAdvisorContextService) {}
 
   async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = [], stay?: {
-    days: ReadonlySet<number>; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
+    days: ReadonlySet<number>; explainShortlist?: boolean; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
   }, explicitManualHotspotId?: number, preserveSavedVisits = false): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
     const { planId, context, endpointSources } = stay?.trip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
@@ -261,6 +261,23 @@ export class DailyOptimizationContextService {
         a.offset - b.offset || a.candidate.hotspotId - b.candidate.hotspotId)
       .slice(0, Math.min(stay ? 57 : 30, Math.max(0, 58 - requiredIds.length - routeVias.length)));
     const ids = [...new Set([...requiredIds, ...shortlist.map(item => item.candidate.hotspotId)])];
+    // Keep the routing matrix bounded. Learn also needs a decision for city
+    // matches that never entered it, including explicitly excluded places.
+    const skippedBeforeRouting = stay?.explainShortlist ? catalogue.flatMap(row => {
+      const id = row.hotspot_ID;
+      if (ids.includes(id)) return [];
+      const candidate = pool.candidateMap.get(id);
+      if (candidate ? !candidate.membership.length :
+        ![route.location_name,route.next_visiting_location,...routeVias.map(v=>v.name)].some(city =>
+          hotspotLocationMatchesCity(row.hotspot_location,place(city)) ||
+          hotspotLocationMatchesCity(row.hotspot_to_location,place(city)))) return [];
+      const reason = !candidate ? 'Excluded from this quotation.' :
+        houseboat ? 'This houseboat day excludes sightseeing.' :
+        vehicle === 'standby' || vehicle === 'unavailable' ? 'No vehicle is available for sightseeing.' :
+        !tripPoint(row.hotspot_latitude,row.hotspot_longitude) ? 'A valid map pin is needed to check driving time.' :
+        'Outside the first ' + shortlist.length + ' routing candidates after saved stops, preferences and priority were applied.';
+      return [{ id,name:nameFor(id),reason }];
+    }) : undefined;
     const [timings, verified, restrictions] = await Promise.all([
       this.db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active },
         orderBy: [{ hotspot_timing_day: 'asc' }, { hotspot_start_time: 'asc' }, { hotspot_timing_ID: 'asc' }] }),
@@ -350,6 +367,7 @@ export class DailyOptimizationContextService {
       departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch), vehicle,
       arrival: number === 1 ? wallClock(context.arrival.time) : null, sightseeingAllowed: !houseboat,
       points, vias: routeVias, fixed, candidates, approved, blockers, warnings,
+      ...(skippedBeforeRouting && {skippedBeforeRouting}),
       saved: { stops: viaEvidence.stops, ...savedDrive(rows), arrival: clock(rows.filter(row => row.item_type === (facts.departureDay ? 7 : 6)).at(-1)
         ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } }, restrictions) };
   }

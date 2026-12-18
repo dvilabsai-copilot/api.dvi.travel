@@ -61,7 +61,7 @@ export function skippedVisits(input: WholeTripInput, final: number[][], index: n
   const key = (id: number) => venues.get(id) ?? identity(id);
   const seen = new Set(final[index].map(key));
   const skipped: SelectionInput['days'][number]['rejected'] = [];
-  for (const candidate of [...eligible,...ineligible]) {
+  for (const candidate of [...eligible,...ineligible,...(day.skippedBeforeRouting ?? [])]) {
     const {id,name} = candidate;
     const venue = key(id);
     if (seen.has(venue)) continue;
@@ -167,7 +167,7 @@ export class WholeTripService {
       tripRules(this.db,new DestinationIntelligenceService(this.db)),
       readApprovedRebuildRows(this.db,planId,state.routes.map(r => r.itinerary_route_ID))]);
     const fingerprint = approvalHash([state.hash,all]);
-    const scope = tripScope(trip,rules);
+    const scope = {...tripScope(trip,rules),explainShortlist:opts.generation};
     if (!scope.days.size || trip.planId !== planId) throw new ConflictException('The route changed. Refresh the quotation.');
     if (opts.flexible && (!rules.settings.flexibleLunch || opts.generation))
       throw new BadRequestException('Flexible lunch is available only as a conditional preview when enabled.');
@@ -239,7 +239,7 @@ export class WholeTripService {
     }) : {timeline:[],entries:[],parking:[]};
 
     const names = new Map(inputs.flatMap(({context}) => context.day.candidates.map(c => [c.id,c.name] as const)));
-    const evidence: SelectionInput = {source:'whole-trip',version:'2',actor,days:[]};
+    const evidence: SelectionInput = {source:'whole-trip',version:'3',actor,days:[]};
     const original = inputs.map(savedIds);
     const final = inputs.map((_,i) => winners.has(i) ? ids(winners.get(i)!) : original[i]);
     const days = [];

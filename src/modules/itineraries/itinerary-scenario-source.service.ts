@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service';
 import { readLearnComparison } from './services/learn-optimization-comparison';
+import { learnDayHistory } from './services/learn-day-history';
 import { readSelection } from './services/hotspot-selection-evidence';
 import * as scenarioBuilder from '../../../scripts/analyze-itinerary-hotspot-scenarios';
 import { sightseeingOrderChanged, type AutomaticApplyEvidence, type AutomaticDecisionDay } from './services/itinerary-optimization-evidence';
@@ -64,9 +65,12 @@ export class ItineraryScenarioSourceService {
   constructor(private readonly prisma: PrismaService) {}
 
   private async getLearnDay(quoteId: string, dayNo: number): Promise<ScenarioSourceResult> {
-    const selection = await readSelection(this.prisma, quoteId, dayNo);
-    if (!selection) return this.getScenarioMarkdown(quoteId, dayNo);
+    const saved = await readSelection(this.prisma, quoteId, dayNo);
+    if (!saved) return this.getScenarioMarkdown(quoteId, dayNo);
+    const selection = await learnDayHistory(this.prisma,saved);
     const lines = selection.selected.map((s,i) => `${i+1}. **${safe(s.name)}** · ${[s.reason,s.fit ?? '',...s.details].filter(Boolean).map(safe).join(' · ')}`);
+    if (selection.rejected.length) lines.push('', '### Not selected on Day ' + dayNo,
+      ...selection.rejected.map(s => '- **' + safe(s.name) + '** · ' + safe(s.reason)));
     return { quoteId, dayNo, heading: `Learn · Day ${dayNo}`, sourceFile: 'saved-route-selection',
       selection, markdown: lines.join('\n') || 'No sightseeing visits are scheduled on this day.',
       mapVersions: selection.history.filter(item => item.changed).map(item => ({ id: item.id, label: 'Previous route' })) };

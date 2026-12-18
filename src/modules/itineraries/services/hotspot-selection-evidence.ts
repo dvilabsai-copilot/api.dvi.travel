@@ -263,7 +263,7 @@ async function inheritedDecisions(tx: Tx, planId: number, day: number, date: Dat
   const current = (await captureSelection(tx,planId))?.days.find(d => d.day === day);
   if (!current || current.stops.length < 2 || routeChanged(saved.current,current) || saved.current.stops.length < 2 ||
       current.stops.some((stop,i) => !!stop.manual !== !!saved.current.stops[i]?.manual)) return;
-  return saved.selected;
+  return saved;
 }
 
 /** Read the latest matching save only. A subsequent manual rebuild invalidates its explanations. */
@@ -300,8 +300,8 @@ export async function readSelection(tx: Tx, quoteId: string, day: number) {
   }
   const inherited = !runId && visits.length && route.itinerary_route_date && visits.every(v => !v.selection_run_id)
     ? await inheritedDecisions(tx,planId,day,route.itinerary_route_date,rows) : undefined;
-  if (inherited) return {runId:null, source:'inherited', version:null, metrics, history:[], rejected:[],
-    selected:await explainVisits(tx,inherited,rows,route.itinerary_route_ID,route.itinerary_route_date)};
+  if (inherited) return {runId:null, source:'inherited', version:null, metrics, history:[], rejected:inherited.rejected,
+    selected:await explainVisits(tx,inherited.selected,rows,route.itinerary_route_ID,route.itinerary_route_date)};
   const names = await tx.dvi_hotspot_place.findMany({ where: { hotspot_ID: { in: visits.map(r => r.hotspot_ID) } },
     select: { hotspot_ID: true, hotspot_name: true } });
   const selected = visits.map(row => selectionFor(row,

@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import type { Candidate } from './daily-optimization.types';
 
 let previous: string | undefined;
@@ -17,6 +18,20 @@ export function reviewedSightseeingVenue(id: number): number | undefined {
     }
   }
   return reviewed.get(id);
+}
+
+// Display the canonical catalogue name for reviewed entrances without
+// substituting their IDs, coordinates, opening windows or saved distances.
+export async function learnVenueNames(db: Prisma.TransactionClient, ids: number[]) {
+  const canonical = [...new Set(ids.flatMap(id => {
+    const primary = reviewedSightseeingVenue(id);
+    return primary && primary !== id ? [primary] : [];
+  }))];
+  const rows = canonical.length ? await db.dvi_hotspot_place.findMany({
+    where:{hotspot_ID:{in:canonical},status:1,deleted:0}, select:{hotspot_ID:true,hotspot_name:true},
+  }) : [];
+  const names = new Map(rows.map(row=>[row.hotspot_ID,row.hotspot_name?.trim()]));
+  return (id:number, fallback:string) => names.get(reviewedSightseeingVenue(id) ?? id) || fallback;
 }
 
 /** Find a different catalogue record for the same reviewed venue. */

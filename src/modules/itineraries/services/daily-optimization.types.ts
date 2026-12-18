@@ -52,6 +52,7 @@ export type SavedDay = {
   vias: RoutePoint[];
   fixed: FixedStop[];
   candidates: Candidate[];
+  skippedBeforeRouting?: {id:number;name:string;reason:string}[];
   saved: {
     stops: SavedStop[];
     arrival: number | null;
