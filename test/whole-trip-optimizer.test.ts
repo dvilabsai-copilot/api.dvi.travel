@@ -197,3 +197,20 @@ test('explain-all names missing road legs without relaxing eligibility or changi
   const roads = {refs:['start','h7','end'],matrix:[[[0,0],[50,40],[10,5]],[[50,40],[0,0],[50,40]],[[10,5],[50,40],[0,0]]]} as any;
   assert.match(dailyRoadEligibility(day,roads,undefined,false,true,true).ineligible[0].reason,/90 min.*75 km/);
 });
+
+test('recorded venue opening stays distinct from the pickup-constrained arrival window', async () => {
+  const { recordedVenueHours } = await import('../src/modules/itineraries/services/whole-trip.service');
+  const {context} = sample(1,[],[26],360,day=>{
+    day.start = 585;
+    day.candidates[0].windows = [{start:300,end:750},{start:960,end:1320}];
+  });
+  assert.equal(context.eligible[0].windows[0].start,585);
+  assert.deepEqual(recordedVenueHours(context.day,26),{date:'2027-01-10',source:'official',
+    windows:[{start:300,end:750},{start:960,end:1320}]});
+});
+
+test('a blocked saved admission is named instead of being attributed to other candidates', () => {
+  const day = sample(1,[1],[1,2],300,d=>{d.candidates[0].hours='admission-unverified';});
+  const [result]=optimizeWholeTrip([day]);
+  assert.match(result.reason!,/saved visit Temple 1.*admission/);
+});

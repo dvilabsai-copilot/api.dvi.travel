@@ -218,12 +218,16 @@ export function planPass(inputs: WholeTripInput[], options: { requestedId?: numb
     const result = { day: d.day.day, order: d.original, skipped: d.skipped(d.current) };
     if (!d.current || key(d.current.order) === key(d.original)) {
       const {direct,policy} = d.base;
+      const blocked = d.base.skipped[0];
+      const visit = blocked && d.day.candidates.find(c => c.id === blocked.id);
+      const savedConflict = blocked && ('The saved visit ' + (visit?.name ?? '#' + blocked.id) +
+        ' needs review before adding stops. ' + blocked.reason);
       const impossible = direct && direct.arrival > policy.target ?
         'Even a direct transfer would reach at ' + Math.floor(direct.arrival/60) + ':' +
         String(direct.arrival%60).padStart(2,'0') + ', ' + (direct.arrival - policy.target) +
         ' min past the target. Review the pickup or transport time.' : undefined;
       return { ...result, reason: d.reason && !d.reason.startsWith('The required transfer') ? d.reason :
-        impossible || d.reason || d.base.skipped[0]?.reason ||
+        impossible || d.reason || savedConflict ||
         (!d.saved ? 'The route cannot meet the arrival margin or daily distance limit.' :
           'No additional visit improved the trip within the available time and road limits.') };
     }
