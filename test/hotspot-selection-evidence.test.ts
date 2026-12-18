@@ -1,3 +1,4 @@
+import { savedSelectionRun } from '../src/modules/itineraries/services/saved-selection-run';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { automaticVisit, captureSelection, persistSelection, protectedSelectionDays, readSelection, recordMoves, selectionMetrics } from '../src/modules/itineraries/services/hotspot-selection-evidence';
@@ -292,4 +293,27 @@ test('Learn records both sides of a real move, without treating repeats as moves
   assert.equal(days[1].selected[0].reason,reason+' 60 min.');
   assert.equal(days[1].selected[0].source,'moved');
   assert.equal(days[0].rejected.length,1);
+});
+
+
+test('long empty days sort only run IDs and read the exact evidence within the same plan', async () => {
+  const where = {kind:'selection',scope:'QA',request:{path:'$.planId',equals:3}};
+  const result = {notes:'x'.repeat(300_000)};
+  let calls = 0;
+  const db = {dvi_destination_planning_runs:{findFirst:async (query:any) => {
+    calls++;
+    if (query.orderBy) {
+      assert.deepEqual(query,{where,orderBy:{id:'desc'},select:{id:true}});
+      return {id:17};
+    }
+    assert.deepEqual(query.where,{...where,id:17});
+    assert.deepEqual(query.select,{id:true,created_at:true,result:true});
+    return {id:17,result};
+  }}} as any;
+  assert.equal((await savedSelectionRun(db,'QA',3))?.result,result);
+  assert.equal(calls,2);
+  assert.equal((await savedSelectionRun(db,'QA',3,17))?.result,result);
+  assert.equal(calls,3);
+  db.dvi_destination_planning_runs.findFirst=async()=>null;
+  assert.equal(await savedSelectionRun(db,'QA',3),null);
 });

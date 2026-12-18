@@ -530,3 +530,41 @@ test('scoped parking deletes and regenerates only the requested routes, with ful
       {...scope,item_type:4,deleted:0,status:1}]);
   }
 });
+
+test('parking recomputes vehicle counts and rates for every save on the same service', async () => {
+  let qty = 0, rate = 50, vehicle = 1;
+  const charged: number[][] = [];
+  let loads = 0;
+  const tx = {
+    $queryRaw:async () => [],
+    dvi_itinerary_route_hotspot_parking_charge: {
+      findMany:async () => [],
+      createMany:async ({data}:any) => charged.push(...data.map((r:any) =>
+        [r.itinerary_plan_ID,r.vehicle_type,r.vehicle_qty,r.parking_charges_amt])),
+    },
+    dvi_itinerary_route_hotspot_details:{findMany:async () => [
+      {itinerary_route_ID:41,hotspot_ID:51},{itinerary_route_ID:41,hotspot_ID:52},
+    ]},
+    dvi_itinerary_route_details:{findMany:async () => []},
+    dvi_itinerary_plan_vehicle_details:{groupBy:async () => {
+      loads++;
+      return qty ? [{vehicle_type_id:vehicle,_sum:{vehicle_count:qty}}] : [];
+    }},
+    dvi_hotspot_vehicle_parking_charges:{findFirst:async () => ({parking_charge:rate})},
+  };
+  const engine = new HotspotEngineService({$transaction:(fn:any)=>fn(tx)} as any);
+  await engine.rebuildParkingCharges(10,1); // Initial save, before the vehicles exist.
+  assert.deepEqual(charged,[]);
+  qty = 2;
+  await engine.rebuildParkingCharges(10,1,[41]);
+  qty = 1;
+  rate = 75;
+  await engine.rebuildParkingCharges(10,1,[41]);
+  vehicle = 7;
+  rate = 40;
+  await engine.rebuildParkingCharges(11,1);
+  assert.deepEqual(charged,[
+    [10,1,2,100],[10,1,2,100],[10,1,1,75],[10,1,1,75],[11,7,1,40],[11,7,1,40],
+  ]);
+  assert.equal(loads,4); // Keep one vehicle query per rebuild.
+});

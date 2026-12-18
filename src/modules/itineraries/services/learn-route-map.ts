@@ -1,3 +1,4 @@
+import { savedSelectionRun } from './saved-selection-run';
 import { learnVenueNames } from './sightseeing-venue-identity';
 import { NotFoundException } from '@nestjs/common';
 import type { PrismaService } from '../../../prisma.service';
@@ -173,8 +174,7 @@ async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationCo
     const run = await db.dvi_destination_planning_runs.findFirst({ where: { id: revision.id, scope: quote, kind: 'apply',
       request: { path: '$.planId', equals: plan.itinerary_plan_ID } }, select: { request: true, snapshot: true } });
     if (!run) {
-      const latest = await db.dvi_destination_planning_runs.findFirst({ where: { scope: quote, kind: 'selection',
-        request: { path: '$.planId', equals: plan.itinerary_plan_ID } }, orderBy: { id: 'desc' }, select: { id: true, result: true } });
+      const latest = await savedSelectionRun(db,quote,plan.itinerary_plan_ID);
       const day = (latest?.result as unknown as SelectionResult | null)?.days.find(d => d.day === number);
       if (latest?.id !== revision.id || !day?.previous) throw new NotFoundException('Saved route history unavailable.');
       const stops = (revision.side === 'before' ? day.previous : day.current).stops;
