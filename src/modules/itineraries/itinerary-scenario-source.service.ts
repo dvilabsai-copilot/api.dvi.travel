@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { withSkippedHistory, type SkipCheck } from './services/learn-skipped-history';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service';
 import { readLearnComparison } from './services/learn-optimization-comparison';
 import { learnDayHistory } from './services/learn-day-history';
@@ -14,7 +15,7 @@ type ScenarioSourceResult = {
   heading: string;
   mapVersions?: { id: number; label: string }[];
   comparison?: Awaited<ReturnType<typeof readLearnComparison>>;
-  selection?: Awaited<ReturnType<typeof readSelection>>;
+  selection?: Awaited<ReturnType<typeof readSelection>> & SkipCheck;
 };
 
 const safe = (value: string) => value.replace(/[\r\n]/g, ' ').replace(/[\\|<>*_[\]`]/g, '\\$&');
@@ -64,11 +65,17 @@ function dayMarkdown(day: AutomaticDecisionDay) {
 export class ItineraryScenarioSourceService {
   constructor(private readonly prisma: PrismaService) {}
 
-  private async getLearnDay(quoteId: string, dayNo: number): Promise<ScenarioSourceResult> {
+  async getLearnDay(quoteId: string, dayNo: number, actor?: number): Promise<ScenarioSourceResult> {
     const saved = await readSelection(this.prisma, quoteId, dayNo);
     if (!saved) return this.getScenarioMarkdown(quoteId, dayNo);
-    const selection = await learnDayHistory(this.prisma,saved);
+    const checked = await withSkippedHistory(this.prisma,quoteId,dayNo,saved,actor).catch(error=>{
+      Logger.warn('Skipped hotspot check unavailable for day ' + dayNo + ' (' + error?.name + ')', 'Learn');
+      return saved;
+    });
+    const selection: NonNullable<ScenarioSourceResult["selection"]> = await learnDayHistory(this.prisma,checked);
     const lines = selection.selected.map((s,i) => `${i+1}. **${safe(s.name)}** · ${[s.replayed ? 'Planner replay — ' + s.reason : s.reason,s.fit ?? '',...s.details].filter(Boolean).map(safe).join(' · ')}`);
+    if (selection.skipCheckAt) lines.push('', 'Skipped stops checked on ' + ist.format(new Date(selection.skipCheckAt)) +
+      ' using the saved route. The original skip reasons were not recorded.');
     if (selection.rejected.length) lines.push('', '### Not selected on Day ' + dayNo,
       ...selection.rejected.map(s => '- **' + safe(s.name) + '** · ' + safe(s.reason)));
     return { quoteId, dayNo, heading: `Learn · Day ${dayNo}`, sourceFile: 'saved-route-selection',
