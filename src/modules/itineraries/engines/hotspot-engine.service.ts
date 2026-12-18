@@ -7,6 +7,7 @@ import { normaliseViaSelectedHotspotIds, assertSelectedOnlyVisits } from "../uti
 import { BadRequestException } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
 import { TimelineBuilder, OptionalDirectTransferRetry } from "./helpers/timeline.builder";
+import { ParkingChargeBuilder } from "./helpers/parking-charge.builder";
 import { rebuildWithOptionalDirectTransferRetry } from "./helpers/optional-direct-transfer-retry.helper";
 import { dailyKmLimit, dailyViolations, dailyLimitMessage, matchingMasterDistance, chooseOptionalKmRemoval, type DailyViolation } from './helpers/strict-daily-km.helper';
 import type { TimelineOsrmRouteCache } from "./helpers/timeline-osrm-route-cache";
@@ -36,7 +37,6 @@ export class HotspotEngineService {
   private readonly logger = new Logger(HotspotEngineService.name);
 
  // We don't use Nest DI for helpers so you don't have to touch the module.
-  private readonly timelineBuilder = new TimelineBuilder();
   private readonly operatingHoursChecker = new OperatingHoursChecker();
 
   constructor(private readonly prisma: PrismaService) {}
@@ -2728,10 +2728,13 @@ if (missingTravelLegRows.length > 0) {
 
       const noVehicleRoutes = await tx.dvi_itinerary_route_details.findMany({ where: { itinerary_plan_ID: planId, vehicle_usage: 'STANDBY', deleted: 0 }, select: { itinerary_route_ID: true } });
       const noVehicleIds = new Set(noVehicleRoutes.map(route => Number(route.itinerary_route_ID)));
+      // Vehicle selections and current rates belong to this transaction only.
+      // Create can run before vehicle setup, and the service also handles other quotes.
+      const parkingBuilder = new ParkingChargeBuilder();
       const parkingRows = [];
       for (const detail of hotspotDetails) {
         if (noVehicleIds.has(Number(detail.itinerary_route_ID))) continue;
-        const parkingRowsForHotspot = await this.timelineBuilder.parkingBuilder.buildForHotspot(tx, {
+        const parkingRowsForHotspot = await parkingBuilder.buildForHotspot(tx, {
           planId,
           routeId: detail.itinerary_route_ID,
           hotspotId: detail.hotspot_ID,

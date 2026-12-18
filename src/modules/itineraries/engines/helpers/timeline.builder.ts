@@ -8318,11 +8318,9 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
                 currentLocationName,
             );
 
-            const hotspotDuration =
-              String(
-                hotspotData.hotspot_duration ||
-                '01:00:00',
-              );
+            // Prisma TIME values must reach timeToSeconds as UTC Dates. A
+            // locale date string loses the hour when checking the last visit.
+            const hotspotDuration = hotspotData.hotspot_duration || '01:00:00';
 
             const hotspotType = String(
               hotspotData.hotspot_type ||

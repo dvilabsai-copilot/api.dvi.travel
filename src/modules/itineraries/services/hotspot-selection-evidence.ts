@@ -1,3 +1,4 @@
+import { savedSelectionRun } from './saved-selection-run';
 import type { SkipDecision } from './sightseeing-skip-evidence';
 import type { Prisma } from '@prisma/client';
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
@@ -236,7 +237,7 @@ async function unchangedDecisions(tx: Tx, rows: Row[], before: SelectionSnapshot
   const ids = new Set(visits.flatMap(r => r.selection_run_id ? [r.selection_run_id] : []));
   const runs = await tx.dvi_destination_planning_runs.findMany({where:{...where,id:{in:[...ids]}},select:{id:true,result:true}});
   const latest = untouched.some(d => !visits.some(r => r.itinerary_route_ID === d.routeId))
-    ? await tx.dvi_destination_planning_runs.findFirst({where,orderBy:{id:'desc'},select:{id:true,result:true}}) : null;
+    ? await savedSelectionRun(tx,after.quote,after.planId) : null;
   for (const current of untouched) {
     const active = visits.filter(r => r.itinerary_route_ID === current.routeId);
     const run = active.length ? runs.find(r => r.id === active[0].selection_run_id) : latest;
@@ -483,10 +484,7 @@ export async function readSelection(tx: Tx, quoteId: string, day: number) {
   const rows = await savedRows(tx, planId, route.itinerary_route_ID);
   const visits = rows.filter(r => r.item_type === 4 && r.hotspot_ID > 0);
   const runId = visits[0]?.selection_run_id;
-  const run = await tx.dvi_destination_planning_runs.findFirst({ where: { kind: 'selection', scope: plan.itinerary_quote_ID,
-      request: { path: '$.planId', equals: planId },
-      ...(runId ? { id: runId } : {}) }, orderBy: { id: 'desc' },
-      select: { id: true, created_at: true, result: true } });
+  const run = await savedSelectionRun(tx,plan.itinerary_quote_ID,planId,runId);
   const result = run?.result as unknown as SelectionResult | null;
   const saved = result?.days.find(d => d.day === day && d.current.routeId === route.itinerary_route_ID);
   const metrics = selectionMetrics(rows, time(route.route_end_time));
