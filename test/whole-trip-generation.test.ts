@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { SmartAddController, WholeTripSettingsController } from '../src/modules/itineraries/smart-add.controller';
 import { editedRouteIds, applyGeneration, displacedByRetime, generationDays, editedRouteCutoff, editableGenerationDays,
   retimedGenerationDays, type GenerationFallback, type HotelGeneration } from '../src/modules/itineraries/services/itinerary-plan-persistence.service';
+import { HotspotEngineService } from '../src/modules/itineraries/engines/hotspot-engine.service';
 import { WholeTripService, tripDayProtection } from '../src/modules/itineraries/services/whole-trip.service';
 import { globalDefaults, placeDefaults } from '../src/modules/itineraries/services/whole-trip-settings';
 
@@ -72,6 +73,32 @@ test('retimed endpoints leave other stays alone but release a missed arrival mar
   assert.deepEqual(await scope(50,55),[1,2,6]);
   routes[1].itinerary_route_date = new Date(Date.UTC(2099,0,3));
   assert.deepEqual(await scope(50),[1]);
+});
+
+test('expanding the search to a neighbouring stay day does not refresh its saved parking', async () => {
+  const routes = generationRoutes();
+  const timed = new Set([50]), toggled = new Set([54]);
+  const scope = editedRouteIds(routes,toggled,timed);
+  const prior = {days:[{routeId:50,day:1,lockedIds:[],stops:[{kind:'visit',hotspotId:34}]}]} as any;
+  const removed: number[] = [];
+  const tx = {
+    $queryRaw:async () => [],
+    dvi_itinerary_route_hotspot_details:{findMany:async () => []},
+    dvi_itinerary_route_details:{findMany:async () => []},
+    dvi_itinerary_route_hotspot_parking_charge:{
+      findMany:async ({where}:any) => [50,51,54].filter(id=>where.itinerary_route_ID.in.includes(id))
+        .map(id=>({itinerary_hotspot_parking_charge_ID:1000+id})),
+      deleteMany:async ({where}:any) => {
+        removed.push(...where.itinerary_hotspot_parking_charge_ID.in);
+        return {count:removed.length};
+      },
+    },
+  };
+  const search = await retimedGenerationDays(tx as any,1,routes,timed,prior,toggled);
+  assert.deepEqual(search,[1,2,5]);
+  const engine = new HotspotEngineService({$transaction:(fn:any)=>fn(tx)} as any);
+  await engine.rebuildParkingCharges(1,1,scope);
+  assert.deepEqual(removed,[1050,1054]);
 });
 
 test('generation and Optimize protect only active unresolved transfers and explain exclusions', () => {

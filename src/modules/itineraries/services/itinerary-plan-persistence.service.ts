@@ -2271,6 +2271,8 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       const scopedIds = scopedEdit ? editedRouteIds(routes, exploreRouteIds, retimedRouteIds) : undefined;
       if (scopedIds) {
         await assertNoBookings(scopedIds);
+        // Only base rebuilds need a parking refresh. The optimizer writes its
+        // changed routes atomically, including any moves within the stay.
         hotspotBuild.parkingRouteIds = scopedIds;
       }
       const rebuildScopes = scopedIds ?? [undefined];
@@ -2333,7 +2335,6 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
           !houseboatPreferenceRouteIds.length) {
         const affected = scopedIds ? await retimedGenerationDays(tx, planId, routes, retimedRouteIds, before, exploreRouteIds)
           : generationDays(routes);
-        if (scopedIds) hotspotBuild.parkingRouteIds = affected.map(day => routes[day - 1].itinerary_route_ID);
         const allowed = editableGenerationDays(routes,affected,before,pickupRoutes);
         const { recordReasons } = generation;
         // New transport rows are created after the base save. Like hotel endpoints,
