@@ -74,8 +74,9 @@ export class DailyOptimizationContextService {
 
   async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = [], stay?: {
     days: ReadonlySet<number>; explainShortlist?: boolean; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
-  }, explicitManualHotspotId?: number, preserveSavedVisits = false): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
-    const { planId, context, endpointSources } = stay?.trip ?? await this.advisor.load(quoteId);
+  }, explicitManualHotspotId?: number, preserveSavedVisits = false,
+    sharedTrip?: Awaited<ReturnType<TripAdvisorContextService['load']>>): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
+    const { planId, context, endpointSources } = stay?.trip ?? sharedTrip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
     const evidence = endpointSources[number - 1];
     if (!facts?.date || !evidence) throw new NotFoundException('Itinerary day not found.');
@@ -208,7 +209,12 @@ export class DailyOptimizationContextService {
     if (houseboat) warnings.push('The saved houseboat day suppresses additional sightseeing.');
 
     const master = new Map(catalogue.map(item => [item.hotspot_ID, item]));
-    const nameFor = (id: number) => place(master.get(id)?.hotspot_name) || `Hotspot ${id}`;
+    const smart = preserveSavedVisits && !stay;
+    const nameFor = (id: number) => {
+      const name = place(master.get(smart ? reviewedSightseeingVenue(id) ?? id : id)?.hotspot_name)
+        || place(master.get(id)?.hotspot_name) || `Hotspot ${id}`;
+      return smart ? name.replace(/&amp;/gi, '&').replace(/&#0*39;/g, "'").replace(/\s+/g, ' ') : name;
+    };
     const savedVisits = rows.filter(row => row.item_type === 4 && row.hotspot_ID > 0);
     const savedIds = new Set(savedVisits.map(row => row.hotspot_ID));
     const repeatedIds = new Set(savedVisits.filter((row, index) =>
@@ -263,10 +269,11 @@ export class DailyOptimizationContextService {
     const ids = [...new Set([...requiredIds, ...shortlist.map(item => item.candidate.hotspotId)])];
     // Keep the routing matrix bounded. Learn also needs a decision for city
     // matches that never entered it, including explicitly excluded places.
-    const skippedBeforeRouting = stay?.explainShortlist ? catalogue.flatMap(row => {
+    const skippedBeforeRouting = smart || stay?.explainShortlist ? catalogue.flatMap(row => {
       const id = row.hotspot_ID;
       if (ids.includes(id)) return [];
-      const candidate = pool.candidateMap.get(id);
+      const candidate = pool.candidateMap.get(id) ??
+        (smart ? pool.earlierDayAutoCandidates.find(c=>c.hotspotId === id) : undefined);
       if (candidate ? !candidate.membership.length :
         ![route.location_name,route.next_visiting_location,...routeVias.map(v=>v.name)].some(city =>
           hotspotLocationMatchesCity(row.hotspot_location,place(city)) ||

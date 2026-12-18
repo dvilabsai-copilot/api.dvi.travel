@@ -10,6 +10,7 @@ import { assertApprovalEndpoints, assertEditable, ItineraryApprovalService, prev
 import { requestRouteProposals } from './manual-fit-provider';
 import { commitmentConflict, decodeRanking, flexible, planSmart, smartChoices, smartGroupConstraint, type Ranking, type SmartSnapshot } from './smart-add-planner';
 import { TripAdvisorContextService } from './trip-advisor-context';
+import { remainingVenues, venueKey } from './smart-add-remaining';
 import { itineraryAiModel } from './trip-advisor-luna';
 
 export type Scope = { planId: number; routeId: number; actor: number; costs: boolean };
@@ -80,17 +81,20 @@ export class SmartAddService {
     const trip = await this.advisor.load(quote);
     const index = trip.endpointSources.findIndex(s => s.routeId === routeId);
     if (trip.planId !== planId || index < 0) throw expired();
-    const { day } = await this.contexts.load(quote, index + 1, undefined, [], undefined, undefined, true);
+    const { day } = await this.contexts.load(quote, index + 1, undefined, [], undefined, undefined, true, trip);
     if (day.routeId !== routeId || day.date !== day.savedDate) throw expired();
     const routeOnly = assertApprovalEndpoints(day, trip.context.travelDays[index], plan.itinerary_preference, 'smart-add');
-    const [context, rows, prices] = await Promise.all([loadDailyRoadContext(day, false, { smartAdd: true }),
+    const [context, rows, prices] = await Promise.all([loadDailyRoadContext(day, false, { smartAdd: true, explainAll: true }),
       readApprovedRebuildRows(this.db, planId, state.routes.map(r => r.itinerary_route_ID)),
       quoteVenuePrices(this.db, day.candidates.map(c => c.id))]);
     const baseline = approvalHash([state.hash, rows]);
     context.approval = { baseline, prices, preferredIds: [] };
-    const { available, conflicts, base } = smartChoices(context, commitmentConflict(day, rows.timeline));
+    const options = smartChoices(context, commitmentConflict(day, rows.timeline));
+    const { available, conflicts, base } = options;
     const choices = available.slice(0, max);
     const ids = choices.map(c => c.id);
+    const remaining = remainingVenues(context, options, ids, trip.context.travelDays);
+    const galleryIds = ids.concat(remaining.map(r=>r.id));
     const key = approvalHash(['strict-add-v3', actor, planId, context, ids, itineraryAiModel(), prompt]);
     const runs = this.db.dvi_destination_planning_runs;
     const where = { kind: 'smart-session', actor_id: actor, scope: quote, context_hash: key };
@@ -105,11 +109,12 @@ export class SmartAddService {
       try { session = await pending; } finally { this.sessions.delete(key); }
     }
     const sessionId = cached?.id ?? (await runs.create({ data: { ...where, snapshot: destinationJson(session) }, select: { id: true } })).id;
-    const photos = await this.db.dvi_hotspot_gallery_details.findMany({ where: { hotspot_ID: { in: ids }, deleted: 0, status: 1 },
+    const photos = await this.db.dvi_hotspot_gallery_details.findMany({ where: { hotspot_ID: { in: galleryIds }, deleted: 0, status: 1 },
       orderBy: { hotspot_gallery_details_id: 'asc' }, select: { hotspot_ID: true, hotspot_gallery_name: true } });
+    const galleryFor = (id: number) => photos.filter(p => p.hotspot_ID === id).flatMap(p => p.hotspot_gallery_name || []).slice(0,10);
     const candidates = (session.ranking?.ranked ?? ids).map(id => {
       const { name, type, duration, windows, priority, detourMinutes, hours } = choices.find(c => c.id === id)!;
-      const gallery = photos.filter(p => p.hotspot_ID === id).flatMap(p => p.hotspot_gallery_name || []).slice(0,10);
+      const gallery = galleryFor(id);
       return { id, name, type, duration, windows, priority, hours, gallery,
         reason: 'Fits on its own · ' + detourMinutes + ' min minimum detour' };
     });
@@ -122,7 +127,44 @@ export class SmartAddService {
     const recommendedIds = target === 5 ? five : four;
     const initial = recommendedIds.length ? await this.preview(scope, { sessionId, selectedHotspotIds: recommendedIds, requestVersion: 0 }) : null;
     this.logger.log(JSON.stringify({ routeId, source, cache: !!cached, elapsedMs: Date.now()-start }));
-    return { sessionId, baseline, candidates, recommendedIds, four, five, source, conflicts, before: visible(before, scope.costs), initial };
+    return { sessionId, baseline, candidates, remaining:remaining.map(r=>({...r,gallery:galleryFor(r.id)})),
+      dayCount:trip.context.travelDays.length, recommendedIds, four, five, source, conflicts, before: visible(before, scope.costs), initial };
+  }
+
+  // An alternative is a fresh single-stop fit, never a review or authority to save.
+  async alternatives({planId,routeId,actor}: Scope, sessionId: number) {
+    const {quote,plan,state} = await this.quote(planId,routeId);
+    const row = await this.db.dvi_destination_planning_runs.findFirst({where:{
+      id:sessionId,scope:quote,actor_id:actor,kind:'smart-session',created_at:{gt:new Date(Date.now()-15*60000)}
+    },select:{snapshot:true}});
+    const session = row?.snapshot as unknown as Session | undefined;
+    if (!session || session.planId !== planId || session.context.day.routeId !== routeId) throw expired();
+    const [trip,rows] = await Promise.all([this.advisor.load(quote),
+      readApprovedRebuildRows(this.db,planId,state.routes.map(r=>r.itinerary_route_ID))]);
+    if (trip.planId !== planId || session.context.approval?.baseline !== approvalHash([state.hash,rows])) throw expired();
+    const source = session.context.day;
+    const wanted = new Set([...source.candidates,...(source.skippedBeforeRouting ?? [])].map(c=>venueKey(c.id)));
+    for (const r of rows.timeline) if (r.item_type === 4 && r.status === 1 && !r.deleted) wanted.delete(venueKey(r.hotspot_ID));
+    for (const id of session.ids) wanted.delete(venueKey(id));
+    const days: {day:number;route:number;matches:{id:number;venueId:number}[]}[] = [];
+    const unchecked: number[] = [];
+    for (const fact of trip.context.travelDays) {
+      if (fact.day === source.day || !wanted.size) continue;
+      try {
+        const {day} = await this.contexts.load(quote,fact.day,undefined,[],undefined,undefined,true,trip);
+        if (day.date !== day.savedDate || trip.endpointSources[fact.day - 1]?.routeId !== day.routeId) throw expired();
+        if (!day.candidates.some(c => wanted.has(venueKey(c.id)))) continue;
+        assertApprovalEndpoints(day,fact,plan.itinerary_preference,'smart-add');
+        const context = await loadDailyRoadContext(day,false,{smartAdd:true});
+        const {available} = smartChoices(context,commitmentConflict(day,rows.timeline));
+        const matches = available.filter(c=>wanted.has(venueKey(c.id))).map(c=>({id:c.id,venueId:venueKey(c.id)}));
+        if (matches.length) days.push({day:fact.day,route:day.routeId,matches});
+      } catch (error) {
+        this.logger.warn({message:'Smart Add alternative day unavailable',planId,day:fact.day,error:(error as Error).name});
+        unchecked.push(fact.day);
+      }
+    }
+    return {days,unchecked};
   }
 
   async preview(scope: Scope, request: Selection) {

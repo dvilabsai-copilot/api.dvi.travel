@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { remainingVenues } from '../src/modules/itineraries/services/smart-add-remaining';
 import { nestedBookingMatches } from '../src/modules/itineraries/services/daily-optimization-context';
 import { SmartAddController } from '../src/modules/itineraries/smart-add.controller';
 import { commitmentConflict, decodeRanking, exactAdditions, planSmart, smartChoices } from '../src/modules/itineraries/services/smart-add-planner';
@@ -214,6 +215,12 @@ test('a hotel transfer and rest before sightseeing must never disappear from an 
     item_type: type, hotspot_ID: hotspot, hotspot_start_time: at(start), hotspot_end_time: at(end), status: 1, deleted: 0 });
   const normal = [row(1,480,540), row(4,560,605,1),row(4,620,665,2),row(5,665,700),row(6,700,700)] as any[];
   assert.equal(commitmentConflict(day, normal), undefined);
+  const split = [...normal.slice(0,3), {...row(5,665,780),hotspot_travelling_distance:50},
+    {...row(3,780,825),allow_break_hours:1,via_location_name:'Lunch Break'},
+    {...row(5,825,930),hotspot_travelling_distance:60},row(6,930,930)];
+  assert.equal(commitmentConflict(day,split),undefined);
+  split[4].allow_via_route = 1;
+  assert.match(commitmentConflict(day,split)!,/transfer/);
   assert.match(commitmentConflict(day, [...normal,row(1,700,790)])!, /rest period/);
   const conflict = commitmentConflict(day,[row(5,390,450),row(6,450,450),...normal]);
   assert.match(conflict!, /transfer/);
@@ -250,4 +257,22 @@ test('staging only, direct authorized actor, strict IDs, no client override, age
   await assert.rejects(approval.apply('Q',1,4,false,{ planId: 1, routeId: 66 }), /Not Found/);
   await assert.rejects(approval.rollback('Q',1,3,{ planId: 1, routeId: 55 }), /Not Found/);
   await assert.rejects(approval.rollback('Q',1,4), /Not Found/);
+});
+
+test('remaining cards cover skipped and scheduled venues once and never grant selection', () => {
+  const { day, roads } = fixture();
+  day.skippedBeforeRouting = [{id:9,name:'Market',reason:'Missing pin'}, {id:10,name:'Park',reason:'Excluded'}];
+  const context = dailyRoadEligibility(day, roads);
+  const options = smartChoices(context);
+  const days = [{day:3,timeline:[{kind:'hotspot visit',hotspotId:10}]}];
+  const cards = remainingVenues(context,options,[3,4,5,6,7,8],days);
+  assert.deepEqual(cards.map(c=>c.id),[9,10]);
+  assert.equal(cards[0].reason,'Missing pin');
+  assert.deepEqual(cards[1].scheduledDays,[3]);
+  const blocked = smartChoices(context,'Saved transfer');
+  assert.deepEqual(blocked.available,[]);
+  const all = remainingVenues(context,blocked,[],days);
+  assert.equal(all.length,8);
+  assert.match(all.find(c=>c.id===3)!.reason,/Saved transfer/);
+  assert.deepEqual(remainingVenues(context,blocked,[],days),all);
 });

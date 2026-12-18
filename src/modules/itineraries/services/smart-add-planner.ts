@@ -1,6 +1,7 @@
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { createDailyScheduleEvaluator, validateDailyDraft } from './daily-optimization-scheduler';
 import { MAX_DRAFT_STOPS, venueRef, type DraftRoadContext, type SavedDay } from './daily-optimization.types';
+import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
 
 type Validation = ReturnType<typeof validateDailyDraft>;
@@ -52,7 +53,21 @@ export function exactAdditions(day: SavedDay, validation: Validation, ids: numbe
 
 // The approved rebuild only carries over initial rest and one terminal transfer.
 // Some airport days have an intermediate hotel check-in before sightseeing.
-export function commitmentConflict(day: SavedDay, rows: RebuildRows['timeline']) {
+/** Only join two halves of the same terminal drive when the exact ordered lunch and hotel timestamps agree. */
+export function commitmentConflict(day: SavedDay, timeline: RebuildRows['timeline']) {
+  const rows = timeline.filter(r => r.itinerary_route_ID === day.routeId && r.status === 1 && !r.deleted)
+    .sort((a,b) => a.hotspot_order! - b.hotspot_order!);
+  const tail = rows.slice(-4);
+  if (!day.departureKind && day.lunch && tail.map(r => r.item_type).join() === '5,3,5,6' &&
+      rows.filter(r => r.item_type === 5).length === 2 && findTerminalTravelAndOvernightRows(rows, 0) &&
+      tail.every(row => row.hotspot_start_time && row.hotspot_end_time) && tail[0].hotspot_end_time!.getTime() === tail[1].hotspot_start_time!.getTime() &&
+      tail[1].hotspot_end_time!.getTime() === tail[2].hotspot_start_time!.getTime()) {
+    return checkCommitments(day, rows.filter(r => r !== tail[2]));
+  }
+  return checkCommitments(day, rows);
+}
+
+function checkCommitments(day: SavedDay, rows: RebuildRows['timeline']) {
   const active = rows.filter(r => r.itinerary_route_ID === day.routeId && r.status === 1 && !r.deleted);
   const visits = active.filter(r => r.item_type === 4);
   if (visits.some(r => !r.hotspot_ID) || visits.length !== original(day).length) {
@@ -78,7 +93,10 @@ export function smartChoices(context: DraftRoadContext, protectedConflict?: stri
     (day.candidates.find(c => c.id === s.id)?.name || '#' + s.id) + ' — ' + s.reason)];
   if (unsupportedRepeat(day)) conflicts.push('The repeated saved visits need distinct, verified time slots.');
   if (ids.length >= MAX_DRAFT_STOPS) conflicts.push('The saved day has reached the daily stop limit.');
-  if (!base.saved.road) conflicts.push('The saved route needs complete road and via evidence.');
+  if (!base.saved.road && !day.candidates.some(c => ids.includes(c.id) && c.routingHold)) {
+    conflicts.push(day.vias.length ? 'The saved route needs complete road and via evidence.' :
+      'A driving leg between saved stops could not be verified.');
+  }
   if (day.fixed.some(f => !day.candidates.find(c => c.id === f.id && (c.windows.length || c.bookedAdmission)))) {
     conflicts.push('A fixed visit needs a verified window.');
   }
@@ -87,6 +105,7 @@ export function smartChoices(context: DraftRoadContext, protectedConflict?: stri
     .sort((a,b) => (a.priority || 9999) - (b.priority || 9999) || b.rating - a.rating ||
       a.detourMinutes - b.detourMinutes || a.id - b.id);
   const available: typeof candidates = [];
+  const blocked = conflicts.length > 0;
   const venues = new Map(day.candidates.map(c => [c.id, c]));
   if (!conflicts.length) for (const c of candidates) {
     if (!eligibleGroup(ids, [...available.map(a => a.id), c.id], venues)) continue;
@@ -94,7 +113,7 @@ export function smartChoices(context: DraftRoadContext, protectedConflict?: stri
     if (available.length === 8) break;
   }
   if (!available.length && !conflicts.length) conflicts.push('No additional visit fits the saved stops, opening hours and arrival margin on this date.');
-  return { available, conflicts, base };
+  return { available, conflicts, base, blocked };
 }
 
 export function smartGroupConstraint(context: DraftRoadContext, ids: number[], target: number) {
