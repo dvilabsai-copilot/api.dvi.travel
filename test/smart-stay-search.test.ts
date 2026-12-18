@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 import { assertBatch, type Policy } from '../src/modules/itineraries/services/smart-arrangement';
-import { searchStay, type StayTarget } from '../src/modules/itineraries/services/smart-stay-search';
+import { omissionReason } from '../src/modules/itineraries/services/smart-stay-options';
+import { recommendStay, individualStayFit, searchStay, type StayTarget } from '../src/modules/itineraries/services/smart-stay-search';
 
 function date(number: number, visits: number[] = [], deadline = 1200, length = 45) {
   const ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
@@ -179,4 +180,55 @@ test('missing roads, reservation, excess detour and hard fleet km cannot become 
   const policy = controls();
   policy.rules.maxKm = 4;
   assert.equal(searchStay([fixture.target()], policy, [3]).results[0].status, 'no-fit');
+});
+
+test('Pick 4 and 5 look past five unsuitable priorities to a measured group without mutating the stay', () => {
+  const f = date(2);
+  for (let i = 1; i <= 5; i++) f.roads.matrix[0][i] = [90,90];
+  const target = f.target();
+  const ranked = target.allowed;
+  const before = JSON.stringify(target);
+  const hints = recommendStay([target], controls(), ranked, Date.now()+4000);
+  assert.deepEqual(hints.recommendedIds, [6,7,8,9,10]);
+  assert.equal(hints.recommendedFitCount, 5);
+  for (const size of [4,5]) {
+    const trial = searchStay([target], controls(), hints.recommendedIds.slice(0,size));
+    assert.equal(trial.results.length, 2**size-1);
+    assert.equal(trial.results[0].status, 'provisional');
+  }
+  assert.equal(hints.checks.find(h => h.entranceId === 6)?.detourMinutes, 8);
+  assert.equal(JSON.stringify(target), before);
+  assert.equal(recommendStay([target], controls(), ranked, 0).recommendedFitCount,0);
+});
+
+test('single-venue recommendation obeys the same stay policy, expiry, and exclusions', () => {
+  const f = date(2);
+  const target = f.target();
+  const p = controls();
+  assert.equal(individualStayFit(target.context,p,1).status,'provisional');
+  assert.equal(individualStayFit(target.context,p,1,0).status,'limited');
+  p.rules.maxKm = 4;
+  assert.equal(individualStayFit(target.context,p,1).status,searchStay([target],p,[1]).results[0].status);
+  p.excluded.add(1);
+  assert.equal(individualStayFit(target.context,p,1).status,'unavailable');
+});
+
+test('partial options explain the next larger group without claiming that feasible alternatives failed', () => {
+  const f = date(2);
+  const reason = (cap = 420) => omissionReason([1],2,'Temple 2',searchStay([f.target()],controls(),[1,2],{maxChecks:cap}).results);
+  assert.match(reason(),/Also fits.*Day 2/);
+  assert.match(reason(0),/not fully checked/);
+  f.roads.matrix[0][2] = [90,90];
+  assert.match(reason(),/detour/);
+});
+
+test('a long high-priority singleton cannot hide five shorter visits that fit together', () => {
+  const f = date(2, [], 720, 10);
+  // 16 + 116 + 26 = 158 minutes. The arrival target allows 160.
+  f.day.candidates[0].duration = 116;
+  const target = f.target([1,2,3,4,5,6]);
+  assert.equal(individualStayFit(target.context,controls(),1).status,'provisional');
+  const hints = recommendStay([target],controls(),target.allowed,Date.now()+4000);
+  assert.deepEqual(hints.recommendedIds, [2,3,4,5,6]);
+  assert.equal(hints.recommendedFitCount,5);
 });

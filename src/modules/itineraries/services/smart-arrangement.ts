@@ -165,22 +165,31 @@ export function arrangementEvidence(batch: Batch, actor: number, policy: Policy,
   const parts = batch.parts;
   return {source:'smart-add',actor,version:stay?'stay-v2':'swap-1',days:parts.map(({context,added,removed,validation})=>{
     const {day} = context;
-    const selected = validation.proposed!.stops.flatMap(s=>{
+    const selected = validation.proposed!.stops.flatMap((s,i,stops)=>{
       if (s.id==null) return [];
       const prior = policy.controls.find(c=>c.id===s.id);
       const from = parts.find(p=>p.removed.includes(s.id!));
       const basis = from ? 'Moved here at your request from Day '+from.context.day.day+'.' : added.includes(s.id)
         ? 'Requested in Smart Add.' : 'Kept this scheduled stop while fitting your selection.';
       const venue = day.candidates.find(c => c.id === s.id);
-      const window = venue?.windows.find(w => w.start <= s.start && w.end >= s.end);
+      const window = venue?.windows.find(w => w.start <= s.start && w.end >= s.end && s.start <= (w.lastEntry ?? w.end));
+      const roads = context.roads, next = stops[i+1];
+      const direct = stay && roads && next &&
+        roads.matrix[roads.refs.indexOf(stops[i-1]?.ref ?? 'start')]?.[roads.refs.indexOf(next.ref)];
+      const detour = direct && {minutes:s.roadMinutes+next.roadMinutes-direct[0],
+        km:Math.round((s.km+next.km-direct[1])*10)/10};
       const clock = (n:number) => String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
       const facts = (stay && window ? ' Fits the '+clock(window.start)+'–'+clock(window.end)+' window.' : '') +
-        ' Visit '+(s.end-s.start)+' min, incoming drive '+s.roadMinutes+' min. Arrival margin to target '+
+        ' Visit '+(s.end-s.start)+' min, incoming drive '+s.roadMinutes+' min.'+
+        (detour ? ' Drive change with this stop '+detour.minutes+' min / '+detour.km+' km.' : '')+
+        ' Arrival margin to target '+
         (validation.policy.target-validation.proposed!.arrival)+' min.';
       return [{id:s.id,source:from?'moved':added.includes(s.id)?'requested':prior?.source??'retained',
         reason:basis+facts,locked:added.includes(s.id)||prior?.locked,evidence:{basis,facts,origin:prior?.source,day:day.day,
-          ...(stay && {option:stay.consent,requested:stay.request.requestedIds,window,hours:venue?.hours,
+          ...(stay && {option:stay.consent,requested:stay.request.requestedIds,window,
+            hours:venue && {date:day.date,source:venue.hours,windows:venue.windows},
             membership:venue?.membership,priority:venue?.priority,km:s.km,drive:s.roadMinutes,start:s.start,end:s.end,
+            routeId:day.routeId,date:day.date,detour,maxKm:policy.rules.maxKm,
             arrival:validation.proposed!.arrival,target:validation.policy.target,from:from?.context.day.day})}}];
     });
     const rejected = [...day.candidates,...(day.skippedBeforeRouting??[])].flatMap(c=>{
@@ -193,9 +202,11 @@ export function arrangementEvidence(batch: Batch, actor: number, policy: Policy,
     });
     for (const omitted of stay?.omitted ?? []) {
       const row = rejected.find(r => venueKey(r.id) === omitted.id);
+      const detail = omitted.reason && !omitted.reason.startsWith('Outside this option.') ? omitted.reason :
+        row && !row.reason.startsWith('Outside the requested group') ? row.reason : '';
       const reason = 'The approved combination included ' + stay!.consent.included.length + ' of ' +
-        stay!.request.requestedIds.length + ' requests and left this visit out.';
-      if (row) row.reason = reason + (row.reason.startsWith('Outside the requested group') ? '' : ' ' + row.reason);
+        stay!.request.requestedIds.length + ' requests and left this visit out.' + (detail ? ' ' + detail : '');
+      if (row) row.reason = reason;
       else rejected.push({...omitted,reason});
     }
     return {day:day.day,selected,rejected};

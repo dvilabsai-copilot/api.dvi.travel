@@ -20,6 +20,18 @@ export function reviewedSightseeingVenue(id: number): number | undefined {
   return reviewed.get(id);
 }
 
+// Explicitly configured synthetic records never appear as potential additions.
+// This does not archive master data or remove visits from existing itineraries.
+export function excludedSightseeingFixtures() {
+  return [...new Set((process.env.DVI_SIGHTSEEING_EXCLUDED_FIXTURES ?? '').split(',')
+    .map(token => token.trim()).filter(token => /^[1-9]\d*$/.test(token)).map(Number)
+    .filter(id => Number.isSafeInteger(id) && id <= 2147483647))];
+}
+
+export function sightseeingDisplayName(name: string) {
+  return name.replace(/\s+\[QA [^\[\]]+\]$/i, '').trim() || name;
+}
+
 // Display the canonical catalogue name for reviewed entrances without
 // substituting their IDs, coordinates, opening windows or saved distances.
 export async function learnVenueNames(db: Prisma.TransactionClient, ids: number[]) {
@@ -31,7 +43,7 @@ export async function learnVenueNames(db: Prisma.TransactionClient, ids: number[
     where:{hotspot_ID:{in:canonical},status:1,deleted:0}, select:{hotspot_ID:true,hotspot_name:true},
   }) : [];
   const names = new Map(rows.map(row=>[row.hotspot_ID,row.hotspot_name?.trim()]));
-  return (id:number, fallback:string) => names.get(reviewedSightseeingVenue(id) ?? id) || fallback;
+  return (id:number, fallback:string) => sightseeingDisplayName(names.get(reviewedSightseeingVenue(id) ?? id) || fallback);
 }
 
 // Apply only to the final display projection. Routing, exclusions, prices and
