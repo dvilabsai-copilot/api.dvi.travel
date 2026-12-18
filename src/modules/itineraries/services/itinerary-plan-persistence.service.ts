@@ -2,7 +2,6 @@ import { BadRequestException, ConflictException, Injectable, InternalServerError
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service';
 import { persistApprovedHotspotRebuild } from '../engines/helpers/approved-hotspot-rebuild';
-import { destinationStayIndexes } from './destination-stay.service';
 import { captureSelection, persistSelection, type SelectionSnapshot } from './hotspot-selection-evidence';
 import { approvalHash, smartAddEnabled } from './itinerary-approval-state';
 import { loadSettings } from './whole-trip-settings';
@@ -280,24 +279,11 @@ function routeShapeSignature(route: any, includeExploreDestination = true): stri
   ].join('|');
 }
 
-// Search only the contiguous stays touched by this edit. A single-day operation
-// cannot expand its scope. A repeated visit to the same city later is unrelated.
-export function generationDays(previous: any[], next: any[], startChanged: boolean, endChanged: boolean,
-  scopedDay?: number) {
-  if (scopedDay !== undefined) return scopedDay > 0 && scopedDay <= next.length ? [scopedDay] : [];
-  const cities = next.map(route => ({ from: String(route.location_name ?? route.source ?? ''),
-    to: String(route.next_visiting_location ?? route.destination ?? route.next ?? '') }));
-  const days = new Set<number>();
-  for (const [i,route] of next.entries()) {
-    if (!(startChanged && i === 0) && !(endChanged && i === next.length - 1) &&
-        previous[i] && routeShapeSignature(previous[i]) === routeShapeSignature(route)) continue;
-    days.add(i + 1);
-    for (const index of destinationStayIndexes(cities, i)) days.add(index + 1);
-    if (i > 0 && cities[i-1].to === cities[i].from) {
-      for (const index of destinationStayIndexes(cities, i-1)) days.add(index + 1);
-    }
-  }
-  return [...days].sort((a,b) => a - b);
+// The base rebuild discards automatic visits even on legs whose shape did not
+// change. Optimize the exact same routes, using the new IDs after a revision.
+export function generationDays(routes: readonly { itinerary_route_ID: number }[], scopeToRouteId?: number) {
+  return routes.flatMap((route, i) =>
+    scopeToRouteId === undefined || route.itinerary_route_ID === scopeToRouteId ? [i + 1] : []);
 }
 
 // Request-local only. Never serialize an edit snapshot or a deferred action in the API result.
@@ -1739,7 +1725,9 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
         });
  console.log('[PERF] rebuildViaRoutes:', Date.now() - opStart2, 'ms');
 
-        if (rebuildingManualDays && oldHotspots.some(row => row.hotspot_plan_own_way === 1)) {
+        const carryExclusions = protectingEdit && oldRoutes.some(route =>
+          Array.isArray(route.excluded_hotspot_ids) && route.excluded_hotspot_ids.length);
+        if (rebuildingManualDays && (carryExclusions || oldHotspots.some(row => row.hotspot_plan_own_way === 1))) {
           // The revision copy and the geometry rebuild each allocate new route IDs.
           // Match the persisted day and its ordered vias across both transitions.
           const beforeVia = new Map(oldRoutes.map((route, index) =>
@@ -1756,6 +1744,18 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
             afterVia.set(via.itinerary_route_ID, group);
           }
           const remap = unchangedManualDayMap(oldRoutes, routes, beforeVia, afterVia);
+          // New route rows start with empty exclusions. Restore them before both
+          // the base selector and the optimizer read an unchanged day.
+          if (carryExclusions) {
+            for (const previous of oldRoutes) {
+              const routeId = remap.get(previous.itinerary_route_ID);
+              const excluded = previous.excluded_hotspot_ids;
+              if (!routeId || !Array.isArray(excluded) || !excluded.length) continue;
+              await tx.dvi_itinerary_route_details.update({
+                where: { itinerary_route_ID: routeId }, data: { excluded_hotspot_ids: excluded },
+              });
+            }
+          }
           if (protectingEdit && oldHotspots.some(row => row.hotspot_plan_own_way === 1 &&
               !remap.has(row.itinerary_route_ID) && !normaliseViaSelectedHotspotIds(
                 oldRoutes.find(day => day.itinerary_route_ID === row.itinerary_route_ID)?.via_selected_hotspot_ids).length)) {
@@ -2168,7 +2168,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       const timeOnly = protectingEdit && !shouldRebuildRouteData && !shouldRebuildHotelRows &&
         !exploreDestinationEdit && !earlyArrivalChanged && !vehicleSelectionChanged &&
         itineraryStartTimeChanged !== itineraryEndTimeChanged;
-      const timeRouteId = timeOnly ? retimedRouteId : undefined;
+      const scopeToRouteId = scopedExploreRouteId ?? (timeOnly ? retimedRouteId : undefined);
       let airportPickupWarnings: string[] = [];
       if (shouldRebuildTimeline) {
         hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
@@ -2181,12 +2181,9 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
           {
             osrmRouteCache: hotspotBuild.osrmRouteCache,
             acceptedVisits,
-            ...(timeRouteId ? { scopeToRouteId: timeRouteId } : {}),
+            scopeToRouteId,
             allowAirportPickupWarnings: true,
-            ...(scopedExploreRouteId ? {
-              scopeToRouteId: scopedExploreRouteId,
-              preserveExistingHotspots: false,
-            } : {}),
+            ...(scopedExploreRouteId ? { preserveExistingHotspots: false } : {}),
           },
         ).catch((error: unknown) => {
           const lastSavedQuoteId = String(previousRoutePlan?.itinerary_quote_ID ?? '').trim();
@@ -2216,10 +2213,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       }
       if (generation && shouldRebuildTimeline && !viaSelectionChanged && !vehicleUsageRouteIds.length &&
           !houseboatPreferenceRouteIds.length) {
-        const scopedDay = scopedExploreRouteId
-          ? routes.findIndex(route => route.itinerary_route_ID === scopedExploreRouteId) + 1 : undefined;
-        const affected = generationDays(oldRoutesWithViaRoutes, dto.routes ?? [], itineraryStartTimeChanged,
-          itineraryEndTimeChanged, scopedDay);
+        const affected = generationDays(routes, scopeToRouteId);
         // Explicit Via choices specify the exact set. Do not add to or move from these days.
         const allowed = affected.filter(day => !normaliseViaSelectedHotspotIds(
           dto.routes?.[day-1]?.via_selected_hotspot_ids ?? oldRoutes[day-1]?.via_selected_hotspot_ids).length &&

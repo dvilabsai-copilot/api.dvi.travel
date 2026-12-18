@@ -5,17 +5,21 @@ import { applyGeneration, generationDays } from '../src/modules/itineraries/serv
 import { WholeTripService } from '../src/modules/itineraries/services/whole-trip.service';
 import { globalDefaults, placeDefaults } from '../src/modules/itineraries/services/whole-trip-settings';
 
-test('generation scope covers only affected connected stays, scoped rebuilds stay on one day', () => {
-  const legs = [['Chennai','Madurai'],['Madurai','Madurai'],['Madurai','Trichy'],['Trichy','Trichy'],
-    ['Trichy','Madurai'],['Madurai','Madurai']].map(([location_name,next_visiting_location]) => ({ location_name,next_visiting_location }));
-  assert.deepEqual(generationDays([], legs, false, false), [1,2,3,4,5,6]);
-  assert.deepEqual(generationDays(legs, legs, false, false), []);
-  assert.deepEqual(generationDays(legs, legs, true, false), [1,2,3]);
-  assert.deepEqual(generationDays(legs, legs, false, true), [5,6]);
-  assert.deepEqual(generationDays(legs, legs, false, false, 3), [3]);
-  assert.deepEqual(generationDays(legs, legs, false, false, 0), []);
-  assert.deepEqual(generationDays(legs.slice(0,-1),legs,false,false), [5,6]);
-  assert.deepEqual(generationDays([], [], true, true), []);
+test('extending a six-day trip rebuilds all seven timelines including Day 2, just like Create', () => {
+  const routes = Array.from({length:7}, (_,i) => ({itinerary_route_ID:30467 + i}));
+  assert.deepEqual(generationDays(routes), [1,2,3,4,5,6,7]);
+  assert.deepEqual(generationDays(routes.slice(0,1)), [1]);
+  assert.deepEqual(generationDays([]), []);
+});
+
+test('scoped destination and endpoint edits optimize only the actual rebuilt route', () => {
+  const routes = [74,93,105].map(itinerary_route_ID => ({itinerary_route_ID}));
+  assert.deepEqual(generationDays(routes, 93), [2]);
+  assert.deepEqual(generationDays(routes, 105), [3]);
+  assert.deepEqual(generationDays(routes, 74), [1]);
+  assert.deepEqual(generationDays(routes, 3), []);
+  assert.deepEqual(generationDays(routes, 0), []);
+  assert.deepEqual(generationDays([], 93), []);
 });
 
 test('save adapter passes prior locks, enforces scope and budget, never persists unverified trials', async t => {
