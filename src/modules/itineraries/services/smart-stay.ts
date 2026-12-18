@@ -5,7 +5,7 @@ import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mo
 import { readSightseeingCatalogue, type DailyOptimizationContextService } from './daily-optimization-context';
 import { admissionUnconfirmed, arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import type { Candidate, SavedDay } from './daily-optimization.types';
-import { cityKey, destinationJson } from './destination-intelligence.service';
+import { cityKey, destinationJson, stagingPinHolds } from './destination-intelligence.service';
 import { destinationStayIndexes } from './destination-stay.service';
 import { approvalHash, type protectedItineraryState, quoteVenuePrices, staySmartAddEnabled } from './itinerary-approval-state';
 import { assertApprovalEndpoints, previewRows } from './itinerary-approval.service';
@@ -136,6 +136,12 @@ export function stayProtection(day: SavedDay, fact: Parameters<typeof assertAppr
   plan: Pick<NonNullable<State['plan']>, 'itinerary_preference' | 'transport_trip_type'>,
   timeline: Parameters<typeof commitmentConflict>[1], explicitVia: boolean) {
   const protectedBy = [...day.blockers];
+  const held = stagingPinHolds();
+  for (const stop of day.saved.stops) {
+    if (stop.kind === 'visit' && day.candidates.some(c => held.has(c.id) && c.routingHold && stop.ref === 'h' + c.id)) {
+      protectedBy.push('The saved entrance for ' + stop.name + ' needs a verified map pin before this day can change.');
+    }
+  }
   if (plan.transport_trip_type === 'transfer') protectedBy.push('Transfer only. Sightseeing is protected.');
   if (explicitVia) protectedBy.push('This day has explicitly selected via stops.');
   if (!day.sightseeingAllowed) protectedBy.push('This day does not permit sightseeing.');

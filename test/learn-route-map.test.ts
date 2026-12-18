@@ -185,6 +185,11 @@ test('a legacy duplicate hotel leg before a newly inserted visit is not another 
   assert.deepEqual(stops.map(s=>s.kind),['start','visit','end']);
   assert.deepEqual(stops.map(s=>s.incoming?.km),[undefined,61.67,52.58]);
   assert.deepEqual(rows,original);
+  rows[1].hotspot_ID = 0;
+  assert.deepEqual(savedRouteStops(day,rows as any),stops);
+  rows[1].hotspot_ID = 195;
+  assert.equal(savedRouteStops(day,rows as any).length,4);
+  rows[1].hotspot_ID = 0;
   rows[0].hotspot_travelling_distance = 5;
   assert.equal(savedRouteStops(day,rows as any).length,4);
 });
@@ -205,6 +210,54 @@ test('a break-only standby day has no invented journey', async () => {
   assert.deepEqual(result.stops,[]);
   assert.match(result.note!, /Only breaks/);
   assert.equal(result.legs,null);
+});
+
+test('staging locality estimate is display-only, scoped, and never supplies a hotel or overwrites a real pin', async t => {
+  const env = { BASE_URL:'https://staging.dvi.travel', ITINERARY_SMART_ADD_ENABLED:'true',
+    DVI_LEARN_LOCALITY_PINS:'Mattancherry:9.95891:76.25884' };
+  for (const [key,value] of Object.entries(env)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(()=>{ if(previous === undefined) delete process.env[key]; else process.env[key]=previous; });
+  }
+  const day = {routeId:8,route:{from:'Kochi',to:'Mattancherry'},vias:[],
+    points:[{ref:'start',name:'Kochi',point:{lat:9.93,lon:76.27}},{ref:'end',name:'Mattancherry',point:null}]};
+  const rows = [{item_type:5,itinerary_route_ID:8,status:1,deleted:0,hotspot_start_time:new Date(0),
+    hotspot_end_time:new Date(900000),hotspot_travelling_distance:'3.70'}];
+  const db = {dvi_itinerary_route_hotspot_details:{findMany:async()=>rows},dvi_destination_planning_runs:{findMany:async()=>[]}};
+  let hotelFreeImport = true;
+  const read = () => readLearnRouteMap(db as any,{load:async()=>({planId:1,day,hotelFreeImport})} as any,'Q',1);
+  const leg = {distance:3700,duration:120,steps:[{geometry:{type:'LineString',coordinates:[[76.27,9.93],[76.26,9.96]]}}]};
+  const fetch = t.mock.method(globalThis,'fetch',async()=>({ok:true,json:async()=>({code:'Ok',routes:[{legs:[leg]}]})}));
+  const result = await read();
+  assert.match(result.note!, /Locality estimate for Mattancherry/);
+  assert.equal((result.legs?.[0] as any).estimated,true);
+  assert.equal(day.points[1].point,null);
+  hotelFreeImport = false;
+  assert.equal((await read()).stops[1].point,null);
+  hotelFreeImport = true;
+  day.route.from = 'Another city';
+  assert.equal((await read()).stops[1].point,null);
+  day.route.from = 'Kochi';
+  process.env.BASE_URL = 'https://example.org';
+  assert.equal((await read()).stops[1].point,null);
+  assert.equal(fetch.mock.callCount(),1);
+  process.env.BASE_URL = env.BASE_URL;
+  day.points[1].point={lat:9.951,lon:76.251};
+  assert.deepEqual((await read()).stops[1].point,day.points[1].point);
+});
+
+test('an isolated point that blocks every leg still names the road access issue', async t => {
+  const day={routeId:8,route:{from:'A',to:'B'},vias:[],
+    points:['start','h2','end'].map((ref,i)=>({ref,name:i===1?'Island':ref,point:{lat:9+i,lon:78}}))};
+  const rows=[3,4,5].map((item_type,i)=>({item_type,itinerary_route_ID:8,status:1,deleted:0,
+    hotspot_ID:i===2?0:2,hotspot_start_time:new Date(600000*i),hotspot_end_time:new Date(600000*(i+1))}));
+  const db = {dvi_itinerary_route_hotspot_details:{findMany:async()=>rows},dvi_destination_planning_runs:{findMany:async()=>[]}};
+  t.mock.method(globalThis,'fetch',async()=>({ok:false,status:400,json:async()=>({
+    code:'NoSegment',message:'Could not find a matching segment for coordinate 1'})}));
+  const map = await readLearnRouteMap(db as any,{load:async()=>({planId:1,day})} as any,'Q',1);
+  assert.equal(map.legs,null);
+  assert.match(map.note!,/No verified driving access for Island/);
 });
 
 test('Smart Add uses the approved geometry of the requested batch part, including after reload', async t => {

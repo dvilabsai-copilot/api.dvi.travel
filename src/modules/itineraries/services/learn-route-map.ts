@@ -6,7 +6,7 @@ import type { DailyOptimizationContextService } from './daily-optimization-conte
 import type { DraftRoadContext, SavedDay } from './daily-optimization.types';
 import type { ApprovalDraft } from './itinerary-approval.service';
 import { loadAppliedItineraryDays, matchingAppliedDay, smartAddEnabled } from './itinerary-approval-state';
-import { savedRoadShapes, type RoutedLeg } from './trip-advisor-road';
+import { savedRoadShapes, tripPoint, type RoutedLeg } from './trip-advisor-road';
 import type { SelectionResult } from './hotspot-selection-evidence';
 import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
 
@@ -37,7 +37,8 @@ export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias
     const drive = rows[i + 1], visit = rows[i + 2];
     if (!old.allow_via_route && !old.allow_break_hours && drive?.item_type === 3 &&
         !drive.allow_break_hours && !drive.allow_via_route && visit?.item_type === 4 &&
-        drive.hotspot_ID === visit.hotspot_ID && Number(old.hotspot_travelling_distance) > 0 &&
+        visit.hotspot_ID > 0 && (drive.hotspot_ID === 0 || drive.hotspot_ID === visit.hotspot_ID) &&
+        Number(old.hotspot_travelling_distance) > 0 &&
         Number(old.hotspot_travelling_distance) === Number(drive.hotspot_travelling_distance) &&
         minutes(old.hotspot_end_time) === minutes(drive.hotspot_start_time) &&
         minutes(drive.hotspot_end_time) === minutes(visit.hotspot_start_time) &&
@@ -138,6 +139,7 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
   if ('note' in result && result.note) notes.push(result.note);
   if (missing.length) notes.push('Verify map locations for ' + missing.join(', ') + '.');
   if (result.legs?.some(leg => !leg)) notes.push('Some driving segments are unavailable. Only verified segments are drawn.');
+  else if (stops.length > 1 && !result.legs && !notes.length) notes.push('Driving directions could not be verified for this route.');
   if (result.legs?.some((leg, i) => {
     const km = stops[i + 1]?.incoming?.km;
     return leg && km != null && Math.abs(leg.km - km) >= 50;
@@ -145,11 +147,25 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
   return { stops, legs:result.legs, ...(notes.length && { note: notes.join(' ') }) };
 }
 
+// A reviewed locality pin is for the displayed map only. Never add it to a
+// planning context, historical review, saved route or confirmation payload.
+function displayLocality(stop: Stop, route: SavedDay['route']) {
+  if (stop.point || (stop.kind !== 'start' && stop.kind !== 'end')) return null;
+  if (stop.name !== (stop.kind === 'start' ? route.from : route.to)) return null;
+  const other = stop.kind === 'start' ? route.to : route.from;
+  if (!/^(kochi|cochin|cochin international airport)$/i.test(other.trim())) return null;
+  const configs = (process.env.DVI_LEARN_LOCALITY_PINS ?? '').split(';')
+    .map(entry => entry.split(':')).filter(([name]) => name.trim().toLowerCase() === stop.name.trim().toLowerCase());
+  if (configs.length !== 1 || configs[0].length !== 3) return null;
+  return tripPoint(configs[0][1], configs[0][2]);
+}
+
 async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationContextService, quote: string, number: number,
   revision?: { id: number; side: 'before' | 'after' }) {
   let stops: Stop[];
   let savedRoads: RoutedLeg[] | undefined;
   let estimateBefore = false;
+  const locality = new Set<number>();
   if (revision) {
     const plan = await db.dvi_itinerary_plan_details.findFirst({ where: { itinerary_quote_ID: quote, deleted: 0 },
       orderBy: { itinerary_plan_ID: 'desc' }, select: { itinerary_plan_ID: true } });
@@ -180,26 +196,42 @@ async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationCo
       savedRoads = await matchingReviewedRoads(db, quote, plan.itinerary_plan_ID, day, rows, stops, revision.id);
     }
   } else {
-    const { planId, day } = await context.load(quote, number);
+    const { planId, day, hotelFreeImport } = await context.load(quote, number);
     const rows = await db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId, itinerary_route_ID: day.routeId, deleted: 0, status: 1 } });
     if (rows.length && rows.every(row => row.item_type === 3 && row.allow_break_hours && !row.allow_via_route)) {
       return { stops: [] as Stop[], legs: null, note: 'Only breaks are saved for this day. There is no scheduled drive to map.' };
     }
     stops = savedRouteStops(day, rows);
     savedRoads = await matchingReviewedRoads(db, quote, planId, day, rows, stops);
+    if (hotelFreeImport && !savedRoads && smartAddEnabled() && process.env.BASE_URL?.replace(/\/$/, '') === 'https://staging.dvi.travel') {
+      stops = stops.map((stop,i) => {
+        const point = displayLocality(stop, day.route);
+        if (!point) return stop;
+        locality.add(i);
+        return { ...stop, point };
+      });
+    }
   }
   // Older quotes can store leg totals without polylines. Use only the saved
   // pins, and identify current directions that differ from the saved totals.
   const current = !revision && smartAddEnabled();
   const points = stops.map(stop => stop.point);
+  const unreachable = new Set<string>();
   const legs = savedRoads?.length === stops.length - 1 ? savedRoads :
-    await savedRoadShapes(points, current);
+    await savedRoadShapes(points, current, fetch, i => unreachable.add(stops[i].name));
+  const note = [
+    locality.size ? 'Locality estimate for ' + [...locality].map(i=>stops[i].name).join(', ') +
+      ' (OpenStreetMap). Verify the exact pickup or drop-off separately.' : '',
+    unreachable.size ? 'No verified driving access for ' + [...unreachable].join(', ') +
+      '. Confirm the road entrance or any required boat transfer separately.' : '',
+  ].filter(Boolean).join(' ');
   const matched = matchSavedRoadLegs(stops, legs);
   // Archived Smart Add runs saved stops and distances, but may lack the older road polylines.
   if ((estimateBefore || current) && legs?.length === stops.length - 1 && matched) {
-    return { stops, legs: matched.map((leg, i) => leg ?? estimate(legs[i])) };
+    return { stops, note, legs: matched.map((leg, i) =>
+      leg && !locality.has(i) && !locality.has(i + 1) ? leg : estimate(legs[i])) };
   }
-  return { stops, legs: matched };
+  return { stops, note, legs: matched };
 }
 
 function estimate(leg?: RoutedLeg | null) {

@@ -88,7 +88,7 @@ export class DailyOptimizationContextService {
     days: ReadonlySet<number>; explainShortlist?: boolean; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
   }, explicitManualHotspotId?: number, preserveSavedVisits = false,
     sharedTrip?: Awaited<ReturnType<TripAdvisorContextService['load']>>, moving: readonly number[] = [],
-    discovery?: Discovery, corridor?: boolean | readonly number[]): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile; inventory?: Candidate[] }> {
+    discovery?: Discovery, corridor?: boolean | readonly number[]): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile; inventory?: Candidate[]; hotelFreeImport?: boolean }> {
     const { planId, context, endpointSources } = stay?.trip ?? sharedTrip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
     const evidence = endpointSources[number - 1];
@@ -407,7 +407,8 @@ export class DailyOptimizationContextService {
       ...(skippedBeforeRouting && {skippedBeforeRouting}),
       saved: { stops: viaEvidence.stops, ...savedDrive(rows), arrival: clock(rows.filter(row => row.item_type === (facts.departureDay ? 7 : 6)).at(-1)
         ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } }, restrictions);
-    if (!discovery) return { planId, profile, day };
+    if (!discovery) return { planId, profile, day,
+      ...(route.location_id === 0n && !facts.pickupHotel && !facts.selectedHotel && { hotelFreeImport: true }) };
     const routing = new Set(ids);
     return { planId, profile, inventory: day.candidates, day: { ...day, candidates: day.candidates.filter(c => routing.has(c.id)) } };
   }

@@ -6,6 +6,7 @@ import { SmartAddController } from '../src/modules/itineraries/smart-add.control
 import { SmartAddService } from '../src/modules/itineraries/services/smart-add.service';
 import { DailyOptimizationContextService } from '../src/modules/itineraries/services/daily-optimization-context';
 import { stayIndexes, type StayQuery } from '../src/modules/itineraries/services/smart-stay';
+import { approvedVenueRestrictions, stagingPinHolds } from '../src/modules/itineraries/services/destination-intelligence.service';
 import type { TripAdvisorContextService } from '../src/modules/itineraries/services/trip-advisor-context';
 import type { ItineraryAccessService } from '../src/modules/itineraries/services/itinerary-access.service';
 
@@ -252,4 +253,43 @@ test('QA display tags and fixture exclusions leave genuine names and saved ident
     if (prior == null) delete process.env.DVI_SIGHTSEEING_EXCLUDED_FIXTURES;
     else process.env.DVI_SIGHTSEEING_EXCLUDED_FIXTURES = prior;
   }
+});
+
+test('reviewed pin holds match both coordinates and only apply on staging, keeping saved days intact', async t => {
+  const { read, visits, routes, catalogue } = fixture(t);
+  const before = JSON.stringify([visits,routes]);
+  process.env.DVI_SIGHTSEEING_PIN_HOLDS = '1:10.09:77.05,2:10.09:77.05,3:10.0900001:77.05,5:10.09:77.051,bad';
+  const session = await read({limit:50});
+  const slot = (id: number) => session.candidates.find(c => c.id === id)!.availability.find(a => a.day === 2)!;
+  assert.ok(session.beforeDays[0].protectedBy.some(reason => reason.includes('verified map pin')));
+  assert.ok(session.beforeDays[0].controls.every(c => c.locked));
+  assert.ok(session.beforeDays[0].timeline.some(t => t.hotspotId === 1));
+  assert.equal(slot(2).code,'pin');
+  assert.equal(slot(2).requestable,false);
+  assert.ok(!session.recommendedIds.includes(2));
+  assert.equal(slot(3).pin,'available');
+  assert.equal(slot(5).pin,'available');
+  catalogue.find(c => c.hotspot_ID===2)!.hotspot_longitude = '77.05000001';
+  await assert.rejects(read({sessionId:session.sessionId}),ConflictException);
+  assert.equal((await read({limit:50})).candidates.find(c => c.id===2)!.availability[1].pin,'available');
+  assert.equal(JSON.stringify([visits,routes]),before);
+  process.env.BASE_URL = 'https://dvi.travel';
+  assert.equal(stagingPinHolds().size,0);
+  process.env.BASE_URL = 'https://staging.dvi.travel.invalid';
+  assert.equal(stagingPinHolds().size,0);
+  process.env.BASE_URL = 'https://staging.dvi.travel';
+  process.env.DVI_SIGHTSEEING_PIN_HOLDS = '';
+  assert.equal(stagingPinHolds().size,0);
+});
+
+test('an exact temporary hold cannot undo an existing booking requirement or another approved hold', async t => {
+  fixture(t);
+  process.env.DVI_SIGHTSEEING_PIN_HOLDS = '2:10.09:77.05';
+  const db = {
+    dvi_destination_intelligence_versions:{findMany:async()=>[{entries:[{id:2,admission:'reservation'},{id:3,routingHold:true}]}]},
+    dvi_hotspot_place:{findMany:async()=>[{hotspot_ID:2,hotspot_latitude:'10.0900',hotspot_longitude:'77.050'}]},
+  } as unknown as PrismaService;
+  const rules = await approvedVenueRestrictions(db);
+  assert.deepEqual(rules.get(2),{routingHold:true,reservation:true});
+  assert.deepEqual(rules.get(3),{routingHold:true,reservation:false});
 });

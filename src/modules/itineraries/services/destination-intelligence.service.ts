@@ -23,6 +23,20 @@ export type ReviewedHours = { source: string; weekdays: number[]; date: string |
 export type IntelligenceEntry = StayRating & { masterFingerprint: string; evidence: ReviewedHours[]; routingHold?: boolean; mustVisit?: boolean };
 export type VenueRestrictions = Map<number, { routingHold: boolean; reservation: boolean }>;
 
+// Temporary staging quarantine for reviewed catalogue errors. A shared pin
+// alone is never evidence of a duplicate. Correcting either coordinate retires
+// its override without clearing a separate approved reservation or routing hold.
+export function stagingPinHolds() {
+  const holds = new Map<number,{ lat:number; lon:number }>();
+  if (!/^https:\/\/staging\.dvi\.travel\/?$/.test(process.env.BASE_URL ?? '')) return holds;
+  for (const token of (process.env.DVI_SIGHTSEEING_PIN_HOLDS ?? '').split(',')) {
+    if (!/^[1-9]\d*:-?\d+(?:\.\d+)?:-?\d+(?:\.\d+)?$/.test(token.trim())) continue;
+    const [id, lat, lon] = token.split(':').map(Number);
+    if (id <= 2147483647 && tripPoint(lat,lon)) holds.set(id,{lat,lon});
+  }
+  return holds;
+}
+
 export async function approvedVenueRestrictions(db: Prisma.TransactionClient): Promise<VenueRestrictions> {
   const versions = await db.dvi_destination_intelligence_versions.findMany({ where: { active_key: { not: null } }, select: { entries: true } });
   const rules: VenueRestrictions = new Map();
@@ -31,6 +45,20 @@ export async function approvedVenueRestrictions(db: Prisma.TransactionClient): P
       if (!entry.routingHold && entry.admission !== 'reservation') continue;
       const prior = rules.get(entry.id);
       rules.set(entry.id, { routingHold: Boolean(prior?.routingHold || entry.routingHold), reservation: prior?.reservation === true || entry.admission === 'reservation' });
+    }
+  }
+  const holds = stagingPinHolds();
+  if (holds.size) {
+    const locations = await db.dvi_hotspot_place.findMany({
+      where:{ ...active, hotspot_ID:{in:[...holds.keys()]} },
+      select:{hotspot_ID:true,hotspot_latitude:true,hotspot_longitude:true},
+    });
+    for (const row of locations) {
+      const match = holds.get(row.hotspot_ID);
+      const pin = tripPoint(row.hotspot_latitude,row.hotspot_longitude);
+      if (match && pin && Number(row.hotspot_latitude) === match.lat && Number(row.hotspot_longitude) === match.lon) {
+        rules.set(row.hotspot_ID, {routingHold:true, reservation:rules.get(row.hotspot_ID)?.reservation ?? false});
+      }
     }
   }
   return rules;
