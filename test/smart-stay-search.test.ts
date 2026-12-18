@@ -258,6 +258,7 @@ test('V2 measures repeated points once, preserves distinct refs and pins the res
   t.after(()=>{process.env=prev;});
   process.env = {...prev,ROUTE_OPT_OSRM_TABLE_URL:'https://first.invalid/table/v1/driving',
     OSRM_BASE_URL:'https://second.invalid/route/v1/driving'};
+  delete process.env.ROUTE_OPT_OSRM_ROUTE_URL;
   const f = date(3);
   f.day.points[2].point=f.day.points[1].point;
   const calls:string[] = [];
@@ -280,6 +281,29 @@ test('V2 measures repeated points once, preserves distinct refs and pins the res
   const missing = await loadDailyRoadContext(f.day,true,{smartAdd:true,stayGraph:'not-a-configured-graph'});
   assert.equal(missing.roads,null);
   assert.equal(calls.length,3);
+});
+
+test('a dedicated directions endpoint without a table override serves both V2 times and geometry', async t => {
+  const prev = process.env;
+  t.after(()=>{process.env=prev;});
+  process.env = {...prev,ROUTE_OPT_OSRM_ROUTE_URL:'https://dedicated.invalid/route/v1/driving/',
+    OSRM_BASE_URL:'https://other.invalid/route/v1/driving'};
+  delete process.env.ROUTE_OPT_OSRM_TABLE_URL;
+  const f = date(3);
+  const calls:string[] = [];
+  t.mock.method(globalThis,'fetch',async (url:string)=>{
+    calls.push(url);
+    const n=url.split('?')[0].split(';').length;
+    const values=Array.from({length:n},(_,i)=>Array.from({length:n},(_,j)=>i===j?0:300));
+    return {ok:true,json:async()=>({code:'Ok',durations:values,distances:values})};
+  });
+  const context=await loadDailyRoadContext(f.day,true,{smartAdd:true,stayGraph:'auto'});
+  assert.equal(context.roads!.graph,stayRoadGraphs()[0]);
+  await proposedSmartAddRoadShapes(f.day.points.map(p=>p.point),undefined,context.roads!.graph);
+  assert.deepEqual(calls.map(url=>url.split('/v1/')[0]),['https://dedicated.invalid/table','https://dedicated.invalid/route']);
+  const graphs=stayRoadGraphs();
+  process.env.ROUTE_OPT_OSRM_TABLE_URL='https://dedicated.invalid/table/v1/driving';
+  assert.deepEqual(stayRoadGraphs(),graphs);
 });
 
 test('missing roads, reservation, excess detour and hard fleet km cannot become verified', () => {

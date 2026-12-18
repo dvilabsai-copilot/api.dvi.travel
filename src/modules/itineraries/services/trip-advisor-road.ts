@@ -56,7 +56,12 @@ function sightseeingRouteEndpoint(): string | undefined {
 // Persist only an opaque identity. A replay must resolve to the same configured
 // provider and profile, never a caller-supplied URL or another fallback graph.
 function stayProviders() {
-  return roadTableEndpoints().map(table => ({ table, graph: createHash('sha256').update(table).digest('hex') }));
+  // A dedicated sightseeing route may be configured without a table override.
+  // Ask that same profile for the matrix before trying the general providers.
+  const tables = roadTableEndpoints();
+  const dedicated = sightseeingRouteEndpoint()?.replace('/route/v1/', '/table/v1/');
+  if (dedicated) tables.unshift(dedicated);
+  return [...new Set(tables)].map(table => ({ table, graph: createHash('sha256').update(table).digest('hex') }));
 }
 export const stayRoadGraphs = () => stayProviders().map(p => p.graph);
 
