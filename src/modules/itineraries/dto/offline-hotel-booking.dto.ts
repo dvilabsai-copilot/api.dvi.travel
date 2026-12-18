@@ -209,6 +209,14 @@ class OfflineVoucherTargetDto extends OfflineVoucherStayDto {
   @MaxLength(254)
   recipientEmail?: string;
 
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(20)
+  @IsEmail({}, { each: true })
+  @MaxLength(254, { each: true })
+  recipientEmails?: string[];
+
   @IsInt()
   @Min(1)
   @Max(maxInt)
