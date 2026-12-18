@@ -1,0 +1,25 @@
+name: Explicit transport checks
+on:
+  pull_request:
+    branches: [staging]
+  workflow_dispatch:
+jobs:
+  transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx prisma validate
+        env:
+          DATABASE_URL: mysql://ci:ci@127.0.0.1:3306/ci
+      - run: npx tsx --test test/transport-booking-pricing.test.ts test/transport-route-policy.test.ts test/one-way-tariff-policy.test.ts
+      - run: npm run build
