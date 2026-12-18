@@ -15,20 +15,22 @@ export type WholeTripInput = {
 export type WholeTripDay = {
   day: number;
   order: DraftStop[];
+  reordered?: boolean;
   validation?: ReturnType<typeof validateDailyDraft>;
   skipped?: Map<number,string>;
   reason?: string;
 };
 
-type Route = { order: DraftStop[]; cost: number };
+type Route = { order: DraftStop[]; cost: number; freeMinutes: number };
+const recoveryMinutes = 30;
 type Insertion = { route: Route; id: number; gain: number };
 const key = (order: DraftStop[]) => order.map(s => s.id).join(',');
 const byDestination = (c: EligibleStop) => c.membership.includes('destination');
 const stop = (c: EligibleStop): DraftStop => ({ id: c.id, preference: c.preference });
 
-// One immutable road matrix and one feasibility cache per date. Preserve the relative order
-// of retained visits (including fixed and via stops), even when a visit moves to another day.
-function prepare(input: WholeTripInput, budget: number) {
+// Insertion and cross-day search keep retained visits in sequence. Only a fully
+// automatic day can be resequenced after the day's membership is settled.
+function prepare(input: WholeTripInput, budget: number, automatic: boolean) {
   const { context, maxKm } = input;
   const { day } = context;
   const eligible = new Map(context.eligible.filter(c => !c.routingHold && !c.venueScheduledElsewhere).map(c => [c.id, c]));
@@ -45,7 +47,9 @@ function prepare(input: WholeTripInput, budget: number) {
     !base.saved.road ? 'The saved route needs verified road legs and via stops.' :
     ids.some(id => !Number.isSafeInteger(id) || id <= 0) || new Set(ids).size !== ids.length ?
       'The saved visits need distinct, verified locations.' : undefined);
-  const evaluate = createDailyScheduleEvaluator(context, new Set(), true);
+  const canOrder = automatic && !reason && !input.checkInsertion && !day.fixed.length &&
+    !day.vias.length && !locked.size && day.saved.stops.every(s => s.kind === 'visit');
+  const evaluate = createDailyScheduleEvaluator(context, new Set(), !canOrder);
   const cache = new Map<string, Route | null>();
   const overDistance = new Map<string, number>();
   const gains = new Map<string, number>();
@@ -64,8 +68,9 @@ function prepare(input: WholeTripInput, budget: number) {
       const pref = s.id && input.preferredTime?.[s.id];
       return sum + ((pref === 'morning' && s.start < 720) || (pref === 'evening' && s.start >= 960) ? 8 : 0);
     },0) ?? 0;
-    const route = valid ? { order, cost: plan.bufferedDriveMinutes * .15 - timingBonus + plan.road.km * .1 +
-      plan.waitingMinutes * .1 + plan.fallbacks * 5 + Math.max(0, 30 - plan.freeMinutes) * .15 } : null;
+    const route = valid ? { order, freeMinutes: plan.freeMinutes,
+      cost: plan.bufferedDriveMinutes * .15 - timingBonus + plan.road.km * .1 +
+      plan.waitingMinutes * .1 + plan.fallbacks * 5 + Math.max(0, recoveryMinutes - plan.freeMinutes) * .15 } : null;
     cache.set(ref, route);
     return route;
   }
@@ -119,7 +124,21 @@ function prepare(input: WholeTripInput, budget: number) {
     }
     return reasons;
   }
-  return { day, original, ids, locked, context, reason, saved, current: saved, insert, fit, value, market, base, skipped, gains };
+  // Below the existing recovery allowance, compare the same complete set via
+  // the scheduler's bounded pool search. Stable venue order breaks timing ties
+  // without replacing a saved entrance or accepting a partial itinerary.
+  function recoverTime(route: Route, identity: (id: number) => number) {
+    if (!canOrder || route.freeMinutes >= recoveryMinutes || route.order.length < 2) return route;
+    const pool = [...route.order].sort((a,b) => identity(a.id) - identity(b.id) || a.id - b.id);
+    const plan = evaluate([],pool);
+    if (!plan) return route;
+    const stops = new Map(pool.map(s => [s.id,s]));
+    const ordered = plan.visits.flatMap(v => v.kind === 'visit' && v.id != null ? stops.get(v.id) ?? [] : []);
+    if (ordered.length !== pool.length || new Set(ordered).size !== pool.length) return route;
+    const best = fit(ordered);
+    return best && best.cost <= route.cost ? best : route;
+  }
+  return { day, original, ids, locked, context, reason, saved, current: saved, insert, fit, value, market, base, skipped, gains, recoverTime };
 }
 
 /**
@@ -130,7 +149,7 @@ function prepare(input: WholeTripInput, budget: number) {
 export function planPass(inputs: WholeTripInput[], options: { requestedId?: number; onlyAdd?: boolean } = {},
   originalInputs = inputs): WholeTripDay[] {
   const budget = Math.max(100, Math.min(1200, Math.floor(10000 / Math.max(1, inputs.length))));
-  const days = inputs.map(input => prepare(input, budget));
+  const days = inputs.map(input => prepare(input, budget, !options.onlyAdd && !options.requestedId));
   type Day = typeof days[number];
   const venueIds = new Map<number, number>();
   for (const d of days) for (const c of d.day.candidates) {
@@ -261,6 +280,15 @@ export function planPass(inputs: WholeTripInput[], options: { requestedId?: numb
     available.set(day, additions(day, change.route));
   }
   return days.map(d => {
+    let reordered = false;
+    if (d.current && d.current.order.every(s => movable(d,s.id))) {
+      const ordered = d.recoverTime(d.current,identity);
+      if (ordered !== d.current) {
+        reordered = true;
+        d.current = ordered;
+        additions(d,ordered); // Learn needs insertion evidence for the final order.
+      }
+    }
     const result = { day: d.day.day, order: d.original, skipped: d.skipped(d.current) };
     // A base rebuild can leave a long estimated transfer. When the measured
     // schedule meets the target, verify it even if the visit order is unchanged.
@@ -282,8 +310,8 @@ export function planPass(inputs: WholeTripInput[], options: { requestedId?: numb
           'No additional visit improved the trip within the available time and road limits.') };
     }
     const order = d.current.order;
-    const validation = validateDailyDraft(d.context, order, undefined, true);
-    return { ...result, order, validation };
+    const validation = validateDailyDraft(d.context, order, undefined, !reordered);
+    return { ...result, order, validation, reordered };
   });
 }
 
@@ -307,7 +335,8 @@ export function optimizeWholeTrip(inputs: WholeTripInput[], options: Parameters<
     });
     pass = planPass(working,options,inputs);
     for (const [i,d] of pass.entries()) if (d.validation) {
-      result[i] = {...d,validation:validateDailyDraft(inputs[i].context,d.order,undefined,true)};
+      const reordered = d.reordered || result[i].reordered;
+      result[i] = {...d,reordered,validation:validateDailyDraft(inputs[i].context,d.order,undefined,!reordered)};
     }
   }
   return result;

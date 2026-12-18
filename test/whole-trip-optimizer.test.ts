@@ -26,6 +26,49 @@ function sample(n: number, saved: number[], ids: number[], minutes: number, edit
 }
 const ids = (days: ReturnType<typeof optimizeWholeTrip>) => days.map(d => d.order.map(s => s.id));
 
+test('tight auto days converge on the same complete order across lunch and repeat planning', () => {
+  const day = (order: number[]) => sample(1,order,[1,2],474,d => {
+    d.start = 779; // 11:59 pickup plus one hour, then the protected lunch break
+    d.lunch = true;
+  });
+  const a = day([2,1]), b = day([1,2]);
+  const unchanged = JSON.stringify(a);
+  const [result] = optimizeWholeTrip([a]);
+  assert.deepEqual(ids([result]),[[1,2]]);
+  assert.equal(result.reordered,true);
+  assert.deepEqual(result.validation?.placed.map(v => v.id),[1,2]);
+  assert.equal(result.validation?.skipped.length,0);
+  assert.deepEqual(ids(optimizeWholeTrip([b])),[[1,2]]);
+  assert.equal(optimizeWholeTrip([b])[0].validation,undefined);
+  assert.equal(JSON.stringify(a),unchanged);
+});
+
+test('equal routes use physical venue order and keep the saved entrance for mapping', () => {
+  const reviewed = sample(1,[5,934],[5,934],195,d => {d.candidates[1].physicalVenueId=2;});
+  assert.deepEqual(ids(optimizeWholeTrip([reviewed])),[[934,5]]);
+  assert.deepEqual(ids(optimizeWholeTrip([sample(1,[5,2],[5,2],195)])),[[2,5]]);
+});
+
+test('order search respects road time, distance, locked visits and explicit insertions', () => {
+  const run = (day: WholeTripInput) => ids(optimizeWholeTrip([day]))[0];
+  const day = sample(1,[1,2],[1,2],195);
+  day.context.roads!.matrix[1][2] = [9,1];
+  assert.deepEqual(run(day),[2,1]);
+  assert.deepEqual(ids(optimizeWholeTrip([day],{onlyAdd:true})),[[1,2]]);
+  assert.deepEqual(ids(optimizeWholeTrip([day],{requestedId:9})),[[1,2]]);
+  assert.deepEqual(run({...day,checkInsertion:()=>true}),[1,2]);
+  assert.deepEqual(run({...day,lockedIds:[2]}),[1,2]);
+  assert.deepEqual(run({...day,protectedReason:'Manual'}),[1,2]);
+  day.context.roads!.matrix[2][1] = [3,10];
+  assert.deepEqual(run({...day,maxKm:5}),[1,2]);
+  day.context.roads!.matrix[2][1] = null;
+  assert.deepEqual(run(day),[1,2]);
+  day.context.roads!.matrix[2][1] = [3,1];
+  day.context.day.candidates[0].bookedAdmission = true;
+  assert.deepEqual(run(day),[1,2]);
+  assert.deepEqual(run(sample(1,[2,1],[1,2],300)),[2,1]);
+});
+
 test('preserves both originals and frees a transfer day for a destination stop', () => {
   const input = [sample(1, [7], [7,1], 195), sample(2, [1], [1,2], 125)];
   const before = JSON.stringify(input);

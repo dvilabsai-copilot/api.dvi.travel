@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SmartAddController, WholeTripSettingsController } from '../src/modules/itineraries/smart-add.controller';
-import { applyGeneration, generationDays } from '../src/modules/itineraries/services/itinerary-plan-persistence.service';
+import { applyGeneration, displacedByRetime, generationDays } from '../src/modules/itineraries/services/itinerary-plan-persistence.service';
 import { WholeTripService } from '../src/modules/itineraries/services/whole-trip.service';
 import { globalDefaults, placeDefaults } from '../src/modules/itineraries/services/whole-trip-settings';
 
@@ -20,6 +20,21 @@ test('scoped destination and endpoint edits optimize only the actual rebuilt rou
   assert.deepEqual(generationDays(routes, 3), []);
   assert.deepEqual(generationDays(routes, 0), []);
   assert.deepEqual(generationDays([], 93), []);
+});
+
+test('only a lost automatic visit releases the single endpoint scope after retiming', async () => {
+  const tx = {dvi_itinerary_route_hotspot_details:{findMany:async ({where}:any) => {
+    assert.deepEqual(where,{itinerary_plan_ID:2,itinerary_route_ID:93,deleted:0,status:1,item_type:4});
+    return [{hotspot_ID:4}];
+  }}} as any;
+  const visit = (hotspotId: number) => ({hotspotId,kind:'visit'});
+  const prior = {routeId:93,lockedIds:[],stops:[visit(4),visit(5)]} as any;
+  assert.equal(await displacedByRetime(tx,2,prior),true);
+  assert.equal(await displacedByRetime(tx,2,{...prior,lockedIds:[5]}),false);
+  assert.equal(await displacedByRetime(tx,2,{...prior,stops:[visit(4)]}),false);
+  assert.equal(await displacedByRetime(tx,2,{...prior,stops:[{...visit(5),manual:true}]}),false);
+  assert.equal(await displacedByRetime(tx,2,{...prior,stops:[{kind:'via'},visit(5)]}),false);
+  assert.equal(await displacedByRetime(tx,2,undefined),false);
 });
 
 test('save adapter passes prior locks, enforces scope and budget, never persists unverified trials', async t => {
