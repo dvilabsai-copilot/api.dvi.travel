@@ -320,3 +320,41 @@ test('batch approval requires both sides of a move and no duplicated requested v
   policy.excluded.add(3);
   assert.throws(()=>assertBatch({parts:[a,b],release:[]},[3],policy,rows));
 });
+
+test('legacy Learn separates present fit, closure, other days and omissions without mutating the route', async () => {
+  const { checkedSkips, needsSkipCheck } = await import('../src/modules/itineraries/services/learn-skipped-history');
+  const {day,roads}=fixture();
+  day.skippedBeforeRouting=[{id:9,name:'Market',reason:'Location missing.'}];
+  day.candidates[4].hours='closed';
+  const context=dailyRoadEligibility(day,roads);
+  const baseline=JSON.stringify(context);
+  const rows=checkedSkips(context,[{day:3,timeline:[{kind:'hotspot visit',hotspotId:4}]}]);
+  assert.deepEqual(rows.map(r=>r.id).sort(),[3,4,5,6,7,8,9]);
+  assert.match(rows.find(r=>r.id===3)!.reason,/Fits individually.*original reason was not saved/);
+  assert.equal(rows.find(r=>r.id===4)!.reason,'Already scheduled on Day 3.');
+  assert.equal(rows.find(r=>r.id===5)!.reason,'Closed on this date.');
+  assert.equal(rows.find(r=>r.id===9)!.reason,'Location missing.');
+  assert.equal(JSON.stringify(context),baseline);
+  assert.equal(needsSkipCheck({rejected:[],version:null} as any),true);
+  for(const version of ['swap-1','3'])assert.equal(needsSkipCheck({rejected:[],version} as any),false);
+  assert.equal(needsSkipCheck({rejected:rows,version:null} as any),false);
+});
+
+test('skip checks require staging, quote access, a direct authenticated actor and a valid day', async t => {
+  const {ItineraryScenarioSourceController}=await import('../src/modules/itineraries/itinerary-scenario-source.controller');
+  const env=process.env;
+  t.after(()=>{process.env=env;});
+  process.env={...env,NODE_ENV:'production',BASE_URL:'https://staging.dvi.travel'};
+  const calls:unknown[]=[];
+  const controller=new ItineraryScenarioSourceController({getLearnDay:(...args:unknown[])=>calls.push(args)} as any,
+    null as any,{getQuoteAccessDecision:async(q:string)=>({exists:true,allowed:q==='QA'})} as any,null as any,null as any);
+  const req:any={user:{userId:42}};
+  await assert.rejects(controller.checkSkipped('QA',0,req));
+  await assert.rejects(controller.checkSkipped('QA',2,{...req,user:{userId:42,isImpersonating:true}}));
+  await assert.rejects(controller.checkSkipped('QA',2,{...req,user:undefined}));
+  await assert.rejects(controller.checkSkipped('OTHER',2,req));
+  await controller.checkSkipped('QA',2,req);
+  process.env.BASE_URL='https://dvi.travel';
+  await assert.rejects(controller.checkSkipped('QA',2,req));
+  assert.deepEqual(calls,[['QA',2,42]]);
+});

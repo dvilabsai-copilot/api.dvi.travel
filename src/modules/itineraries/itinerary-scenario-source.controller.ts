@@ -5,6 +5,7 @@ import { ItineraryAccessService, type ItineraryViewer } from './services/itinera
 import { AutomaticHotspotPreviewService } from './services/automatic-hotspot-preview.service';
 import { PrismaService } from '../../prisma.service';
 import { DailyOptimizationContextService } from './services/daily-optimization-context';
+import { itineraryApprovalEnabled } from './services/itinerary-approval-state';
 import { readLearnRouteMap } from './services/learn-route-map';
 import type { VisitPreference } from './services/automatic-hotspot-preview.optimizer';
 import { isPreviewDate } from './services/automatic-hotspot-reuse';
@@ -78,6 +79,19 @@ export class ItineraryScenarioSourceController {
     const match = version?.match(/^([1-9]\d{0,9})-(before|after)$/);
     if (version !== undefined && !match) throw new BadRequestException('Invalid route version.');
     return readLearnRouteMap(this.db, this.dayContext, quoteId, day, match ? { id: Number(match[1]), side: match[2] as 'before' | 'after' } : undefined);
+  }
+
+  @Post('hotspot-scenario-md/:quoteId/check-skips/:day')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Check and archive missing skip explanations for a saved day' })
+  async checkSkipped(@Param('quoteId') quoteId: string, @Param('day', ParseIntPipe) day: number,
+    @Req() req: PreviewRequest) {
+    if (!itineraryApprovalEnabled()) throw new NotFoundException();
+    await this.assertLearnAccess(quoteId, req);
+    const actor = Number(req.user?.userId);
+    if (!Number.isSafeInteger(actor) || actor < 1 || req.user?.isImpersonating) throw new ForbiddenException();
+    if (day < 1 || day > 60) throw new BadRequestException('Invalid itinerary day.');
+    return this.sourceService.getLearnDay(quoteId,day,actor);
   }
 
   @Get('hotspot-scenario-md/:quoteId')
