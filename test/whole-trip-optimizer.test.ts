@@ -214,3 +214,12 @@ test('a blocked saved admission is named instead of being attributed to other ca
   const [result]=optimizeWholeTrip([day]);
   assert.match(result.reason!,/saved visit Temple 1.*admission/);
 });
+
+test('Learn includes stops excluded before routing without expanding the road matrix', async () => {
+  const {skippedVisits}=await import('../src/modules/itineraries/services/whole-trip.service');
+  const input=sample(2,[1],[1],240);
+  input.context.day.skippedBeforeRouting=[{id:2,name:'Park',reason:'A valid map pin is needed.'}];
+  const trial=optimizeWholeTrip([input])[0];
+  assert.deepEqual(skippedVisits(input,[[],[1]],1,trial,false,760),input.context.day.skippedBeforeRouting);
+  assert.deepEqual(input.context.roads?.refs,['start','h1','end']);
+});

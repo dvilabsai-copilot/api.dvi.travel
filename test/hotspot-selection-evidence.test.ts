@@ -53,7 +53,8 @@ test('only changed final saves expose prior route and evidence is scoped to curr
   const first=await readSelection(db,'QA',1);
   assert.equal(first?.history[0].changed,false);
   assert.equal(first?.selected[0].score,14);
-  assert.equal(first?.rejected.length,1);
+  assert.deepEqual(first?.rejected,[{id:2,name:'Garden',reason:'Closed'}]);
+  assert.deepEqual(first?.rejected,run.result.days[0].rejected);
   const before=await captureSelection(db,3);
   rows[1].hotspot_start_time = at(555);
   await persistSelection(db,3,before,input);
@@ -120,4 +121,25 @@ test('Learn separates recorded scheduling decisions from a saved timeline and cu
   rows[1].hotspot_plan_own_way=1;
   await persistSelection(db,3,null,input,undefined,new Map([['9/1','Wrong reason']]));
   assert.equal(rows[1].selection_reason,'Manually selected on this route.');
+});
+
+test('Learn counts the physical venue once and displays the exact archived skip reason without invoking the optimizer', async t => {
+  const {learnDayHistory}=await import('../src/modules/itineraries/services/learn-day-history');
+  const {learnVenueNames}=await import('../src/modules/itineraries/services/sightseeing-venue-identity');
+  const prev=process.env.DVI_SIGHTSEEING_VENUE_ALIASES;
+  t.after(()=>{if(prev===undefined) delete process.env.DVI_SIGHTSEEING_VENUE_ALIASES;else process.env.DVI_SIGHTSEEING_VENUE_ALIASES=prev;});
+  process.env.DVI_SIGHTSEEING_VENUE_ALIASES='26:934';
+  const name=await learnVenueNames({dvi_hotspot_place:{findMany:async()=>[{hotspot_ID:26,hotspot_name:'Meenakshi Amman Temple'}]}} as any,[934]);
+  assert.equal(name(934,'Test entrance'),'Meenakshi Amman Temple');
+  assert.equal(name(31,'Gandhi Museum'),'Gandhi Museum');
+  const places=Array.from({length:10},(_,i)=>({id:26+i,name:'Place '+i,reason:'Closed on this date.'}));
+  places[5].reason='Scheduled on Day 2.';
+  const db={dvi_hotspot_place:{findMany:async()=>[{hotspot_ID:26,hotspot_name:'Meenakshi Amman Temple'}]}};
+  const saved={selected:[934,27,28,29].map(id=>({id,name:'Venue '+id})),rejected:places};
+  const result=await learnDayHistory(db as any,saved as any);
+  assert.equal(result.rejected.length,6);
+  assert.deepEqual(result.rejected,places.slice(4));
+  assert.equal(result.selected[0].name,'Meenakshi Amman Temple');
+  assert.equal(result.selected[0].id,934);
+  assert.equal(saved.rejected.length,10);
 });

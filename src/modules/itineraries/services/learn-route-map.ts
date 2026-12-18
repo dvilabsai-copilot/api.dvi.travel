@@ -1,3 +1,4 @@
+import { learnVenueNames } from './sightseeing-venue-identity';
 import { NotFoundException } from '@nestjs/common';
 import type { PrismaService } from '../../../prisma.service';
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
@@ -102,6 +103,13 @@ async function matchingReviewedRoads(db: PrismaService, quote: string, planId: n
 }
 
 export async function readLearnRouteMap(db: PrismaService, context: DailyOptimizationContextService, quote: string, number: number,
+  revision?: { id: number; side: 'before' | 'after' }) {
+  const result = await loadLearnRouteMap(db,context,quote,number,revision);
+  const name = await learnVenueNames(db,result.stops.flatMap(stop => stop.hotspotId ? [stop.hotspotId] : []));
+  return {...result,stops:result.stops.map(stop => stop.hotspotId ? {...stop,name:name(stop.hotspotId,stop.name)} : stop)};
+}
+
+async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationContextService, quote: string, number: number,
   revision?: { id: number; side: 'before' | 'after' }) {
   let stops: Stop[];
   let savedRoads: RoutedLeg[] | undefined;
