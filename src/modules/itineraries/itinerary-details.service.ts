@@ -9,6 +9,7 @@ import {
 } from './utils/itinerary-cost-visibility.util';
 import { resolveItineraryPreference } from './utils/itinerary-preference.util';
 import { resolveIntercityDisplayDistanceKm } from './utils/itinerary-distance.util';
+import { displayVenueSegments, learnVenueNames } from './services/sightseeing-venue-identity';
 import { resolveTimelineDistance } from './utils/itinerary-timeline-distance.util';
 import { loadAppliedItineraryDays, matchingAppliedDay } from './services/itinerary-approval-state';
 import { ItineraryPricingService, money } from './itinerary-pricing.service';
@@ -2893,6 +2894,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
           })
         : [];
 
+      const displayName = await learnVenueNames(this.prisma, hotspotIds);
       const hotspotMap = new Map(hotspotMasters.map((h) => [h.hotspot_ID, h]));
       const normalizeLookupName = (value?: string | null): string =>
         String(value ?? '')
@@ -4215,7 +4217,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             dayNumber: index + 1,
             date: route.itinerary_route_date,
             locationId: Number(route.location_id || 0),
-            locationName: master.hotspot_name,
+            locationName: displayName(master.hotspot_ID,master.hotspot_name),
             routeHotspot: { ...rh, ...master },
             persistedRows: entryTicketRowsByRouteHotspotId.get(Number(rh.route_hotspot_ID || 0)),
             adults: Number(plan.total_adult || 0),
@@ -5163,7 +5165,7 @@ sightseeingDistance, // local sightseeing separately
     ? (route as any).via_selected_hotspot_ids : [],
  needsRebuild: false,
   excludedHotspotIds: Array.from(excludedIds.values()),
-  segments,
+  segments: displayVenueSegments(segments,hotspotMasters,displayName),
 });
     }
     stepStartedAt = this.logItineraryApiTiming({
