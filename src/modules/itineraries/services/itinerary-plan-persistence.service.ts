@@ -1,11 +1,14 @@
 import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, Logger, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service';
-import { persistApprovedHotspotRebuild } from '../engines/helpers/approved-hotspot-rebuild';
+import { approvedWallClock, persistApprovedHotspotRebuild } from '../engines/helpers/approved-hotspot-rebuild';
+import { arrivalMarginMinutes } from './arrival-time-policy';
 import { captureSelection, persistSelection, type SelectionSnapshot } from './hotspot-selection-evidence';
 import { approvalHash, smartAddEnabled } from './itinerary-approval-state';
 import { loadSettings } from './whole-trip-settings';
 import { WholeTripService } from './whole-trip.service';
+import { stayIndexes } from './smart-stay';
+import type { AirportGenerationGuard } from './airport-pickup-reconciliation';
 import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { CreateItineraryDto } from '../dto/create-itinerary.dto';
 import { getDailyVehicleUsageBookingError, hasDailyVehicleUsageChanged, resolveDailyVehicleUsage, localStationaryNoVehicleEnabled } from '../utils/daily-vehicle-usage.util';
@@ -287,10 +290,56 @@ export function generationDays(routes: readonly { itinerary_route_ID: number }[]
     scopeToRouteId === undefined || route.itinerary_route_ID === scopeToRouteId ? [i + 1] : []);
 }
 
-// Retiming can remove an automatic visit before the trip planner sees it.
-// Let the planner find another day only when a verified visit was displaced.
+// Explicit end clocks are already applied on Create. On a departure edit the
+// same request may narrow the day, but cannot override the reporting lead.
+export function editedRouteCutoff(requested: string | undefined, start: number, latest: number) {
+  if (!requested || !/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(requested)) return latest;
+  const [h,m,s=0] = requested.split(':').map(Number);
+  const seconds = h * 3600 + m * 60 + s;
+  return seconds >= start && seconds <= latest ? seconds : latest;
+}
+
+type GenerationRoute = Pick<Prisma.dvi_itinerary_route_detailsGetPayload<{}>,
+  'itinerary_route_ID' | 'itinerary_route_date' | 'route_end_time' | 'location_name' | 'next_visiting_location' |
+  'vehicle_usage' | 'prefer_houseboats' | 'via_selected_hotspot_ids'>;
+
+export async function retimedGenerationDays(tx: Prisma.TransactionClient, planId: number, routes: readonly GenerationRoute[],
+  retimed: ReadonlySet<number>, before: SelectionSnapshot | null) {
+  const dates = routes.map(r => ({ from:r.location_name ?? '', to:r.next_visiting_location ?? '',
+    date:r.itinerary_route_date?.toISOString().slice(0,10) ?? null }));
+  const affected = new Set<number>();
+  for (const [index,route] of routes.entries()) {
+    if (!retimed.has(route.itinerary_route_ID)) continue;
+    affected.add(index + 1);
+    // A guest can still reach the hotel by cutoff while missing its protected margin.
+    // Only overnight dates use this deadline. The departure date has separate transfer rules.
+    const overnight = index < routes.length - 1 ? route.route_end_time : null;
+    if (!dates[index].date || !await displacedByRetime(tx,planId,before?.days.find(d => d.routeId === route.itinerary_route_ID),overnight)) continue;
+    try {
+      for (const next of stayIndexes(dates,index,'stay')) affected.add(next + 1);
+    } catch (error) {
+      // Oversized stays cannot safely be expanded. Retain the edited date only.
+      if (!(error instanceof BadRequestException)) throw error;
+    }
+  }
+  return [...affected].sort((a,b) => a-b);
+}
+
+export function editableGenerationDays(routes: readonly GenerationRoute[], affected: number[],
+  before: SelectionSnapshot | null, pickupWarnings: ReadonlySet<number>) {
+  return affected.filter(day => {
+    const route = routes[day-1];
+    return route && route.vehicle_usage !== 'STANDBY' && !route.prefer_houseboats &&
+      !pickupWarnings.has(route.itinerary_route_ID) &&
+      !normaliseViaSelectedHotspotIds(route.via_selected_hotspot_ids).length &&
+      !before?.days.find(d => d.day === day)?.stops.some(stop => stop.manual);
+  });
+}
+
+// An automatic visit may be missing or retained on an already-late overnight route.
+// In either case allow the planner to verify a move within the same stay.
 export async function displacedByRetime(tx: Prisma.TransactionClient, planId: number,
-  prior: SelectionSnapshot['days'][number] | undefined) {
+  prior: SelectionSnapshot['days'][number] | undefined, overnight?: Date | null) {
   if (!prior?.lockedIds || prior.stops.some(s => s.manual || s.kind === 'via')) return false;
   const venue = (id: number) => reviewedSightseeingVenue(id) ?? id;
   const locked = new Set(prior.lockedIds.map(venue));
@@ -298,16 +347,24 @@ export async function displacedByRetime(tx: Prisma.TransactionClient, planId: nu
     ? [venue(s.hotspotId)] : []);
   if (!visits.length) return false;
   const active = await tx.dvi_itinerary_route_hotspot_details.findMany({
-    where: { itinerary_plan_ID: planId, itinerary_route_ID: prior.routeId, status: 1, deleted: 0, item_type: 4 },
-    select: { hotspot_ID: true },
+    where: { itinerary_plan_ID: planId, itinerary_route_ID: prior.routeId, status: 1, deleted: 0,
+      item_type: overnight ? { in: [4,5,6] } : 4 },
+    select: { hotspot_ID: true, item_type: true, allow_break_hours: true, hotspot_end_time: true },
+    orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }],
   });
-  const retained = new Set(active.map(row => venue(row.hotspot_ID)));
-  return visits.some(id => !retained.has(id));
+  const retained = new Set(active.filter(row => row.item_type === 4).map(row => venue(row.hotspot_ID)));
+  if (visits.some(id => !retained.has(id))) return true;
+  const end = active.at(-1);
+  return !!(overnight && end && [5,6].includes(end.item_type) && !end.allow_break_hours && end.hotspot_end_time &&
+    approvedWallClock(end.hotspot_end_time) > approvedWallClock(overnight) - arrivalMarginMinutes('hotel'));
 }
 
 // Request-local only. Never serialize an edit snapshot or a deferred action in the API result.
+export type GenerationFallback = { code: 'PLANNING_TIMEOUT' | 'PLANNING_UNVERIFIED'; message: string };
 export type HotelGeneration = {
-  finish?: () => Promise<{ strategy: 'base' | 'whole-trip'; changed: boolean }>;
+  finish?: () => Promise<{ strategy: 'base' | 'whole-trip'; changed: boolean; fallback?: GenerationFallback }>;
+  pickupGuard?: AirportGenerationGuard;
+  skipTemplate?: boolean;
 };
 
 export async function generationKey(tx: Prisma.TransactionClient, planId: number) {
@@ -320,9 +377,16 @@ export async function generationKey(tx: Prisma.TransactionClient, planId: number
 export async function applyGeneration(tx: Prisma.TransactionClient, planId: number, actor: number,
   allowedDays: number[], routes: { itinerary_route_ID: number }[], before: SelectionSnapshot | null,
   recordReasons: boolean, started: number, logger: Pick<Logger,'warn'>, onRebuild?: () => void,
-  acceptedVisits?: ReadonlyMap<string,string>) {
+  acceptedVisits?: ReadonlyMap<string,string>, onFallback?: (reason: GenerationFallback) => void) {
   // 120s interactive transaction. Reserve time for writes and final validations.
-  if (!allowedDays.length || Date.now() - started > 65_000) return 'base';
+  if (!allowedDays.length) return 'base';
+  const fallback = (code: GenerationFallback['code']) => {
+    onFallback?.({ code, message: code === 'PLANNING_TIMEOUT'
+      ? 'Sightseeing optimization timed out. The base schedule was retained for review.'
+      : 'Sightseeing optimization could not be verified. The base schedule was retained for review.' });
+    return 'base' as const;
+  };
+  if (Date.now() - started > 65_000) return fallback('PLANNING_TIMEOUT');
   const lockedByDay = Object.fromEntries((before?.days ?? []).map(d => [d.day, d.lockedIds ?? []]));
   let calculated: Awaited<ReturnType<WholeTripService['calculate']>>;
   try {
@@ -332,9 +396,9 @@ export async function applyGeneration(tx: Prisma.TransactionClient, planId: numb
     if (calculated.routeIds.some(routeId => !allowed.has(routeId))) throw new Error('Planner exceeded the edited days.');
   } catch (error) {
     logger.warn({ message: 'Retaining the original itinerary schedule', planId, reason: (error as Error)?.message });
-    return 'base';
+    return fallback('PLANNING_UNVERIFIED');
   }
-  if (Date.now() - started > 105_000) return 'base';
+  if (Date.now() - started > 105_000) return fallback('PLANNING_TIMEOUT');
   // Once writes begin, any error must roll back the entire save.
   const { routeIds, planned, evidence } = calculated;
   if (routeIds.length) {
@@ -343,7 +407,7 @@ export async function applyGeneration(tx: Prisma.TransactionClient, planId: numb
   }
   // A move between edited days can also invalidate a "scheduled on" reason elsewhere.
   // Refresh evidence for the whole trip. Only allowed route IDs above can change the schedule.
-  if (recordReasons) await persistSelection(tx, planId, before, evidence, undefined, acceptedVisits);
+  if (recordReasons) await persistSelection(tx, planId, before, { ...evidence, regeneratedDays: allowedDays }, undefined, acceptedVisits);
   return 'whole-trip';
 }
 
@@ -1245,7 +1309,7 @@ const previousEndTime =
       let generationStrategy = sharedGeneration ? 'base' : undefined;
       let before: SelectionSnapshot | null = null;
       let generation: { recordReasons: boolean } | undefined;
-      if (sharedGeneration && !hasNoVehicle && !hadNoVehicle && !u.isImpersonating && Number(u.userId) > 0 &&
+      if (sharedGeneration && !u.isImpersonating && Number(u.userId) > 0 &&
           [1,3,4,6,8,9].includes(getRoleId(u)) && (!isPlanUpdate || (previousRoutePlan?.quotation_status === 0 &&
           previousRoutePlan.status === 1 && !previousRoutePlan.deleted))) {
         try {
@@ -1681,10 +1745,12 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       effectiveDepartureSeconds += 24 * 3600;
     }
 
-    const updatedRouteEndSeconds = Math.max(
+    const latestRouteEndSeconds = Math.max(
       routeStartSeconds,
       effectiveDepartureSeconds - departureBufferSeconds,
     );
+    const updatedRouteEndSeconds = generation ? editedRouteCutoff(dto.routes?.at(-1)?.route_end_time,
+      routeStartSeconds, latestRouteEndSeconds) : latestRouteEndSeconds;
 
     const updatedRouteEndTime = [
       String(Math.floor(updatedRouteEndSeconds / 3600) % 24).padStart(2, '0'),
@@ -2189,6 +2255,8 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
         retimedRouteIds.size > 0;
       const rebuildScopes = timeOnly ? [...retimedRouteIds] : [scopedExploreRouteId];
       let airportPickupWarnings: string[] = [];
+      const pickupRoutes = new Set<number>();
+      let generationFallback: GenerationFallback | undefined;
       if (shouldRebuildTimeline) {
         hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
         for (const scopeToRouteId of rebuildScopes) {
@@ -2213,9 +2281,11 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
             }
             throw new ItineraryLunchConflict(error.message, { planId: existingPlanId, quoteId: lastSavedQuoteId });
           });
-          airportPickupWarnings.push(...rebuild.warnings
-            .filter(warning => warning.code === 'AIRPORT_PICKUP_WARNING')
-            .map(warning => warning.message));
+          for (const warning of rebuild.warnings) {
+            if (warning.code !== 'AIRPORT_PICKUP_WARNING') continue;
+            airportPickupWarnings.push(warning.message);
+            pickupRoutes.add(warning.routeId ?? routes.at(-1)?.itinerary_route_ID);
+          }
         }
         const cleanedManualVisitCount = await finalizeRebuiltHotspotVisits(
           tx,
@@ -2234,36 +2304,46 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       }
       if (generation && shouldRebuildTimeline && !viaSelectionChanged && !vehicleUsageRouteIds.length &&
           !houseboatPreferenceRouteIds.length) {
-        const scope = rebuildScopes.length === 1 ? rebuildScopes[0] : undefined;
-        const displaced = timeOnly && scope !== undefined && !scopedExploreRouteId &&
-          await displacedByRetime(tx,planId,before?.days.find(d => d.routeId === scope));
-        const affected = generationDays(routes, displaced ? undefined : scope);
-        // Explicit Via choices specify the exact set. Do not add to or move from these days.
-        const allowed = affected.filter(day => !normaliseViaSelectedHotspotIds(
-          dto.routes?.[day-1]?.via_selected_hotspot_ids ?? oldRoutes[day-1]?.via_selected_hotspot_ids).length &&
-          !before?.days.find(d => d.day === day)?.stops.some(stop => stop.manual));
+        const affected = timeOnly ? await retimedGenerationDays(tx,planId,routes,retimedRouteIds,before)
+          : generationDays(routes,scopedExploreRouteId);
+        const allowed = editableGenerationDays(routes,affected,before,pickupRoutes);
         const { recordReasons } = generation;
         // New transport rows are created after the base save. Like hotel endpoints,
         // they must exist before evaluating the shortlist and recording decisions.
-        const awaitVehicle = !isPlanUpdate && (!hotelsRequired || !Number(dto.plan.no_of_nights));
+        const awaitVehicle = !isPlanUpdate || vehicleSelectionChanged || shouldRebuildRouteData;
         const awaitHotel = hotelsRequired && Number(dto.plan.no_of_nights) > 0 && (!isPlanUpdate || reasons.length > 0);
-        if (hotelGeneration && !airportPickupWarnings.length && allowed.length && (awaitHotel || awaitVehicle)) {
-          const expected = await generationKey(tx, planId);
-          hotelGeneration.finish = () => this.prisma.$transaction(async finalTx => {
-            await finalTx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${planId} FOR UPDATE`;
-            if (expected !== await generationKey(finalTx, planId)) {
+        if (hotelGeneration && allowed.length && (awaitHotel || awaitVehicle)) {
+          let expected = await generationKey(tx, planId);
+          const assertCurrent = async (currentTx: Prisma.TransactionClient) => {
+            if (expected !== await generationKey(currentTx, planId)) {
               throw new ConflictException('The itinerary changed during route preparation. Reopen it before optimizing.');
             }
+          };
+          if (airportPickupWarnings.length) hotelGeneration.pickupGuard = {
+            assertCurrent,
+            capture: async currentTx => {
+              const verified = await generationKey(currentTx, planId);
+              return () => { expected = verified; };
+            },
+          };
+          hotelGeneration.skipTemplate = hasNoVehicle;
+          hotelGeneration.finish = () => this.prisma.$transaction(async finalTx => {
+            await finalTx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${planId} FOR UPDATE`;
+            await assertCurrent(finalTx);
             let changed = false;
+            let fallback: GenerationFallback | undefined;
             const strategy = await applyGeneration(finalTx, planId, userId, allowed, routes, before,
-              recordReasons, Date.now(), this.logger, () => { changed = true; }, acceptedVisits);
+              recordReasons, Date.now(), this.logger, () => { changed = true; }, acceptedVisits, reason => { fallback = reason; });
             await assertManualHotspotsPreserved(finalTx, planId, preserveManualRouteIds, expectedManualHotspots);
             await this.routeVehicleRestrictions.assertPersistedPlan(planId, 'create-itinerary-timeline', finalTx);
-            return { strategy, changed };
+            return { strategy, changed, fallback };
           }, { timeout: 120000, maxWait: 20000 });
         } else {
           generationStrategy = await applyGeneration(tx, planId, userId, allowed, routes, before,
-            recordReasons, txStart, this.logger, undefined, acceptedVisits);
+            recordReasons, txStart, this.logger, undefined, acceptedVisits, reason => {
+              generationFallback = reason;
+              itineraryReviewWarnings.push(reason.message);
+            });
         }
         await assertManualHotspotsPreserved(tx, planId, preserveManualRouteIds, expectedManualHotspots);
       }
@@ -2297,6 +2377,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
   planId,
   quoteId: planRow?.itinerary_quote_ID,
   generationStrategy,
+  ...(generationFallback && { generationFallback }),
   itineraryReviewWarnings,
   ...(airportPickupWarnings.length > 0 ? { airportPickupWarnings } : {}),
    revisionCreated: Boolean(revision),

@@ -4,7 +4,9 @@ import { WholeTripService } from './services/whole-trip.service';
 import { tripSettings } from './services/whole-trip-settings';
 import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
 import { ItineraryAccessService, type ItineraryViewer } from './services/itinerary-access.service';
-import { smartAddEnabled } from './services/itinerary-approval-state';
+import { smartAddEnabled, staySmartAddEnabled } from './services/itinerary-approval-state';
+import type { StayQuery } from './services/smart-stay';
+import { parseStayRequest, type Consent, type StayRequest } from './services/smart-stay-options';
 import type { ArrangementRequest } from './services/smart-arrangement';
 import { SmartAddService, type Selection } from './services/smart-add.service';
 
@@ -35,7 +37,46 @@ export class SmartAddController {
     if (!smartAddEnabled()) return { enabled: false };
     const { actor } = await this.scope(req, plan);
     const result = await this.service.capability(plan, actor);
-    return this.trips ? { ...result, wholeTrip: await this.trips.enabled() } : result;
+    return { ...result, ...(this.trips && { wholeTrip: await this.trips.enabled() }),
+      ...(staySmartAddEnabled() && { staySmartAddV2: true }) };
+  }
+
+  @Post('routes/:routeId/smart-add/stay/suggestions')
+  @Header('Cache-Control', 'private, no-store')
+  async staySuggestions(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Body() body: StayQuery) {
+    if (!staySmartAddEnabled()) throw new NotFoundException();
+    const scope = await this.scope(req, plan, route);
+    if (!only(body, ['mode', 'sessionId', 'offset', 'limit', 'search']) ||
+      (body.mode !== undefined && body.mode !== 'day' && body.mode !== 'stay') ||
+      (body.sessionId !== undefined && !id(body.sessionId)) ||
+      (body.offset !== undefined && body.offset !== 0 && (!id(body.offset) || !body.sessionId)) ||
+      (body.limit !== undefined && (!id(body.limit) || body.limit > 50)) ||
+      (body.search !== undefined && (typeof body.search !== 'string' || body.search.length > 80))) {
+      throw new BadRequestException('Invalid stay or page selection.');
+    }
+    return this.service.staySuggestions(scope, body);
+  }
+
+  @Post('routes/:routeId/smart-add/stay/options')
+  @Header('Cache-Control', 'private, no-store')
+  async stayOptions(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Body() body: StayRequest) {
+    if (!staySmartAddEnabled()) throw new NotFoundException();
+    return this.service.stayOptions(await this.scope(req,plan,route),parseStayRequest(body));
+  }
+
+  @Post('routes/:routeId/smart-add/stay/options/:optionId/review')
+  @Header('Cache-Control', 'private, no-store')
+  async stayReview(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Param('optionId') option: string,
+    @Body() body: { sessionId: number; requestVersion: number }) {
+    if (!staySmartAddEnabled()) throw new NotFoundException();
+    const scope = await this.scope(req,plan,route);
+    if (!only(body,['sessionId','requestVersion']) || !id(body.sessionId) || !id(body.requestVersion)) {
+      throw new BadRequestException('Review one of the displayed options.');
+    }
+    return this.service.stayReview(scope,option,body.sessionId,body.requestVersion);
   }
 
   @Post('whole-trip/preview')
@@ -98,11 +139,16 @@ export class SmartAddController {
   @Post('routes/:routeId/smart-add/reviews/:reviewId/confirm')
   @Header('Cache-Control', 'private, no-store')
   async confirm(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
-    @Param('reviewId', ParseIntPipe) review: number, @Body() body: { confirmed: boolean; approvedRemovals?: number[] }) {
+    @Param('reviewId', ParseIntPipe) review: number, @Body() body: { confirmed: boolean; approvedRemovals?: number[]; consent?: Consent }) {
     const scope = await this.scope(req, plan, route);
-    if (!id(review) || !only(body, ['confirmed','approvedRemovals']) || body.confirmed !== true ||
+    if (!id(review) || !only(body, ['confirmed','approvedRemovals','consent']) || body.confirmed !== true ||
+      (body.consent !== undefined && (!only(body.consent,['optionId','included','moves']) ||
+        typeof body.consent.optionId !== 'string' || !/^\d{1,10}-\d{1,3}$/.test(body.consent.optionId) ||
+        !Array.isArray(body.consent.included) || !body.consent.included.every(id) || body.consent.included.length > 5 ||
+        !Array.isArray(body.consent.moves) || body.consent.moves.length > 168 ||
+        !body.consent.moves.every(m => only(m,['rowId','to']) && id(m.rowId) && id(m.to)))) ||
       (body.approvedRemovals!==undefined && (!Array.isArray(body.approvedRemovals) || !body.approvedRemovals.every(id)))) throw new BadRequestException('Confirm this review.');
-    return this.service.commit(scope, review, false, body.approvedRemovals);
+    return this.service.commit(scope, review, false, body.approvedRemovals, body.consent);
   }
 
   @Post('routes/:routeId/smart-add/applications/:applicationId/undo')

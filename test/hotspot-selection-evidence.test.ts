@@ -78,6 +78,40 @@ test('only changed final saves expose prior route and evidence is scoped to curr
   assert.equal((await readSelection(db,'QA',1))?.runId,null);
 });
 
+test('scoped edit preserves unaffected selections and road-corridor skips while refreshing cross-day claims', async t => {
+  const rows:any[]=[row(1,3,540,550,1,'2'),row(2,4,550,610,1),row(3,5,610,660,0,'20')];
+  const runs:any[]=[];
+  const db:any={
+    dvi_itinerary_plan_details:{findUnique:async()=>({itinerary_quote_ID:'QA'})},
+    dvi_itinerary_route_hotspot_details:{findMany:async()=>rows,update:async({data}:any)=>Object.assign(rows[1],data)},
+    dvi_destination_planning_runs:{
+      create:async({data}:any)=>{const run={...data,id:runs.length+1};runs.push(run);return run;},
+      findMany:async()=>runs,
+    },
+  };
+  t.mock.method(TripAdvisorContextService.prototype,'load',async()=>({
+    endpointSources:[{routeId:9}],context:{travelDays:[{day:1,start:{name:'A',point:null},end:{name:'B',point:null},
+      routeDeadline:'11:40',waypoints:[],hotspots:[{id:1,name:'Beach',point:null}]}]}}));
+  const input={source:'whole-trip',actor:1,version:'3',days:[{day:1,selected:[{id:1,source:'whole-trip',reason:'Fits at opening.'}],
+    rejected:[{id:2,name:'Garden',reason:'Closed'},{id:3,name:'Fort',reason:'Scheduled on Day 2.'}]}]};
+  await persistSelection(db,3,null,input);
+  const before=await captureSelection(db,3);
+  const scoped={...input,regeneratedDays:[2],days:[{day:1,selected:[{id:1,reason:'Preserved'}],rejected:[]}]};
+  await persistSelection(db,3,before,scoped);
+  assert.equal(rows[1].selection_run_id,1);
+  assert.equal(rows[1].selection_reason,'Fits at opening.');
+  assert.deepEqual(runs[1].result.days[0].rejected,input.days[0].rejected);
+  before!.days.push({day:2,stops:[{kind:'visit',hotspotId:3}]} as any);
+  await persistSelection(db,3,before,scoped);
+  assert.equal(rows[1].selection_run_id,3);
+  assert.equal(runs[2].result.days[0].rejected[0].reason,'Closed');
+  assert.match(runs[2].result.days[0].rejected[1].reason,/removed/);
+  rows[1].hotspot_start_time=at(553);
+  await persistSelection(db,3,before,scoped);
+  assert.equal(rows[1].selection_reason,'Preserved');
+  assert.deepEqual(runs[3].result.days[0].rejected,[]);
+});
+
 test('Learn separates recorded scheduling decisions from a saved timeline and current hours', async t => {
   const rows:any[] = [row(1,3,942,960,1,'4.30'),row(2,4,960,1050,1)];
   let run:any;
