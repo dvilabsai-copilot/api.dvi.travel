@@ -38,6 +38,13 @@ export function matchesStops(points: (TripPoint | null)[], legs: RoutedLeg[]) {
     (!i || distanceFromRoute(at(legs[i-1].coordinates.at(-1)!),[at(leg.coordinates[0])]) <= .01));
 }
 
+// Eligibility clips windows to pickup and admission time. Those bounds are
+// useful for insertion, but only the reviewed venue hours describe opening.
+export function recordedVenueHours(day: WholeTripInput['context']['day'], id: number) {
+  const venue = day.candidates.find(c => c.id === id);
+  return venue && {date:day.date,source:venue.hours,windows:venue.windows};
+}
+
 function visitFacts(place?: WholeTripInput['context']['day']['candidates'][number], detour?: number) {
   if (!place) return '';
   const facts = [place.duration && place.duration + ' min visit',
@@ -280,7 +287,7 @@ export class WholeTripService {
         const timing = winner ? ' Mapped arrival ' + clock(arrival!) + ' leaves ' + margin + ' min before the target.' : '';
         return {id,locked,reason:why+facts+timing,source:locked?'fixed':movedIn.includes(id)?'moved':
           added.includes(id)?'whole-trip':'retained',evidence:{priority:place?.priority,basis:why,facts,
-          hours:place && {date:day.date,source:place.hours,windows:place.windows},importance:input.importance?.[id],
+          hours:recordedVenueHours(day,id),importance:input.importance?.[id],
           arrival,margin,target:policy.target,roadKm:winner?.proposed.road?.km ?? day.saved.recordedKm,
           waitingMinutes:winner?.proposed.waitingMinutes,minimumDetour:c?.detourMinutes,
           consideredOn:inputs.filter(v => v.context.eligible.some(s => s.id === id)).map(v => v.context.day.day)}};
