@@ -39,6 +39,10 @@ export function smartAddEnabled() {
   return itineraryApprovalEnabled() && process.env.ITINERARY_SMART_ADD_ENABLED === 'true';
 }
 
+export function staySmartAddEnabled() {
+  return smartAddEnabled() && process.env.ITINERARY_SMART_STAY_V2_ENABLED === 'true';
+}
+
 export function manualAiFitEnabled() {
   return itineraryApprovalEnabled() || runtimeOrigin() === 'https://dvi.travel';
 }

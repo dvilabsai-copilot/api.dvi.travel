@@ -5,7 +5,8 @@ import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
 
 type Validation = ReturnType<typeof validateDailyDraft>;
-export type SmartSnapshot = { batch?: import('./smart-arrangement').Batch; planId: number; selected: number[]; context: DraftRoadContext; validation: Validation; apiRequests: number };
+export type SmartSnapshot = { batch?: import('./smart-arrangement').Batch; stay?: import('./smart-stay-options').StayProof;
+  planId: number; selected: number[]; context: DraftRoadContext; validation: Validation; apiRequests: number };
 export type Ranking = { ranked: number[]; orders: number[][] };
 const original = (day: SavedDay) => day.saved.stops.filter(s => s.kind !== 'via').map(s => Number(s.ref.slice(1)));
 export const flexible = (day: SavedDay) => original(day).filter(id => !day.fixed.some(s => s.id === id));

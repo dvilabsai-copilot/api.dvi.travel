@@ -1742,8 +1742,12 @@ const result =
     if (!hotelGeneration.finish) return;
     finalizing = true;
     try {
-      const { strategy, changed } = await hotelGeneration.finish();
+      const { strategy, changed, fallback } = await hotelGeneration.finish();
       result.generationStrategy = strategy;
+      if (fallback) {
+        Object.assign(result, { generationFallback: fallback });
+        result.itineraryReviewWarnings.push(fallback.message);
+      }
       if (changed) await this.forceRebuildVehiclePricingAfterHotspotChange(result.planId);
     } catch (error) {
       if (error instanceof ConflictException) throw error;
@@ -1754,7 +1758,7 @@ const result =
       });
     }
     try {
-      await this.planPersistenceService.saveReusableTemplate({ planId: result.planId }, Number(req.user.userId));
+      if (!hotelGeneration.skipTemplate) await this.planPersistenceService.saveReusableTemplate({ planId: result.planId }, Number(req.user.userId));
     } catch {
       console.warn('Could not save the optimized itinerary template', { planId: result.planId });
     }
@@ -1829,6 +1833,7 @@ timingStepStartedAt =
         });
       }
 
+      await finishGeneration();
       this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'create-plan-complete-no-hotel-stay',
@@ -1858,7 +1863,7 @@ timingStepStartedAt =
               String(result.quoteId), Number(req?.user?.userId || 0),
             );
         await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
-        await this.reconcileAirportPickupAfterSave(result);
+        await this.reconcileAirportPickupAfterSave(result, hotelGeneration.pickupGuard);
         await finishGeneration();
         if (result.revisionCreated) {
           const details = await this.itineraryDetails.getItineraryDetails(String(result.quoteId));
@@ -1939,7 +1944,7 @@ timingStepStartedAt =
 
     if (!isNewPlan || !hotelsRequired || !hasHotelNights || !result?.quoteId) {
       await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
-      if (!hotelsRequired || !hasHotelNights) await finishGeneration();
+      await finishGeneration();
       this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'create-plan-complete-no-hotel-search',
@@ -1960,7 +1965,7 @@ timingStepStartedAt =
         Number(req?.user?.userId || 0),
       );
       await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
-      await this.reconcileAirportPickupAfterSave(result);
+      await this.reconcileAirportPickupAfterSave(result, hotelGeneration.pickupGuard);
       await finishGeneration();
       timingStepStartedAt = this.logItineraryApiTiming({
         api: 'save_basic_info',
@@ -2012,10 +2017,10 @@ timingStepStartedAt =
 
   private async reconcileAirportPickupAfterSave(result: {
     planId: number; quoteId?: string; airportPickupWarnings?: string[]; itineraryReviewWarnings?: string[];
-  }) {
+  }, guard?: HotelGeneration['pickupGuard']) {
     if (result.airportPickupWarnings?.length !== 1) return;
     const routeId = await retryAirportPickupAfterHotelSelection(
-      this.prisma, this.hotspotEngine, result.planId, result.airportPickupWarnings[0],
+      this.prisma, this.hotspotEngine, result.planId, result.airportPickupWarnings[0], guard,
     );
     if (!routeId) return;
     result.airportPickupWarnings = undefined;

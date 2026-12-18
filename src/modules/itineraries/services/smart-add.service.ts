@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { DailyOptimizationContextService } from './daily-optimization-context';
@@ -17,6 +17,8 @@ import { savedRouteStops } from './learn-route-map';
 import { proposedSmartAddRoadShapes } from './trip-advisor-road';
 import { remainingVenues, venueKey } from './smart-add-remaining';
 import { itineraryAiModel } from './trip-advisor-luna';
+import { discoverStay, prepareStay, type StayQuery } from './smart-stay';
+import { compareStay, readOption, type Consent, type StayRequest } from './smart-stay-options';
 
 export type Scope = { planId: number; routeId: number; actor: number; costs: boolean };
 export type Selection = { sessionId: number; selectedHotspotIds: number[]; requestVersion: number };
@@ -77,6 +79,76 @@ export class SmartAddService {
     const { routes, apiRequests } = await requestRouteProposals(body, { planId, routeId: day.routeId, model },
       message => this.logger.warn(message), reply => decodeRanking(reply, day, ids), [10000, 6500]);
     return { planId, context, ids, ranking: routes ?? undefined, apiRequests };
+  }
+
+  private readonly stayWork = new Map<string, Promise<unknown>>();
+
+  private async runStay<T>(scope: Scope, action: string, request: unknown, run: () => Promise<T>) {
+    const prefix = scope.actor + '/' + scope.planId + '/';
+    const key = prefix + approvalHash([scope, action, request]);
+    const pending = this.stayWork.get(key);
+    if (pending) return pending as Promise<T>;
+    if ([...this.stayWork.keys()].filter(k => k.startsWith(prefix)).length >= 2) {
+      throw new HttpException('A comparison is still running. Please retry in a moment.', 429);
+    }
+    const start = Date.now();
+    const work = run();
+    this.stayWork.set(key, work);
+    let status = 200;
+    try {
+      return await work;
+    } catch (error) {
+      status = error instanceof HttpException ? error.getStatus() : 500;
+      throw error;
+    } finally {
+      this.stayWork.delete(key);
+      this.logger.log(JSON.stringify({ feature:'smart-stay', action, status, elapsedMs:Date.now()-start }));
+    }
+  }
+
+  staySuggestions(scope: Scope, query: StayQuery) {
+    return this.runStay(scope,'discover',query,() => this.discover(scope,query));
+  }
+
+  private async discover(scope: Scope, query: StayQuery) {
+    const { quote, state, plan } = await this.quote(scope.planId, scope.routeId);
+    return discoverStay(this.db, this.advisor, this.contexts, scope, query, quote, state, plan);
+  }
+
+  stayOptions(scope: Scope, request: StayRequest) {
+    return this.runStay(scope,'compare',request,() => this.compare(scope,request));
+  }
+
+  private async compare(scope: Scope, request: StayRequest) {
+    const {quote,state,plan} = await this.quote(scope.planId,scope.routeId);
+    const stay = await prepareStay(this.db,this.advisor,this.contexts,scope,request,quote,state,plan);
+    const result = await compareStay(this.db,this.contexts,scope,quote,stay,request);
+    const { requestVersion, checks, assignments, limited, options } = result;
+    this.logger.log(JSON.stringify({ feature:'smart-stay', requestVersion, checks, assignments, limited,
+      options:options.length, trials:options.filter(o => o.status === 'trial').length }));
+    return result;
+  }
+
+  stayReview(scope: Scope, option: string, sessionId: number, requestVersion: number) {
+    return this.runStay(scope,'review',[option,sessionId,requestVersion],() =>
+      this.reviewOption(scope,option,sessionId,requestVersion));
+  }
+
+  private async reviewOption(scope: Scope, option: string, sessionId: number, requestVersion: number) {
+    const { planId, routeId, actor } = scope;
+    const { quote, state, plan } = await this.quote(planId,routeId);
+    const stored = await readOption(this.db,scope,quote,option,sessionId,requestVersion);
+    const stay = await prepareStay(this.db,this.advisor,this.contexts,scope,stored.request,quote,state,plan);
+    const { batch, proof, context, selected } = stored.materialize(stay);
+    const { parts } = batch;
+    const prices = await quoteVenuePrices(this.db,[...new Set(parts.flatMap(p=>p.context.day.candidates.map(c=>c.id)))]);
+    context.approval = { baseline:stay.snapshot.baseline,prices,preferredIds:proof.preferred };
+    const snapshot: SmartSnapshot = { planId,selected,context,validation:parts[0].validation,apiRequests:0,batch,stay:proof };
+    const draft = await this.db.dvi_destination_planning_runs.create({data:{kind:'smart-add',actor_id:actor,scope:quote,
+      context_hash:approvalHash([sessionId,proof]),request:destinationJson({sessionId,selected}),snapshot:destinationJson(snapshot)},
+      select:{id:true}});
+    const result = await this.batchReview(scope,quote,draft.id,context.day.day,stay.rows,parts);
+    return { ...result, consent: proof.consent, requestVersion, selectedHotspotIds:proof.consent.included, alternative:[] };
   }
 
   async suggestions(scope: Scope, target: number, max: number) {
@@ -228,7 +300,22 @@ export class SmartAddService {
       const draft = await runs.create({data:{kind:'smart-add',actor_id:actor,scope:quote,context_hash:approvalHash([sessionId,request,parts.map(p=>p.rowIds)]),
         request:destinationJson({sessionId,selected}),snapshot:destinationJson(snapshot)},select:{id:true}});
       try {
-        const review = await this.approvals.review(quote,{kind:'smart-add',id:draft.id,day:day.day,routeId,actor},actor);
+        return {...result,...await this.batchReview(scope,quote,draft.id,day.day,rows,parts)};
+      } catch (err) {
+        if (!(err instanceof ConflictException)) throw err;
+        failed.push(err.message);
+      }
+    }
+    return {...result,feasible:false,conflicts:[limited || results.length>5 ?
+      'Search limit reached. Try a smaller group or fewer replacement options.' :
+      'No verified route for this entire selection. Your choices are still checked.',
+      ...new Set([...failed,...errors])]};
+  }
+
+  private async batchReview(scope: Scope, quote: string, id: number, day: number,
+    rows: Awaited<ReturnType<typeof readApprovedRebuildRows>>, parts: NonNullable<SmartSnapshot['batch']>['parts']) {
+        const { routeId, actor } = scope;
+        const review = await this.approvals.review(quote,{kind:'smart-add',id,day,routeId,actor},actor);
         if (!('after' in review) || !review.roads) throw expired();
         const changes = await Promise.all(parts.map(async (part,i)=>{
           const d = part.context.day;
@@ -242,17 +329,8 @@ export class SmartAddService {
             removed:part.removed.map(id=>({id,name:names.get(id),to:parts.find(p=>p.added.includes(id))?.context.day.day})),
             reordered:part.reorder};
         }));
-        return {...result,feasible:true,reviewId:review.id,expiresAt:review.expiresAt,fingerprint:review.fingerprint,
+        return {feasible:true,reviewId:review.id,expiresAt:review.expiresAt,fingerprint:review.fingerprint,
           changes,vehicleCosts:scope.costs?review.vehicleCosts:undefined,after:changes[0].after,roads:changes[0].roads,conflicts:[],removalIds:parts.flatMap(p=>p.rowIds)};
-      } catch (err) {
-        if (!(err instanceof ConflictException)) throw err;
-        failed.push(err.message);
-      }
-    }
-    return {...result,feasible:false,conflicts:[limited || results.length>5 ?
-      'Search limit reached. Try a smaller group or fewer replacement options.' :
-      'No verified route for this entire selection. Your choices are still checked.',
-      ...new Set([...failed,...errors])]};
   }
 
 
@@ -303,10 +381,10 @@ export class SmartAddService {
     }
   }
 
-  async commit(scope: Scope, id: number, undo: boolean, approvedRemovals?: number[]) {
+  async commit(scope: Scope, id: number, undo: boolean, approvedRemovals?: number[], consent?: Consent) {
     const { planId, routeId, actor } = scope;
     const { quote } = await this.quote(planId, routeId);
     return undo ? this.approvals.rollback(quote, id, actor, { planId, routeId })
-      : this.approvals.apply(quote, id, actor, false, { planId, routeId, approvedRemovals });
+      : this.approvals.apply(quote, id, actor, false, { planId, routeId, approvedRemovals, consent });
   }
 }

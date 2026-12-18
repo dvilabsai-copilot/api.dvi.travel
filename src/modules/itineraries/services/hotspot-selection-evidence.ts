@@ -11,6 +11,7 @@ type Row = RebuildRows['timeline'][number];
 type Decision = { id: number; reason: string; source?: string; score?: number; locked?: boolean; evidence?: Record<string, unknown> };
 export type SelectionInput = {
   source: string; version: string; actor: number;
+  regeneratedDays?: number[];
   days: { day: number; selected: Decision[]; rejected: { id: number; name: string; reason: string }[] }[];
 };
 const active = { deleted: 0, status: 1 };
@@ -216,16 +217,65 @@ export function recordMoves(before: SelectionSnapshot, days: SelectionDay[]) {
   }
 }
 
+// A scoped edit does not discover road-corridor candidates on other dates.
+// Retain their recorded decisions only for the exact same schedule and run.
+async function unchangedDecisions(tx: Tx, rows: Row[], before: SelectionSnapshot | null,
+  after: SelectionSnapshot, input: SelectionInput) {
+  const keep = new Map<number,{record:SelectionDay; refreshLinks:boolean}>();
+  if (!before || !input.regeneratedDays || input.source !== 'whole-trip' ||
+      before.quote !== after.quote || before.planId !== after.planId) return keep;
+  const untouched = after.days.filter(d => !input.regeneratedDays!.includes(d.day));
+  if (!untouched.length) return keep;
+  const where = {kind:'selection',scope:after.quote,request:{path:'$.planId',equals:after.planId}};
+  const visits = rows.filter(r => r.item_type === 4 && r.hotspot_ID > 0);
+  const ids = new Set(visits.flatMap(r => r.selection_run_id ? [r.selection_run_id] : []));
+  const runs = await tx.dvi_destination_planning_runs.findMany({where:{...where,id:{in:[...ids]}},select:{id:true,result:true}});
+  const latest = untouched.some(d => !visits.some(r => r.itinerary_route_ID === d.routeId))
+    ? await tx.dvi_destination_planning_runs.findFirst({where,orderBy:{id:'desc'},select:{id:true,result:true}}) : null;
+  for (const current of untouched) {
+    const active = visits.filter(r => r.itinerary_route_ID === current.routeId);
+    const run = active.length ? runs.find(r => r.id === active[0].selection_run_id) : latest;
+    const saved = (run?.result as unknown as SelectionResult | undefined)?.days?.find(d => d.day === current.day);
+    if (!saved || saved.current.routeId !== current.routeId || saved.current.timelineKey !== current.timelineKey ||
+        saved.current.metrics.marginMinutes !== current.metrics.marginMinutes || routeChanged(saved.current,current) ||
+        active.length !== saved.selected.length || active.some((r,i) => r.selection_run_id !== run?.id ||
+          r.hotspot_ID !== saved.selected[i].id || r.selection_reason !== saved.selected[i].reason ||
+          r.selection_source !== saved.selected[i].source || !!r.selection_locked !== saved.selected[i].locked ||
+          placeholder(saved.selected[i]))) continue;
+    const elsewhere = (trip: SelectionSnapshot, id: number) => trip.days.find(d =>
+      d.stops.some(s => s.kind === 'visit' && s.hotspotId && venueId(s.hotspotId) === venueId(id)))?.day;
+    const rejected = saved.rejected.map(r => {
+      const scheduled = elsewhere(after,r.id);
+      if (scheduled === elsewhere(before,r.id)) return r;
+      const refreshed = input.days.find(d => d.day === current.day)?.rejected.find(v => venueId(v.id) === venueId(r.id));
+      return {...r,reason:scheduled ? 'Scheduled on Day ' + scheduled + '.' :
+        refreshed?.reason ?? 'The other visit was removed. This date was not recalculated.'};
+    });
+    keep.set(current.day,{record:{day:current.day,current,selected:saved.selected,rejected},
+      refreshLinks:rejected.some((r,i) => r !== saved.rejected[i])});
+  }
+  return keep;
+}
+
 /** Caller owns the transaction. Only final active visit rows receive provenance. */
 export async function persistSelection(tx: Tx, planId: number, before: SelectionSnapshot | null, input: SelectionInput,
   allowedDays?: number[], acceptedVisits?: ReadonlyMap<string,string>) {
   const after = await captureSelection(tx, planId);
   if (!after) return null;
   const rows = await savedRows(tx, planId);
+  const unchanged = await unchangedDecisions(tx,rows,before,after,input);
   const visits: { rowId: number; decision: Selected }[] = [];
   const days: SelectionDay[] = after.days.filter(d => !allowedDays || allowedDays.includes(d.day)).map(current => {
     const previous = before?.days.find(d => d.day === current.day);
     const evidence = input.days.find(d => d.day === current.day);
+    const retained = unchanged.get(current.day);
+    if (retained) {
+      if (retained.refreshLinks) {
+        const active = rows.filter(r => r.itinerary_route_ID === current.routeId && r.item_type === 4 && r.hotspot_ID > 0);
+        retained.record.selected.forEach((decision,i) => visits.push({rowId:active[i].route_hotspot_ID,decision}));
+      }
+      return retained.record;
+    }
     const selected = rows.filter(r => r.itinerary_route_ID === current.routeId && r.item_type === 4 && r.hotspot_ID > 0)
       .map(row => {
         const name = current.stops.find(s => s.hotspotId === row.hotspot_ID)?.name ?? 'Hotspot #' + row.hotspot_ID;

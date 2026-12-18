@@ -5,7 +5,7 @@ import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mo
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import { arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import { DestinationIntelligenceService } from './destination-intelligence.service';
-import { approvalHash, protectedItineraryState, itineraryApprovalBaseline, smartAddEnabled } from './itinerary-approval-state';
+import { approvalHash, protectedItineraryState, itineraryApprovalBaseline, smartAddEnabled, staySmartAddEnabled } from './itinerary-approval-state';
 import { assertApprovalEndpoints, assertEditable, previewRows } from './itinerary-approval.service';
 import { savedRouteStops } from './learn-route-map';
 import { validateMappedFit } from './mapped-sightseeing-fit';
@@ -28,6 +28,19 @@ const savedIds = (input: WholeTripInput) => input.context.day.saved.stops
   .filter(s => s.kind !== 'via').map(s => Number(s.ref.slice(1)));
 const ids = (winner: Winner) => winner.proposed.stops.flatMap(s => s.id == null ? [] : [s.id]);
 const clock = (minutes: number) => Math.floor(minutes / 60) + ':' + String(minutes % 60).padStart(2,'0');
+
+export function tripDayProtection(
+  day: Pick<WholeTripInput['context']['day'], 'day' | 'routeId' | 'vehicle' | 'sightseeingAllowed'>,
+  timeline: Pick<Parameters<typeof tripCommitment>[1][number], 'itinerary_route_ID' | 'status' | 'deleted' | 'item_type' | 'is_conflict'>[],
+  allowedDays?: number[],
+) {
+  if (timeline.some(r => r.itinerary_route_ID === day.routeId && r.status === 1 && !r.deleted && r.item_type === 7 && r.is_conflict))
+    return 'Verify the pickup time for the saved transfer before changing this day.';
+  if (day.vehicle === 'standby') return 'The vehicle is on standby for this day.';
+  if (day.vehicle === 'unavailable') return 'No vehicle is available for sightseeing on this day.';
+  if (!day.sightseeingAllowed) return 'The saved day excludes sightseeing.';
+  if (allowedDays && !allowedDays.includes(day.day)) return 'This date is outside the edited stay.';
+}
 
 export function matchesStops(points: (TripPoint | null)[], legs: RoutedLeg[]) {
   if (legs.length !== points.length - 1 || points.some(p => !p)) return false;
@@ -183,7 +196,8 @@ export class WholeTripService {
     const preferred = [...new Set([...saved.map(r => r.hotspot_ID),...(opts.requestedId ? [opts.requestedId] : [])])];
     for (const fact of trip.context.travelDays) {
       checkTime();
-      const {day:raw} = await contexts.load(quote,fact.day,undefined,preferred,scope,undefined,true);
+      const {day:raw} = await contexts.load(quote,fact.day,undefined,preferred,scope,undefined,true,undefined,[],undefined,
+        staySmartAddEnabled() && plan.transport_trip_type !== 'transfer' && (!opts.allowedDays || opts.allowedDays.includes(fact.day)));
       const departureDate = trip.context.departure.date;
       const offset = departureDate && raw.departureKind ?
         (Date.parse(departureDate) - Date.parse(raw.date)) / 60000 : 0;
@@ -193,7 +207,7 @@ export class WholeTripService {
       let vehicleOnly = false;
       try { vehicleOnly = assertApprovalEndpoints(day,fact,plan.itinerary_preference,'smart-add'); }
       catch (err) { if (!(err instanceof ConflictException)) throw err; reason = err.message; }
-      if (opts.allowedDays && !opts.allowedDays.includes(day.day)) reason = 'This date is outside the edited stay.';
+      reason = tripDayProtection(day,all.timeline,opts.allowedDays) ?? reason;
       const route = state.routes.find(r => r.itinerary_route_ID === day.routeId);
       if (normaliseViaSelectedHotspotIds(route?.via_selected_hotspot_ids).length) reason = 'Keeping the explicitly selected via visits.';
       if (day.departureKind && day.departureKind !== 'road' && (!departureDate || !Number.isFinite(offset) || day.departure == null))

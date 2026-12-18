@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SmartAddController, WholeTripSettingsController } from '../src/modules/itineraries/smart-add.controller';
-import { applyGeneration, displacedByRetime, generationDays } from '../src/modules/itineraries/services/itinerary-plan-persistence.service';
-import { WholeTripService } from '../src/modules/itineraries/services/whole-trip.service';
+import { applyGeneration, displacedByRetime, generationDays, editedRouteCutoff, editableGenerationDays,
+  retimedGenerationDays, type GenerationFallback, type HotelGeneration } from '../src/modules/itineraries/services/itinerary-plan-persistence.service';
+import { WholeTripService, tripDayProtection } from '../src/modules/itineraries/services/whole-trip.service';
 import { globalDefaults, placeDefaults } from '../src/modules/itineraries/services/whole-trip-settings';
 
 test('extending a six-day trip rebuilds all seven timelines including Day 2, just like Create', () => {
@@ -22,10 +23,77 @@ test('scoped destination and endpoint edits optimize only the actual rebuilt rou
   assert.deepEqual(generationDays([], 93), []);
 });
 
-test('only a lost automatic visit releases the single endpoint scope after retiming', async () => {
+test('an explicit earlier last-day cutoff survives Edit without weakening the terminal deadline', () => {
+  const start = 8 * 3600, latest = 19 * 3600 + 600;
+  assert.equal(editedRouteCutoff('19:00:00',start,latest),19 * 3600);
+  assert.equal(editedRouteCutoff('19:00',start,latest),19 * 3600);
+  for (const value of ['19:11:00','07:59','25:00','08:61','invalid',undefined])
+    assert.equal(editedRouteCutoff(value,start,latest),latest);
+});
+
+function generationRoutes() {
+  return [['Madurai Airport','Madurai'],['Madurai','Rameswaram'],['Rameswaram','Cochin'],
+    ['Cochin','Munnar'],['Munnar','Madurai'],['Madurai','Madurai Airport']].map(([from,to], i) => ({
+    location_name:from, next_visiting_location:to, itinerary_route_ID:50+i,
+    itinerary_route_date:new Date(Date.UTC(2099,0,1+i)), route_end_time:new Date(Date.UTC(1970,0,1,20)), vehicle_usage:'ACTIVE' as const,
+    prefer_houseboats:false, via_selected_hotspot_ids:[] as number[],
+  }));
+}
+
+test('retimed endpoints leave other stays alone but release a missed arrival margin or lost automatic visit', async () => {
+  const routes = generationRoutes();
+  type Before = NonNullable<Parameters<typeof retimedGenerationDays>[4]>;
+  const prior = {days:[{routeId:50,day:1,lockedIds:[],stops:[{kind:'visit',hotspotId:34}]}]} as unknown as Before;
+  const saved = [{item_type:4,hotspot_ID:34,hotspot_end_time:new Date(Date.UTC(1970,0,1,18,45))}];
+  const tx = {dvi_itinerary_route_hotspot_details:{findMany:async () => saved}} as unknown as Parameters<typeof retimedGenerationDays>[0];
+  const scope = (...ids: number[]) => retimedGenerationDays(tx,1,routes,new Set(ids),prior);
+  assert.deepEqual(await scope(),[]);
+  assert.deepEqual(await scope(50,55),[1,6]);
+  const end = {item_type:6,hotspot_ID:0,hotspot_end_time:new Date(Date.UTC(1970,0,1,19,40))};
+  saved.push(end);
+  assert.deepEqual(await scope(50,55),[1,6]);
+  end.hotspot_end_time.setUTCMinutes(41);
+  assert.deepEqual(await scope(50,55),[1,2,6]);
+  prior.days[0].lockedIds = [34];
+  assert.deepEqual(await scope(50),[1]);
+  prior.days[0].lockedIds = [];
+  saved.pop();
+  saved.pop();
+  assert.deepEqual(await scope(50),[1,2]);
+  assert.deepEqual(await scope(50,55),[1,2,6]);
+  routes[1].itinerary_route_date = new Date(Date.UTC(2099,0,3));
+  assert.deepEqual(await scope(50),[1]);
+});
+
+test('generation and Optimize protect only active unresolved transfers and explain exclusions', () => {
+  const day = {day:2,routeId:51,vehicle:'active' as const,sightseeingAllowed:true};
+  const row = {itinerary_route_ID:51,status:1,deleted:0,item_type:7,is_conflict:1};
+  for (const scope of [undefined,[1],[2]]) {
+    assert.match(tripDayProtection(day,[row],scope)!,/pickup/);
+    assert.match(tripDayProtection({...day,vehicle:'standby'},[],scope)!,/standby/);
+    assert.match(tripDayProtection({...day,vehicle:'unavailable'},[],scope)!,/No vehicle/);
+    assert.match(tripDayProtection({...day,sightseeingAllowed:false},[],scope)!,/excludes sightseeing/);
+  }
+  assert.equal(tripDayProtection(day,[{...row,deleted:1},{...row,status:0},{...row,itinerary_route_ID:52},
+    {...row,item_type:4},{...row,is_conflict:0}]),undefined);
+  assert.match(tripDayProtection(day,[],[1])!,/outside the edited stay/);
+});
+
+test('standby, houseboat, via, manual and pickup days stay protected without suppressing the rest', () => {
+  const routes: Parameters<typeof editableGenerationDays>[0][number][] = generationRoutes();
+  routes[0].vehicle_usage = 'STANDBY';
+  routes[1].prefer_houseboats = true;
+  routes[2].via_selected_hotspot_ids = [54];
+  const before = {days:[{day:4,stops:[{manual:true}]}]} as unknown as Parameters<typeof editableGenerationDays>[2];
+  assert.deepEqual(editableGenerationDays(routes,generationDays(routes),before,new Set([55])),[5]);
+  assert.deepEqual(editableGenerationDays(routes,[1,6],null,new Set([55])),[]);
+  assert.deepEqual(editableGenerationDays(routes,[],null,new Set()),[]);
+});
+
+test('a locked, via or manual visit does not expand the endpoint scope after retiming', async () => {
   const tx = {dvi_itinerary_route_hotspot_details:{findMany:async ({where}:any) => {
     assert.deepEqual(where,{itinerary_plan_ID:2,itinerary_route_ID:93,deleted:0,status:1,item_type:4});
-    return [{hotspot_ID:4}];
+    return [{item_type:4,hotspot_ID:4}];
   }}} as any;
   const visit = (hotspotId: number) => ({hotspotId,kind:'visit'});
   const prior = {routeId:93,lockedIds:[],stops:[visit(4),visit(5)]} as any;
@@ -40,7 +108,9 @@ test('only a lost automatic visit releases the single endpoint scope after retim
 test('save adapter passes prior locks, enforces scope and budget, never persists unverified trials', async t => {
   const routes = [{itinerary_route_ID:15},{itinerary_route_ID:23}];
   const before = {days:[{day:1, lockedIds:[128]}]} as any;
-  const run = (elapsed = 0) => applyGeneration({} as any,4,5,[1],routes,before,false,Date.now()-elapsed,{warn() {}});
+  const reasons: GenerationFallback[] = [];
+  const run = (elapsed = 0) => applyGeneration({} as any,4,5,[1],routes,before,false,Date.now()-elapsed,{warn() {}},
+    undefined,undefined,reason => reasons.push(reason));
   let calls = 0;
   const mock = t.mock.method(WholeTripService.prototype,'calculate',async (plan: number, opts: any, actor: number) => {
     calls++;
@@ -48,6 +118,7 @@ test('save adapter passes prior locks, enforces scope and budget, never persists
     return {routeIds:[]};
   });
   assert.equal(await run(70_000),'base');
+  assert.equal(reasons[0].code,'PLANNING_TIMEOUT');
   assert.equal(calls,0);
   assert.equal(await run(),'whole-trip');
   assert.equal(calls,1);
@@ -55,6 +126,8 @@ test('save adapter passes prior locks, enforces scope and budget, never persists
   assert.equal(await run(),'base');
   mock.mock.mockImplementation(async () => { throw new Error('Roads unavailable'); });
   assert.equal(await run(),'base');
+  assert.equal(reasons.at(-1)?.code,'PLANNING_UNVERIFIED');
+  assert.ok(!reasons.at(-1)?.message.includes('Roads unavailable'));
   mock.mock.mockImplementation(async () => ({routeIds:[15]}));
   await assert.rejects(run(),TypeError); // an invalid transaction must propagate write errors
 });
@@ -163,4 +236,30 @@ test('vehicle-only create finalizes after vehicle setup and refreshes pricing be
     {user:{userId:2}},false,'itineary_basic_info');
   assert.equal(result.generationStrategy,'whole-trip');
   assert.deepEqual(events,['vehicle','optimize','price','template']);
+});
+
+test('same-day Edit runs deferred generation once after releasing prior hotels and exposes a safe fallback', async () => {
+  const { ItinerariesService } = await import('../src/modules/itineraries/itineraries.service');
+  const events:string[]=[];
+  const fallback:GenerationFallback = {code:'PLANNING_TIMEOUT',message:'Retained the base schedule.'};
+  const svc=Object.assign(Object.create(ItinerariesService.prototype),{
+    logItineraryApiTiming:()=>0,
+    hotelAvailabilitySnapshotService:{ resetSelectionsOnly:async()=>events.push('clear') },
+    planPersistenceService:{
+      createPlan:async(...args:unknown[])=>{
+        const hook=args[6] as HotelGeneration;
+        hook.skipTemplate=true;
+        hook.finish=async()=>{events.push('optimize');return {strategy:'base',changed:false,fallback};};
+        return {planId:9,quoteId:'QA',generationStrategy:'base',itineraryReviewWarnings:['Prior warning']};
+      },
+      saveReusableTemplate:async()=>events.push('template'),
+    },
+    forceRebuildVehiclePricingAfterHotspotChange:async()=>events.push('price'),
+  });
+  const result=await svc.createPlan({plan:{itinerary_plan_id:9,itinerary_preference:3,no_of_nights:0}},
+    {user:{userId:2}},false,'itineary_basic_info');
+  assert.equal(result.generationStrategy,'base');
+  assert.deepEqual(result.generationFallback,fallback);
+  assert.deepEqual(result.itineraryReviewWarnings,['Prior warning',fallback.message]);
+  assert.deepEqual(events,['clear','optimize']);
 });

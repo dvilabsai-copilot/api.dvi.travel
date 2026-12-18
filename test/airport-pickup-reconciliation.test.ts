@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { refreshAirportPickupAfterHotelEdit, retryAirportPickupAfterHotelSelection } from '../src/modules/itineraries/services/airport-pickup-reconciliation';
+import { refreshAirportPickupAfterHotelEdit, retryAirportPickupAfterHotelSelection, type AirportGenerationGuard } from '../src/modules/itineraries/services/airport-pickup-reconciliation';
 import { buildDirectAirportTransfer } from '../src/modules/itineraries/engines/helpers/direct-airport-transfer';
 import { TimeConverter } from '../src/modules/itineraries/engines/helpers/time-converter';
 
@@ -29,8 +29,28 @@ function fixture() {
     state.calls.push(args.slice(1));
     if (state.failed) throw new Error('Unverified pickup');
   }};
-  return { state, run: (message = warning) => retryAirportPickupAfterHotelSelection(db as any, engine as any, 10, message) };
+  return { state, run: (message = warning, guard?: AirportGenerationGuard) =>
+    retryAirportPickupAfterHotelSelection(db as any, engine as any, 10, message,guard) };
 }
+
+test('only a verified pickup may advance a pending generation key, never a stale or failed retry', async () => {
+  const { state,run } = fixture();
+  const events:string[]=[];
+  let stale=true;
+  const guard: AirportGenerationGuard = {
+    assertCurrent: async () => { events.push('verify'); if (stale) throw new Error('edited'); },
+    capture: async () => { events.push('capture'); return () => { events.push('advance'); }; },
+  };
+  assert.equal(await run(warning,guard),null);
+  assert.equal(state.calls.length,0);
+  stale=false;
+  state.failed=true;
+  assert.equal(await run(warning,guard),null);
+  assert.deepEqual(events,['verify','verify']);
+  state.failed=false;
+  assert.equal(await run(warning,guard),120);
+  assert.deepEqual(events,['verify','verify','verify','capture','advance']);
+});
 
 test('a confirmed last-night edit rebuilds only the active direct airport pickup in the write transaction', async () => {
   const plan = { itinerary_preference: 3, departure_type: 1, departure_location: 'Madurai Airport' };

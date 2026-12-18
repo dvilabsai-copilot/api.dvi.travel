@@ -8,6 +8,7 @@ import { TripAdvisorContextService } from './trip-advisor-context';
 import { matchingHotelPoint } from './matching-hotel-point';
 import { appliedAdmissionIds } from './manual-fit-admission';
 import { distanceFromRoute, tripPoint } from './trip-advisor-road';
+import { routeCorridor } from './sightseeing-corridor';
 import { approvedVenueRestrictions, type VenueRestrictions } from './destination-intelligence.service';
 import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
@@ -15,6 +16,14 @@ import { isSavedCityVia, recoverSavedViaStops } from './saved-via-evidence';
 import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
 const active = { status: 1, deleted: 0 };
+export function readSightseeingCatalogue(db: Prisma.TransactionClient) {
+  return db.dvi_hotspot_place.findMany({ where: active, orderBy: { hotspot_ID: 'asc' }, select: {
+    hotspot_ID: true, hotspot_name: true, hotspot_address: true, hotspot_location: true, hotspot_to_location: true,
+    hotspot_type: true, hotspot_priority: true, hotspot_rating: true, hotspot_duration: true,
+    hotspot_latitude: true, hotspot_longitude: true, city_boundaries: true,
+  } });
+}
+type Discovery = { catalogue: Awaited<ReturnType<typeof readSightseeingCatalogue>>; restrictions: VenueRestrictions };
 const clock = (value: Date | null | undefined) => value instanceof Date
   ? value.getUTCHours() * 60 + value.getUTCMinutes() : null;
 const wallClock = (value: string | null | undefined) => value ? Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5)) : null;
@@ -75,7 +84,8 @@ export class DailyOptimizationContextService {
   async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = [], stay?: {
     days: ReadonlySet<number>; explainShortlist?: boolean; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
   }, explicitManualHotspotId?: number, preserveSavedVisits = false,
-    sharedTrip?: Awaited<ReturnType<TripAdvisorContextService['load']>>, moving: readonly number[] = []): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
+    sharedTrip?: Awaited<ReturnType<TripAdvisorContextService['load']>>, moving: readonly number[] = [],
+    discovery?: Discovery, corridor?: boolean | readonly number[]): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile; inventory?: Candidate[] }> {
     const { planId, context, endpointSources } = stay?.trip ?? sharedTrip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
     const evidence = endpointSources[number - 1];
@@ -92,11 +102,7 @@ export class DailyOptimizationContextService {
         orderBy: [{ hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }] }),
       this.db.dvi_itinerary_via_route_details.findMany({ where: { itinerary_route_ID: evidence.routeId, itinerary_plan_ID: planId, ...active },
         orderBy: { itinerary_via_route_ID: 'asc' } }),
-      this.db.dvi_hotspot_place.findMany({ where: active, orderBy: { hotspot_ID: 'asc' }, select: {
-        hotspot_ID: true, hotspot_name: true, hotspot_address: true, hotspot_location: true, hotspot_to_location: true,
-        hotspot_type: true, hotspot_priority: true, hotspot_rating: true, hotspot_duration: true,
-        hotspot_latitude: true, hotspot_longitude: true, city_boundaries: true,
-      } }),
+      discovery?.catalogue ?? readSightseeingCatalogue(this.db),
       this.db.dvi_stored_locations.findUnique({ where: { location_ID: route.location_id } }),
       this.db.dvi_itinerary_plan_vehicle_details.count({ where: { itinerary_plan_id: planId, ...active } }),
       this.db.dvi_approved_hotspot_day_plans.findUnique({ where: { route_key: routeKey } }),
@@ -251,12 +257,25 @@ export class DailyOptimizationContextService {
     const requiredIds = [...new Set([...savedIds, ...fixedIds])];
     const anchors = [startPoint, ...routeVias, endPoint].flatMap(item => item.point ? [item.point] : []);
     const preferred = new Set(preferredIds);
-    const shortlist = houseboat || vehicle === 'standby' || vehicle === 'unavailable' ? [] : [...pool.candidateMap.values()]
+    const explicitRoute = route.direct_to_next_visiting_place ||
+      (Array.isArray(route.via_selected_hotspot_ids) && route.via_selected_hotspot_ids.length > 0);
+    const exploreRoad = !!corridor && !houseboat && !blockers.length && !explicitRoute &&
+      key(facts.from) !== key(facts.to) && anchors.length === routeVias.length + 2 &&
+      distanceFromRoute(anchors[0], [anchors.at(-1)!]) > 7;
+    const distance = exploreRoad && corridor === true ? await routeCorridor(anchors) : undefined;
+    if (exploreRoad && corridor === true && !distance) warnings.push('Road corridor unavailable. Showing only known route matches.');
+    const corridorMatches = new Set<number>();
+    const ranked = houseboat || vehicle === 'standby' || vehicle === 'unavailable' ? [] : [...pool.candidateMap.values()]
       .flatMap(candidate => {
         const point = tripPoint(master.get(candidate.hotspotId)?.hotspot_latitude, master.get(candidate.hotspotId)?.hotspot_longitude);
         if (!point || fixedIds.has(candidate.hotspotId)) return [];
-        const offset = anchors.length ? distanceFromRoute(point, anchors) : Infinity;
-        const matched = candidate.membership.length > 0;
+        const nearRoad = exploreRoad && !candidate.membership.length && !savedIds.has(candidate.hotspotId);
+        if (corridor && explicitRoute && !candidate.membership.length && !savedIds.has(candidate.hotspotId)) return [];
+        const offset = nearRoad ? (distance?.(point) ?? Infinity) : anchors.length ? distanceFromRoute(point, anchors) : Infinity;
+        if (nearRoad && (offset <= 7 || (Array.isArray(corridor) && corridor.includes(candidate.hotspotId)))) {
+          corridorMatches.add(candidate.hotspotId);
+        }
+        const matched = candidate.membership.length > 0 || corridorMatches.has(candidate.hotspotId);
         if (!savedIds.has(candidate.hotspotId) && !matched && offset > 7) return [];
         return [{ candidate, offset, matched }];
       })
@@ -265,9 +284,13 @@ export class DailyOptimizationContextService {
         Number(savedIds.has(b.candidate.hotspotId)) - Number(savedIds.has(a.candidate.hotspotId)) ||
         Number(b.matched) - Number(a.matched) ||
         (a.candidate.rawPriority || 9999) - (b.candidate.rawPriority || 9999) ||
-        a.offset - b.offset || a.candidate.hotspotId - b.candidate.hotspotId)
-      .slice(0, Math.min(stay ? 57 : 30, Math.max(0, 58 - requiredIds.length - routeVias.length)));
+        a.offset - b.offset || a.candidate.hotspotId - b.candidate.hotspotId);
+    const shortlist = ranked.slice(0, Math.min(stay ? 57 : 30, Math.max(0, 58 - requiredIds.length - routeVias.length)));
     const ids = [...new Set([...requiredIds, ...shortlist.map(item => item.candidate.hotspotId)])];
+    // Discovery includes city matches without a pin and stops beyond the matrix budget.
+    // Only the original bounded ids may enter day.points or the road scheduler.
+    const metadataIds = discovery ? [...new Set([...ids, ...ranked.map(item => item.candidate.hotspotId),
+      ...[...pool.candidateMap.values()].filter(c => c.membership.length).map(c => c.hotspotId)])] : ids;
     // Keep the routing matrix bounded. Learn also needs a decision for city
     // matches that never entered it, including explicitly excluded places.
     const skippedBeforeRouting = smart || stay?.explainShortlist ? catalogue.flatMap(row => {
@@ -275,7 +298,7 @@ export class DailyOptimizationContextService {
       if (ids.includes(id)) return [];
       const candidate = pool.candidateMap.get(id) ??
         (smart ? pool.earlierDayAutoCandidates.find(c=>c.hotspotId === id) : undefined);
-      if (candidate ? !candidate.membership.length :
+      if (candidate ? !candidate.membership.length && !corridorMatches.has(id) :
         ![route.location_name,route.next_visiting_location,...routeVias.map(v=>v.name)].some(city =>
           hotspotLocationMatchesCity(row.hotspot_location,place(city)) ||
           hotspotLocationMatchesCity(row.hotspot_to_location,place(city)))) return [];
@@ -287,10 +310,10 @@ export class DailyOptimizationContextService {
       return [{ id,name:nameFor(id),reason }];
     }) : undefined;
     const [timings, verified, restrictions] = await Promise.all([
-      this.db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: ids }, ...active },
+      this.db.dvi_hotspot_timing.findMany({ where: { hotspot_ID: { in: metadataIds }, ...active },
         orderBy: [{ hotspot_timing_day: 'asc' }, { hotspot_start_time: 'asc' }, { hotspot_timing_ID: 'asc' }] }),
-      this.db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: ids }, recheck_at: { gt: new Date() } } }),
-      stay?.restrictions ?? approvedVenueRestrictions(this.db),
+      this.db.dvi_hotspot_verified_hours.findMany({ where: { hotspot_id: { in: metadataIds }, recheck_at: { gt: new Date() } } }),
+      discovery?.restrictions ?? stay?.restrictions ?? approvedVenueRestrictions(this.db),
     ]);
     const recordedAdmissions = await appliedAdmissionIds(this.db, quoteId, planId, evidence.routeId, date,
       date === facts.date ? fixed.filter(stop => {
@@ -299,7 +322,7 @@ export class DailyOptimizationContextService {
           needsAdmission.test(`${row?.hotspot_name ?? ''} ${row?.hotspot_type ?? ''}`));
       }) : []);
     const verifiedById = new Map(verified.map(row => [row.hotspot_id, row]));
-    const candidates: Candidate[] = ids.flatMap(id => {
+    const inventory: Candidate[] = metadataIds.flatMap(id => {
       const row = master.get(id);
       if (!row) return [];
       const { windows, closed, validated, weeklyClosures } = sightseeingOperatingWindows(row,
@@ -314,7 +337,7 @@ export class DailyOptimizationContextService {
       const bookedAdmission = recordedAdmissions.has(id) || verifiedNestedAdmission ||
         (date === facts.date && bookings.length > 0 && kept.every(stop =>
           bookings.some(activity => wallClock(activity.start)! <= stop.start && wallClock(activity.end)! >= stop.end)));
-      const option = shortlist.find(item => item.candidate.hotspotId === id);
+      const option = discovery ? pool.candidateMap.get(id) : shortlist.find(item => item.candidate.hotspotId === id)?.candidate;
       const preference = approvedPreferences.get(id) ??
         (windows.length && windows.every(w => w.end <= 720) ? 'morning' :
           windows.length && windows.every(w => w.start >= 960) ? 'evening' : null);
@@ -322,7 +345,8 @@ export class DailyOptimizationContextService {
       const identity = physicalVenueId === undefined ? {} : { physicalVenueId,
         ...(occupiedVenues.has(physicalVenueId) && !(preserveSavedVisits && savedIds.has(id)) && { venueScheduledElsewhere: true }),
         ...((stay?.explicitVisits?.has(id) || (preserveSavedVisits && savedIds.has(id))) && { explicitVenueRepeat: true }) };
-      return [{ id, ...identity, name: nameFor(id), type: row.hotspot_type ?? '', membership: option?.candidate.membership ?? [],
+      return [{ id, ...identity, name: nameFor(id), type: row.hotspot_type ?? '',
+        membership: corridorMatches.has(id) ? ['road-corridor'] : option?.membership ?? [],
         duration: row.hotspot_duration ? ((clock(row.hotspot_duration) ?? 0) + Math.ceil(row.hotspot_duration.getUTCSeconds() / 60)) || null : null,
         priority: row.hotspot_priority, rating: row.hotspot_rating, windows, weeklyClosures,
         hours: closed ? 'closed' : needsBooking && !bookedAdmission ? 'admission-unverified' : !windows.length ? 'unknown' : validated ? 'official' : 'master',
@@ -370,13 +394,16 @@ export class DailyOptimizationContextService {
       dayType: facts.departureDay ? 'departure' : number === 1 ? 'arrival' : key(facts.from) === key(facts.to) ? 'sightseeing' : 'transfer',
       exploreDestination: route.direct_to_next_visiting_place === 1, vehicle, sightseeingAllowed: !houseboat,
       departureKind, lunch: Boolean(facts.lunch) };
-    return { planId, profile, day: withVenueRestrictions({ quoteId, routeId: evidence.routeId, day: number, savedDate: facts.date, date,
+    const day = withVenueRestrictions({ quoteId, routeId: evidence.routeId, day: number, savedDate: facts.date, date,
       route: { from: facts.from, to: facts.to }, start, deadline, departureKind,
       departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch), vehicle,
       arrival: number === 1 ? wallClock(context.arrival.time) : null, sightseeingAllowed: !houseboat,
-      points, vias: routeVias, fixed, candidates, approved, blockers, warnings,
+      points, vias: routeVias, fixed, candidates: inventory, approved, blockers, warnings,
       ...(skippedBeforeRouting && {skippedBeforeRouting}),
       saved: { stops: viaEvidence.stops, ...savedDrive(rows), arrival: clock(rows.filter(row => row.item_type === (facts.departureDay ? 7 : 6)).at(-1)
-        ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } }, restrictions) };
+        ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } }, restrictions);
+    if (!discovery) return { planId, profile, day };
+    const routing = new Set(ids);
+    return { planId, profile, inventory: day.candidates, day: { ...day, candidates: day.candidates.filter(c => routing.has(c.id)) } };
   }
 }

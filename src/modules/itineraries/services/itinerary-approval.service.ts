@@ -1,5 +1,7 @@
 import { previewApprovedRouteParking, restoreApprovedRouteParking, savedRouteParking, syncApprovedRouteParking, type ParkingPriceSnapshot } from '../engines/helpers/approved-route-parking';
 import { arrangementDay, arrangementEvidence, assertBatch, changesPolicy, exactPart } from './smart-arrangement';
+import { recheckStay, type Consent } from './smart-stay-options';
+import { tripDay } from './whole-trip-policy';
 import { captureSelection, persistSelection } from './hotspot-selection-evidence';
 import { commitmentConflict, exactAdditions, type SmartSnapshot } from './smart-add-planner';
 import { smartAddEnabled } from './itinerary-approval-state';
@@ -38,7 +40,7 @@ type Validation = ReturnType<typeof validateDailyDraft>;
 type ApplyOutcome = { state: 'applied' | 'blocked' | 'no-change'; id: number; duplicate: boolean; apiRequests: number;
   baseline?: string; source?: AutomaticApplyEvidence['source']; reason?: string; templateIds?: number[] };
 export type ApprovalDraft = { kind: 'smart-add'; id: number; day: number; routeId: number; actor: number } | { kind: 'manual-fit'; id: number; day: number } | { kind: 'daily'; id: number; day: number } | { kind: 'stay'; id: number };
-type ReviewTicket = { removals?: number[]; draft: ApprovalDraft; planId: number; fingerprint: string };
+type ReviewTicket = { removals?: number[]; consent?: Consent; draft: ApprovalDraft; planId: number; fingerprint: string };
 type ApplicationSnapshot = { before: RebuildRows; after: RebuildRows; afterHash: string; protectedHash: string; routeIds: number[]; parkingPrices?: ParkingPriceSnapshot };
 const REVIEW_MINUTES = 15;
 const operation = { review: 'apply-review', applied: 'apply', rolledBack: 'apply-rollback' };
@@ -235,6 +237,9 @@ export class ItineraryApprovalService {
     const batch = smart?.batch;
     const policy = batch ? await changesPolicy(db,state,all.timeline) : undefined;
     if (batch && policy && smart) assertBatch(batch,smart.selected,policy,all.timeline);
+    const stayV2 = smart?.stay && batch && policy && draft.kind === 'smart-add'
+      ? await recheckStay(db,quote,draft.actor,trip,draft.routeId,baseline,smart.stay,batch,policy) : undefined;
+    if (smart?.stay && !stayV2) throw stale('Reopen the stay and compare the options again.');
     const dayNumbers = batch ? batch.parts.map(p=>p.context.day.day) : singleDay ? [approval.anchorDay] : destinationStayIndexes(facts, approval.anchorDay - 1).map(index => index + 1);
     if (dayNumbers.join(',') !== days.map(({ context }) => context.day.day).join(',')) throw stale('The day allocation changed. Generate a fresh draft.');
     const destination = singleDay ? normalizeRouteCityKey(anchor.from, anchor.to) : cityKey(isTerminalLocation(anchor.to) ? anchor.from : anchor.to);
@@ -256,8 +261,9 @@ export class ItineraryApprovalService {
       const manual = 'fit' in saved ? saved.fit : undefined;
       const { day, profile } = await contexts.load(quote, old.day, undefined, approval.preferredIds, input,
         draft.kind === 'manual-fit' ? manual?.selected : undefined, draft.kind === 'smart-add',
-        batch ? trip : undefined,batch ? smart!.selected : []);
-      const fresh = policy ? arrangementDay(day,policy) : manual?.admission ? withManualFitAdmission(day, manual.selected, manual.admission) :
+        batch ? trip : undefined,smart?.stay?.preferred ?? (batch ? smart!.selected : []),undefined,
+        stayV2?.corridors.find(c => c.route === old.routeId)?.ids);
+      const fresh = stayV2 && policy ? tripDay(day,policy.rules) : policy ? arrangementDay(day,policy) : manual?.admission ? withManualFitAdmission(day, manual.selected, manual.admission) :
         draft.kind === 'stay' ? useReviewedHours(day, reviewed) : day;
       if (approvalHash(comparableDay(old)) !== approvalHash(comparableDay(fresh))) {
         throw stale(`Day ${old.day} quotation, coordinates or opening windows changed. Generate a fresh draft.`);
@@ -408,7 +414,7 @@ export class ItineraryApprovalService {
     const fingerprint = approvalHash([loaded.fingerprint, approvedRowsEvidence(planned), ...(vehicleCosts?[vehicleCosts]:[])]);
     const review = await this.db.dvi_destination_planning_runs.create({ data: { kind: operation.review, scope: quote, actor_id: actor,
       context_hash: fingerprint, request: destinationJson({ draft, planId: loaded.plan.itinerary_plan_ID, fingerprint,
-        removals:loaded.smart?.batch?.parts.flatMap(p=>p.rowIds) }),
+        consent:loaded.smart?.stay?.consent,removals:loaded.smart?.batch?.parts.flatMap(p=>p.rowIds) }),
       ...(days[0]?.mappedLegs && { snapshot: destinationJson({ mappedLegs: loaded.smart?.batch ? days.map(d=>d.mappedLegs) : days[0].mappedLegs }) }) } });
     return { state: 'review', id: review.id, expiresAt: new Date(review.created_at.getTime() + REVIEW_MINUTES * 60000),
       ...(loaded.smart && { roads: days[0].mappedLegs, allRoads: days.map(d=>d.mappedLegs), vehicleCosts, fingerprint }),
@@ -416,7 +422,7 @@ export class ItineraryApprovalService {
       after: previewRows(planned, days, names, { includeMap: !!loaded.manualIds }), apiRequests: 0 };
   }
 
-  async apply(quote: string, reviewId: number, actor: number, manualFitConfirmed = false, smart?: { planId: number; routeId: number; approvedRemovals?: number[] }) {
+  async apply(quote: string, reviewId: number, actor: number, manualFitConfirmed = false, smart?: { planId: number; routeId: number; approvedRemovals?: number[]; consent?: Consent }) {
     this.guard(manualFitConfirmed);
     const review = await this.db.dvi_destination_planning_runs.findFirst({ where: {
       id: reviewId, scope: quote, actor_id: actor, kind: operation.review,
@@ -429,7 +435,8 @@ export class ItineraryApprovalService {
       if (!smartAddEnabled() || !smart || ticket.draft.kind !== 'smart-add' || ticket.draft.actor !== actor ||
         ticket.planId !== smart.planId || ticket.draft.routeId !== smart.routeId) throw new NotFoundException();
     }
-    if ((ticket.removals??[]).join() !== (smart?.approvedRemovals??[]).join()) {
+    if (approvalHash(ticket.consent ?? null) !== approvalHash(smart?.consent ?? null) ||
+        (ticket.removals??[]).join() !== (smart?.approvedRemovals??[]).join()) {
       throw stale('Approve the exact displayed removals and moves before confirming.');
     }
     const previous = await this.applied(this.db, quote, ticket.draft);
@@ -516,7 +523,7 @@ export class ItineraryApprovalService {
       if (state.hash !== loaded.stateHash) throw stale('Protected quote selections or pricing changed during the rebuild.');
       if (loaded.smart?.batch && loaded.policy) {
         const mapped = {...loaded.smart.batch,parts:loaded.smart.batch.parts.map((p,i)=>({...p,validation:days[i].validation}))};
-        if (!await persistSelection(tx,planId,priorSelection,arrangementEvidence(mapped,actor,loaded.policy),
+        if (!await persistSelection(tx,planId,priorSelection,arrangementEvidence(mapped,actor,loaded.policy,loaded.smart.stay),
             mapped.parts.map(p=>p.context.day.day))) throw stale('Unable to record the approved selection.');
       }
       const afterAll = await readApprovedRebuildRows(tx, planId, loaded.allIds);
