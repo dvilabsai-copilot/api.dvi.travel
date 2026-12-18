@@ -59,6 +59,15 @@ export class SmartAddController {
     return this.service.suggestions(scope, targetCount, maxCandidates);
   }
 
+  @Post('routes/:routeId/smart-add/alternatives')
+  @Header('Cache-Control', 'private, no-store')
+  async alternatives(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
+    @Body() body: { sessionId: number }) {
+    const scope = await this.scope(req,plan,route);
+    if (!only(body,['sessionId']) || !id(body.sessionId)) throw new BadRequestException('Refresh suggestions.');
+    return this.service.alternatives(scope,body.sessionId);
+  }
+
   @Post('routes/:routeId/smart-add/preview')
   @Header('Cache-Control', 'private, no-store')
   async preview(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,

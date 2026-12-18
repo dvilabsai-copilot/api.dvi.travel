@@ -1,8 +1,5 @@
 import type { Prisma } from '@prisma/client';
 import { dailyKmLimit } from '../engines/helpers/strict-daily-km.helper';
-import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
-import type { RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
-import { commitmentConflict } from './smart-add-planner';
 import type { SavedDay } from './daily-optimization.types';
 import { loadSettings } from './whole-trip-settings';
 import type { TripAdvisorContextService } from './trip-advisor-context';
@@ -47,16 +44,4 @@ export function tripDay(day: SavedDay, rules: Awaited<ReturnType<typeof tripRule
   }) };
 }
 
-/** Only join two halves of the same terminal drive when the exact ordered lunch and hotel timestamps agree. */
-export function tripCommitment(day: SavedDay, timeline: RebuildRows['timeline']) {
-  const rows = timeline.filter(r => r.itinerary_route_ID === day.routeId && r.status === 1 && !r.deleted)
-    .sort((a,b) => a.hotspot_order! - b.hotspot_order!);
-  const tail = rows.slice(-4);
-  if (!day.departureKind && day.lunch && tail.map(r => r.item_type).join() === '5,3,5,6' &&
-      rows.filter(r => r.item_type === 5).length === 2 && findTerminalTravelAndOvernightRows(rows, 0) &&
-      tail.every(row => row.hotspot_start_time && row.hotspot_end_time) && tail[0].hotspot_end_time!.getTime() === tail[1].hotspot_start_time!.getTime() &&
-      tail[1].hotspot_end_time!.getTime() === tail[2].hotspot_start_time!.getTime()) {
-    return commitmentConflict(day, rows.filter(r => r !== tail[2]));
-  }
-  return commitmentConflict(day, rows);
-}
+export { commitmentConflict as tripCommitment } from './smart-add-planner';
