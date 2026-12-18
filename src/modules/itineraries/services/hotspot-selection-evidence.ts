@@ -131,7 +131,7 @@ function selectionFor(row: Row, name: string, decision?: Decision, source?: stri
   const manual = row.hotspot_plan_own_way === 1;
   return { id: row.hotspot_ID, name, locked: manual || !!decision?.locked,
     source: manual ? 'manual' : decision?.source || source || 'saved',
-    reason: manual ? 'Manually selected on this route.' : decision?.reason ?? '',
+    reason: manual && source !== 'smart-add' ? 'Manually selected on this route.' : decision?.reason ?? '',
     score: Number.isFinite(decision?.score) ? decision!.score! : null, evidence: decision?.evidence };
 }
 

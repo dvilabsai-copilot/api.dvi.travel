@@ -276,3 +276,47 @@ test('remaining cards cover skipped and scheduled venues once and never grant se
   assert.match(all.find(c=>c.id===3)!.reason,/Saved transfer/);
   assert.deepEqual(remainingVenues(context,blocked,[],days),all);
 });
+
+import { fitRequested, assertBatch, exactPart, type Policy } from '../src/modules/itineraries/services/smart-arrangement';
+
+test('Smart Add tries keeping all before an approved replacement and rejects a changed lock',()=>{
+  const {day,roads}=fixture();
+  day.lunch=false;
+  day.deadline=720; // 160 minutes to target. Two visits need 148 minutes including buffered drives.
+  const controls=[1,2].map(id=>({id,route:55,rowId:id+10,locked:id===1,auto:id===2,source:'whole-trip'}));
+  const policy={controls,excluded:new Set<number>(),rules:{maxKm:0}} as Policy;
+  const ctx=dailyRoadEligibility(day,roads,undefined,false,true,true);
+  const budget={left:100};
+  const rows=controls.map(c=>({item_type:4,hotspot_ID:c.id,itinerary_route_ID:55,status:1,deleted:0})) as any;
+  assert.equal(fitRequested(ctx,[3],[],[],policy,budget),undefined);
+  assert.equal(fitRequested(ctx,[3],[],[11],policy,budget),undefined);
+  const change=fitRequested(ctx,[3],[],[12],policy,budget)!;
+  assert.deepEqual(change.removed,[2]);
+  assertBatch({parts:[change],release:[12]},[3],policy,rows);
+  assert.throws(()=>assertBatch({parts:[change],release:[]},[3],policy,rows));
+  assert.throws(()=>assertBatch({parts:[change],release:[12]},[4],policy,rows));
+  controls[1].locked=true;
+  assert.throws(()=>assertBatch({parts:[change],release:[12]},[3],policy,rows));
+  assert.equal(exactPart(change,{...change.validation,proposed:{...change.validation.proposed!,arrival:day.deadline}}),false);
+  day.deadline=1150;
+  const full=fitRequested(dailyRoadEligibility(day,roads),[3,4],[],[12],policy,budget)!;
+  assert.deepEqual(full.removed,[]);
+  assert.deepEqual(full.added,[3,4]);
+  assert.equal(fitRequested(ctx,[8],[1],[],policy,budget),undefined);
+});
+
+test('batch approval requires both sides of a move and no duplicated requested venue',()=>{
+  const {day,roads}=fixture();
+  const other=structuredClone(day);
+  other.day=3;other.routeId=56;
+  other.saved.stops=[{ref:'h3',name:'Temple 3',kind:'visit',start:600,end:645}];
+  const policy={controls:[{id:3,rowId:333,route:56,auto:false,locked:false,source:'unknown'}],excluded:new Set(),rules:{maxKm:0}} as Policy;
+  const a=fitRequested(dailyRoadEligibility(day,roads),[3],[],[],policy,{left:30})!;
+  const b=fitRequested(dailyRoadEligibility(other,roads),[],[3],[],policy,{left:30})!;
+  const rows=[1,2,3].map(id=>({item_type:4,hotspot_ID:id,itinerary_route_ID:id===3?56:55,status:1,deleted:0})) as any;
+  assert.throws(()=>assertBatch({parts:[a],release:[]},[3],policy,rows));
+  assert.throws(()=>assertBatch({parts:[a,b],release:[]},[3,3],policy,rows));
+  assertBatch({parts:[a,b],release:[]},[3],policy,rows);
+  policy.excluded.add(3);
+  assert.throws(()=>assertBatch({parts:[a,b],release:[]},[3],policy,rows));
+});

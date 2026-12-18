@@ -5,6 +5,7 @@ import { tripSettings } from './services/whole-trip-settings';
 import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
 import { ItineraryAccessService, type ItineraryViewer } from './services/itinerary-access.service';
 import { smartAddEnabled } from './services/itinerary-approval-state';
+import type { ArrangementRequest } from './services/smart-arrangement';
 import { SmartAddService, type Selection } from './services/smart-add.service';
 
 type Request = { user?: ItineraryViewer & { userId?: number; isImpersonating?: boolean } };
@@ -68,6 +69,20 @@ export class SmartAddController {
     return this.service.alternatives(scope,body.sessionId);
   }
 
+  @Post('routes/:routeId/smart-add/arrange')
+  @Header('Cache-Control', 'private, no-store')
+  async arrange(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
+    @Body() body: ArrangementRequest) {
+    const scope = await this.scope(req,plan,route);
+    const ids = body?.selectedHotspotIds;
+    if (!only(body,['sessionId','requestVersion','selectedHotspotIds','release','across']) ||
+      !id(body.sessionId) || !id(body.requestVersion) || typeof body.across!=='boolean' ||
+      !Array.isArray(ids) || !ids.length || ids.length>8 || !ids.every(id) || new Set(ids).size!==ids.length ||
+      !Array.isArray(body.release) || body.release.length>14 || !body.release.every(id) ||
+      new Set(body.release).size!==body.release.length) throw new BadRequestException('Select up to eight distinct stops.');
+    return this.service.arrange(scope,body);
+  }
+
   @Post('routes/:routeId/smart-add/preview')
   @Header('Cache-Control', 'private, no-store')
   async preview(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
@@ -83,10 +98,11 @@ export class SmartAddController {
   @Post('routes/:routeId/smart-add/reviews/:reviewId/confirm')
   @Header('Cache-Control', 'private, no-store')
   async confirm(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
-    @Param('reviewId', ParseIntPipe) review: number, @Body() body: { confirmed: boolean }) {
+    @Param('reviewId', ParseIntPipe) review: number, @Body() body: { confirmed: boolean; approvedRemovals?: number[] }) {
     const scope = await this.scope(req, plan, route);
-    if (!id(review) || !only(body, ['confirmed']) || body.confirmed !== true) throw new BadRequestException('Confirm this review.');
-    return this.service.commit(scope, review, false);
+    if (!id(review) || !only(body, ['confirmed','approvedRemovals']) || body.confirmed !== true ||
+      (body.approvedRemovals!==undefined && (!Array.isArray(body.approvedRemovals) || !body.approvedRemovals.every(id)))) throw new BadRequestException('Confirm this review.');
+    return this.service.commit(scope, review, false, body.approvedRemovals);
   }
 
   @Post('routes/:routeId/smart-add/applications/:applicationId/undo')

@@ -10,6 +10,11 @@ import { assertApprovalEndpoints, assertEditable, ItineraryApprovalService, prev
 import { requestRouteProposals } from './manual-fit-provider';
 import { commitmentConflict, decodeRanking, flexible, planSmart, smartChoices, smartGroupConstraint, type Ranking, type SmartSnapshot } from './smart-add-planner';
 import { TripAdvisorContextService } from './trip-advisor-context';
+import { arrangementsEnabled, changesPolicy, type ArrangementRequest } from './smart-arrangement';
+import { searchArrangements } from './smart-arrangement-search';
+import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mode';
+import { savedRouteStops } from './learn-route-map';
+import { proposedSmartAddRoadShapes } from './trip-advisor-road';
 import { remainingVenues, venueKey } from './smart-add-remaining';
 import { itineraryAiModel } from './trip-advisor-luna';
 
@@ -91,9 +96,17 @@ export class SmartAddService {
     context.approval = { baseline, prices, preferredIds: [] };
     const options = smartChoices(context, commitmentConflict(day, rows.timeline));
     const { available, conflicts, base } = options;
-    const choices = available.slice(0, max);
+    if (options.blocked && day.saved.arrival!=null && day.saved.arrival<=base.policy.target &&
+        conflicts.some(c=>c.includes('arrival margin'))) {
+      conflicts.unshift('Saved times and a fresh drive calculation differ. The spare time below is from the saved schedule.');
+    }
+    const policy = arrangementsEnabled() && plan.transport_trip_type!=='transfer'
+      ? await changesPolicy(this.db,state,rows.timeline) : undefined;
+    const choices = available.filter(c=>!policy?.excluded.has(venueKey(c.id))).slice(0, max);
     const ids = choices.map(c => c.id);
     const remaining = remainingVenues(context, options, ids, trip.context.travelDays);
+    const current = policy?.controls.filter(c=>c.route===routeId).map(c=>({...c,
+      locked:c.locked || day.fixed.some(f=>f.id===c.id),name:day.candidates.find(v=>v.id===c.id)?.name}));
     const galleryIds = ids.concat(remaining.map(r=>r.id));
     const key = approvalHash(['strict-add-v3', actor, planId, context, ids, itineraryAiModel(), prompt]);
     const runs = this.db.dvi_destination_planning_runs;
@@ -125,9 +138,19 @@ export class SmartAddService {
     const picks = (n: number) => planSmart(context, ids, n, session.ranking).selected;
     const four = picks(4), five = picks(5);
     const recommendedIds = target === 5 ? five : four;
-    const initial = recommendedIds.length ? await this.preview(scope, { sessionId, selectedHotspotIds: recommendedIds, requestVersion: 0 }) : null;
+    const selection = {sessionId,selectedHotspotIds:recommendedIds,requestVersion:0};
+    const initial = !recommendedIds.length ? null : policy
+      ? await this.arrange(scope,{...selection,release:[],across:false})
+      : await this.preview(scope,selection);
     this.logger.log(JSON.stringify({ routeId, source, cache: !!cached, elapsedMs: Date.now()-start }));
-    return { sessionId, baseline, candidates, remaining:remaining.map(r=>({...r,gallery:galleryFor(r.id)})),
+    return { sessionId, baseline, candidates, current, remaining:remaining.map(r=>{
+      const candidate = day.candidates.find(c=>c.id===r.id);
+      const prior = policy?.controls.find(c=>venueKey(c.id)===r.venueId);
+      const locked = !policy || policy.excluded.has(r.venueId) || prior?.locked || (prior && prior.id!==r.id) ||
+        (r.scheduledDays.length && !prior) || (!prior && /Excluded from|map pin|entrance coordinates|missing duration/i.test(r.reason));
+      return {...r,...(policy?.excluded.has(r.venueId) && {reason:'Excluded from this quotation.'}),gallery:galleryFor(r.id),duration:candidate?.duration,windows:candidate?.windows,
+        requestable:!locked,move:!!prior,blockedToday:!prior && /Closed on|unknown|admission|window fits|duration is missing/.test(r.reason)};
+    }),
       dayCount:trip.context.travelDays.length, recommendedIds, four, five, source, conflicts, before: visible(before, scope.costs), initial };
   }
 
@@ -166,6 +189,72 @@ export class SmartAddService {
     }
     return {days,unchecked};
   }
+
+  async arrange(scope: Scope, request: ArrangementRequest) {
+    if (!arrangementsEnabled()) throw new NotFoundException();
+    const {planId,routeId,actor} = scope;
+    const {quote,plan,state} = await this.quote(planId,routeId);
+    const {sessionId,selectedHotspotIds:selected,requestVersion,release} = request;
+    const result = {selectedHotspotIds:selected, requestVersion, alternative:[] as number[]};
+    const runs = this.db.dvi_destination_planning_runs;
+    const row = await runs.findFirst({where:{id:sessionId,actor_id:actor,scope:quote,kind:'smart-session',
+      created_at:{gt:new Date(Date.now()-15*60000)}},select:{snapshot:true}});
+    const session = row?.snapshot as unknown as Session|undefined;
+    if (!session || session.planId!==planId || session.context.day.routeId!==routeId) throw expired();
+    const [trip,rows] = await Promise.all([this.advisor.load(quote),
+      readApprovedRebuildRows(this.db,planId,state.routes.map(r=>r.itinerary_route_ID))]);
+    const baseline = approvalHash([state.hash,rows]);
+    if (trip.planId!==planId || session.context.approval?.baseline!==baseline) throw expired();
+    const day = session.context.day;
+    const policy = await changesPolicy(this.db,state,rows.timeline);
+    const pool = new Set([...day.candidates,...(day.skippedBeforeRouting??[])].map(c=>c.id));
+    const invalid = selected.some(id=>!pool.has(id) || policy.excluded.has(venueKey(id)) ||
+      policy.controls.some(c=>venueKey(c.id)===venueKey(id) && (c.route===routeId || c.locked || c.id!==id)));
+    if (invalid || new Set(selected.map(venueKey)).size!==selected.length ||
+        release.some(rowId=>!policy.controls.some(c=>c.rowId===rowId && c.route===routeId && !c.locked))) {
+      throw new BadRequestException('Choose distinct, unlocked stops from this day.');
+    }
+    const {results,errors,limited} = await searchArrangements(trip,quote,day.day,request,policy,rows,this.contexts,d=>{
+      const route = state.routes.find(r=>r.itinerary_route_ID===d.routeId);
+      if (!route || d.date!==d.savedDate || plan.transport_trip_type==='transfer' ||
+        normaliseViaSelectedHotspotIds(route.via_selected_hotspot_ids).length) throw new ConflictException('This route is protected.');
+      assertApprovalEndpoints(d,trip.context.travelDays[d.day-1],plan.itinerary_preference,'smart-add');
+    });
+    const failed:string[] = [];
+    for (const {parts} of results.slice(0,5)) {
+      const prices = await quoteVenuePrices(this.db,[...new Set(parts.flatMap(p=>p.context.day.candidates.map(c=>c.id)))]);
+      const context = {...session.context,approval:{baseline,prices,preferredIds:selected}};
+      const snapshot:SmartSnapshot = {planId,selected,context,validation:parts[0].validation,apiRequests:0,batch:{parts,release}};
+      const draft = await runs.create({data:{kind:'smart-add',actor_id:actor,scope:quote,context_hash:approvalHash([sessionId,request,parts.map(p=>p.rowIds)]),
+        request:destinationJson({sessionId,selected}),snapshot:destinationJson(snapshot)},select:{id:true}});
+      try {
+        const review = await this.approvals.review(quote,{kind:'smart-add',id:draft.id,day:day.day,routeId,actor},actor);
+        if (!('after' in review) || !review.roads) throw expired();
+        const changes = await Promise.all(parts.map(async (part,i)=>{
+          const d = part.context.day;
+          const stops = savedRouteStops(d,rows.timeline);
+          const beforeRoads = await proposedSmartAddRoadShapes(stops.map(s=>s.point)).catch(()=>null);
+          const after = visible(review.after[i],scope.costs);
+          const before = {...visible(review.before[i],scope.costs),mapStops:stops};
+          const names = new Map(d.candidates.map(c=>[c.id,c.name]));
+          return {before,after,day:d.day,roads:review.allRoads?.[i],beforeRoads:beforeRoads??[],
+            added:part.added.map(id=>({id,name:names.get(id),from:parts.find(p=>p.removed.includes(id))?.context.day.day})),
+            removed:part.removed.map(id=>({id,name:names.get(id),to:parts.find(p=>p.added.includes(id))?.context.day.day})),
+            reordered:part.reorder};
+        }));
+        return {...result,feasible:true,reviewId:review.id,expiresAt:review.expiresAt,fingerprint:review.fingerprint,
+          changes,vehicleCosts:scope.costs?review.vehicleCosts:undefined,after:changes[0].after,roads:changes[0].roads,conflicts:[],removalIds:parts.flatMap(p=>p.rowIds)};
+      } catch (err) {
+        if (!(err instanceof ConflictException)) throw err;
+        failed.push(err.message);
+      }
+    }
+    return {...result,feasible:false,conflicts:[limited || results.length>5 ?
+      'Search limit reached. Try a smaller group or fewer replacement options.' :
+      'No verified route for this entire selection. Your choices are still checked.',
+      ...new Set([...failed,...errors])]};
+  }
+
 
   async preview(scope: Scope, request: Selection) {
     const start = Date.now();
@@ -214,10 +303,10 @@ export class SmartAddService {
     }
   }
 
-  async commit(scope: Scope, id: number, undo: boolean) {
+  async commit(scope: Scope, id: number, undo: boolean, approvedRemovals?: number[]) {
     const { planId, routeId, actor } = scope;
     const { quote } = await this.quote(planId, routeId);
     return undo ? this.approvals.rollback(quote, id, actor, { planId, routeId })
-      : this.approvals.apply(quote, id, actor, false, { planId, routeId });
+      : this.approvals.apply(quote, id, actor, false, { planId, routeId, approvedRemovals });
   }
 }

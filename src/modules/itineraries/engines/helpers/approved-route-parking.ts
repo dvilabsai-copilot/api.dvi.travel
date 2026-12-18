@@ -279,7 +279,23 @@ type VendorPrice = ReturnType<typeof vehicleAmounts> & {
 type DayPrice = { total_vehicle_amount: number; vehicle_parking_charges: number };
 export type ParkingPriceSnapshot = { days: { id: number; price: DayPrice }[]; vendors: { id: number; price: VendorPrice }[] };
 
-export async function syncApprovedRouteParking(tx: Prisma.TransactionClient, planId: number, routeIds: number[]): Promise<ParkingPriceSnapshot> {
+type ParkingPreview = {
+  charges: { itinerary_route_ID?:number; vehicle_type?:number; vehicle_qty?:number; parking_charges_amt?:number }[];
+  costs: {before:number;after:number}[];
+};
+
+export async function previewApprovedRouteParking(tx:Prisma.TransactionClient, planId:number, routeIds:number[],
+  charges:ParkingPreview['charges']) {
+  const preview: ParkingPreview = {charges,costs:[]};
+  await calculateApprovedParking(tx,planId,routeIds,preview);
+  return preview.costs;
+}
+
+export async function syncApprovedRouteParking(tx: Prisma.TransactionClient, planId:number, routeIds:number[]) {
+  return calculateApprovedParking(tx,planId,routeIds);
+}
+
+async function calculateApprovedParking(tx: Prisma.TransactionClient, planId: number, routeIds: number[], preview?:ParkingPreview): Promise<ParkingPriceSnapshot> {
 const before: ParkingPriceSnapshot = {
   days: [],
   vendors: [],
@@ -311,7 +327,7 @@ const config = settings?.dvi_service_margin_config == null
   ? DEFAULT_SERVICE_MARGIN_CONFIG
   : validateServiceMarginConfig(settings.dvi_service_margin_config);
 const active = { status: 1, deleted: 0 };
-  const charges = await tx.dvi_itinerary_route_hotspot_parking_charge.findMany({ where: { ...active,
+  const charges = preview ? preview.charges : await tx.dvi_itinerary_route_hotspot_parking_charge.findMany({ where: { ...active,
     itinerary_plan_ID: planId, itinerary_route_ID: { in: routeIds } },
     select: { itinerary_route_ID: true, vehicle_type: true, vehicle_qty: true, parking_charges_amt: true } });
   const unitByRouteType = new Map<string, number>();
@@ -320,7 +336,7 @@ const active = { status: 1, deleted: 0 };
     const perVehicle = charge.parking_charges_amt / Math.max(1, charge.vehicle_qty);
     unitByRouteType.set(key, (unitByRouteType.get(key) ?? 0) + perVehicle);
   }
-  const vendors = await tx.dvi_itinerary_plan_vendor_eligible_list.findMany({ where: { ...active, itinerary_plan_id: planId } });
+  const vendors = await tx.dvi_itinerary_plan_vendor_eligible_list.findMany({ where: { ...active, itinerary_plan_id: planId }, orderBy:{itinerary_plan_vendor_eligible_ID:"asc"} });
   const details = await tx.dvi_itinerary_plan_vendor_vehicle_details.findMany({ where: { ...active, itinerary_plan_id: planId },
     orderBy: { itinerary_plan_vendor_vehicle_details_ID: 'asc' } });
   for (const vendor of vendors) {
@@ -344,12 +360,15 @@ const active = { status: 1, deleted: 0 };
       if (!delta) continue;
       const id = day.itinerary_plan_vendor_vehicle_details_ID;
       before.days.push({ id, price: { vehicle_parking_charges: day.vehicle_parking_charges, total_vehicle_amount: day.total_vehicle_amount } });
-      await tx.dvi_itinerary_plan_vendor_vehicle_details.update({ where: { itinerary_plan_vendor_vehicle_details_ID: id },
+      if (!preview) await tx.dvi_itinerary_plan_vendor_vehicle_details.update({ where: { itinerary_plan_vendor_vehicle_details_ID: id },
         data: { vehicle_parking_charges: parking, total_vehicle_amount: money(day.total_vehicle_amount + delta) } });
     }
     totalParking = money(totalParking);
     const delta = money(totalParking - vendor.total_parking_charges);
-    if (!delta) continue;
+    if (!delta) {
+      preview?.costs.push({before:vendor.vehicle_grand_total,after:vendor.vehicle_grand_total});
+      continue;
+    }
     const { total_parking_charges, vehicle_total_amount, vehicle_gst_amount, vendor_margin_amount, vendor_margin_gst_amount, vehicle_grand_total } = vendor;
     before.vendors.push({ id: vendorId, price: { total_parking_charges, vehicle_total_amount, vehicle_gst_amount,
       vendor_margin_amount, vendor_margin_gst_amount, vehicle_grand_total } });
@@ -360,6 +379,10 @@ const active = { status: 1, deleted: 0 };
           allocateTransportServiceDays(base, vendor, repricedDays,
             vendor.total_extra_kms_charge, Number(vendor.outstation_allowed_km_per_day || 0)))
       : vehicleAmounts(base, vendor);
+    if (preview) {
+      preview.costs.push({before:vehicle_grand_total,after:price.vehicle_grand_total});
+      continue;
+    }
     // Persist only existing database columns, not the transient DVI breakdown.
     await tx.dvi_itinerary_plan_vendor_eligible_list.update({
       where: { itinerary_plan_vendor_eligible_ID: vendorId },

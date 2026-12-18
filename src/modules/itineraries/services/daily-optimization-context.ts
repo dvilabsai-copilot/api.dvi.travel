@@ -75,7 +75,7 @@ export class DailyOptimizationContextService {
   async load(quoteId: string, number: number, previewDate?: string, preferredIds: number[] = [], stay?: {
     days: ReadonlySet<number>; explainShortlist?: boolean; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
   }, explicitManualHotspotId?: number, preserveSavedVisits = false,
-    sharedTrip?: Awaited<ReturnType<TripAdvisorContextService['load']>>): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
+    sharedTrip?: Awaited<ReturnType<TripAdvisorContextService['load']>>, moving: readonly number[] = []): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile }> {
     const { planId, context, endpointSources } = stay?.trip ?? sharedTrip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
     const evidence = endpointSources[number - 1];
@@ -245,6 +245,7 @@ export class DailyOptimizationContextService {
     const fixedIds = new Set(fixed.map(stop => stop.id));
     const others = new Set(context.travelDays.filter(day => day.day !== number)
       .flatMap(day => day.timeline.filter(row => row.kind === 'hotspot visit' && row.hotspotId && !stay?.days.has(day.day)).map(row => row.hotspotId!)));
+    for (const id of moving) others.delete(id);
     const occupiedVenues = new Set([...others, ...fixedIds].flatMap(id => reviewedSightseeingVenue(id) ?? []));
     const pool = buildCandidateMap(route, rows, routeVias.map(via => via.name), catalogue, storedRoute, others, explicitManualHotspotId);
     const requiredIds = [...new Set([...savedIds, ...fixedIds])];
