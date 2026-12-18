@@ -336,8 +336,64 @@ test('legacy Learn separates present fit, closure, other days and omissions with
   assert.equal(rows.find(r=>r.id===9)!.reason,'Location missing.');
   assert.equal(JSON.stringify(context),baseline);
   assert.equal(needsSkipCheck({rejected:[],version:null} as any),true);
-  for(const version of ['swap-1','3'])assert.equal(needsSkipCheck({rejected:[],version} as any),false);
+  for(const version of ['swap-1','3','stay-v2'])assert.equal(needsSkipCheck({rejected:[],version} as any),false);
   assert.equal(needsSkipCheck({rejected:rows,version:null} as any),false);
+});
+
+test('Learn rechecks use the protected V2 day and never promise unavailable driving legs', async () => {
+  const { checkedStaySkips } = await import('../src/modules/itineraries/services/learn-skipped-history');
+  const {day,roads} = fixture();
+  const policy = {controls:[],excluded:new Set([8]),rules:{maxKm:450}} as unknown as
+    import('../src/modules/itineraries/services/smart-arrangement').Policy;
+  const pins = new Set([1,2,3,4,5,6,8]);
+  const other = [{day:3,timeline:[{kind:'hotspot visit',hotspotId:4}]}];
+  day.candidates[4].hours='closed';
+  const context = dailyRoadEligibility(day,roads,undefined,false,true,true);
+  const checked = (blocked:string[],available=true) => checkedStaySkips(
+    {...context,roads:available?roads:null},other,policy,blocked,pins,new Set([6]));
+  const rows = checked([]);
+  assert.deepEqual(rows.map(c=>c.id),[3,4,5,6,7,8]);
+  assert.match(rows[0].reason,/Fits individually/);
+  assert.equal(rows[1].reason,'Already scheduled on Day 3.');
+  assert.match(rows[2].reason,/Closed/);
+  assert.match(rows[3].reason,/reserved/);
+  assert.match(rows[4].reason,/pin/);
+  assert.match(rows[5].reason,/Excluded/);
+  assert.match(checked([],false)[0].reason,/could not be verified/);
+  assert.equal(checked(['Set actual hotels'])[0].reason,'Set actual hotels');
+  policy.rules.maxKm=1;
+  assert.doesNotMatch(checked([])[0].reason,/Fits individually/);
+});
+
+test('stay decisions keep movement, archived reasons and physical venue links across the final trip', async t => {
+  const {stayRejections} = await import('../src/modules/itineraries/services/hotspot-selection-evidence');
+  const env = process.env;
+  t.after(()=>{process.env=env;});
+  process.env={...env,DVI_SIGHTSEEING_VENUE_ALIASES:'26:934'};
+  const stops = [{id:26,name:'A',reason:'Outside the requested group.'},{id:2,name:'B',reason:'Moved to Day 2 by request.'},
+    {id:3,name:'C',reason:'Closed on this day.'},{id:4,name:'D',reason:'Outside the first 30 routing candidates.'}];
+  const displayed = stayRejections(1,stops,[{day:2,id:934},{day:2,id:2},{day:3,id:4}]);
+  assert.deepEqual(displayed.map(s=>s.reason),['Scheduled on Day 2.','Moved to Day 2 by request.',
+    'Closed on this day.','Scheduled on Day 3.']);
+  assert.equal(stops[0].reason,'Outside the requested group.');
+});
+
+test('approved stay evidence records the actual window, route detour and omitted option diagnosis', async () => {
+  const {arrangementEvidence,fitRequested} = await import('../src/modules/itineraries/services/smart-arrangement');
+  const {day,roads}=fixture();
+  const policy = {controls:[],excluded:new Set(),rules:{maxKm:450}} as unknown as
+    import('../src/modules/itineraries/services/smart-arrangement').Policy;
+  const part=fitRequested(dailyRoadEligibility(day,roads),[3],[],[],policy,{left:30});
+  assert.ok(part);
+  const outcome=arrangementEvidence({parts:[part],release:[]},1,policy,{
+    sessionId:1,preferred:[3,4],consent:{optionId:'2-1',included:[3],moves:[]},
+    request:{mode:'day',sessionId:1,requestVersion:1,requestedIds:[3,4],release:[],allowMoves:false,earlier:true},
+    omitted:[{id:4,name:'Temple 4',reason:'Adding this visit requires an earlier pickup and a new review.'}]});
+  const approval=outcome.days[0],stop=approval.selected.find(v=>v.id===3)!;
+  assert.equal(stop.source,'requested');
+  assert.deepEqual(stop.evidence?.hours,{date:day.date,source:'master',windows:day.candidates[2].windows});
+  assert.deepEqual(stop.evidence?.detour,{minutes:8,km:3});
+  assert.match(approval.rejected.find(v=>v.id===4)!.reason,/1 of 2.*earlier pickup/);
 });
 
 test('skip checks require staging, quote access, a direct authenticated actor and a valid day', async t => {

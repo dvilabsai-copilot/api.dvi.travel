@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mode';
 import { readSightseeingCatalogue, type DailyOptimizationContextService } from './daily-optimization-context';
-import { admissionUnconfirmed, arrivalPolicy } from './daily-optimization-scheduler';
+import { admissionUnconfirmed, arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import type { Candidate, SavedDay } from './daily-optimization.types';
 import { cityKey, destinationJson } from './destination-intelligence.service';
 import { destinationStayIndexes } from './destination-stay.service';
@@ -16,6 +16,8 @@ import type { Scope } from './smart-add.service';
 import { arrangementsEnabled, changesPolicy, type Policy } from './smart-arrangement';
 import type { TripAdvisorContextService } from './trip-advisor-context';
 import { tripPoint } from './trip-advisor-road';
+import { earlierAllowed, recommendStay, type StayTarget } from './smart-stay-search';
+export { earlierAllowed } from './smart-stay-search';
 import { tripDay } from './whole-trip-policy';
 
 export type StayQuery = {
@@ -50,8 +52,6 @@ type StayBaseline = Omit<Before, 'entry' | 'parking'> & Partial<Pick<Before, 'en
   controls: (Policy['controls'][number] & { name: string })[];
 };
 type AvailabilityCode = 'protected' | 'closed' | 'pin' | 'admission' | 'duration' | 'hours' | 'window' | 'unchecked' | 'earlier';
-export const earlierAllowed = (day: SavedDay) => day.day > 1 && day.arrival == null && !day.departureKind && !day.fixed.length &&
-  day.sightseeingAllowed && day.vehicle === 'active' && day.start > 300 && !day.blockers.length;
 function availability({ day, protectedBy }: InventoryDay, c: Candidate, hasPin: boolean) {
   const info = { day: day.day, routeId: day.routeId, date: day.date, entranceId: c.id,
     membership: c.membership, duration: c.duration, windows: c.windows, hours: c.hours,
@@ -109,25 +109,49 @@ export const policyHash = (policy: Policy) => approvalHash([policy.rules.setting
 export const routingHash = () => approvalHash([process.env.ROUTE_OPT_OSRM_TABLE_URL, process.env.OSRM_BASE_URL,
   process.env.ROUTE_OPT_OSRM_ROUTE_URL]);
 
-export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdvisorContextService,
-  contexts: DailyOptimizationContextService, scope: Scope, query: StayQuery, quote: string,
-  state: State, plan: NonNullable<State['plan']>) {
-  if (!staySmartAddEnabled()) throw new NotFoundException();
-  const { planId, routeId, actor } = scope;
-  const { mode = 'stay', offset = 0, limit = 25, sessionId } = query;
-  const runs = db.dvi_destination_planning_runs;
-  const key = { kind: 'smart-stay-v2', scope: quote, actor_id: actor };
-  const prior = sessionId ? await runs.findFirst({ where: { ...key, id: sessionId,
-    created_at: { gt: new Date(Date.now() - lifetime) } },
-    select: { id: true, created_at: true, context_hash: true } }) : null;
-  if (sessionId && !prior) throw expired();
-  const trip = await advisor.load(quote);
-  if (trip.planId !== planId) throw expired();
-  const facts = trip.context.travelDays;
-  const indexes = stayIndexes(facts, trip.endpointSources.findIndex(e => e.routeId === routeId), mode);
-  const rows = await readApprovedRebuildRows(db, planId, state.routes.map(r => r.itinerary_route_ID));
-  const baseline = approvalHash([state.hash, rows]);
-  const [policy, catalogue] = await Promise.all([changesPolicy(db, state, rows.timeline), readSightseeingCatalogue(db)]);
+// One bounded matrix per unprotected day. Include the required stops before
+// filling unused slots from the full catalogue, independently of the UI page.
+async function recommendations(days: InventoryDay[], all: ReturnType<typeof stayCatalogue>, policy: Policy,
+  catalogue: Awaited<ReturnType<typeof readSightseeingCatalogue>>) {
+  const deadline = Date.now() + 4000;
+  const pins = new Map(catalogue.map(c => [c.hotspot_ID, tripPoint(c.hotspot_latitude, c.hotspot_longitude)]));
+  const targets: StayTarget[] = [];
+  for (const { day, protectedBy } of days) {
+    if (protectedBy.length || Date.now() >= deadline) continue;
+    const required = new Set(['start', 'end', ...[...day.vias, ...day.fixed, ...day.saved.stops].map(s => s.ref)]);
+    const anchors = day.points.filter(p => required.has(p.ref));
+    const allowed = all.flatMap(c => c.availability.filter(a => a.routeId === day.routeId && a.requestable)
+      .map(a => a.entranceId)).slice(0, Math.max(0, 60 - anchors.length));
+    if (!allowed.length) continue;
+    const candidates = day.candidates.filter(c => required.has('h' + c.id) || allowed.includes(c.id));
+    const points = [...anchors.slice(0,-1), ...candidates.filter(c => allowed.includes(c.id))
+      .map(c => ({ ref: 'h' + c.id, name: c.name, point: pins.get(c.id) ?? null })), anchors.at(-1)!];
+    const context = await loadDailyRoadContext({ ...day, candidates, points }, false, { smartAdd:true, explainAll:true });
+    targets.push({ context, allowed, canStartEarlier: earlierAllowed(day) });
+  }
+  return recommendStay(targets, policy, all.filter(c => c.requestable).map(c => c.id), deadline);
+}
+
+export function stayProtection(day: SavedDay, fact: Parameters<typeof assertApprovalEndpoints>[1],
+  plan: Pick<NonNullable<State['plan']>, 'itinerary_preference' | 'transport_trip_type'>,
+  timeline: Parameters<typeof commitmentConflict>[1], explicitVia: boolean) {
+  const protectedBy = [...day.blockers];
+  if (plan.transport_trip_type === 'transfer') protectedBy.push('Transfer only. Sightseeing is protected.');
+  if (explicitVia) protectedBy.push('This day has explicitly selected via stops.');
+  if (!day.sightseeingAllowed) protectedBy.push('This day does not permit sightseeing.');
+  const conflict = commitmentConflict(day, timeline);
+  if (conflict) protectedBy.push(conflict);
+  let routeOnly = false;
+  try { routeOnly = assertApprovalEndpoints(day, fact, plan.itinerary_preference, 'smart-add'); }
+  catch (error) {
+    if (!(error instanceof ConflictException)) throw error;
+    protectedBy.push(error.message);
+  }
+  return { protectedBy, routeOnly };
+}
+
+export function stayReservations(state: State, policy: Policy,
+  facts: Awaited<ReturnType<TripAdvisorContextService['load']>>['context']['travelDays']) {
   const occupied = new Set(policy.controls.map(c => venueKey(c.id)));
   const viaRoutes = new Set<number>();
   for (const r of state.routes.filter(r => r.status === 1 && !r.deleted)) {
@@ -146,6 +170,29 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
     fact.savedActivities.forEach(activity => occupied.add(venueKey(activity.hotspotId)));
     for (const row of fact.timeline) if (row.kind === 'hotspot visit' && row.hotspotId) occupied.add(venueKey(row.hotspotId));
   }
+  return {occupied,viaRoutes};
+}
+
+export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdvisorContextService,
+  contexts: DailyOptimizationContextService, scope: Scope, query: StayQuery, quote: string,
+  state: State, plan: NonNullable<State['plan']>) {
+  if (!staySmartAddEnabled()) throw new NotFoundException();
+  const { planId, routeId, actor } = scope;
+  const { mode = 'stay', offset = 0, limit = 25, sessionId } = query;
+  const runs = db.dvi_destination_planning_runs;
+  const key = { kind: 'smart-stay-v2', scope: quote, actor_id: actor };
+  const prior = sessionId ? await runs.findFirst({ where: { ...key, id: sessionId,
+    created_at: { gt: new Date(Date.now() - lifetime) } },
+    select: { id: true, created_at: true, context_hash: true, request: true } }) : null;
+  if (sessionId && !prior) throw expired();
+  const trip = await advisor.load(quote);
+  if (trip.planId !== planId) throw expired();
+  const facts = trip.context.travelDays;
+  const indexes = stayIndexes(facts, trip.endpointSources.findIndex(e => e.routeId === routeId), mode);
+  const rows = await readApprovedRebuildRows(db, planId, state.routes.map(r => r.itinerary_route_ID));
+  const baseline = approvalHash([state.hash, rows]);
+  const [policy, catalogue] = await Promise.all([changesPolicy(db, state, rows.timeline), readSightseeingCatalogue(db)]);
+  const {occupied,viaRoutes} = stayReservations(state,policy,facts);
   const days: InventoryDay[] = [];
   const canSwap = arrangementsEnabled();
   const beforeDays: StayBaseline[] = [];
@@ -158,18 +205,7 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
     if (!input.inventory || input.planId !== planId || input.day.routeId !== route ||
       input.day.date !== fact.date || input.day.savedDate !== fact.date) throw expired();
     const day = tripDay({ ...input.day, candidates: input.inventory }, policy.rules);
-    const protectedBy = [...day.blockers];
-    if (plan.transport_trip_type === 'transfer') protectedBy.push('Transfer only. Sightseeing is protected.');
-    if (viaRoutes.has(route)) protectedBy.push('This day has explicitly selected via stops.');
-    if (!day.sightseeingAllowed) protectedBy.push('This day does not permit sightseeing.');
-    const conflict = commitmentConflict(day, rows.timeline);
-    if (conflict) protectedBy.push(conflict);
-    let routeOnly = false;
-    try { routeOnly = assertApprovalEndpoints(day, fact, plan.itinerary_preference, 'smart-add'); }
-    catch (error) {
-      if (!(error instanceof ConflictException)) throw error;
-      protectedBy.push(error.message);
-    }
+    const { protectedBy, routeOnly } = stayProtection(day, fact, plan, rows.timeline, viaRoutes.has(route));
     days.push({ day, protectedBy });
     const names = new Map(day.candidates.map(c => [c.id, c.name]));
     const controls = policy.controls.filter(c => c.route === route).map(c => {
@@ -185,14 +221,8 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
   }
   const pins = new Set(catalogue.filter(c => tripPoint(c.hotspot_latitude, c.hotspot_longitude)).map(c => c.hotspot_ID));
   const all = stayCatalogue(days, occupied, policy.excluded, pins);
-  const search = query.search?.trim().toLowerCase() ?? '';
-  const filtered = all.filter(c => c.name.toLowerCase().includes(search));
-  const page = filtered.slice(offset, offset + limit);
-  const galleryIds = (v: typeof all[number]) => [...new Set([v.id, ...v.availability.map(a => a.entranceId)])];
   const ids = new Set(days.flatMap(d => d.day.candidates.map(c => c.id)));
-  const [prices, photos] = await Promise.all([quoteVenuePrices(db, [...ids]),
-    db.dvi_hotspot_gallery_details.findMany({ where: { hotspot_ID: { in: page.flatMap(galleryIds) }, status: 1, deleted: 0 },
-      select: { hotspot_ID: true, hotspot_gallery_name: true }, orderBy: { hotspot_gallery_details_id: 'asc' } })]);
+  const prices = await quoteVenuePrices(db, [...ids]);
   const snapshot = { version: 2, planId, routeId, mode, baseline, prices, canSwap,
     corridors: days.map(({day}) => ({ route: day.routeId, ids: day.candidates.filter(c => c.membership.includes('road-corridor')).map(c => c.id) })),
     routes: beforeDays.map(d => ({ routeId: d.routeId, date: d.date, protectedBy: d.protectedBy, controls: d.controls })),
@@ -202,14 +232,31 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
       .map(a => ({ routeId: a.routeId, entranceId: a.entranceId })) })) };
   const context_hash = approvalHash([actor, quote, snapshot]);
   if (prior && (prior.context_hash !== context_hash || prior.created_at.getTime() + lifetime <= Date.now())) throw expired();
-  const run = prior ?? await runs.create({ data: { ...key, context_hash, snapshot: destinationJson(snapshot) },
-    select: { id: true, created_at: true } });
+  // Freeze display order and measured hints for this short-lived session. Hints
+  // are advisory only and never used to authorize a comparison or a save.
+  const hints = prior?.request as unknown as Awaited<ReturnType<typeof recommendations>> | null ??
+    (prior || !canSwap ? { recommendedIds: snapshot.candidates.slice(0, 5).map(c => c.id), recommendedFitCount: 0, checks: [] }
+      : await recommendations(days, all, policy, catalogue));
+  const run = prior ?? await runs.create({ data: { ...key, context_hash, snapshot: destinationJson(snapshot),
+    request: destinationJson(hints) }, select: { id: true, created_at: true } });
+  const order = new Map(hints.recommendedIds.map((id,i) => [id,i]));
+  const search = query.search?.trim().toLowerCase() ?? '';
+  const filtered = all.filter(c => c.name.toLowerCase().includes(search))
+    .sort((a,b) => (order.get(a.id) ?? 5) - (order.get(b.id) ?? 5));
+  const page = filtered.slice(offset, offset + limit);
+  const galleryIds = (v: typeof all[number]) => [...new Set([v.id, ...v.availability.map(a => a.entranceId)])];
+  const photos = await db.dvi_hotspot_gallery_details.findMany({
+    where: { hotspot_ID: { in: page.flatMap(galleryIds) }, status: 1, deleted: 0 },
+    select: { hotspot_ID: true, hotspot_gallery_name: true }, orderBy: { hotspot_gallery_details_id: 'asc' } });
   const response = { version: 2, mode, anchorRouteId: routeId, sessionId: run.id, baseline,
     expiresAt: new Date(run.created_at.getTime() + lifetime).toISOString(), beforeDays,
     total: all.length, matching: filtered.length, offset, limit, requestable: snapshot.candidates.length,
-    candidates: page.map(v => ({ ...v, gallery: photos.filter(p => galleryIds(v).includes(p.hotspot_ID))
+    candidates: page.map(v => ({ ...v, availability: v.availability.map(a => {
+      const hint = hints.checks.find(h => h.routeId === a.routeId && h.entranceId === a.entranceId);
+      return !hint ? a : { ...a, fit: hint.status, reason: hint.reason, detourKm: hint.detourKm, detourMinutes: hint.detourMinutes };
+    }), gallery: photos.filter(p => galleryIds(v).includes(p.hotspot_ID))
       .flatMap(p => p.hotspot_gallery_name ? [p.hotspot_gallery_name] : []).slice(0, 10) })),
-    selectionLimit: 5, recommendedIds: snapshot.candidates.slice(0, 5).map(c => c.id),
+    selectionLimit: 5, recommendedIds: hints.recommendedIds, recommendedFitCount: hints.recommendedFitCount,
     source: 'rules', actions: { compare: canSwap, confirm: false } };
   return { response, snapshot, policy, trip, rows, all, days };
 }

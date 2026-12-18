@@ -40,7 +40,38 @@ export function parseStayRequest(body: StayRequest) {
   return body;
 }
 
-function summarize(result: StayResult, stay: Prepared, optionId: string) {
+// Explain precisely the next larger combination the user could choose.
+// Never infer that a stop failed when a different subset was approved.
+export function omissionReason(included: number[], id: number, name: string, results: StayResult[]) {
+  const larger = results.filter(r => r.included.length === included.length + 1 &&
+    r.included.includes(id) && included.every(key => r.included.includes(key)));
+  const alternative = larger.find(r => r.status === 'provisional');
+  if (alternative) {
+    const day = alternative.batch?.parts.find(p => p.added.some(entrance => venueKey(entrance) === id))?.context.day.day;
+    const diff = [alternative.moves.length && alternative.moves.length + ' moved',
+      alternative.removedRowIds.length && alternative.removedRowIds.length + ' removed'].filter(Boolean);
+    return 'Also fits in a larger option' + (day ? ' on Day ' + day : '') +
+      (diff.length ? ' (' + diff.join(', ') + ')' : '') + '. This option keeps the smaller selection.';
+  }
+  if (larger.some(r => r.status === 'conditional')) return 'Adding this visit requires an earlier pickup and a new review.';
+  const test = larger[0];
+  if (!test || test.limited || test.status === 'limited') return 'The wider combination was not fully checked. Check this stop separately.';
+  const issue = test.reasons.find(reason => reason.includes(' · ' + name + ' — '));
+  if (issue) return issue + (test.status === 'unavailable' ? ' Some routes could not be verified.' : '');
+  if (test.status === 'unavailable') return 'The larger combination has unverified road legs.';
+  const alone = results.find(r => r.included.length === 1 && r.included.includes(id));
+  if (alone?.status === 'provisional') return 'Fits separately. No tested order also kept this group within hours, driving limits and the arrival margin.';
+  return test.reasons[0] ?? 'No verified order was found for this group plus the extra visit.';
+}
+
+function omissions(result: Pick<StayResult, 'missing' | 'included'>, stay: Prepared, evidence: StayResult[]) {
+  return result.missing.map(id => {
+    const name = stay.all.find(v => v.id === id)!.name;
+    return { id, name, reason: omissionReason(result.included, id, name, evidence) };
+  });
+}
+
+function summarize(result: StayResult, stay: Prepared, optionId: string, evidence: StayResult[] = []) {
   const parts = result.batch?.parts ?? [];
   const { beforeDays } = stay.response;
   const existing = beforeDays.flatMap(d => d.controls.map(c => ({ day: d.day, ...c })));
@@ -51,9 +82,16 @@ function summarize(result: StayResult, stay: Prepared, optionId: string) {
   });
   const removed = existing.filter(c => result.removedRowIds.includes(c.rowId))
     .map(({ day, id, rowId, name }) => ({ day, id, rowId, name }));
-  const days = parts.map(p => ({ day: p.context.day.day, arrival: p.validation.proposed!.arrival,
-    spare: p.validation.policy.target - p.validation.proposed!.arrival, start: p.context.day.start,
-    originalStart: beforeDays.find(d => d.routeId === p.context.day.routeId)!.start }));
+  const days = parts.map(p => {
+    const original = beforeDays.find(d => d.routeId === p.context.day.routeId)!;
+    const savedWaits = original.timeline.filter(t => t.kind === 'Break' && t.name === 'Waiting');
+    const savedWaitingMinutes = original.timeline.length && savedWaits.every(t => t.end >= t.start)
+      ? savedWaits.reduce((sum,t) => sum + t.end - t.start, 0) : null;
+    return { day: p.context.day.day, arrival: p.validation.proposed!.arrival,
+      spare: p.validation.policy.target - p.validation.proposed!.arrival, start: p.context.day.start,
+      originalStart: original.start, earlierMinutes: original.start - p.context.day.start,
+      waitingMinutes: p.validation.proposed!.waitingMinutes, savedWaitingMinutes };
+  });
   const totals = (field: 'km' | 'minutes') => {
     if (!parts.length) return { total: null, delta: null };
     let total = 0, delta = 0;
@@ -70,10 +108,7 @@ function summarize(result: StayResult, stay: Prepared, optionId: string) {
   };
   const km = totals('km'), time = totals('minutes');
   const reasons = [...result.reasons];
-  const omitted = result.missing.map(id => {
-    const name = stay.all.find(v => v.id === id)!.name;
-    return { id, name, reason: 'Outside this option. Compare the alternatives that include ' + name + '.' };
-  });
+  const omitted = omissions(result, stay, evidence);
   return { optionId, included: result.included, missing: result.missing, moves, removed, days, reasons,
     retained: existing.length - removed.length, km: km.total, minutes: time.total,
     deltaKm: km.delta, deltaMinutes: time.delta, status: result.status === 'provisional' ? 'trial' :
@@ -82,9 +117,10 @@ function summarize(result: StayResult, stay: Prepared, optionId: string) {
 
 // Store one copy of each directed road table for the entire comparison. A review
 // selects an immutable allocation instead of running a second search for a winner.
-function pack(results: StayResult[], targets: StayTarget[], preferred: number[]) {
+function pack(results: StayResult[], targets: StayTarget[], preferred: number[], stay: Prepared) {
   const trials = results.map(r => r.status !== 'provisional' || !r.batch || r.starts.length ? null : {
     included: r.included, missing: r.missing, release: r.batch.release, moves: r.moves,
+    omitted: omissions(r,stay,results),
     parts: r.batch.parts.map(({context, ...rest}) => ({...rest, route: context.day.routeId})),
   });
   return { preferred, contexts: targets.map(t => t.context), trials };
@@ -121,13 +157,13 @@ export async function compareStay(db: Prisma.TransactionClient, contexts: DailyO
     allowProposedMoves: request.allowMoves, allowedReleaseRowIds: request.release.filter(id =>
       targets.some(t => controls.some(c => c.rowId === id && c.route === t.context.day.routeId))),
     allowAutoReplacement: !!request.release.length, exploreEarlierStart: request.earlier, deadlineMs: until });
-  const data = pack(results, targets, preferred);
+  const data = pack(results, targets, preferred, stay);
   const run = await db.dvi_destination_planning_runs.create({data:{kind:'stay-options',scope:quote,actor_id:scope.actor,
     context_hash:approvalHash([scope.planId,scope.routeId,snapshot,request]),request:destinationJson(request),
     snapshot:destinationJson(data)},select:{id:true}});
   // Keep the immutable index on each option, even when the first usable result
   // is a small subset. Otherwise the collapsed list can hide every valid route.
-  const options = results.map((r,i) => summarize(r,stay,optionName(run.id,i)));
+  const options = results.map((r,i) => summarize(r,stay,optionName(run.id,i),results));
   const rank = (status: string) => status === 'trial' ? 0 : status === 'conditional' ? 1 : 2;
   options.sort((a,b) => rank(a.status) - rank(b.status) || b.included.length - a.included.length ||
     a.removed.length - b.removed.length || a.moves.length - b.moves.length ||
@@ -158,7 +194,7 @@ export async function readOption(db: Prisma.TransactionClient, scope: Scope, quo
     const summary = summarize({...trial,status:'provisional',batch,limited:false,reasons:[],starts:[],
       removedRowIds:trial.release},stay,optionId);
     const consent = { optionId, included: trial.included, moves: summary.moves.map(({rowId,to}) => ({rowId,to})) };
-    const proof: StayProof = { consent, sessionId, request, omitted: summary.omitted, preferred: data.preferred };
+    const proof: StayProof = { consent, sessionId, request, omitted: trial.omitted ?? summary.omitted, preferred: data.preferred };
     const anchor = stay.days.find(d => d.day.routeId === scope.routeId)!.day;
     const context: DraftRoadContext = {day:anchor,roads:null,eligible:[],ineligible:[]};
     const selected = parts.flatMap(p => p.added);

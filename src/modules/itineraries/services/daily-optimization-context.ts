@@ -10,18 +10,21 @@ import { appliedAdmissionIds } from './manual-fit-admission';
 import { distanceFromRoute, tripPoint } from './trip-advisor-road';
 import { routeCorridor } from './sightseeing-corridor';
 import { approvedVenueRestrictions, type VenueRestrictions } from './destination-intelligence.service';
-import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
+import { excludedSightseeingFixtures, reviewedSightseeingVenue, sightseeingDisplayName } from './sightseeing-venue-identity';
 import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
 import { isSavedCityVia, recoverSavedViaStops } from './saved-via-evidence';
 import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
 const active = { status: 1, deleted: 0 };
 export function readSightseeingCatalogue(db: Prisma.TransactionClient) {
-  return db.dvi_hotspot_place.findMany({ where: active, orderBy: { hotspot_ID: 'asc' }, select: {
+  const exclude = excludedSightseeingFixtures();
+  const where = exclude.length ? { ...active, hotspot_ID: { notIn: exclude } } : active;
+  return db.dvi_hotspot_place.findMany({ where, orderBy: { hotspot_ID: 'asc' }, select: {
     hotspot_ID: true, hotspot_name: true, hotspot_address: true, hotspot_location: true, hotspot_to_location: true,
     hotspot_type: true, hotspot_priority: true, hotspot_rating: true, hotspot_duration: true,
     hotspot_latitude: true, hotspot_longitude: true, city_boundaries: true,
-  } });
+  } }).then(rows => rows.map(row => row.hotspot_name?.includes('[QA ')
+    ? { ...row, hotspot_name: sightseeingDisplayName(row.hotspot_name) } : row));
 }
 type Discovery = { catalogue: Awaited<ReturnType<typeof readSightseeingCatalogue>>; restrictions: VenueRestrictions };
 const clock = (value: Date | null | undefined) => value instanceof Date
@@ -163,8 +166,8 @@ export class DailyOptimizationContextService {
     const startPoint = { ref: START, name: facts.start.name ?? facts.from, point: facts.start.point };
     const endPoint = { ref: END, name: facts.end.name ?? facts.to, point: facts.end.point };
     const [pickupHotelPoint, overnightHotelPoint] = await Promise.all([
-      facts.pickupHotel ? evidence.pickupHotelPoint ?? matchingHotelPoint(this.db, evidence.pickupHotelId, facts.from) : null,
-      facts.selectedHotel && !facts.departureDay
+      facts.pickupHotel && !evidence.pickupHotelConflict ? evidence.pickupHotelPoint ?? matchingHotelPoint(this.db, evidence.pickupHotelId, facts.from) : null,
+      facts.selectedHotel && !facts.departureDay && !evidence.overnightHotelConflict
         ? evidence.overnightHotelPoint ?? matchingHotelPoint(this.db, evidence.overnightHotelId, facts.to) : null,
     ]);
     if (facts.pickupHotel) startPoint.point = pickupHotelPoint;
@@ -190,6 +193,8 @@ export class DailyOptimizationContextService {
         ? tripPoint(location?.source_location_lattitude, location?.source_location_longitude)
         : tripPoint(location?.destination_location_lattitude, location?.destination_location_longitude);
     }
+    if (evidence.pickupHotelConflict) blockers.push('The pickup hotel location conflicts with the saved city. Verify the selected property.');
+    if (evidence.overnightHotelConflict && !facts.departureDay) blockers.push('The overnight hotel location conflicts with the saved city. Verify the selected property.');
     if (!startPoint.point || !endPoint.point) blockers.push('The start or end coordinates are missing.');
     if (facts.pickupHotel && !pickupHotelPoint) blockers.push('Coordinates for the selected pickup hotel are unavailable.');
     if (facts.selectedHotel && !facts.departureDay && !overnightHotelPoint) blockers.push('Coordinates for the selected overnight hotel are unavailable.');

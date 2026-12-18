@@ -19,6 +19,8 @@ export type StaySearchOptions = {
   exploreEarlierStart?: boolean;
   maxChecks?: number;
   maxAssignments?: number;
+  /** Internal ranking only. The comparison endpoint always returns every subset. */
+  fullGroupOnly?: boolean;
   /** Absolute server deadline in milliseconds. */
   deadlineMs?: number;
 };
@@ -72,11 +74,14 @@ function* allocate(choices: Destination[][]): Generator<Assignment> {
   yield* next([]);
 }
 
+export const earlierAllowed = (day: DraftRoadContext['day']) => day.day > 1 && day.arrival == null &&
+  !day.departureKind && !day.fixed.length && day.sightseeingAllowed && day.vehicle === 'active' &&
+  day.start > 300 && !day.blockers.length;
+
 function earlierContexts(target: StayTarget) {
   const { day, roads } = target.context;
   const variants: DraftRoadContext[] = [];
-  if (!target.canStartEarlier || day.day <= 1 || day.departureKind || day.arrival != null ||
-      day.vehicle !== 'active' || day.fixed.length || day.blockers.length || !day.sightseeingAllowed || !roads) return variants;
+  if (!target.canStartEarlier || !earlierAllowed(day) || !roads) return variants;
   const floor = Math.max(300, target.earliestStart ?? 300);
   for (let start = day.start - 30; start >= floor; start -= 30) {
     const lunch = requiresLunch({ isArrivalDay: false, isDepartureDay: false, arrivalSeconds: 0,
@@ -84,6 +89,89 @@ function earlierContexts(target: StayTarget) {
     variants.push(dailyRoadEligibility({ ...day, start, lunch }, roads, undefined, false, true, true));
   }
   return variants;
+}
+
+// Recheck a single venue with exactly the same order, commitment, road and
+// protected-arrival rules as the stay comparison. No movement or replacement.
+export function individualStayFit(context: DraftRoadContext, policy: Policy, entranceId: number,
+  deadlineMs?: number, options?: Pick<StaySearchOptions, 'maxChecks' | 'maxAssignments' | 'exploreEarlierStart'>): {
+    checks: number; assignments: number; status: StayResult['status']; reason: string;
+    detourMinutes?: number; detourKm?: number;
+  } {
+  const key = venueKey(entranceId);
+  if (policy.controls.some(c => venueKey(c.id) === key) || policy.excluded.has(key)) {
+    return { checks: 0, assignments: 0, status: 'unavailable', reason: 'This venue is already scheduled or explicitly excluded.' };
+  }
+  const stop = context.eligible.find(c => c.id === entranceId);
+  const target = { context, allowed: [entranceId], canStartEarlier: earlierAllowed(context.day) };
+  const { results, checks, assignments } = searchStay([target], policy, [key], { exploreEarlierStart: true, ...options, deadlineMs });
+  const best = results[0];
+  const reason = best.status === 'provisional' ? 'Fits individually with the saved visits and arrival margin.' :
+    best.status === 'conditional' ? 'Requires an earlier pickup. Check driver and hotel availability.' :
+    best.reasons.find(r => r.includes(' · ')) ?? best.reasons[0] ?? 'No verified fit for this day.';
+  return { status: best.status, reason, checks, assignments,
+    ...(stop && { detourMinutes: stop.detourMinutes, detourKm: stop.detourKm }) };
+}
+
+// Prefer a group that already passed the ordinary stay checks. Keep investigating
+// lower priorities when a high-priority visit would make that group impossible.
+// The result only controls button suggestions, never eligibility or approval.
+export function recommendStay(targets: StayTarget[], policy: Policy, ranked: number[], deadlineMs: number) {
+  const checks: (ReturnType<typeof individualStayFit> & { routeId: number; entranceId: number })[] = [];
+  const costs = new Map<number,number>();
+  let remainingChecks = 420, remainingAssignments = 256;
+  const available = () => remainingChecks > 0 && remainingAssignments > 0 && Date.now() < deadlineMs;
+  // Check ordinary fits across the list before spending the budget on earlier
+  // starts for high priorities that cannot fit at the saved time.
+  for (const id of ranked) {
+    for (const target of targets) {
+      const entranceId = target.allowed.find(value => venueKey(value) === id);
+      if (entranceId === undefined || !available()) continue;
+      const result = individualStayFit(target.context, policy, entranceId, deadlineMs,
+        { maxChecks: remainingChecks, maxAssignments: remainingAssignments, exploreEarlierStart: false });
+      checks.push({ routeId: target.context.day.routeId, entranceId, ...result });
+      if (result.status === 'provisional') {
+        const candidate = target.context.eligible.find(c => c.id === entranceId)!;
+        const minutes = candidate.duration! + candidate.detourMinutes;
+        costs.set(id, Math.min(costs.get(id) ?? Infinity, minutes));
+      }
+      remainingChecks -= result.checks;
+      remainingAssignments -= result.assignments;
+    }
+  }
+  const verified = [...costs.keys()];
+  const grow = (order: number[], reserve: number) => {
+    const selected = order.slice(0,1);
+    for (const id of order.slice(1)) {
+      if (selected.length === 5 || !available() || remainingChecks <= reserve || remainingAssignments <= reserve) break;
+      const trial = searchStay(targets, policy, [...selected, id], { fullGroupOnly: true,
+        maxChecks: Math.min(48, remainingChecks - reserve), maxAssignments: Math.min(24, remainingAssignments - reserve), deadlineMs });
+      remainingChecks -= trial.checks;
+      remainingAssignments -= trial.assignments;
+      if (trial.results[0].status === 'provisional') selected.push(id);
+    }
+    return selected;
+  };
+  let group = grow(verified, Math.floor(Math.min(remainingChecks,remainingAssignments)/3));
+  // A long first visit can block every other stop. Try the shorter measured
+  // visits together too, preferring priority order when coverage is the same.
+  if (group.length < Math.min(5,verified.length) && available()) {
+    const compact = grow([...verified].sort((a,b) => costs.get(a)! - costs.get(b)!), 0);
+    if (compact.length > group.length) group = compact;
+  }
+  for (const check of checks) {
+    if (!available()) break;
+    if (check.status !== 'no-fit') continue;
+    const target = targets.find(t => t.context.day.routeId === check.routeId)!;
+    if (!target.canStartEarlier) continue;
+    const conditional = individualStayFit(target.context, policy, check.entranceId, deadlineMs,
+      { maxChecks: remainingChecks, maxAssignments: remainingAssignments });
+    remainingChecks -= conditional.checks;
+    remainingAssignments -= conditional.assignments;
+    if (conditional.status === 'conditional') Object.assign(check, conditional);
+  }
+  return { recommendedFitCount: group.length,
+    recommendedIds: [...new Set([...group, ...verified, ...ranked])].slice(0, 5), checks };
 }
 
 /** All matrices are supplied once. A trial never calls routing, AI, persistence or approval. */
@@ -126,6 +214,7 @@ export function searchStay(targets: StayTarget[], policy: Policy, requested: num
   const groups = Array.from({ length: (1 << wanted.length) - 1 }, (_, i) =>
     wanted.filter((_, bit) => (i + 1) & (1 << bit))).sort((a, b) => b.length - a.length);
 
+  if (options.fullGroupOnly) groups.length = 1;
   for (const [index, included] of groups.entries()) {
     const missing = wanted.filter(id => !included.includes(id));
     // Reserve trials for every remaining subset. The full group gets extra

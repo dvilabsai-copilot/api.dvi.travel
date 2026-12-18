@@ -6,7 +6,7 @@ import type { DailyOptimizationContextService } from './daily-optimization-conte
 import type { DraftRoadContext, SavedDay } from './daily-optimization.types';
 import type { ApprovalDraft } from './itinerary-approval.service';
 import { loadAppliedItineraryDays, matchingAppliedDay, smartAddEnabled } from './itinerary-approval-state';
-import { proposedRoadShapes, proposedSmartAddRoadShapes, type RoutedLeg } from './trip-advisor-road';
+import { savedRoadShapes, type RoutedLeg } from './trip-advisor-road';
 import type { SelectionResult } from './hotspot-selection-evidence';
 import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
 
@@ -29,6 +29,21 @@ export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias
     rows[rows.indexOf(last)] = { ...last, hotspot_start_time: first.hotspot_start_time,
       hotspot_travelling_distance: (Number(first.hotspot_travelling_distance) + Number(last.hotspot_travelling_distance)).toFixed(2) };
     rows.splice(rows.indexOf(first), 1);
+  } else if (terminal.length === 2) {
+    // A legacy insert could leave the superseded hotel leg immediately
+    // before an identical drive to the new visit. Keep the actual check-in.
+    const [old, last] = terminal;
+    const i = rows.indexOf(old);
+    const drive = rows[i + 1], visit = rows[i + 2];
+    if (!old.allow_via_route && !old.allow_break_hours && drive?.item_type === 3 &&
+        !drive.allow_break_hours && !drive.allow_via_route && visit?.item_type === 4 &&
+        drive.hotspot_ID === visit.hotspot_ID && Number(old.hotspot_travelling_distance) > 0 &&
+        Number(old.hotspot_travelling_distance) === Number(drive.hotspot_travelling_distance) &&
+        minutes(old.hotspot_end_time) === minutes(drive.hotspot_start_time) &&
+        minutes(drive.hotspot_end_time) === minutes(visit.hotspot_start_time) &&
+        minutes(visit.hotspot_end_time) === minutes(last.hotspot_start_time) &&
+        !rows.slice(0, i).some(r => r.item_type === 6) &&
+        findTerminalTravelAndOvernightRows(rows.slice(i + 2), 0)) rows.splice(i, 1);
   }
   const points = new Map(day.points.map(p => [p.ref, p]));
   const pickup = minutes(rows[0].hotspot_start_time);
@@ -64,9 +79,9 @@ export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias
   return stops;
 }
 
-export function matchSavedRoadLegs(stops: Stop[], roads: RoutedLeg[] | null): (RoutedLeg | null)[] | null {
+export function matchSavedRoadLegs(stops: Stop[], roads: (RoutedLeg | null)[] | null): (RoutedLeg | null)[] | null {
   if (!roads || roads.length !== stops.length - 1) return null;
-  return roads.map((road, index) => road.km === stops[index + 1].incoming?.km ? road : null);
+  return roads.map((road, index) => road && road.km === stops[index + 1].incoming?.km ? road : null);
 }
 
 async function historicalDay(db: PrismaService, quote: string, planId: number, day: number, draft: Pick<ApprovalDraft, 'kind' | 'id'>) {
@@ -74,17 +89,28 @@ async function historicalDay(db: PrismaService, quote: string, planId: number, d
     const where = { quote_id: quote, plan_id: planId };
     const row = await db.dvi_daily_optimization_drafts.findFirst({ where: { ...where, id: draft.id }, select: { root_id: true, road_context: true } });
     const root = row?.root_id ? await db.dvi_daily_optimization_drafts.findFirst({ where: { ...where, id: row.root_id }, select: { road_context: true } }) : row;
-    return (root?.road_context as unknown as DraftRoadContext | null)?.day;
+    return { day: (root?.road_context as unknown as DraftRoadContext | null)?.day };
   }
   const row = await db.dvi_destination_planning_runs.findFirst({ where: { scope: quote, id: draft.id,
     kind: draft.kind === 'manual-fit' ? 'manual-ai-fit' : draft.kind === 'smart-add' ? 'smart-add' : 'stay' }, select: { snapshot: true } });
-  const snapshot = row?.snapshot as unknown as { context?: DraftRoadContext; days?: DraftRoadContext[] } | null;
-  return snapshot?.context?.day ?? snapshot?.days?.find(d => d.day.day === day)?.day;
+  const snapshot = row?.snapshot as unknown as { context?: DraftRoadContext; days?: DraftRoadContext[];
+    batch?: { parts: { context: DraftRoadContext }[] } } | null;
+  // The review stores one leg array per part, in draft order, not day-number order.
+  const parts = snapshot?.batch?.parts;
+  if (parts) {
+    const index = parts.findIndex(part => part.context.day.day === day);
+    return { day: parts[index]?.context.day, index };
+  }
+  return { day: snapshot?.context?.day ?? snapshot?.days?.find(d => d.day.day === day)?.day };
 }
 
-async function reviewedLegs(db: PrismaService, quote: string, reviewId: number) {
+async function reviewedLegs(db: PrismaService, quote: string, reviewId: number, index?: number) {
   const review = await db.dvi_destination_planning_runs.findFirst({ where: { id: reviewId, scope: quote, kind: 'apply-review' }, select: { snapshot: true } });
-  return (review?.snapshot as unknown as { mappedLegs?: RoutedLeg[] } | null)?.mappedLegs;
+  const mapped = (review?.snapshot as unknown as { mappedLegs?: (RoutedLeg | RoutedLeg[])[] } | null)?.mappedLegs;
+  const legs = index == null ? mapped : mapped?.[index];
+  if (Array.isArray(legs) && legs.every(leg => leg && !Array.isArray(leg) && Array.isArray(leg.coordinates))) {
+    return legs as RoutedLeg[];
+  }
 }
 
 async function matchingReviewedRoads(db: PrismaService, quote: string, planId: number, day: SavedDay,
@@ -93,12 +119,12 @@ async function matchingReviewedRoads(db: PrismaService, quote: string, planId: n
   const fit = matchingAppliedDay(applied, day.date, rows)?.manualFit;
   if (!fit) return;
   // Venue and hotel coordinates can change without changing the saved timeline.
-  const original = await historicalDay(db, quote, planId, day.day, { kind: fit.smart ? 'smart-add' : 'manual-fit', id: fit.draftId });
+  const { day: original, index } = await historicalDay(db, quote, planId, day.day, { kind: fit.smart ? 'smart-add' : 'manual-fit', id: fit.draftId });
   if (original?.routeId !== day.routeId) return;
   const prior = savedRouteStops(original, rows);
   if (prior.length !== stops.length || !stops.every(({ point }, i) => point &&
       point.lat === prior[i].point?.lat && point.lon === prior[i].point?.lon)) return;
-  const reviewed = await reviewedLegs(db, quote, fit.reviewId);
+  const reviewed = await reviewedLegs(db, quote, fit.reviewId, index);
   if (reviewed && matchSavedRoadLegs(stops, reviewed)?.every(Boolean)) return reviewed;
 }
 
@@ -106,7 +132,17 @@ export async function readLearnRouteMap(db: PrismaService, context: DailyOptimiz
   revision?: { id: number; side: 'before' | 'after' }) {
   const result = await loadLearnRouteMap(db,context,quote,number,revision);
   const name = await learnVenueNames(db,result.stops.flatMap(stop => stop.hotspotId ? [stop.hotspotId] : []));
-  return {...result,stops:result.stops.map(stop => stop.hotspotId ? {...stop,name:name(stop.hotspotId,stop.name)} : stop)};
+  const stops = result.stops.map(stop => stop.hotspotId ? {...stop,name:name(stop.hotspotId,stop.name)} : stop);
+  const missing = [...new Set(stops.filter(stop => !stop.point).map(stop => stop.name))];
+  const notes: string[] = [];
+  if ('note' in result && result.note) notes.push(result.note);
+  if (missing.length) notes.push('Verify map locations for ' + missing.join(', ') + '.');
+  if (result.legs?.some(leg => !leg)) notes.push('Some driving segments are unavailable. Only verified segments are drawn.');
+  if (result.legs?.some((leg, i) => {
+    const km = stops[i + 1]?.incoming?.km;
+    return leg && km != null && Math.abs(leg.km - km) >= 50;
+  })) notes.push('At least one road estimate differs from the saved drive by 50 km or more. Check the route and stop locations.');
+  return { stops, legs:result.legs, ...(notes.length && { note: notes.join(' ') }) };
 }
 
 async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationContextService, quote: string, number: number,
@@ -126,18 +162,19 @@ async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationCo
       const day = (latest?.result as unknown as SelectionResult | null)?.days.find(d => d.day === number);
       if (latest?.id !== revision.id || !day?.previous) throw new NotFoundException('Saved route history unavailable.');
       const stops = (revision.side === 'before' ? day.previous : day.current).stops;
-      const legs = await proposedRoadShapes(stops.map(stop => stop.point), undefined, true);
-      return { stops, legs: matchSavedRoadLegs(stops, legs)?.map((leg,i) => leg ?? { ...legs![i], estimated: true }) ?? null };
+      const legs = await savedRoadShapes(stops.map(stop => stop.point), false);
+      return { stops, legs: matchSavedRoadLegs(stops, legs)?.map((leg,i) => leg ?? estimate(legs?.[i])) ?? null };
     }
     const request = run?.request as unknown as { draft?: ApprovalDraft; reviewId?: number } | null;
     const snapshot = run?.snapshot as unknown as { before: RebuildRows; after: RebuildRows } | null;
-    const day = request?.draft && await historicalDay(db, quote, plan.itinerary_plan_ID, number, request.draft);
+    const original = request?.draft && await historicalDay(db, quote, plan.itinerary_plan_ID, number, request.draft);
+    const day = original?.day;
     if (!day || day.day !== number || !snapshot?.[revision.side]?.timeline) throw new NotFoundException('Saved route history unavailable.');
     estimateBefore = revision.side === 'before' && request.draft.kind === 'smart-add';
     const rows = snapshot[revision.side].timeline.filter(row => row.itinerary_route_ID === day.routeId);
     stops = savedRouteStops(day, rows);
     if (revision.side === 'after' && (request?.draft?.kind === 'manual-fit' || request?.draft?.kind === 'smart-add') && request.reviewId) {
-      savedRoads = await reviewedLegs(db, quote, request.reviewId);
+      savedRoads = await reviewedLegs(db, quote, request.reviewId, original.index);
     } else if (revision.side === 'before' && (request?.draft?.kind === 'manual-fit' || request?.draft?.kind === 'smart-add')) {
       // Reconstruct which review was active before this edit, excluding later edits and rollbacks.
       savedRoads = await matchingReviewedRoads(db, quote, plan.itinerary_plan_ID, day, rows, stops, revision.id);
@@ -145,6 +182,9 @@ async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationCo
   } else {
     const { planId, day } = await context.load(quote, number);
     const rows = await db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId, itinerary_route_ID: day.routeId, deleted: 0, status: 1 } });
+    if (rows.length && rows.every(row => row.item_type === 3 && row.allow_break_hours && !row.allow_via_route)) {
+      return { stops: [] as Stop[], legs: null, note: 'Only breaks are saved for this day. There is no scheduled drive to map.' };
+    }
     stops = savedRouteStops(day, rows);
     savedRoads = await matchingReviewedRoads(db, quote, planId, day, rows, stops);
   }
@@ -153,11 +193,15 @@ async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationCo
   const current = !revision && smartAddEnabled();
   const points = stops.map(stop => stop.point);
   const legs = savedRoads?.length === stops.length - 1 ? savedRoads :
-    current ? await proposedSmartAddRoadShapes(points) : await proposedRoadShapes(points, undefined, true);
+    await savedRoadShapes(points, current);
   const matched = matchSavedRoadLegs(stops, legs);
   // Archived Smart Add runs saved stops and distances, but may lack the older road polylines.
   if ((estimateBefore || current) && legs?.length === stops.length - 1 && matched) {
-    return { stops, legs: matched.map((leg, i) => leg ?? { ...legs[i], estimated: true }) };
+    return { stops, legs: matched.map((leg, i) => leg ?? estimate(legs[i])) };
   }
   return { stops, legs: matched };
+}
+
+function estimate(leg?: RoutedLeg | null) {
+  return leg ? { ...leg, estimated: true } : null;
 }

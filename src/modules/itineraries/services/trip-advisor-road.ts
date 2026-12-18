@@ -137,7 +137,40 @@ export function proposedSmartAddRoadShapes(points: (TripPoint | null)[], request
   return routeShapes(points, [...new Set(routes)], request);
 }
 
-async function routeShapes(points: (TripPoint | null)[], routes: string[], request: typeof fetch) {
+// Saved maps can display independent sections. Never use this for a proposed
+// schedule: approval requires a complete route through every required stop.
+export async function savedRoadShapes(points: (TripPoint | null)[], smart: boolean, request: typeof fetch = fetch) {
+  if (points.length < 2 || points.length > 60) return null;
+  const dedicated = sightseeingRouteEndpoint();
+  const routes = dedicated ? [dedicated, ...(smart ? defaultRouteEndpoints() : [])] : defaultRouteEndpoints();
+  const result = Array<RoutedLeg | null>(points.length - 1).fill(null);
+  // Never join the stops on opposite sides of an unresolved waypoint.
+  const pending: [number, number][] = [];
+  let start = 0;
+  for (let i = 0; i <= points.length; i++) {
+    const p = points[i];
+    if (p && tripPoint(p.lat, p.lon)) continue;
+    if (i - start >= 2) pending.push([start, i]);
+    start = i + 1;
+  }
+  // Bound follow-up work even for old, heavily fragmented quotes.
+  for (let i = 0; i < pending.length && i < 5; i++) {
+    const [from, to] = pending[i];
+    let missing: number | undefined;
+    const shapes = await routeShapes(points.slice(from, to), [...new Set(routes)], request,
+      index => { missing ??= index; });
+    if (shapes) result.splice(from, shapes.length, ...shapes);
+    else if (missing !== undefined && missing >= 0 && from + missing < to) {
+      const gap = from + missing;
+      if (gap - from >= 2) pending.push([from, gap]);
+      if (to - gap > 2) pending.push([gap + 1, to]);
+    }
+  }
+  return result.some(Boolean) ? result : null;
+}
+
+async function routeShapes(points: (TripPoint | null)[], routes: string[], request: typeof fetch,
+  onNoSegment?: (index: number) => void) {
   if (points.length < 2 || points.length > 60 || points.some(p => !p || !tripPoint(p.lat, p.lon))) return null;
   const coordinates = points.map(p => `${p!.lon.toFixed(6)},${p!.lat.toFixed(6)}`).join(';');
   const params = new URLSearchParams({ overview: 'false', steps: 'true', geometries: 'geojson',
@@ -146,6 +179,12 @@ async function routeShapes(points: (TripPoint | null)[], routes: string[], reque
     try {
       const response = await request(`${route}/${coordinates}?${params}`,
         { signal: AbortSignal.timeout(6500), redirect: 'error' });
+      if (onNoSegment && response.status === 400) {
+        const failure = await response.json();
+        const bad = failure?.code === 'NoSegment' && failure.message?.match(/matching segment for coordinate (\d+)$/);
+        if (bad) onNoSegment(Number(bad[1]));
+        continue;
+      }
       if (!response.ok) continue;
       const payload = await response.json();
       const legs: RouteLeg[] = payload.routes?.[0]?.legs;

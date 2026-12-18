@@ -29,6 +29,14 @@ test('stay includes arrival and departure but never jumps a date, city break or 
 });
 
 function fixture(t: TestContext) {
+  // Discovery now checks the shortlist against a measured matrix. Never call a
+  // real routing provider for these synthetic locations.
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const length = url.split('?')[0].split(';').length;
+    assert.ok(length <= 60);
+    const values = Array.from({length}, (_,i) => Array.from({length}, (_,j) => i === j ? 0 : 300));
+    return {ok:true, json:async () => ({code:'Ok', durations:values, distances:values})};
+  });
   const env = process.env;
   t.after(() => { process.env = env; });
   process.env = { ...env, NODE_ENV: 'production', BASE_URL: 'https://staging.dvi.travel',
@@ -106,6 +114,11 @@ test('40 venues minus six visits leaves 34, including beyond the routing shortli
   assert.equal(JSON.stringify(result).match(/"(entry|parking|prices|snapshot)":/), null);
   assert.equal(result.actions.confirm, false);
   assert.equal(result.recommendedIds.length, 5);
+  assert.deepEqual(result.candidates.slice(0, 5).map(c => c.id),result.recommendedIds);
+  assert.ok(result.candidates.some(c => c.availability.some(a => 'detourMinutes' in a && Number.isFinite(a.detourMinutes))));
+  const repeated = await read({ sessionId: result.sessionId, limit: 50 });
+  assert.deepEqual(repeated.recommendedIds, result.recommendedIds);
+  assert.deepEqual(repeated.candidates, result.candidates);
   assert.equal(new Set(result.candidates.map(c => c.id)).size, 34);
   const venue = (id: number) => result.candidates.find(c => c.id === id)!;
   assert.deepEqual(venue(7).gallery, ['entrance.jpg']);
@@ -222,4 +235,21 @@ test('V2 requires both flags, direct access and current scope. Never accepts cli
   trip.planId = 45;
   await assert.rejects(read(), ConflictException);
   assert.equal(runs.length, 0);
+});
+
+test('QA display tags and fixture exclusions leave genuine names and saved identities intact', async () => {
+  const { sightseeingDisplayName, excludedSightseeingFixtures, learnVenueNames } =
+    await import('../src/modules/itineraries/services/sightseeing-venue-identity');
+  const prior = process.env.DVI_SIGHTSEEING_EXCLUDED_FIXTURES;
+  try {
+    process.env.DVI_SIGHTSEEING_EXCLUDED_FIXTURES = '1,2, 2, -7,0,34x,9999999999999999999';
+    assert.deepEqual(excludedSightseeingFixtures(), [1,2]);
+    assert.equal(sightseeingDisplayName('Gallery [QA Fit Here]'), 'Gallery');
+    assert.equal(sightseeingDisplayName('Gallery [East gate]'), 'Gallery [East gate]');
+    const display = await learnVenueNames({} as never, []);
+    assert.equal(display(1, 'Saved visit [QA Demo]'), 'Saved visit');
+  } finally {
+    if (prior == null) delete process.env.DVI_SIGHTSEEING_EXCLUDED_FIXTURES;
+    else process.env.DVI_SIGHTSEEING_EXCLUDED_FIXTURES = prior;
+  }
 });

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { matchSavedRoadLegs, readLearnRouteMap, savedRouteStops } from '../src/modules/itineraries/services/learn-route-map';
 import { approvedTimelineHash } from '../src/modules/itineraries/services/itinerary-approval-state';
+import { savedRoadShapes, proposedSmartAddRoadShapes } from '../src/modules/itineraries/services/trip-advisor-road';
+import { conflictingSupplierLocation } from '../src/modules/itineraries/services/trip-advisor-context';
 
 test('matches drives by scheduled time even with repeated order numbers and lunch before a manual visit', () => {
   const day = { routeId: 1, route: { from: 'Airport', to: 'Hotel' }, points: [{ ref: 'h3', name: 'Beach', point: null }], vias: [] } as any;
@@ -152,4 +154,83 @@ test('Learn draws current estimates without replacing saved distances', async t 
   assert.equal((result.legs![1] as any).estimated,true);
   day.points.pop();
   assert.equal((await readLearnRouteMap(db,context,'QA',1)).legs,null);
+});
+
+test('missing pins and OSRM NoSegment leave only their adjacent saved drives empty', async () => {
+  const pins = [1,2,3,4,5].map(lat => ({lat,lon:75}));
+  const request = (async (url: string) => {
+    const points = new URL(url).pathname.split('/').at(-1)!.split(';').map(p => p.split(',').map(Number));
+    if (points.length === 5) return { ok: false, status: 400,
+      json: async () => ({ code: 'NoSegment', message: 'Could not find a matching segment for coordinate 2' }) };
+    const legs = points.slice(1).map((b, i) => ({distance: 200, duration: 300,
+      steps:[{ geometry:{type:'LineString', coordinates:[points[i],b]} }]}));
+    return { ok:true, status:200, json:async()=>({code:'Ok',routes:[{legs}]}) };
+  }) as any;
+  for (const middle of [null, pins[2]]) {
+    const input = [pins[0],pins[1],middle,pins[3],pins[4]];
+    const actual = await savedRoadShapes(input, true, request);
+    assert.deepEqual(actual?.map(r => r?.coordinates ?? null), [[[75,1],[75,2]],null,null,[[75,4],[75,5]]]);
+    assert.equal(await proposedSmartAddRoadShapes(input,request), null);
+  }
+  assert.equal(await savedRoadShapes([pins[0],null,pins[1]], false,request),null);
+});
+
+test('a legacy duplicate hotel leg before a newly inserted visit is not another destination', () => {
+  const day = { routeId: 1, route: { from:'Hyderabad',to:'Hyderabad' }, vias:[],points:[] } as any;
+  const rows = [[5,540,605,0,61.67],[3,605,615,194,61.67],[4,615,1095,194,0],[5,1095,1218,0,52.58],[6,1218,1218,0,0]]
+    .map(([item_type,a,b,hotspot_ID,km])=>({ item_type,hotspot_ID,itinerary_route_ID:1,status:1,deleted:0,
+      hotspot_start_time:new Date(a*60000),hotspot_end_time:new Date(b*60000),hotspot_travelling_distance:km }));
+  const original = structuredClone(rows);
+  const stops = savedRouteStops(day,rows as any);
+  assert.deepEqual(stops.map(s=>s.kind),['start','visit','end']);
+  assert.deepEqual(stops.map(s=>s.incoming?.km),[undefined,61.67,52.58]);
+  assert.deepEqual(rows,original);
+  rows[0].hotspot_travelling_distance = 5;
+  assert.equal(savedRouteStops(day,rows as any).length,4);
+});
+
+test('supplier city conflicts require both a city mismatch and a distant point', () => {
+  const hotel = {lat:21.05426,lon:86.49271};
+  const town = {lat:11.3971,lon:79.7005};
+  assert(conflictingSupplierLocation(hotel,'Bhadrak',town,'Chidambaram, Bus Stand'));
+  assert(!conflictingSupplierLocation(hotel,'Bhadrak',town,'Bhadrak, Bus Stand'));
+  assert(!conflictingSupplierLocation(town,'Alternative spelling',town,'Chidambaram'));
+  assert(!conflictingSupplierLocation(hotel,'Bhadrak',null,'Chidambaram'));
+});
+
+test('a break-only standby day has no invented journey', async () => {
+  const db = { dvi_itinerary_route_hotspot_details:{ findMany:async()=>[{item_type:3,allow_break_hours:1}] } };
+  const context = {load:async()=>({planId:2,day:{routeId:9}})};
+  const result = await readLearnRouteMap(db as any,context as any,'Q',1);
+  assert.deepEqual(result.stops,[]);
+  assert.match(result.note!, /Only breaks/);
+  assert.equal(result.legs,null);
+});
+
+test('Smart Add uses the approved geometry of the requested batch part, including after reload', async t => {
+  const prior = process.env.BASE_URL;
+  process.env.BASE_URL = 'https://staging.dvi.travel';
+  t.after(() => { if (prior === undefined) delete process.env.BASE_URL; else process.env.BASE_URL = prior; });
+  const request = t.mock.method(globalThis,'fetch',async()=>{ throw Error('Unexpected map refresh'); });
+  const day = { day:4, routeId:55, date:'2027-02-12', route:{from:'A',to:'B'}, vias:[],
+    points:['start','end'].map((ref,i)=>({ref,name:ref,point:{lat:8+i,lon:77}})) };
+  const other = { ...day, day:2,routeId:22 };
+  const timeline = [{item_type:5,itinerary_route_ID:55,route_hotspot_ID:1,status:1,deleted:0,hotspot_ID:0,
+    hotspot_start_time:new Date(540*60000),hotspot_end_time:new Date(555*60000),hotspot_travelling_distance:'11.50'}];
+  const right = [{km:11.5,minutes:15,coordinates:[[77,8],[77,9]]}];
+  const applied = { id:123,kind:'apply',request:{planId:2,reviewId:13,draft:{kind:'smart-add',id:45}},
+    snapshot:{after:{timeline}},result:{days:[{date:day.date,routeId:55,timelineHash:approvedTimelineHash(timeline),roadKm:11.5}]} };
+  const db = { dvi_itinerary_plan_details:{findFirst:async()=>({itinerary_plan_ID:2})},
+    dvi_itinerary_route_hotspot_details:{findMany:async()=>timeline},
+    dvi_destination_planning_runs:{findMany:async()=>[applied],findFirst:async({where}:any)=>{
+      if(where.kind==='apply')return applied;
+      if(where.kind==='smart-add')return {snapshot:{context:{day:other},batch:{parts:[other,day].map(d=>({context:{day:d}}))}}};
+      if(where.kind==='apply-review')return {snapshot:{mappedLegs:[[{...right[0],minutes:20}],right]}};
+      return null;
+    }} };
+  const context = {load:async()=>({planId:2,day})};
+  const read = (revision?:{id:number;side:'after'}) => readLearnRouteMap(db as any,context as any,'QA',4,revision);
+  assert.deepEqual((await read({id:123,side:'after'})).legs,right);
+  assert.deepEqual((await read()).legs,right);
+  assert.equal(request.mock.callCount(),0);
 });
