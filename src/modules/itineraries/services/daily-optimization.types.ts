@@ -79,7 +79,7 @@ export type ReuseProfile = {
   departureKind: SavedDay['departureKind'];
   lunch: boolean;
 };
-export type DraftRoads = { refs: string[]; matrix: (RoadLeg | null)[][] } | null;
+export type DraftRoads = { graph?: string; refs: string[]; matrix: (RoadLeg | null)[][] } | null;
 export type DraftRoadContext = { day: SavedDay; roads: DraftRoads; eligible: EligibleStop[];
   detour?: { minutes: number; km: number; limitMinutes: number; limitKm: number };
   approval?: { baseline: string; prices: string; preferredIds: number[] };

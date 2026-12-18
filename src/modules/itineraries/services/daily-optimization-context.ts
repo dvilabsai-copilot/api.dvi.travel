@@ -26,7 +26,8 @@ export function readSightseeingCatalogue(db: Prisma.TransactionClient) {
   } }).then(rows => rows.map(row => row.hotspot_name?.includes('[QA ')
     ? { ...row, hotspot_name: sightseeingDisplayName(row.hotspot_name) } : row));
 }
-type Discovery = { catalogue: Awaited<ReturnType<typeof readSightseeingCatalogue>>; restrictions: VenueRestrictions };
+export type RoadDiscovery = {code: 'ROAD_CORRIDOR' | 'ROAD_UNAVAILABLE'; matched:number; outside:number; outsideCode:'OUTSIDE_CORRIDOR'};
+type Discovery = { deadlineMs?:number; catalogue: Awaited<ReturnType<typeof readSightseeingCatalogue>>; restrictions: VenueRestrictions };
 const clock = (value: Date | null | undefined) => value instanceof Date
   ? value.getUTCHours() * 60 + value.getUTCMinutes() : null;
 const wallClock = (value: string | null | undefined) => value ? Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5)) : null;
@@ -88,7 +89,7 @@ export class DailyOptimizationContextService {
     days: ReadonlySet<number>; explainShortlist?: boolean; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
   }, explicitManualHotspotId?: number, preserveSavedVisits = false,
     sharedTrip?: Awaited<ReturnType<TripAdvisorContextService['load']>>, moving: readonly number[] = [],
-    discovery?: Discovery, corridor?: boolean | readonly number[]): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile; inventory?: Candidate[]; hotelFreeImport?: boolean }> {
+    discovery?: Discovery, corridor?: boolean | readonly number[]): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile; inventory?: Candidate[]; corridorGraph?:string; roadDiscovery?:RoadDiscovery; hotelFreeImport?: boolean }> {
     const { planId, context, endpointSources } = stay?.trip ?? sharedTrip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
     const evidence = endpointSources[number - 1];
@@ -267,8 +268,9 @@ export class DailyOptimizationContextService {
     const exploreRoad = !!corridor && !houseboat && !blockers.length && !explicitRoute &&
       key(facts.from) !== key(facts.to) && anchors.length === routeVias.length + 2 &&
       distanceFromRoute(anchors[0], [anchors.at(-1)!]) > 7;
-    const distance = exploreRoad && corridor === true ? await routeCorridor(anchors) : undefined;
+    const distance = exploreRoad && corridor === true ? await routeCorridor(anchors,discovery?.deadlineMs) : undefined;
     if (exploreRoad && corridor === true && !distance) warnings.push('Road corridor unavailable. Showing only known route matches.');
+    let outside = 0;
     const corridorMatches = new Set<number>();
     const ranked = houseboat || vehicle === 'standby' || vehicle === 'unavailable' ? [] : [...pool.candidateMap.values()]
       .flatMap(candidate => {
@@ -277,6 +279,7 @@ export class DailyOptimizationContextService {
         const nearRoad = exploreRoad && !candidate.membership.length && !savedIds.has(candidate.hotspotId);
         if (corridor && explicitRoute && !candidate.membership.length && !savedIds.has(candidate.hotspotId)) return [];
         const offset = nearRoad ? (distance?.(point) ?? Infinity) : anchors.length ? distanceFromRoute(point, anchors) : Infinity;
+        if (nearRoad && distance && offset > 7) outside++;
         if (nearRoad && (offset <= 7 || (Array.isArray(corridor) && corridor.includes(candidate.hotspotId)))) {
           corridorMatches.add(candidate.hotspotId);
         }
@@ -410,6 +413,10 @@ export class DailyOptimizationContextService {
     if (!discovery) return { planId, profile, day,
       ...(route.location_id === 0n && !facts.pickupHotel && !facts.selectedHotel && { hotelFreeImport: true }) };
     const routing = new Set(ids);
-    return { planId, profile, inventory: day.candidates, day: { ...day, candidates: day.candidates.filter(c => routing.has(c.id)) } };
+    const roadDiscovery: RoadDiscovery | undefined = exploreRoad && corridor === true ? {
+      code: distance ? 'ROAD_CORRIDOR' : 'ROAD_UNAVAILABLE',
+      matched: corridorMatches.size, outside, outsideCode:'OUTSIDE_CORRIDOR',
+    } : undefined;
+    return { planId, profile, roadDiscovery, corridorGraph:distance?.graph, inventory: day.candidates, day: { ...day, candidates: day.candidates.filter(c => routing.has(c.id)) } };
   }
 }

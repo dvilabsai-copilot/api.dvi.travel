@@ -6,6 +6,7 @@ import { MAX_DRAFT_STOPS, type DraftRoadContext, type SavedDay } from './daily-o
 import { createDailyScheduleEvaluator, validateDailyDraft } from './daily-optimization-scheduler';
 import { venueKey } from './smart-add-remaining';
 import { commitmentConflict, flexible } from './smart-add-planner';
+import { skippedDecision } from './sightseeing-skip-evidence';
 import type { SelectionInput } from './hotspot-selection-evidence';
 import type { protectedItineraryState } from './itinerary-approval-state';
 import { tripRules, protectedDeadline } from './whole-trip-policy';
@@ -192,13 +193,18 @@ export function arrangementEvidence(batch: Batch, actor: number, policy: Policy,
             routeId:day.routeId,date:day.date,detour,maxKm:policy.rules.maxKm,
             arrival:validation.proposed!.arrival,target:validation.policy.target,from:from?.context.day.day})}}];
     });
-    const rejected = [...day.candidates,...(day.skippedBeforeRouting??[])].flatMap(c=>{
+    const rejected: SelectionInput['days'][number]['rejected'] = [...day.candidates,...(day.skippedBeforeRouting??[])].flatMap(c=>{
       if (selected.some(s=>venueKey(s.id)===venueKey(c.id))) return [];
       const to = parts.find(p=>p.added.includes(c.id));
       const reason = removed.includes(c.id) ? (to ? 'Moved to Day '+to.context.day.day+' by request.' :
         'Approved replacement to fit '+added.map(id=>day.candidates.find(v=>v.id===id)?.name).join(', ')+'.') :
         context.ineligible.find(v=>v.id===c.id)?.reason ?? ('reason' in c ? c.reason : 'Outside the requested group. Only chosen visits were added.');
-      return [{id:c.id,name:c.name,reason}];
+      const row = {id:c.id,name:c.name,reason};
+      if (!stay) return [row];
+      const code = removed.includes(c.id) ? (to ? 'MOVED' : 'REPLACED') :
+        context.eligible.some(v=>v.id===c.id) ? 'NOT_REQUESTED' : undefined;
+      return [skippedDecision(context,row,code,{optionId:stay.consent.optionId,
+        target:validation.policy.target, ...(to && {toDay:to.context.day.day,fromDay:day.day})})];
     });
     for (const omitted of stay?.omitted ?? []) {
       const row = rejected.find(r => venueKey(r.id) === omitted.id);
@@ -206,8 +212,11 @@ export function arrangementEvidence(batch: Batch, actor: number, policy: Policy,
         row && !row.reason.startsWith('Outside the requested group') ? row.reason : '';
       const reason = 'The approved combination included ' + stay!.consent.included.length + ' of ' +
         stay!.request.requestedIds.length + ' requests and left this visit out.' + (detail ? ' ' + detail : '');
-      if (row) row.reason = reason;
-      else rejected.push({...omitted,reason});
+      const decision = skippedDecision(context,{...omitted,reason,id:row?.id ?? omitted.id},
+        omitted.reasonCode ?? 'REQUEST_OMITTED', {optionId:stay!.consent.optionId,
+          target:validation.policy.target, requested:stay!.request.requestedIds,included:stay!.consent.included});
+      if (row) Object.assign(row,decision);
+      else rejected.push(decision);
     }
     return {day:day.day,selected,rejected};
   })};

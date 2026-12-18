@@ -354,6 +354,10 @@ test('Learn rechecks use the protected V2 day and never promise unavailable driv
   const rows = checked([]);
   assert.deepEqual(rows.map(c=>c.id),[3,4,5,6,7,8]);
   assert.match(rows[0].reason,/Fits individually/);
+  assert.deepEqual(rows.map(r => r.reasonCode), ['FITS_ALONE','OTHER_DAY','CLOSED','RESERVED','PIN','EXCLUDED']);
+  assert.deepEqual(rows[1].evidence?.scheduledDays,[3]);
+  assert.equal(rows[2].evidence?.hours,'closed');
+  assert.equal(checked([],false)[0].reasonCode,'ROAD_UNAVAILABLE');
   assert.equal(rows[1].reason,'Already scheduled on Day 3.');
   assert.match(rows[2].reason,/Closed/);
   assert.match(rows[3].reason,/reserved/);
@@ -394,6 +398,12 @@ test('approved stay evidence records the actual window, route detour and omitted
   assert.deepEqual(stop.evidence?.hours,{date:day.date,source:'master',windows:day.candidates[2].windows});
   assert.deepEqual(stop.evidence?.detour,{minutes:8,km:3});
   assert.match(approval.rejected.find(v=>v.id===4)!.reason,/1 of 2.*earlier pickup/);
+  const omitted = approval.rejected.find(v=>v.id===4)!;
+  assert.equal(omitted.reasonCode,'REQUEST_OMITTED');
+  assert.equal(omitted.evidence?.date,day.date);
+  assert.deepEqual(omitted.evidence?.included,[3]);
+  assert.deepEqual(omitted.evidence?.requested,[3,4]);
+  assert.equal(omitted.evidence?.optionId,'2-1');
 });
 
 test('skip checks require staging, quote access, a direct authenticated actor and a valid day', async t => {

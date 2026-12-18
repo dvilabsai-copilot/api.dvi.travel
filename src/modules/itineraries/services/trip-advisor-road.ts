@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export type TripPoint = { lat: number; lon: number };
 export type RoadLeg = [minutes: number, kilometres: number];
 
@@ -51,11 +53,18 @@ function sightseeingRouteEndpoint(): string | undefined {
   return endpoint && /^https?:\/\/[^/?#]+\/.*route\/v1\/[^/?#]+$/.test(endpoint) ? endpoint : undefined;
 }
 
+// Persist only an opaque identity. A replay must resolve to the same configured
+// provider and profile, never a caller-supplied URL or another fallback graph.
+function stayProviders() {
+  return roadTableEndpoints().map(table => ({ table, graph: createHash('sha256').update(table).digest('hex') }));
+}
+export const stayRoadGraphs = () => stayProviders().map(p => p.graph);
+
 export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof fetch = fetch, maxSnapMetres?: number,
-  useSchedulingGraph = false, optionalPointIndexes?: ReadonlySet<number>): Promise<(RoadLeg | null)[][] | null> {
+  useSchedulingGraph = false, optionalPointIndexes?: ReadonlySet<number>, graph?: string): Promise<(RoadLeg | null)[][] | null> {
   if (points.length < 2 || points.length > 60) return null;
   const dedicated = useSchedulingGraph ? sightseeingRouteEndpoint() : undefined;
-  const tables = dedicated ? [dedicated.replace('/route/v1/', '/table/v1/')] : roadTableEndpoints();
+  const tables = graph ? stayProviders().filter(p => p.graph === graph).map(p => p.table) : dedicated ? [dedicated.replace('/route/v1/', '/table/v1/')] : roadTableEndpoints();
   const mayOmitPoint = Boolean(dedicated || optionalPointIndexes?.size);
   const attempts = mayOmitPoint ? 4 : 1;
   for (const table of tables) {
@@ -130,7 +139,9 @@ export function proposedRoadShapes(points: (TripPoint | null)[], request: typeof
 }
 
 /** Smart Add checks the sightseeing graph first and can fall back to the general directions providers. */
-export function proposedSmartAddRoadShapes(points: (TripPoint | null)[], request: typeof fetch = fetch) {
+export function proposedSmartAddRoadShapes(points: (TripPoint | null)[], request: typeof fetch = fetch, graph?: string) {
+  if (graph) return routeShapes(points, stayProviders().filter(p => p.graph === graph)
+    .map(p => p.table.replace('/table/v1/', '/route/v1/')), request);
   const dedicated = sightseeingRouteEndpoint();
   const routes = defaultRouteEndpoints();
   if (dedicated) routes.unshift(dedicated);

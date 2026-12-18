@@ -26,7 +26,7 @@ test('stay includes arrival and departure but never jumps a date, city break or 
   assert.deepEqual(stayIndexes([route(1), route(3)], 1, 'stay'), [1]);
   assert.deepEqual(stayIndexes([route(1), route(2, 'Kochi')], 0, 'stay'), [0]);
   assert.throws(() => stayIndexes([], 0, 'stay'), ConflictException);
-  assert.throws(() => stayIndexes(Array.from({ length: 13 }, (_, i) => route(i + 1)), 0, 'stay'), BadRequestException);
+  assert.deepEqual(stayIndexes(Array.from({ length: 15 }, (_, i) => route(i + 1)), 12, 'stay'), Array.from({ length: 15 }, (_,i) => i));
 });
 
 function fixture(t: TestContext) {

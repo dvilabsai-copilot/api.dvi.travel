@@ -20,7 +20,7 @@ export type Consent = { optionId: string; included: number[]; moves: { rowId: nu
 type Prepared = Awaited<ReturnType<typeof prepareStay>>;
 export type StayProof = {
   consent: Consent; sessionId: number; request: StayRequest; preferred: number[];
-  omitted: { id: number; name: string; reason: string }[];
+  omitted: { id: number; name: string; reason: string; reasonCode?:string }[];
 };
 const stale = () => new ConflictException('The stay or selection changed. Compare the options again.');
 const round = (value: number) => Math.round(value * 100) / 100;
@@ -64,10 +64,19 @@ export function omissionReason(included: number[], id: number, name: string, res
   return test.reasons[0] ?? 'No verified order was found for this group plus the extra visit.';
 }
 
+export const stayReasonCode = (result: StayResult) => ({
+  provisional:'TRIAL', conditional:'EARLIER_START', limited:'SEARCH_LIMIT',
+  unavailable:'ROAD_UNAVAILABLE', 'no-fit':'NO_FIT',
+} as const)[result.status];
+
 function omissions(result: Pick<StayResult, 'missing' | 'included'>, stay: Prepared, evidence: StayResult[]) {
   return result.missing.map(id => {
     const name = stay.all.find(v => v.id === id)!.name;
-    return { id, name, reason: omissionReason(result.included, id, name, evidence) };
+    const larger = evidence.find(e => e.included.length === result.included.length + 1 &&
+      e.included.includes(id) && result.included.every(key => e.included.includes(key)));
+    const reasonCode = !larger || (larger.limited && !larger.batch) ? 'SEARCH_LIMIT' :
+      larger.status === 'provisional' ? 'LARGER_OPTION' : stayReasonCode(larger);
+    return { id, name, reasonCode, reason: omissionReason(result.included, id, name, evidence) };
   });
 }
 
@@ -111,8 +120,8 @@ function summarize(result: StayResult, stay: Prepared, optionId: string, evidenc
   const omitted = omissions(result, stay, evidence);
   return { optionId, included: result.included, missing: result.missing, moves, removed, days, reasons,
     retained: existing.length - removed.length, km: km.total, minutes: time.total,
-    deltaKm: km.delta, deltaMinutes: time.delta, status: result.status === 'provisional' ? 'trial' :
-      result.status === 'no-fit' ? 'unavailable' : result.status, omitted };
+    deltaKm: km.delta, deltaMinutes: time.delta, status: result.status === 'provisional' ? 'trial' : result.status,
+    limited:result.limited, reasonCode:stayReasonCode(result), variant:result.variant, omitted };
 }
 
 // Store one copy of each directed road table for the entire comparison. A review
@@ -144,11 +153,11 @@ export async function compareStay(db: Prisma.TransactionClient, contexts: DailyO
     if (d.protectedBy.length) continue;
     const allowed = wanted.flatMap(v => v.routes.filter(r => r.routeId === d.routeId).map(r => r.entranceId));
     if (!allowed.length && !movable.length) continue;
-    const corridor = snapshot.corridors.find(c => c.route === d.routeId)!.ids;
+    const {ids:corridor,graph} = snapshot.corridors.find(c => c.route === d.routeId)!;
     const input = await contexts.load(quote,d.day,undefined,preferred,undefined,undefined,true,trip,preferred,undefined,corridor);
     if (input.planId !== scope.planId || input.day.routeId !== d.routeId || input.day.date !== d.date) throw stale();
     const day = tripDay(input.day,policy.rules);
-    const context = await loadDailyRoadContext(day,false,{smartAdd:true,explainAll:true});
+    const context = await loadDailyRoadContext(day,false,{smartAdd:true,explainAll:true,stayGraph:graph ?? 'auto',deadlineMs:until});
     targets.push({ context, allowed: [...allowed,...movable.filter(id => !d.controls.some(c => c.id === id))],
       canStartEarlier: earlierAllowed(day) });
     if (Date.now() >= until) break;
@@ -166,7 +175,7 @@ export async function compareStay(db: Prisma.TransactionClient, contexts: DailyO
   const options = results.map((r,i) => summarize(r,stay,optionName(run.id,i),results));
   const rank = (status: string) => status === 'trial' ? 0 : status === 'conditional' ? 1 : 2;
   options.sort((a,b) => rank(a.status) - rank(b.status) || b.included.length - a.included.length ||
-    a.removed.length - b.removed.length || a.moves.length - b.moves.length ||
+    Number(!!a.variant) - Number(!!b.variant) || a.removed.length - b.removed.length || a.moves.length - b.moves.length ||
     (a.minutes ?? Infinity) - (b.minutes ?? Infinity));
   return { requestVersion: request.requestVersion, requestedIds: request.requestedIds, limited, checks, assignments, options };
 }

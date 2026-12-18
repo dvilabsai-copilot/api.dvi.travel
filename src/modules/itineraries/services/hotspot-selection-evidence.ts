@@ -1,3 +1,4 @@
+import type { SkipDecision } from './sightseeing-skip-evidence';
 import type { Prisma } from '@prisma/client';
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { approvalHash } from './itinerary-approval-state';
@@ -12,7 +13,7 @@ type Decision = { id: number; reason: string; source?: string; score?: number; l
 export type SelectionInput = {
   source: string; version: string; actor: number;
   regeneratedDays?: number[];
-  days: { day: number; selected: Decision[]; rejected: { id: number; name: string; reason: string }[] }[];
+  days: { day: number; selected: Decision[]; rejected: SkipDecision[] }[];
 };
 const active = { deleted: 0, status: 1 };
 const time = (value: Date | null) => value == null ? null : Math.floor(approvedWallClock(value));
@@ -212,8 +213,12 @@ export function recordMoves(before: SelectionSnapshot, days: SelectionDay[]) {
     visit.evidence = {...visit.evidence,basis:'Kept the visit previously moved from Day ' + from.day + '.',
       movement:{from:from.day,to:day.day,oldArrival,arrival,wait,remaining}};
     const omitted = from.rejected.find(r => venueId(r.id) === venue);
-    if (omitted) omitted.reason = reason;
-    else from.rejected.push({id:stop.hotspotId!,name:stop.name,reason});
+    if (omitted) {
+      omitted.reason = reason;
+      omitted.reasonCode = 'MOVED';
+      omitted.evidence = {...omitted.evidence, fromDay:from.day,toDay:day.day};
+    }
+    else from.rejected.push({id:stop.hotspotId!,name:stop.name,reason,reasonCode:'MOVED',evidence:{fromDay:from.day,toDay:day.day}});
   }
 }
 
@@ -248,8 +253,10 @@ async function unchangedDecisions(tx: Tx, rows: Row[], before: SelectionSnapshot
       const scheduled = elsewhere(after,r.id);
       if (scheduled === elsewhere(before,r.id)) return r;
       const refreshed = input.days.find(d => d.day === current.day)?.rejected.find(v => venueId(v.id) === venueId(r.id));
-      return {...r,reason:scheduled ? 'Scheduled on Day ' + scheduled + '.' :
-        refreshed?.reason ?? 'The other visit was removed. This date was not recalculated.'};
+      if (scheduled) return {...r, reason:'Scheduled on Day ' + scheduled + '.', reasonCode:'OTHER_DAY',
+        evidence:{day:current.day, scheduledDays:[scheduled]}};
+      return refreshed ?? {id:r.id, name:r.name, reasonCode:'NOT_RECALCULATED',
+        reason:'The other visit was removed. This date was not recalculated.'};
     });
     keep.set(current.day,{record:{day:current.day,current,selected:saved.selected,rejected},
       refreshLinks:rejected.some((r,i) => r !== saved.rejected[i])});
@@ -265,7 +272,7 @@ export function stayRejections(day: number, rejected: SelectionDay['rejected'],
     const destinations = [...new Set(placements.filter(p => p.day !== day && venueId(p.id) === venueId(row.id))
       .map(p => p.day))];
     if (!destinations.length || row.reason.startsWith('Moved to Day ')) return row;
-    return {...row,reason:'Scheduled on ' + destinations.map(n => 'Day ' + n).join(', ') + '.'};
+    return {...row,reasonCode:'OTHER_DAY',evidence:{...row.evidence,scheduledDays:destinations},reason:'Scheduled on ' + destinations.map(n => 'Day ' + n).join(', ') + '.'};
   });
 }
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SmartAddController, WholeTripSettingsController } from '../src/modules/itineraries/smart-add.controller';
-import { applyGeneration, displacedByRetime, generationDays, editedRouteCutoff, editableGenerationDays,
+import { editedRouteIds, applyGeneration, displacedByRetime, generationDays, editedRouteCutoff, editableGenerationDays,
   retimedGenerationDays, type GenerationFallback, type HotelGeneration } from '../src/modules/itineraries/services/itinerary-plan-persistence.service';
 import { WholeTripService, tripDayProtection } from '../src/modules/itineraries/services/whole-trip.service';
 import { globalDefaults, placeDefaults } from '../src/modules/itineraries/services/whole-trip-settings';
@@ -46,6 +46,13 @@ test('retimed endpoints leave other stays alone but release a missed arrival mar
   const prior = {days:[{routeId:50,day:1,lockedIds:[],stops:[{kind:'visit',hotspotId:34}]}]} as unknown as Before;
   const saved = [{item_type:4,hotspot_ID:34,hotspot_end_time:new Date(Date.UTC(1970,0,1,18,45))}];
   const tx = {dvi_itinerary_route_hotspot_details:{findMany:async () => saved}} as unknown as Parameters<typeof retimedGenerationDays>[0];
+  const toggles = new Set([54,50]);
+  const endpoints = new Set([50,55]);
+  assert.deepEqual(editedRouteIds(routes,toggles,endpoints),[50,54,55]);
+  assert.deepEqual(editedRouteIds(routes,toggles,new Set()),[50,54]);
+  assert.throws(() => editedRouteIds(routes,new Set([91]),endpoints),/Reopen/);
+  assert.throws(() => editedRouteIds(routes,new Set(),new Set()),/Reopen/);
+  assert.deepEqual(await retimedGenerationDays(tx,1,routes,endpoints,prior,toggles),[1,5,6]);
   const scope = (...ids: number[]) => retimedGenerationDays(tx,1,routes,new Set(ids),prior);
   assert.deepEqual(await scope(),[]);
   assert.deepEqual(await scope(50,55),[1,6]);
@@ -54,6 +61,8 @@ test('retimed endpoints leave other stays alone but release a missed arrival mar
   assert.deepEqual(await scope(50,55),[1,6]);
   end.hotspot_end_time.setUTCMinutes(41);
   assert.deepEqual(await scope(50,55),[1,2,6]);
+  assert.deepEqual(await retimedGenerationDays(tx,1,routes,endpoints,prior,toggles),[1,2,5,6]);
+  assert.deepEqual(await retimedGenerationDays(tx,1,routes,new Set(),prior,toggles),[1,5]);
   prior.days[0].lockedIds = [34];
   assert.deepEqual(await scope(50),[1]);
   prior.days[0].lockedIds = [];
