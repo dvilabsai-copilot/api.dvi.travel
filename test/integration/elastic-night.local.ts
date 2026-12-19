@@ -81,6 +81,7 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
       });
       const total = (1000 + rate).toFixed(2);
       return {
+        complete: (pricing) => ({
         offer: {
           days,
           nights: 2,
@@ -89,11 +90,10 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
           newEnd: '2099-02-03',
           before: '1000.00',
           currency: 'INR',
-          after: total,
+          after: pricing.total,
           delta: rate.toFixed(2),
           expiresAt,
         },
-        frozen: { overallCost: '1000.00', costBreakdown: { vehicle: 1000 }, hotels: [] },
         evidence: {
           rooms: inventory,
           rates: String(rate),
@@ -105,6 +105,8 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
           openings: 'fixture',
           roads: 'fixture',
         },
+        }),
+        frozen: { overallCost: '1000.00', costBreakdown: { vehicle: 1000 }, hotels: [] },
         async stage(tx, child) {
           await tx.dvi_itinerary_plan_details.update({
             where: { itinerary_plan_ID: child.planId },
@@ -148,13 +150,14 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
   rate++;
   await assert.rejects(apply, /changed/);
   rate--;
-  fail = true;
-  await assert.rejects(apply, /Controlled staging failure/);
   const history = () =>
     db.dvi_itinerary_quote_revision.findMany({
       where: { original_plan_id: fixture.plan },
       orderBy: { revision_number: 'asc' },
     });
+  assert.equal((await history()).length, 0);
+  fail = true;
+  await assert.rejects(apply, /Controlled staging failure/);
   assert.equal((await history()).length, 0);
   fail = false;
   const [receipt, duplicate] = await Promise.all([apply(), apply()]);

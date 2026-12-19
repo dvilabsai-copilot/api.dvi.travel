@@ -14,6 +14,7 @@ import { resolveTimelineDistance } from './utils/itinerary-timeline-distance.uti
 import { loadAppliedItineraryDays, matchingAppliedDay } from './services/itinerary-approval-state';
 import { ItineraryPricingService, money } from './itinerary-pricing.service';
 import { PrismaService } from '../../prisma.service';
+import type { Prisma } from '@prisma/client';
 import { LatestItineraryQueryDto } from './dto/latest-itinerary-query.dto';
 import { calculateRouteTollCharges, getEffectiveTimeLimitKm } from './engines/vehicle-calculation.helpers';
 import { filterActiveVendorCandidateRows } from './utils/active-vendor-candidate.util';
@@ -2412,11 +2413,19 @@ const foodTypeMap: Record<string, string> = {
     return plan ? plan.itinerary_plan_ID : null;
   }
 
+  async pricePendingRevision(tx: Prisma.TransactionClient, quote: string, groupType: number) {
+    const transactionDetails = new ItineraryDetailsService(
+      tx as PrismaService, this.hotelDetailsTboService, this.hotelAvailabilitySnapshotService, this.globalSettingsService,
+    );
+    return transactionDetails.getItineraryDetails(quote, groupType, undefined, undefined, true);
+  }
+
   async getItineraryDetails(
     quoteId: string,
     groupType?: number,
     viewerRole?: unknown,
     hotelCostOverride?: HotelCostOverride,
+    pendingRevision = false,
   ): Promise<ItineraryDetailsResponseDto> {
     const apiStartedAt = Date.now();
     let stepStartedAt = apiStartedAt;
@@ -7399,11 +7408,12 @@ const hasRequiredVehicleSelection =
     // hotel-list rows returned by the same request. Reconcile the summary from
     // the selected snapshot before exposing hotelPresentation to the client.
     try {
-      const persistedSnapshot = await this.hotelAvailabilitySnapshotService.readPersisted(
+      // An uncommitted revision is priced from its verified, transaction-local hotel rows.
+      const persistedSnapshot = pendingRevision ? undefined : await this.hotelAvailabilitySnapshotService.readPersisted(
         quoteId,
         { page: 1, pageSize: 0, groupType: activeHotelGroupType },
       );
-      const selectedGroup = (persistedSnapshot.hotelSelectionState || []).find(
+      const selectedGroup = (persistedSnapshot?.hotelSelectionState || []).find(
         (group: any) => Number(group?.groupType || 0) === Number(activeHotelGroupType || 0),
       );
       const selectedRoutes = (selectedGroup?.routes || [])

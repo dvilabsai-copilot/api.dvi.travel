@@ -1,0 +1,79 @@
+import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
+import { arrivalPolicy, dailyRoadEligibility, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
+import { END, START, venueRef, type SavedDay } from './daily-optimization.types';
+import type { ElasticPreviewDay } from './elastic-contract';
+import { elasticDayVariant, type ElasticPart } from './elastic-policy';
+
+export const nightDate = (date: Date) => date.toISOString().slice(0, 10);
+export const nextNightDate = (date: Date) => new Date(date.getTime() + 86_400_000);
+
+export function savedNightDay(day: SavedDay, original: RebuildRows): ElasticPreviewDay | null {
+  const rows = original.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && !row.deleted)
+    .sort((a, b) => (a.hotspot_start_time?.getTime() ?? 0) - (b.hotspot_start_time?.getTime() ?? 0) ||
+      (a.hotspot_end_time?.getTime() ?? 0) - (b.hotspot_end_time?.getTime() ?? 0) || a.hotspot_order - b.hotspot_order);
+  if (!rows.length || day.saved.arrival === null || !rows[0].hotspot_start_time) return null;
+  let cursor = approvedWallClock(rows[0].hotspot_start_time);
+  const start = cursor;
+  let drive = { start: cursor, km: 0, minutes: 0 };
+  const stops: ElasticPreviewDay['stops'] = [];
+  for (const row of rows) {
+    if (!row.hotspot_start_time || !row.hotspot_end_time) return null;
+    const from = approvedWallClock(row.hotspot_start_time), to = approvedWallClock(row.hotspot_end_time);
+    if (from < cursor || to < from) return null;
+    cursor = to;
+    if (!row.allow_break_hours && [3, 5, 7].includes(row.item_type)) {
+      const km = Number(row.hotspot_travelling_distance ?? 0);
+      if (!Number.isFinite(km) || km < 0 || !row.hotspot_traveling_time) return null;
+      drive.km += km;
+      drive.minutes += approvedWallClock(row.hotspot_traveling_time);
+    }
+    const venue = row.item_type === 4 ? day.saved.stops.find(stop => stop.ref === venueRef(row.hotspot_ID)) : undefined;
+    if (row.item_type === 4 && !venue) return null;
+    const end = row.item_type === 6 || row.item_type === 7;
+    if (!venue && !end && !row.allow_via_route) continue;
+    stops.push({ id: venue ? row.hotspot_ID : null, name: venue?.name ??
+      (end ? day.points.at(-1)?.name ?? day.route.to : row.via_location_name ?? 'Via stop'),
+      kind: end ? 'end' : venue ? venue.kind : 'via', start: end ? to : from, end: to,
+      departPrevious: drive.start, arrive: end ? to : from, km: drive.km, roadMinutes: drive.minutes });
+    drive = { start: to, km: 0, minutes: 0 };
+  }
+  const arrival = stops.at(-1)?.end;
+  if (stops.at(-1)?.kind !== 'end' || arrival == null || arrival > day.deadline) return null;
+  return { date: day.date, day: day.day, routeId: day.routeId, start, arrival,
+    target: arrivalPolicy(day).target, cutoff: day.deadline, waiting: 0, previousKm: day.saved.recordedKm,
+    previousMinutes: day.saved.recordedDriveMinutes, pickup: day.points[0]?.name, destination: day.points.at(-1)?.name,
+    roadKm: stops.reduce((total, stop) => total + stop.km, 0),
+    roadMinutes: stops.reduce((total, stop) => total + (stop.roadMinutes ?? 0), 0), stops };
+}
+
+export function makeExtraHotelDay(source: SavedDay, routeId: number, date: string, city: string, ids: number[]): SavedDay | null {
+  const hotel = source.points.find(point => point.ref === END);
+  if (!hotel?.point || !source.sightseeingAllowed) return null;
+  const refs = new Set(ids.map(venueRef));
+  const points = source.points.filter(point => refs.has(point.ref));
+  if (points.length !== ids.length || points.some(point => !point.point)) return null;
+  return elasticDayVariant({
+    ...source, routeId, day: source.day + 1, savedDate: date, date, route: { from: city, to: city },
+    points: [{ ...hotel, ref: START }, ...points, hotel], candidates: source.candidates.filter(place => ids.includes(place.id)),
+    arrival: null, departureKind: null, departure: null, approved: [], vias: [], fixed: [], blockers: [], warnings: [],
+    saved: { stops: [], arrival: null, scheduledDriveMinutes: null, recordedDriveMinutes: null, recordedKm: null, discrepancies: [] },
+  }, 480, 1200);
+}
+
+export async function measureNightDay(day: SavedDay, ids: number[], until: number): Promise<ElasticPart | { reason: string }> {
+  const measured = await loadDailyRoadContext(day, true, { smartAdd: true, stayGraph: 'auto', deadlineMs: until });
+  if (!measured.roads) return { reason: 'Road travel estimates are unavailable.' };
+  const manual = new Set(ids);
+  const context = dailyRoadEligibility(day, measured.roads, undefined, false, true, true, manual);
+  const validation = validateDailyDraft(context, ids.map(id => ({ id, preference: null })), manual, true);
+  const route = validation.proposed;
+  if (!route?.road || validation.blockers.length || validation.skipped.length || route.arrival > validation.policy.target ||
+      route.stops.filter(stop => stop.kind === 'visit').map(stop => stop.id).join() !== ids.join()) {
+    const skipped = validation.skipped[0];
+    const reason = validation.blockers[0] || (skipped && [
+      day.candidates.find(venue => venue.id === skipped.id)?.name, skipped.reason,
+    ].filter(Boolean).join(' · ')) || 'The route cannot preserve the required arrival margin and visit order.';
+    return { reason };
+  }
+  return { context, validation, selected: ids, actual: ids, manual: ids, originalStart: day.start, originalCutoff: day.deadline };
+}

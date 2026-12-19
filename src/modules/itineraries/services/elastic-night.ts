@@ -25,17 +25,19 @@ type Tx = Prisma.TransactionClient;
 type Pending = Awaited<ReturnType<typeof createPendingItineraryRevision>>;
 type Dependency =
   'rooms' | 'rates' | 'vehicles' | 'driverRest' | 'transfers' | 'bookings' | 'laterDays' | 'openings' | 'roads';
-type Evaluation = {
-  offer: NightOffer;
+type NightPricing = { total: string; searchId: string; pricingHash?: string; components?: { hotel: number; vehicle: number } };
+type PricedNight = { offer: NightOffer; evidence: Record<Dependency, string> };
+export type NightEvaluation = {
   frozen: RevisionPriceSnapshot;
-  // Opaque versioned evidence from the server-side planner only. Never returned to the browser.
-  evidence: Record<Dependency, string>;
-  stage: (tx: Tx, child: Pending) => Promise<{ total: string; searchId: string }>;
+  unchangedDays?: number;
+  stage: (tx: Tx, child: Pending) => Promise<NightPricing>;
+  // The evidence is included in the approval fingerprint and never returned to the browser.
+  complete: (pricing: NightPricing) => PricedNight;
 };
 // Only a complete quote planner may supply this port. A hotel search alone cannot implement it.
 // The stage callback may write only to the pending child through the supplied transaction.
 export abstract class NightPlanner {
-  abstract evaluate(tx: Tx, scope: Scope, draft: ElasticDraft): Promise<Evaluation | { reason: string }>;
+  abstract evaluate(tx: Tx, scope: Scope, draft: ElasticDraft, expiresAt: Date): Promise<NightEvaluation | { reason: string }>;
 }
 
 export function parseNight(body: unknown): NightRequest | NightConsent {
@@ -75,7 +77,8 @@ async function snapshot(tx: Tx, id: number) {
   return { saved, rows, hash: approvalHash([saved.hash, rows]) };
 }
 const date = (d: Date) => d.toISOString().slice(0, 10);
-function check(result: Evaluation, draft: ElasticDraft, baseline: Awaited<ReturnType<typeof snapshot>>) {
+function check(result: PricedNight & Pick<NightEvaluation, 'frozen' | 'unchangedDays'>,
+  draft: ElasticDraft, baseline: Awaited<ReturnType<typeof snapshot>>) {
   const offer = result.offer;
   const plan = baseline.saved.plan;
   if (
@@ -96,10 +99,14 @@ function check(result: Evaluation, draft: ElasticDraft, baseline: Awaited<Return
     throw stale();
   const visits: number[] = [];
   for (const [index, d] of offer.days.entries()) {
+    const unchanged = index < (result.unchangedDays ?? 0) &&
+      index < offer.days.length - 2 && baseline.saved.routes.some(route =>
+        route.itinerary_route_ID === d.routeId && route.status === 1 && !route.deleted &&
+        route.itinerary_route_date && date(route.itinerary_route_date) === d.date);
     if (
       d.date !== date(new Date(Date.parse(offer.from) + 86400000 * index)) ||
       d.day !== index + 1 ||
-      d.arrival > d.target ||
+      d.arrival > (unchanged ? d.cutoff : d.target) ||
       d.target > d.cutoff ||
       d.stops.at(-1)?.kind !== 'end' ||
       d.stops.at(-1)?.end !== d.arrival
@@ -124,6 +131,9 @@ function check(result: Evaluation, draft: ElasticDraft, baseline: Awaited<Return
   if (draft.requests.some((r) => visits.filter((id) => id === r.venueId).length !== 1)) throw stale();
 }
 type Receipt = NightReceipt & { parentHash: string; childHash: string; requestHash: string };
+class NightPreviewRollback extends Error {
+  constructor(readonly preview: NightPreview) { super('Rollback unpublished extra-night preview'); }
+}
 const lookup = (scope: Scope, operationId: string) => ({
   actor_id: scope.actor,
   scope: String(scope.planId),
@@ -138,7 +148,8 @@ export async function checkNight(
 ): Promise<NightPreview | NightReceipt> {
   if (!scope.costs) throw new ForbiddenException();
   const applying = 'confirmed' in request;
-  return db.$transaction(
+  try {
+    return await db.$transaction(
     async (tx) => {
       if (applying) {
         await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${scope.planId} FOR UPDATE`;
@@ -190,50 +201,56 @@ export async function checkNight(
       ) {
         return blocked('A saved transfer has no verified date.');
       }
-      const result = await planner.evaluate(tx, scope, draft);
+      const priceWindow = 10 * 60_000;
+      const priceExpiry = new Date(Math.min(row.expires_at.getTime(),
+        (Math.floor(Date.now() / priceWindow) + 1) * priceWindow));
+      const result = await planner.evaluate(tx, scope, draft, priceExpiry);
       if ('reason' in result) return blocked(result.reason);
-      check(result, draft, before);
-      const fingerprint = approvalHash([
-        scope,
-        draft.stateHash,
-        before.hash,
-        result.offer,
-        result.evidence,
-        result.frozen,
-      ]);
-      if (!applying) return { ...result.offer, fingerprint };
-      if (fingerprint !== request.fingerprint) throw stale();
       const revision = await getRevisionSaveState(tx, scope.planId);
       if (revision.pending) throw stale();
+      const editKey = approvalHash([scope, draft.stateHash, before.hash]);
       const child = await createPendingItineraryRevision(
         tx,
         scope.planId,
         revision,
         scope.actor,
         ['One additional night approved in Smart Add'],
-        fingerprint,
+        editKey,
         async () => result.frozen,
       );
-      const staged = await result.stage(tx, child);
+      let staged: NightPricing;
+      try {
+        staged = await result.stage(tx, child);
+      } catch (error) {
+        if (!applying && (error instanceof ConflictException || error instanceof BadRequestException)) {
+          throw new NightPreviewRollback({ reason: error.message });
+        }
+        throw error;
+      }
+      const complete = result.complete(staged);
+      check({ ...complete, frozen: result.frozen, unchangedDays: result.unchangedDays }, draft, before);
+      const { offer } = complete;
+      const fingerprint = approvalHash([scope, draft.stateHash, before.hash, offer, complete.evidence, result.frozen]);
+      if (applying && fingerprint !== request.fingerprint) throw stale();
       const updated = await tx.dvi_itinerary_plan_details.findUniqueOrThrow({
         where: { itinerary_plan_ID: child.planId },
       });
       if (
         !staged.searchId ||
-        staged.total !== result.offer.after ||
+        staged.total !== offer.after ||
         !updated.trip_end_date_and_time ||
-        date(updated.trip_end_date_and_time) !== result.offer.newEnd ||
-        updated.no_of_nights !== result.offer.nights ||
-        Date.parse(result.offer.expiresAt) <= Date.now()
+        date(updated.trip_end_date_and_time) !== offer.newEnd ||
+        updated.no_of_nights !== offer.nights ||
+        Date.parse(offer.expiresAt) <= Date.now()
       )
         throw stale();
       const active = await tx.dvi_itinerary_route_details.findMany({
         where: { itinerary_plan_ID: child.planId, deleted: 0, status: 1 },
         orderBy: { itinerary_route_date: 'asc' },
       });
-      if (active.length !== result.offer.days.length) throw stale();
+      if (active.length !== offer.days.length) throw stale();
       for (const [index, route] of active.entries()) {
-        const day = result.offer.days[index];
+        const day = offer.days[index];
         if (!route.itinerary_route_date || date(route.itinerary_route_date) !== day.date) throw stale();
         const rows = await tx.dvi_itinerary_route_hotspot_details.findMany({
           where: {
@@ -258,6 +275,9 @@ export async function checkNight(
         )
           throw stale();
       }
+      // Prisma's prepared-statement protocol does not support MariaDB savepoints.
+      // Roll back the entire preview transaction, including its temporary revision.
+      if (!applying) throw new NightPreviewRollback({ ...offer, fingerprint });
       await publishItineraryRevision(
         { $transaction: (fn) => fn(tx) },
         child.planId,
@@ -280,8 +300,12 @@ export async function checkNight(
       });
       return receipt;
     },
-    { timeout: 25000 },
-  );
+    { timeout: 45_000 },
+    );
+  } catch (error) {
+    if (!applying && error instanceof NightPreviewRollback) return error.preview;
+    throw error;
+  }
 }
 
 export async function undoNight(db: PrismaService, scope: Scope, operationId: string, child: number) {

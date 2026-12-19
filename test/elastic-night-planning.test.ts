@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { RebuildRows } from '../src/modules/itineraries/engines/helpers/approved-hotspot-rebuild';
+import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
+import { makeExtraHotelDay, savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
+import { HotelStayBlockValidationService, type StayBlockCandidate } from '../src/modules/itineraries/services/hotel-stay-block-validation.service';
+
+const time = (value: number) => new Date(Date.UTC(1970, 0, 1, 0, value));
+const day = {
+  day: 1, routeId: 11, date: '2027-01-03', start: 540, deadline: 1200, sightseeingAllowed: true,
+  route: { from: 'Airport', to: 'City' }, points: [
+    { ref: 'start', name: 'Airport', point: { lat: 11, lon: 77 } },
+    { ref: 'h17', name: 'Museum', point: { lat: 11.1, lon: 77.1 } },
+    { ref: 'end', name: 'Hotel', point: { lat: 11.2, lon: 77.2 } },
+  ],
+  candidates: [{ id: 17 }], saved: { arrival: 900, stops: [{ ref: 'h17', name: 'Museum', kind: 'visit' }] },
+} as SavedDay;
+
+test('saved legacy travel rows are ordered by time and an added day starts and ends at the selected hotel', () => {
+  const row = (item_type: number, from: number, until: number, order: number, km = 0) => ({
+    itinerary_route_ID: 11, item_type, status: 1, deleted: 0, hotspot_ID: item_type === 4 ? 17 : 0,
+    hotspot_order: order, hotspot_start_time: time(from), hotspot_end_time: time(until),
+    hotspot_traveling_time: time(until - from), hotspot_travelling_distance: String(km),
+  });
+  // Legacy storage assigns the attraction its order before the incoming drive.
+  const saved = savedNightDay(day, { timeline: [
+    row(4, 560, 600, 1), row(3, 540, 560, 2, 8), row(5, 600, 900, 3, 62), row(6, 900, 900, 4),
+  ], parking: [], entries: [] } as RebuildRows);
+  assert.deepEqual(saved?.stops.map(stop => [stop.name, stop.start, stop.km]), [['Museum', 560, 8], ['Hotel', 900, 62]]);
+  const extra = makeExtraHotelDay(day, 12, '2027-01-04', 'City', [17]);
+  assert.equal(extra?.date, '2027-01-04');
+  assert.deepEqual(extra?.points.map(point => point.name), ['Hotel', 'Museum', 'Hotel']);
+  assert.deepEqual(extra?.saved.stops, []);
+  assert.equal(makeExtraHotelDay(day, 12, '2027-01-04', 'City', [99]), null);
+});
+
+test('extra-night inventory checks the full room quantity on every date', async () => {
+  let capacity = 1;
+  const queried: string[] = [];
+  const service = new HotelStayBlockValidationService({
+    dvi_hotel: { findFirst: async () => ({ hotel_id: 95, axisrooms_property_id: 'property' }) },
+    dvi_itinerary_plan_details: { findUnique: async () => ({ total_adult: 4, preferred_room_count: 2 }) },
+    dvi_hotel_rooms: { findMany: async () => [{ room_ID: 231, room_ref_code: '231', room_title: 'Deluxe' }] },
+    dvi_hotel_room_rate_plan: { findMany: async () => [{ rateplan_id: 'CP_PLAN', rateplan_name: 'Continental Plan' }] },
+    axisrooms_restriction: { findMany: async () => [] },
+    dvi_hotel_room_availability: { findFirst: async ({ where }) => {
+      const date = where.start_date.lte.toISOString().slice(0, 10);
+      queried.push(date);
+      return { free: date === '2027-01-04' ? capacity : 4 };
+    } },
+    dvi_hotel_occupancy_rate: { findFirst: async () => ({ occupancy_rates: { DOUBLE: 2400 } }) },
+  } as never, undefined as never);
+  const candidate: StayBlockCandidate = { planId: 10, provider: 'axisrooms', hotelCode: '95',
+    roomId: '231', roomType: 'Deluxe', rateId: 'CP_PLAN', mealPlan: 'CP', requiredRooms: 2,
+    checkInDate: '2027-01-03', checkOutDate: '2027-01-05', nights: 2,
+    stayDates: ['2027-01-03', '2027-01-04'], routeIds: [11, 12], stayKey: 'revision' };
+  const full = await service.validateAxisRoomsStayBlock(candidate);
+  assert.deepEqual(queried, candidate.stayDates);
+  assert.equal(full.blocked, true);
+  assert.equal(full.restrictionConflicts[0].date, '2027-01-04');
+  assert.deepEqual(full.nightlyRates, []);
+  capacity = 2;
+  const available = await service.validateAxisRoomsStayBlock(candidate);
+  assert.equal(available.canBookMultiNight, true);
+  assert.deepEqual(available.nightlyRates.map(rate => rate.date), candidate.stayDates);
+});

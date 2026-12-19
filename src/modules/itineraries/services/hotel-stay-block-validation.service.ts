@@ -28,6 +28,7 @@ export interface StayBlockCandidate {
   stayKey: string;
   anchorRouteId?: number;
   allowRoomTypeChanges?: boolean;
+  requiredRooms?: number;
 }
 
 export interface RestrictionConflict {
@@ -373,6 +374,9 @@ export class HotelStayBlockValidationService {
       candidate.roomType,
     );
     const resolvedRate = await this.resolveStaahRatePlan(propertyId, resolvedRoomId, candidate.rateId, candidate.mealPlan);
+    if (candidate.requiredRooms && (resolvedRoomId !== candidate.roomId || resolvedRate.rateId !== candidate.rateId)) {
+      throw new BadRequestException('The saved STAAH room and rate could not be matched exactly.');
+    }
 
     const restrictionRows = await this.findStaahRestrictionRows(
       propertyId,
@@ -395,11 +399,11 @@ export class HotelStayBlockValidationService {
     for (const date of candidate.stayDates) {
       const inventory = await this.findStaahInventoryRow(propertyId, resolvedRoomId, date);
 
-      if (!inventory || Number(inventory.free || 0) <= 0) {
+      if (!inventory || Number(inventory.free || 0) < (candidate.requiredRooms ?? 1)) {
         conflicts.push({
           date,
           type: 'NO_INVENTORY',
-          message: `No inventory available on ${date}`,
+          message: `Insufficient room inventory on ${date}`,
         });
         continue;
       }
@@ -444,6 +448,9 @@ export class HotelStayBlockValidationService {
     }
     const roomRow = await this.resolveAxisRoom(hotelId, candidate.roomId, candidate.roomType);
     const ratePlan = await this.resolveAxisRatePlan(hotelId, Number(roomRow.room_ID), candidate.rateId, candidate.mealPlan);
+    if (candidate.requiredRooms && ![String(roomRow.room_ID), String(roomRow.room_ref_code || '')].includes(candidate.roomId || '')) {
+      throw new BadRequestException('The saved AxisRooms room could not be matched exactly.');
+    }
 
     const restrictionRows = await this.prisma.axisrooms_restriction.findMany({
       where: {
@@ -477,11 +484,11 @@ export class HotelStayBlockValidationService {
         orderBy: { received_at: 'desc' },
       });
 
-      if (!inventory || Number(inventory.free || 0) <= 0) {
+      if (!inventory || Number(inventory.free || 0) < (candidate.requiredRooms ?? 1)) {
         conflicts.push({
           date,
           type: 'NO_INVENTORY',
-          message: `No inventory available on ${date}`,
+          message: `Insufficient room inventory on ${date}`,
         });
         continue;
       }
