@@ -25,6 +25,7 @@ type Input<T> = {
   maxChecks: number;
   preference: ElasticPreference;
   alternatives?: boolean;
+  keepAllOnly?: boolean;
   canAllocate?: (routeId: number, stops: readonly ElasticVisit[]) => boolean;
 };
 const compare = (a: readonly number[], b: readonly number[]) => {
@@ -155,7 +156,7 @@ export function solveElasticStay<T>(input: Input<T>) {
 
   const result = search([], input.requested, 0, true);
   const removed: ElasticVisit[] = [];
-  let exhausted = !result.found && result.status === 'complete';
+  let exhausted = !input.keepAllOnly && !result.found && result.status === 'complete';
   if (exhausted) {
     const autos = input.saved.filter(visit => visit.source === 'auto')
       .sort((a, b) => (b.priority || Infinity) - (a.priority || Infinity) || (a.rowId ?? 0) - (b.rowId ?? 0));
@@ -178,7 +179,7 @@ export function solveElasticStay<T>(input: Input<T>) {
       if (next.found || next.status !== 'complete') break;
     }
   }
-  if (input.alternatives || !options.length) {
+  if (!input.keepAllOnly && (input.alternatives || !options.length)) {
     let subsetCounter = 0;
     for (const subset of subsets(input.requested)) {
       if (expired() || ++subsetCounter > 31) break;

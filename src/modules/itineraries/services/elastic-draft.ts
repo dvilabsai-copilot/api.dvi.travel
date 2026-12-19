@@ -6,7 +6,7 @@ import { destinationJson } from './destination-intelligence.service';
 import {
   ELASTIC_CONTRACT_VERSION, ELASTIC_PREFERENCES,
   type ElasticAction, type ElasticDecline, type ElasticDiscardInput, type ElasticDraft,
-  type ElasticEventsInput, type ElasticOpenInput, type ElasticPreference, type ElasticRequest,
+  type ElasticEventsInput, type ElasticOpenInput, type ElasticPreference, type ElasticRequest, type ElasticSavedVisit,
 } from './elastic-contract';
 import { approvalHash, staySmartAddEnabled } from './itinerary-approval-state';
 import { arrangementsEnabled } from './smart-arrangement';
@@ -17,6 +17,7 @@ type Stay = Awaited<ReturnType<typeof prepareStay>>;
 export type ElasticDraftState = {
   requests: ElasticRequest[]; preference: ElasticPreference; declined: ElasticDecline[]; nextSequence: number;
   confirmed?: number[];
+  declinedRetimings?: ElasticSavedVisit[];
   savedRequests?: ElasticRequest[];
   displaced?: { venueId: number; entranceId: number; routeId: number; priority: number }[];
 };
@@ -57,13 +58,15 @@ export function parseElasticOpen(body: unknown): ElasticOpenInput {
 }
 
 function isAction(v: unknown): v is ElasticAction {
-  if (!elasticOnly(v, ['type', 'venueId', 'value', 'routeId', 'boundary', 'declined'])) return false;
+  if (!elasticOnly(v, ['type', 'venueId', 'value', 'routeId', 'boundary', 'rowId', 'declined'])) return false;
   switch (v.type) {
     case 'add':
     case 'remove': return elasticOnly(v, ['type', 'venueId']) && elasticId(v.venueId);
     case 'preference': return elasticOnly(v, ['type', 'value']) && ELASTIC_PREFERENCES.includes(v.value as ElasticPreference);
     case 'decline': return elasticOnly(v, ['type', 'routeId', 'boundary', 'declined']) && elasticId(v.routeId) &&
       (v.boundary === 'EARLY_START' || v.boundary === 'LATE_RETURN') && typeof v.declined === 'boolean';
+    case 'decline-retiming': return elasticOnly(v, ['type', 'routeId', 'rowId', 'declined']) &&
+      elasticId(v.routeId) && elasticId(v.rowId) && typeof v.declined === 'boolean';
     default: return false;
   }
 }
@@ -80,8 +83,8 @@ export function parseElasticDiscard(body: unknown): ElasticDiscardInput {
 }
 
 export function elasticDraftView(row: DraftRow): ElasticDraft {
-  const { requests, preference, declined } = row.state as unknown as State;
-  return { id: row.id, version: row.version, requests, preference, declined,
+  const { requests, preference, declined, declinedRetimings } = row.state as unknown as State;
+  return { id: row.id, version: row.version, requests, preference, declined, declinedRetimings,
     confirmed: (row.state as unknown as State).confirmed ?? [],
     stateHash: approvalHash([ELASTIC_CONTRACT_VERSION, row.id, row.version, row.saved_hash, row.state]) };
 }
@@ -96,6 +99,12 @@ export function advanceElasticState(state: State, actions: ElasticAction[], cont
       if (!context.routeIds.includes(action.routeId)) throw invalid();
       next.declined = next.declined.filter(d => d.routeId !== action.routeId || d.boundary !== action.boundary);
       if (action.declined) next.declined.push({ routeId: action.routeId, boundary: action.boundary });
+    } else if (action.type === 'decline-retiming') {
+      if (!context.routeIds.includes(action.routeId)) throw invalid();
+      const declined = (next.declinedRetimings ?? []).filter(d => d.routeId !== action.routeId || d.rowId !== action.rowId);
+      if (action.declined) declined.push({ routeId: action.routeId, rowId: action.rowId });
+      if (declined.length) next.declinedRetimings = declined;
+      else delete next.declinedRetimings;
     } else if (action.type === 'remove') {
       next.requests = next.requests.filter(r => r.venueId !== action.venueId);
     } else if (!next.requests.some(r => r.venueId === action.venueId)) {
@@ -136,6 +145,7 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
     state.requests = state.requests.filter(request => context.allowed.has(request.venueId));
     if (prior) {
       state.declined = [];
+      delete state.declinedRetimings;
       warnings.push(state.requests.length === (prior.state as unknown as State).requests.length
         ? 'The itinerary changed. The draft was refreshed and any earlier approvals expired.'
         : 'The itinerary changed. Unavailable requests were dropped and earlier approvals expired.');

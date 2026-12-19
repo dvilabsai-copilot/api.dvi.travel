@@ -11,7 +11,12 @@ export const ELASTIC_PREFERENCES: readonly ElasticPreference[] = [
 export type ElasticAction =
   | { type: 'add' | 'remove'; venueId: number }
   | { type: 'preference'; value: ElasticPreference }
-  | { type: 'decline'; routeId: number; boundary: ElasticBoundary; declined: boolean };
+  | { type: 'decline'; routeId: number; boundary: ElasticBoundary; declined: boolean }
+  | ({ type: 'decline-retiming'; declined: boolean } & ElasticSavedVisit);
+export type ElasticSavedVisit = { routeId: number; rowId: number };
+export type ElasticRetiming = ElasticSavedVisit & {
+  name: string; oldStart: number; oldEnd: number; start: number; end: number;
+};
 export type ElasticRequest = { venueId: number; sequence: number };
 export type ElasticDecline = { routeId: number; boundary: ElasticBoundary };
 export type ElasticDraft = {
@@ -21,6 +26,7 @@ export type ElasticDraft = {
   requests: ElasticRequest[];
   preference: ElasticPreference;
   declined: ElasticDecline[];
+  declinedRetimings?: ElasticSavedVisit[];
   confirmed?: number[];
 };
 export type ElasticOpenInput = { mode?: ElasticMode; resumeId?: string; search?: string; offset?: number; limit?: number };
@@ -48,6 +54,7 @@ export type ElasticOption = {
   omitted: number[];
   removed: ElasticRemoval[];
   moves: ElasticMove[];
+  legacyRetiming?: ElasticRetiming;
   timeChanges: ElasticTimeChange[];
   evidenceCodes: string[];
 };
@@ -64,6 +71,7 @@ export type ElasticPreview = ElasticProofInput & {
 };
 export type ElasticApproval =
   | { type: ElasticBoundary; routeId: number; value: number }
+  | ({ type: 'RETIME_LEGACY' } & ElasticSavedVisit & { start: number; end: number })
   | { type: 'MOVE'; rowId: number; toRouteId: number }
   | { type: 'REMOVE'; rowId: number }
   | { type: 'OMIT'; venueId: number }
@@ -92,6 +100,7 @@ export type ElasticReviewResponse = ElasticProofInput & {
   optionId: string;
   fingerprint: string;
   required: ElasticApproval[];
+  legacyRetiming?: ElasticRetiming;
   expiresAt: string;
   days: ElasticPreviewDay[];
   maps?: { routeId: number; legs: { coordinates: [number, number][]; km: number; minutes: number }[] }[];

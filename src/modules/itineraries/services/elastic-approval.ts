@@ -14,7 +14,7 @@ import { dailyRoadEligibility } from './daily-optimization-scheduler';
 import { destinationJson } from './destination-intelligence.service';
 import type { ElasticApproval, ElasticConfirmInput, ElasticReviewInput, ElasticReviewResponse } from './elastic-contract';
 import { elasticContext, elasticDraftId, elasticDraftView, elasticId, elasticOnly, readElasticDraft, type ElasticDraftState } from './elastic-draft';
-import { elasticContextHash, elasticHash, elasticInitialDays, elasticPreviewKind, elasticStale, prepareElasticSchedule, showElasticDay, type PreviewSnapshot } from './elastic-preview';
+import { elasticContextHash, elasticHash, elasticInitialDays, elasticPreviewKind, elasticStale, measuredLegacyRetiming, prepareElasticSchedule, showElasticDay, type PreviewSnapshot } from './elastic-preview';
 import { elasticDayVariant, evaluateElasticPart, type ElasticPart } from './elastic-policy';
 import { captureSelection, persistSelection } from './hotspot-selection-evidence';
 import { approvalHash, approvedTimelineHash, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
@@ -45,10 +45,13 @@ export function parseElasticReview(body: unknown): ElasticReviewInput {
 }
 
 function approval(value: unknown): value is ElasticApproval {
-  if (!elasticOnly(value, ['type', 'routeId', 'value', 'rowId', 'toRouteId', 'venueId', 'hash'])) return false;
+  if (!elasticOnly(value, ['type', 'routeId', 'value', 'rowId', 'toRouteId', 'venueId', 'hash', 'start', 'end'])) return false;
   switch (value.type) {
     case 'EARLY_START':
     case 'LATE_RETURN': return elasticOnly(value, ['type', 'routeId', 'value']) && elasticId(value.routeId) && wallTime(value.value);
+    case 'RETIME_LEGACY': return elasticOnly(value, ['type', 'rowId', 'routeId', 'start', 'end']) &&
+      elasticId(value.rowId) && elasticId(value.routeId) && wallTime(value.start) && wallTime(value.end) &&
+      Number(value.start) < Number(value.end);
     case 'MOVE': return elasticOnly(value, ['type', 'rowId', 'toRouteId']) && elasticId(value.rowId) && elasticId(value.toRouteId);
     case 'REMOVE': return elasticOnly(value, ['type', 'rowId']) && elasticId(value.rowId);
     case 'OMIT': return elasticOnly(value, ['type', 'venueId']) && elasticId(value.venueId);
@@ -143,7 +146,7 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   if (!selected || selected.option.status === 'provisional') throw elasticStale();
   const until = Date.now() + 19_000;
   const schedule = await prepareElasticSchedule(contexts, scope, quote, stay, draft, stored.response, until, true,
-    row.state as unknown as ElasticDraftState, elasticInitialDays(row.baseline.snapshot));
+    row.state as unknown as ElasticDraftState, elasticInitialDays(row.baseline.snapshot), selected.option.legacyRetiming);
   const fresh: ElasticPart[] = [];
   const maps: { routeId: number; legs: RoutedLeg[] }[] = [];
   const shifted = selected.option.timeChanges.map(item => item.routeId);
@@ -152,7 +155,7 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     if (!target || !target.context.roads) throw elasticStale();
     const saved = target.context.day;
     const originalOrder = saved.saved.stops.filter(stop => stop.kind === 'visit').map(stop => Number(stop.ref.slice(1)));
-    if (old.actual.join() === originalOrder.join() && !shifted.includes(saved.routeId)) continue;
+    if (!schedule.legacy && old.actual.join() === originalOrder.join() && !shifted.includes(saved.routeId)) continue;
     const start = old.context.day.start, cutoff = old.context.day.deadline;
     const initial = elasticInitialDays(row.baseline.snapshot).find(item => item.routeId === saved.routeId);
     if (start < target.bounds.earliest || start > Math.max(saved.start, initial?.start ?? saved.start) ||
@@ -205,6 +208,10 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
         (!selected.option.included.includes(venueId) && !stay.policy.controls.some(c => venueKey(c.id) === venueId) &&
           !(row.state as unknown as ElasticDraftState).displaced?.some(item => item.venueId === venueId))) throw elasticStale();
   }
+  const legacyRetiming = schedule.legacy && fresh.length === 1
+    ? measuredLegacyRetiming(fresh[0], { routeId: schedule.legacy.route, rowId: schedule.legacy.rowId }, schedule.legacy.id)
+    : undefined;
+  if (selected.option.legacyRetiming && !legacyRetiming) throw elasticStale();
   const before = onRoutes(stay.rows, routeIds);
   const planned = await planApprovedHotspotRebuild(db, plan, scope.actor, appliedDays(fresh), before);
   const costs = await quotedPrices(db, state, fresh, before, planned);
@@ -214,6 +221,8 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     ...selectedOption.timeChanges.flatMap(change => change.required.map(type => ({
       type, routeId: change.routeId, value: type === 'EARLY_START' ? change.newStart : change.newCutoff!,
     }))),
+    ...(legacyRetiming ? [{ type: 'RETIME_LEGACY' as const, routeId: legacyRetiming.routeId, rowId: legacyRetiming.rowId,
+      start: legacyRetiming.start, end: legacyRetiming.end }] : []),
     ...selectedOption.moves.map(({ rowId, toRouteId }) => ({ type: 'MOVE' as const, rowId, toRouteId })),
     ...selectedOption.removed.map(({ rowId }) => ({ type: 'REMOVE' as const, rowId })),
     ...selectedOption.omitted.map(venueId => ({ type: 'OMIT' as const, venueId })),
@@ -227,7 +236,7 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   const fingerprint = approvalHash([scope, row.saved_hash, draft.stateHash, stored.contextHash, priceHash, venueHash,
     changesHash, approvedRowsEvidence(planned), costs]);
   return { draft, row, fresh, maps, costs, required, routeIds, before, planned, exact, changesHash, fingerprint, priceHash, venueHash,
-    selectedOption, source: stored.response.source, contextHash: stored.contextHash, previewId: stored.response.previewId, state, stay };
+    selectedOption, legacyRetiming, source: stored.response.source, contextHash: stored.contextHash, previewId: stored.response.previewId, state, stay };
 }
 
 export async function reviewElasticOption(db: PrismaService, contexts: DailyOptimizationContextService, quote: string,
@@ -237,6 +246,7 @@ export async function reviewElasticOption(db: PrismaService, contexts: DailyOpti
   const response: ElasticReviewResponse = {
     reviewId, optionId, previewId: input.previewId, version: input.version, stateHash: input.stateHash,
     required: computed.required, fingerprint: computed.fingerprint, days: computed.exact, maps: computed.maps,
+    ...(computed.legacyRetiming && { legacyRetiming: computed.legacyRetiming }),
     expiresAt: new Date(Date.now() + reviewDuration).toISOString(), ...(scope.costs && { price: computed.costs.price }),
   };
   const ticket: Ticket = { response, draftId: input.draftId, planId: scope.planId, anchorRouteId: scope.routeId,
@@ -268,16 +278,20 @@ function evidence(scope: Scope, computed: Computed) {
         const venue = venueKey(stop.id);
         const move = option.moves.find(item => item.venueId === venue);
         const existing = computed.stay.policy.controls.find(item => venueKey(item.id) === venue);
+        const retiming = computed.legacyRetiming && existing?.rowId === computed.legacyRetiming.rowId
+          ? computed.legacyRetiming : undefined;
         const requested = included.has(venue);
         const restored = (computed.row.state as unknown as ElasticDraftState).displaced?.some(item => item.venueId === venue);
         return [{ id: stop.id, source: requested ? 'elastic-manual' : existing?.auto || restored ? 'automatic' : existing?.source ?? 'retained',
-          reason: move ? 'Moved to another eligible day to preserve the requested itinerary.' :
+          reason: retiming ? 'The saved visit time changed with explicit approval to fit the requested hotspot.' :
+            move ? 'Moved to another eligible day to preserve the requested itinerary.' :
             requested ? 'The requested visit fits the measured route and verified opening window.' :
             restored ? 'Restored from the original itinerary after replanning.' :
             'Kept within the measured route, verified timing bounds and saved commitments.',
           locked: existing?.locked ?? stop.kind === 'fixed',
-          evidence: { code: move ? 'MOVE' : requested ? 'REQUESTED' : restored ? 'RESTORE' : 'KEEP',
+          evidence: { code: retiming ? 'RETIME_LEGACY' : move ? 'MOVE' : requested ? 'REQUESTED' : restored ? 'RESTORE' : 'KEEP',
             start: stop.start, end: stop.end, routeId: day.routeId, source: computed.source,
+            ...(retiming && { oldStart: retiming.oldStart, oldEnd: retiming.oldEnd }),
             ...(move && { fromRouteId: move.fromRouteId }) },
         }];
       }),
