@@ -109,7 +109,9 @@ test('T23 · retiming a protected legacy visit requires its exact consent, and s
   const refuse = { type: 'decline-retiming', routeId, rowId, declined: true };
   draft = accepted(await edit(fixture, draft, [refuse]));
   assert.deepEqual(draft.requests.map(item => item.venueId), [temple]);
-  assert.equal((await stayPreview()).options.some(option => option.legacyRetiming), false);
+  const declined = await stayPreview();
+  assert.equal(declined.options.some(option => option.legacyRetiming), false);
+  assert.ok(declined.blockers.some(item => item.code === 'SAVED_VISIT_TIME' && /Elastica Stop 01.*09:14–09:39/.test(item.reason)));
   assert.equal((await confirm(fixture, rejectedReview, consent(rejectedReview))).status, 409);
   assert.deepEqual((await fixture.state()).rows, original.rows);
   draft = accepted(await edit(fixture, draft, [{ ...refuse, declined: false }]));
@@ -137,6 +139,37 @@ test('T23 · retiming a protected legacy visit requires its exact consent, and s
   const restored = await fixture.state();
   assert.deepEqual(restored.rows, original.rows);
   assert.deepEqual(restored.learn.selected, original.learn.selected);
+});
+
+test('five manual requests show the measured three-stop alternative with named omissions, consent and Undo', async () => {
+  const fixture = await seed('?legacy=alternatives');
+  const [route] = fixture.routes;
+  const original = await fixture.state();
+  const selected = fixture.places.slice(12, 17);
+  const editor = (await open(fixture, route, 'day')).draft;
+  const draft = accepted(await edit(fixture, editor, selected.map(venueId => ({ type: 'add', venueId }))));
+  const measured = accepted(await preview(fixture, draft, { alternatives: true }));
+  const choice = measured.options.find(option => option.legacyRetiming && option.included.length === 3 &&
+    option.status === 'needs_consent' && option.omitted.every(id => selected.slice(3).includes(id)));
+  assert.ok(choice, JSON.stringify(measured.options.map(option => [option.included, option.omitted, option.status])));
+  assert.deepEqual(choice.omitted, selected.slice(3));
+  assert.ok(choice.omissionReasons.every(item => item.reason.includes('240 min')));
+  const exact = accepted(await review(fixture, draft, measured, route, choice));
+  assert.deepEqual(exact.omissionReasons, choice.omissionReasons);
+  assert.ok(exact.maps[0].legs.length > 1);
+  for (const approval of exact.required.filter(item => ['OMIT', 'RETIME_LEGACY'].includes(item.type))) {
+    assert.equal((await confirm(fixture, exact, { ...consent(exact), approvals: exact.required.filter(item => item !== approval) })).status, 409);
+  }
+  assert.deepEqual((await fixture.state()).rows, original.rows);
+  const applied = accepted(await confirm(fixture, exact, consent(exact)));
+  try {
+    const state = await fixture.state();
+    assert.ok(choice.included.every(id => state.learn.selected.some(item => item.id === id)));
+    assert.ok(choice.omitted.every(id => state.learn.rejected.some(item => item.id === id && item.reason.includes('explicit approval'))));
+  } finally {
+    assert.equal(accepted(await wire(fixture.path(route) + 'applications/' + applied.id + '/undo', { confirmed: true })).state, 'rolled-back');
+  }
+  assert.deepEqual((await fixture.state()).rows, original.rows);
 });
 
 test('T23 · an explicit visit lock cannot be overridden by the legacy approval flow', async () => {

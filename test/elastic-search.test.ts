@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { solveElasticStay, type ElasticSequence, type ElasticVisit } from '../src/modules/itineraries/services/elastic-stay-search';
 import { permittedElasticBounds, elasticAtBounds } from '../src/modules/itineraries/services/elastic-policy';
+import { capacityBlocker, longestOpenGap } from '../src/modules/itineraries/services/elastic-option-evidence';
 import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import type { DraftRoads, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 
@@ -56,6 +57,26 @@ test('five feasible requests do not trigger FIFO and limited or missing evidence
   }
 });
 
+test('manual alternatives keep the saved visit and check the largest feasible subset of five', () => {
+  const result = solveElasticStay({
+    ...common(), saved: [auto(101, 1)], requested: [1, 2, 3, 4, 5].map(id => manual(id, id)),
+    keepSavedOnly: true, alternatives: true,
+    evaluate: sequence => {
+      const ids = sequence.stops.map(item => item.venueId);
+      return ids.length <= 4 && ids.includes(101) && ids.includes(1) ? fit(ids) : { status: 'no_fit' };
+    },
+  });
+  assert.equal(result.coverage, 'complete');
+  assert.ok(result.options.length > 1);
+  for (const option of result.options) {
+    const ids = option.order[0].stops.map(item => item.venueId);
+    assert.ok(ids.includes(101) && ids.includes(1));
+    assert.equal(option.omitted.length, 2);
+    assert.deepEqual(option.removed, []);
+    assert.ok(option.omitted.every(id => !ids.includes(id)));
+  }
+});
+
 function dayAndRoads(): { day: SavedDay; roads: NonNullable<DraftRoads> } {
   const points = ['start', 'h1', 'h2', 'end'].map((ref, i) => ({ ref, name: ref, point: { lat: 10 + i / 100, lon: 77 } }));
   const date = '2099-01-02';
@@ -72,6 +93,23 @@ function dayAndRoads(): { day: SavedDay; roads: NonNullable<DraftRoads> } {
     points.map((__, j): [number, number] => i === j ? [0, 0] : [10, 5])) };
   return { day, roads };
 }
+
+test('an omission reports only the open gap left by driving, visits and lunch', () => {
+  const day = { day: 1, routeId: 22, start: 540, target: 700, lunch: { start: 630, end: 660 },
+    stops: [{ id: 1, name: 'Existing visit', kind: 'visit', km: 2, departPrevious: 545, arrive: 550, start: 565, end: 595 }] };
+  assert.equal(longestOpenGap(day, [{ start: 570, end: 675 }]), 35);
+  assert.equal(longestOpenGap(day, [{ start: 598, end: 675, lastEntry: 597 }]), 0);
+  assert.equal(longestOpenGap(day, [{ start: 598, end: 675, lastEntry: 598 }]), 32);
+});
+
+test('the capacity reason is a bound from known visit durations and the scheduled arrival target', () => {
+  const { day } = dayAndRoads();
+  const bounds = { earliest: 1000, latest: 1070 };
+  const blocker = capacityBlocker(day, bounds, [1, 2]);
+  assert.equal(blocker?.code, 'DAY_CAPACITY');
+  assert.match(blocker!.reason, /need 60 min.*50 min.*10 min short/);
+  assert.equal(capacityBlocker(day, bounds, [1, 99999]), undefined);
+});
 
 test('measured schedule needs both early and late changes and keeps the operational margin', () => {
   const { day, roads } = dayAndRoads();

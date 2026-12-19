@@ -26,6 +26,8 @@ type Input<T> = {
   preference: ElasticPreference;
   alternatives?: boolean;
   keepAllOnly?: boolean;
+  /** Explore smaller requests while retaining every saved visit. */
+  keepSavedOnly?: boolean;
   accept?: (parts: T[]) => boolean;
   canAllocate?: (routeId: number, stops: readonly ElasticVisit[]) => boolean;
 };
@@ -98,12 +100,13 @@ export function solveElasticStay<T>(input: Input<T>) {
   };
 
   function search(removed: ElasticVisit[], wanted: ElasticVisit[], tier: number, recordAlternatives = false) {
-    const omitted = input.requested.filter(visit => !wanted.includes(visit)).map(visit => visit.venueId);
-    const fifoAlternative = input.requested.slice(0, omitted.length).every((visit, index) => visit.venueId === omitted[index]);
     const removedVenues = new Set(removed.map(visit => visit.venueId));
     const kept = input.saved.filter(visit => !removedVenues.has(visit.venueId));
     const wantedVenues = new Set(wanted.map(visit => visit.venueId));
     const visits = [...kept.filter(visit => !wantedVenues.has(visit.venueId)), ...wanted];
+    const present = new Set(visits.map(visit => visit.venueId));
+    const omitted = input.requested.filter(visit => !present.has(visit.venueId)).map(visit => visit.venueId);
+    const fifoAlternative = input.requested.slice(0, omitted.length).every((visit, index) => visit.venueId === omitted[index]);
     const normalAndExpanded: [Solution<T>[], Solution<T>[]] = [[], []];
     let status: ElasticCoverage = 'complete';
     const seen = new Set<string>();
@@ -157,7 +160,7 @@ export function solveElasticStay<T>(input: Input<T>) {
 
   const result = search([], input.requested, 0, true);
   const removed: ElasticVisit[] = [];
-  let exhausted = !input.keepAllOnly && !result.found && result.status === 'complete';
+  let exhausted = !input.keepAllOnly && !input.keepSavedOnly && !result.found && result.status === 'complete';
   if (exhausted) {
     const autos = input.saved.filter(visit => visit.source === 'auto')
       .sort((a, b) => (b.priority || Infinity) - (a.priority || Infinity) || (a.rowId ?? 0) - (b.rowId ?? 0));
@@ -181,10 +184,22 @@ export function solveElasticStay<T>(input: Input<T>) {
     }
   }
   if (!input.keepAllOnly && (input.alternatives || !options.length)) {
+    const savedIds = new Set(input.saved.map(visit => visit.venueId));
+    const optional = input.requested.filter(visit => !savedIds.has(visit.venueId));
+    const fixed = input.requested.filter(visit => savedIds.has(visit.venueId));
     let subsetCounter = 0;
-    for (const subset of subsets(input.requested)) {
-      if (expired() || ++subsetCounter > 31) break;
-      search([], subset, 3);
+    let matchedCount = 0;
+    for (const subset of subsets(optional)) {
+      // When explaining a blocked group, show different choices at the best measured coverage.
+      if (input.keepSavedOnly && subset.length < matchedCount) break;
+      if (expired() || ++subsetCounter > 31) {
+        updateCoverage('limited');
+        break;
+      }
+      const selectedIds = new Set([...fixed, ...subset].map(visit => visit.venueId));
+      if (search([], input.requested.filter(visit => selectedIds.has(visit.venueId)), 3).found) {
+        matchedCount = subset.length;
+      }
     }
   }
   const unique = new Set<string>();

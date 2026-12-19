@@ -14,6 +14,7 @@ import { dailyRoadEligibility } from './daily-optimization-scheduler';
 import { destinationJson } from './destination-intelligence.service';
 import type { ElasticApproval, ElasticConfirmInput, ElasticReviewInput, ElasticReviewResponse } from './elastic-contract';
 import { elasticContext, elasticDraftId, elasticDraftView, elasticId, elasticOnly, readElasticDraft, type ElasticDraftState } from './elastic-draft';
+import { omissionReasons } from './elastic-option-evidence';
 import { elasticContextHash, elasticHash, elasticInitialDays, elasticPreviewKind, elasticStale, measuredLegacyRetiming, prepareElasticSchedule, showElasticDay, type PreviewSnapshot } from './elastic-preview';
 import { elasticDayVariant, evaluateElasticPart, type ElasticPart } from './elastic-policy';
 import { captureSelection, persistSelection } from './hotspot-selection-evidence';
@@ -220,7 +221,10 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   const planned = await planApprovedHotspotRebuild(db, plan, scope.actor, appliedDays(fresh), before);
   const costs = await quotedPrices(db, state, fresh, before, planned);
   if (costs.changed && !scope.costs) throw new ForbiddenException('An authorized staff member must approve the changed charges.');
-  const selectedOption = selected.option;
+  const exact = fresh.map(showElasticDay);
+  const selectedOption = selected.option.omitted.length
+    ? { ...selected.option, omissionReasons: omissionReasons(stay, exact, selected.option.omitted) }
+    : selected.option;
   const required: ElasticApproval[] = [
     ...selectedOption.timeChanges.flatMap(change => change.required.map(type => ({
       type, routeId: change.routeId, value: type === 'LATE_RETURN' ? change.newCutoff! : change.newStart,
@@ -235,7 +239,6 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   const ids = stopIds(fresh);
   const priceHash = approvalHash(await quoteVenuePrices(db, ids));
   const venueHash = await reviewedVenueFacts(db, ids);
-  const exact = fresh.map(showElasticDay);
   const changesHash = approvalHash([exact, maps, selectedOption, required]);
   const fingerprint = approvalHash([scope, row.saved_hash, draft.stateHash, stored.contextHash, priceHash, venueHash,
     changesHash, approvedRowsEvidence(planned), costs]);
@@ -251,6 +254,7 @@ export async function reviewElasticOption(db: PrismaService, contexts: DailyOpti
     reviewId, optionId, previewId: input.previewId, version: input.version, stateHash: input.stateHash,
     required: computed.required, fingerprint: computed.fingerprint, days: computed.exact, maps: computed.maps,
     ...(computed.legacyRetiming && { legacyRetiming: computed.legacyRetiming }),
+    ...(computed.selectedOption.omissionReasons && { omissionReasons: computed.selectedOption.omissionReasons }),
     expiresAt: new Date(Date.now() + reviewDuration).toISOString(), ...(scope.costs && { price: computed.costs.price }),
   };
   const ticket: Ticket = { response, draftId: input.draftId, planId: scope.planId, anchorRouteId: scope.routeId,
@@ -301,7 +305,8 @@ function evidence(scope: Scope, computed: Computed) {
       }),
       rejected: [
         ...option.omitted.map(id => ({ id, name: computed.stay.all.find(venue => venue.id === id)?.name ?? 'Hotspot #' + id,
-          reason: 'Omitted with explicit approval from this reviewed route.', reasonCode: 'OMITTED' })),
+          reason: [option.omissionReasons?.find(item => item.venueId === id)?.reason,
+            'Left out with explicit approval.'].filter(Boolean).join(' '), reasonCode: 'OMITTED' })),
         ...option.removed.filter(item => item.routeId === day.routeId).map(item => ({
           id: item.venueId, name: day.candidates.find(candidate => venueKey(candidate.id) === item.venueId)?.name ?? 'Hotspot #' + item.venueId,
           reason: item.reason, reasonCode: item.source === 'auto' ? 'PRIORITY_REPLACEMENT' : 'FIFO_REPLACEMENT',

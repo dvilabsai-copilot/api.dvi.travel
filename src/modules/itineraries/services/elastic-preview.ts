@@ -7,7 +7,7 @@ import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-pol
 import { LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
 import { END, MAX_DRAFT_STOPS, venueRef, type DraftRoadContext } from './daily-optimization.types';
 import { destinationJson } from './destination-intelligence.service';
-import type { ElasticBoundary, ElasticDraft, ElasticPreviewDay, ElasticPreviewInput, ElasticPreviewResponse, ElasticRetiming, ElasticSavedVisit } from './elastic-contract';
+import type { ElasticBoundary, ElasticDraft, ElasticPlanBlocker, ElasticPreviewDay, ElasticPreviewInput, ElasticPreviewResponse, ElasticRetiming, ElasticSavedVisit } from './elastic-contract';
 import { timingBounds, elasticContext, elasticDraftView, elasticOnly, readElasticDraft, type ElasticDraftState } from './elastic-draft';
 import { elasticAtBounds, type ElasticBounds, type ElasticPart } from './elastic-policy';
 import { solveElasticStay, type ElasticSequence, type ElasticVisit } from './elastic-stay-search';
@@ -16,6 +16,7 @@ import { venueKey } from './smart-add-remaining';
 import type { Scope } from './smart-add.service';
 import { policyHash, routingHash, type prepareStay } from './smart-stay';
 import { tripDay } from './whole-trip-policy';
+import { capacityBlocker, omissionReasons, wallClock } from './elastic-option-evidence';
 
 type Stay = Awaited<ReturnType<typeof prepareStay>>;
 type InitialDay = { routeId: number; start: number; deadline: number };
@@ -302,57 +303,126 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     }, parts };
   });
   if (options.some(option => option.option.days.length !== routeIds.length)) throw elasticStale();
-  if (requested.length && result.coverage === 'complete' && !prepared.withdrawn.length &&
-      !options.some(item => !item.option.omitted.length && !item.option.removed.length)) {
-    // Try one same-day retiming at a time. Keep all requests and existing visits.
+  const blockers: ElasticPlanBlocker[] = [];
+  const includesEveryone = () => options.some(({ option }) => !option.omitted.length && !option.removed.length);
+  type LegacyControl = ReturnType<typeof retimableLegacyVisits>[number];
+  async function searchRetimed(control: LegacyControl, preferences: ElasticDraft, alternatives: boolean) {
+    const remaining = maxChecks - result.checks.states;
+    if (Date.now() >= deadline || remaining <= 0) return { complete: false, proposals: [] as StoredOption[] };
+    const target = { routeId: control.route, rowId: control.rowId };
+    const candidate = await prepareElasticSchedule(contexts, scope, quote, stay, preferences, input, deadline, false, ledger, baseline, target);
+    if (candidate.incomplete) return { complete: false, proposals: [] as StoredOption[] };
+    if (candidate.withdrawn.length || candidate.routeIds.length !== 1 ||
+        candidate.requested.length !== requested.length || !candidate.requested.some(visit => visit.entrances.size)) {
+      return { complete: true, proposals: [] as StoredOption[] };
+    }
+    const conditional = solveElasticStay({
+      ...candidate, saved: candidate.scheduled, preference: preferences.preference, deadline, maxChecks: remaining,
+      keepAllOnly: !alternatives, keepSavedOnly: true,
+      accept: parts => candidate.accept(parts) && Boolean(measuredLegacyRetiming(parts[0], target, control.id)),
+    });
+    result.checks.states += conditional.checks.states;
+    result.checks.evaluated += conditional.checks.evaluated;
+    result.checks.cached += conditional.checks.cached;
+    const distinctOmissions = new Set<string>();
+    const proposals = conditional.options.flatMap<StoredOption>(solution => {
+      const part = solution.days[0].data;
+      const legacyRetiming = measuredLegacyRetiming(part, target, control.id);
+      const key = solution.omitted.join(',');
+      if (!legacyRetiming || distinctOmissions.has(key) || distinctOmissions.size >= 5) return [];
+      distinctOmissions.add(key);
+      return [{
+        option: {
+          optionId: randomUUID(), status: 'needs_consent',
+          included: requested.filter(visit => !solution.omitted.includes(visit.venueId)).map(visit => visit.venueId),
+          omitted: solution.omitted, removed: [], moves: [], timeChanges: [], legacyRetiming,
+          evidenceCodes: [solution.omitted.length ? 'PARTIAL_REQUEST' : 'KEEP_ALL_MANUAL', 'RETIME_LEGACY'],
+          days: [showElasticDay(part)],
+        },
+        parts: [part],
+      }];
+    });
+    return { complete: conditional.coverage === 'complete', proposals };
+  }
+
+  if (requested.length && result.coverage === 'complete' && !prepared.withdrawn.length && !includesEveryone()) {
+    // A saved legacy visit is unlocked only for the named, same-day review. Keep it in every result.
     for (const control of retimableLegacyVisits(stay, scope.routeId, draft)) {
-      const remaining = maxChecks - result.checks.states;
-      if (Date.now() >= deadline || remaining <= 0) { result.coverage = 'limited'; break; }
-      const target = { routeId: control.route, rowId: control.rowId };
-      const candidate = await prepareElasticSchedule(contexts, scope, quote, stay, draft, input, deadline, false, ledger, baseline, target);
-      if (candidate.incomplete) { result.coverage = 'limited'; break; }
-      if (candidate.withdrawn.length || candidate.routeIds.length !== 1 ||
-          candidate.requested.length !== requested.length ||
-          candidate.requested.some(visit => !visit.entrances.size)) continue;
-      const conditional = solveElasticStay({ ...candidate, saved: candidate.scheduled, preference: draft.preference,
-        deadline, maxChecks: remaining, keepAllOnly: true });
-      result.checks.states += conditional.checks.states;
-      result.checks.evaluated += conditional.checks.evaluated;
-      result.checks.cached += conditional.checks.cached;
-      const measured = conditional.options.flatMap(solution => {
-        const part = solution.days[0].data;
-        const legacyRetiming = measuredLegacyRetiming(part, target, control.id);
-        return legacyRetiming ? [{ legacyRetiming, part }] : [];
-      })[0];
-      if (measured) {
-        options.unshift({ option: { optionId: randomUUID(), status: 'needs_consent',
-          included: requested.map(visit => visit.venueId), omitted: [], removed: [], moves: [], timeChanges: [],
-          legacyRetiming: measured.legacyRetiming, evidenceCodes: ['KEEP_ALL_MANUAL', 'RETIME_LEGACY'],
-          days: [showElasticDay(measured.part)] }, parts: [measured.part] });
+      const { complete, proposals } = await searchRetimed(control, draft, true);
+      options.push(...proposals);
+      const full = proposals.find(value => !value.option.omitted.length);
+      if (full) {
+        options.splice(options.indexOf(full), 1);
+        options.unshift(full);
         break;
       }
-      if (conditional.coverage !== 'complete') { result.coverage = conditional.coverage; break; }
+      if (!complete) { result.coverage = 'limited'; break; }
+    }
+    // A previously declined legacy move can explain the conflict. Do not publish an option for it.
+    if (!includesEveryone() && draft.declinedRetimings?.length) {
+      const open = { ...draft, declinedRetimings: [] };
+      const declined = retimableLegacyVisits(stay, scope.routeId, open).filter(control =>
+        draft.declinedRetimings?.some(item => item.routeId === control.route && item.rowId === control.rowId));
+      for (const control of declined) {
+        const day = stay.days.find(value => value.day.routeId === control.route)?.day;
+        const fixed = day?.saved.stops.find(stop => stop.ref === venueRef(control.id));
+        if (!day || !fixed || fixed.start == null || fixed.end == null) continue;
+        const { proposals } = await searchRetimed(control, open, false);
+        const move = proposals[0]?.option.legacyRetiming;
+        blockers.push({
+          code: 'SAVED_VISIT_TIME', day: day.day, date: day.date,
+          reason: fixed.name + ' stays at ' + wallClock(fixed.start) + '–' + wallClock(fixed.end) + '. ' +
+            (move
+              ? 'The requested visits fit if it moves to ' + wallClock(move.start) + '–' + wallClock(move.end) +
+                '. Choose Reconsider changing the time to review that option.'
+              : 'Smart Add checks every option with this saved time held. You can reconsider the time or change the requested places.'),
+        });
+      }
+    }
+  }
+
+  if (!includesEveryone() && requested.length) {
+    if (prepared.routeIds.length === 1) {
+      const target = prepared.contextsByRoute.get(prepared.routeIds[0]);
+      const capacity = target && capacityBlocker(target.context.day, target.bounds, requested.map(visit => visit.venueId));
+      if (capacity) blockers.push(capacity);
+    }
+    for (const { day, protectedBy } of stay.days) {
+      if ((input.mode === 'day' && day.routeId !== scope.routeId) || !protectedBy.length) continue;
+      blockers.push({ code: 'PROTECTED_DAY', day: day.day, date: day.date, reason: protectedBy.join(' ') });
     }
   }
   for (const { option } of options) {
     if (result.coverage !== 'complete' && (option.removed.length || option.omitted.length)) option.status = 'provisional';
+    if (option.omitted.length) option.omissionReasons = omissionReasons(stay, option.days, option.omitted);
   }
+  // Never promote a tentative option over a reviewable plan. At equal coverage prefer retaining saved visits.
+  options.sort((a, b) => Number(a.option.status === 'provisional') - Number(b.option.status === 'provisional') ||
+    a.option.omitted.length - b.option.omitted.length || a.option.removed.length - b.option.removed.length);
   const reasons = requested.flatMap<PreviewResponse['reasons'][number]>(visit => {
     if (options.some(value => value.option.included.includes(visit.venueId))) return [];
     const known = stay.all.find(value => value.id === visit.venueId);
-    const explanation = known?.availability.filter(slot => !slot.requestable && routeIds.includes(slot.routeId))
-      .map(slot => slot.date + ' · ' + slot.reason).join(' ') || undefined;
+    const placement = draft.placements?.[visit.venueId];
+    const explanations = known?.availability.flatMap(slot => {
+      if (!routeIds.includes(slot.routeId) || (placement && placement !== slot.routeId)) return [];
+      const context = prepared.contextsByRoute.get(slot.routeId)?.context;
+      const roadEvidence = context?.ineligible.find(item => item.id === slot.entranceId);
+      const reason = !slot.requestable ? slot.reason
+        : roadEvidence?.missingRoadLeg || roadEvidence?.admissionUnconfirmed ? roadEvidence.reason : undefined;
+      return reason ? [slot.date + ' · ' + reason] : [];
+    }) ?? [];
+    const explanation = explanations.length ? explanations.join(' ') : undefined;
     if (result.coverage === 'limited') return [{ venueId: visit.venueId, code: 'LIMITED', reason: 'The search budget ran out before the full result could be determined.' }];
     if (result.coverage === 'missing_data' || !visit.entrances.size) return [{
       venueId: visit.venueId, code: known ? 'MISSING_DATA' : 'UNAVAILABLE',
       reason: explanation ?? 'This venue is unavailable in the current scope.',
     }];
-    return [{ venueId: visit.venueId, code: 'NO_FIT', reason: 'No measured route covers this request within the opening hours, travel time and protected commitments. Try another day or adjust the requested order.' }];
+    return [{ venueId: visit.venueId, code: 'NO_FIT', reason: explanation ?? 'No measured route covers this request within the opening hours, travel time and protected commitments. Try another day or adjust the requested order.' }];
   });
   const previewId = randomUUID();
   const response: PreviewResponse = { ...input, source: 'rules', draftId, previewId, requestedIds: draft.requests.map(visit => visit.venueId),
     coverage: result.coverage, options: options.map(option => option.option), recommendedOptionId: options[0]?.option.optionId ?? null,
-    expiresAt: new Date(Date.now() + duration).toISOString(), reasons, checks: result.checks };
+    expiresAt: new Date(Date.now() + duration).toISOString(), reasons, ...(blockers.length && { blockers }), checks: result.checks };
   const snapshot: PreviewSnapshot = { response, savedHash: row.saved_hash, contextHash: elasticContextHash(stay),
     planId: scope.planId, anchorRouteId: scope.routeId, options };
   const latest = await readElasticDraft(db, scope, context, draftId);
