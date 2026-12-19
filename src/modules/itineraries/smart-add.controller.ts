@@ -1,3 +1,4 @@
+import { parseNight } from './services/elastic-night';
 import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, NotFoundException, Param, ParseIntPipe, Post, Put, Req } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service';
 import { WholeTripService } from './services/whole-trip.service';
@@ -54,6 +55,35 @@ export class SmartAddController {
     const scope = await this.scope(req, plan, route);
     if (!scope.costs) throw new ForbiddenException();
     return this.service.elasticUsage(scope);
+  }
+
+  @Post('routes/:routeId/smart-add/elastic/night')
+  @Header('Cache-Control', 'private, no-store')
+  async night(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Body() body: unknown) {
+    const scope = await this.scope(req,plan,route);
+    if (!scope.costs) throw new ForbiddenException();
+    this.access.assertVehicleAgentHotelMutation(req.user);
+    return this.service.night(scope,parseNight(body));
+  }
+
+  @Post('routes/:routeId/smart-add/elastic/night/:child/:operation/undo')
+  @Header('Cache-Control', 'private, no-store')
+  async reverseNight(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Param('routeId', ParseIntPipe) route: number, @Param('child', ParseIntPipe) child: number,
+    @Param('operation') operation: string, @Body() body: {confirmed:boolean}) {
+    if (!only(body,['confirmed']) || body.confirmed !== true) throw new BadRequestException('Confirm undo.');
+    const childScope = await this.scope(req,child,route);
+    this.access.assertVehicleAgentHotelMutation(req.user);
+    await this.access.assertCanViewPlan(plan, req.user);
+    return this.service.reverseNight({...childScope,planId:plan},operation,child);
+  }
+
+  @Get('routes/:routeId/smart-add/elastic/saved-map')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticSavedMap(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    return this.service.elasticSavedMap(await this.scope(req, plan, route));
   }
 
   @Post('routes/:routeId/smart-add/elastic/open')

@@ -1,3 +1,6 @@
+import { Optional } from '@nestjs/common';
+import { checkNight, NightPlanner, undoNight } from './elastic-night';
+import type { NightConsent, NightRequest } from './elastic-contract';
 import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
@@ -43,7 +46,18 @@ export class SmartAddService {
   private readonly sessions = new Map<string, Promise<Session>>();
   private readonly reviews = new Map<string, Promise<Awaited<ReturnType<SmartAddService['review']>>>>();
   constructor(private readonly db: PrismaService, private readonly contexts: DailyOptimizationContextService,
-    private readonly approvals: ItineraryApprovalService, private readonly advisor: TripAdvisorContextService) {}
+    private readonly approvals: ItineraryApprovalService, private readonly advisor: TripAdvisorContextService,
+    @Optional() private readonly nightPlanner?: NightPlanner) {}
+
+  async night(scope: Scope, input: NightRequest | NightConsent) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    await this.quote(scope.planId, scope.routeId);
+    return checkNight(this.db, this.nightPlanner, scope, input);
+  }
+
+  reverseNight(scope: Scope, operation: string, child: number) {
+    return undoNight(this.db, scope, operation, child);
+  }
 
   private async quote(planId: number, routeId?: number) {
     const state = await protectedItineraryState(this.db, planId);
@@ -127,6 +141,16 @@ export class SmartAddService {
     const stay = await prepareStay(this.db, this.advisor, this.contexts, scope,
       { mode: 'stay', offset: page.offset, limit: page.limit, search: page.search }, quote, state, plan, true, page.mode);
     return { stay, quote, state, plan };
+  }
+
+  async elasticSavedMap(scope: Scope) {
+    const { stay } = await this.elasticStay(scope);
+    const target = stay.days.find(item => item.day.routeId === scope.routeId);
+    if (!target) throw new NotFoundException();
+    const stops = savedRouteStops(target.day, stay.rows.timeline);
+    const roads = await proposedSmartAddRoadShapes(stops.map(stop => stop.point), undefined, target.graph ?? undefined)
+      .catch(() => null);
+    return { routeId: scope.routeId, stops, roads };
   }
 
   elasticOpen(scope: Scope, input: ElasticOpenInput) {

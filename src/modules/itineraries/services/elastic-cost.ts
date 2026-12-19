@@ -14,7 +14,11 @@ const validCount = (quantity: unknown): quantity is number =>
 
 export function elasticNanoUsd(model: string, usage?: TokenUsage) {
   const rate = elasticRate(model);
-  if (!rate || !usage || !Object.values(usage).every(validCount) ||
+  return rate ? calculateNanoUsd(rate, usage) : null;
+}
+
+export function calculateNanoUsd(rate: Record<'input'|'read'|'write'|'output', bigint>, usage?: TokenUsage) {
+  if (Object.values(rate).some(value=>value<0n) || !usage || !Object.values(usage).every(validCount) ||
     usage.input > 272_000 || usage.read + usage.write > usage.input) return null;
   return BigInt(usage.input - usage.read - usage.write) * rate.input +
     BigInt(usage.read) * rate.read + BigInt(usage.write) * rate.write + BigInt(usage.output) * rate.output;

@@ -4,11 +4,12 @@ import type { Prisma } from '@prisma/client';
 import type { DailyOptimizationContextService } from './daily-optimization-context';
 import { arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-policy';
+import { LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
 import { END, MAX_DRAFT_STOPS, venueRef, type DraftRoadContext } from './daily-optimization.types';
 import { destinationJson } from './destination-intelligence.service';
 import type { ElasticBoundary, ElasticDraft, ElasticPreviewDay, ElasticPreviewInput, ElasticPreviewResponse, ElasticRetiming, ElasticSavedVisit } from './elastic-contract';
-import { elasticContext, elasticDraftView, elasticOnly, readElasticDraft, type ElasticDraftState } from './elastic-draft';
-import { elasticAtBounds, permittedElasticBounds, type ElasticBounds, type ElasticPart } from './elastic-policy';
+import { timingBounds, elasticContext, elasticDraftView, elasticOnly, readElasticDraft, type ElasticDraftState } from './elastic-draft';
+import { elasticAtBounds, type ElasticBounds, type ElasticPart } from './elastic-policy';
 import { solveElasticStay, type ElasticSequence, type ElasticVisit } from './elastic-stay-search';
 import { approvalHash } from './itinerary-approval-state';
 import { venueKey } from './smart-add-remaining';
@@ -23,18 +24,14 @@ export function elasticInitialDays(snapshot: unknown): InitialDay[] {
 }
 const duration = 15 * 60_000;
 export const elasticPreviewKind = 'elastic-preview';
-export const elasticStale = () => new ConflictException('The saved route or Elastic draft changed. Check the selection again.');
+export const elasticStale = () => new ConflictException('The saved route or Smart Add draft changed. Check the selection again.');
 export const elasticHash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-const minute = (time?: string | null) => {
-  const match = time?.match(/^(\d{2}):(\d{2})/);
-  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
-};
 export function parseElasticPreview(body: unknown): ElasticPreviewInput {
   if (!elasticOnly(body, ['version', 'stateHash', 'mode', 'alternatives', 'deeper']) ||
       !Number.isSafeInteger(body.version) || Number(body.version) < 0 || !elasticHash(body.stateHash) ||
       (body.mode !== 'stay' && body.mode !== 'day') ||
       (body.alternatives !== undefined && typeof body.alternatives !== 'boolean') ||
-      (body.deeper !== undefined && typeof body.deeper !== 'boolean')) throw new BadRequestException('Invalid Elastic preview request.');
+      (body.deeper !== undefined && typeof body.deeper !== 'boolean')) throw new BadRequestException('Invalid Smart Add preview request.');
   return body as ElasticPreviewInput;
 }
 
@@ -48,22 +45,6 @@ export type PreviewSnapshot = {
   contextHash: string;
   options: StoredOption[];
 };
-
-function timingBounds(stay: Stay, day: DraftRoadContext['day'], draft: ElasticDraft): ElasticBounds {
-  const at = day.day - 1;
-  const endpoint = stay.trip.endpointSources[at];
-  const before = stay.trip.context.travelDays[at - 1];
-  const following = stay.trip.context.travelDays[at + 1];
-  const last = before?.timeline.at(-1);
-  const previousArrival = minute(last?.end);
-  const bounds = permittedElasticBounds(day, Boolean(endpoint?.pickupHotelId && endpoint.pickupHotelPoint),
-    Boolean(endpoint?.overnightHotelId && endpoint.overnightHotelPoint), previousArrival, minute(following?.routeStart));
-  for (const decision of draft.declined.filter(item => item.routeId === day.routeId)) {
-    if (decision.boundary === 'EARLY_START') bounds.earliest = day.start;
-    else bounds.latest = day.deadline;
-  }
-  return bounds;
-}
 
 function retimableLegacyVisits(stay: Stay, routeId: number, draft: ElasticDraft) {
   const route = stay.days.find(({ day }) => day.routeId === routeId);
@@ -89,6 +70,20 @@ export function measuredLegacyRetiming(part: ElasticPart, visit: ElasticSavedVis
       saved.end - saved.start !== stop.end - stop.start) return;
   return { rowId: visit.rowId, routeId: visit.routeId, name: stop.name,
     oldStart: saved.start, oldEnd: saved.end, start: stop.start, end: stop.end };
+}
+
+export function respectsRest(parts: ElasticPart[]) {
+  const minimum = Number(process.env.ELASTIC_HOTEL_MIN_REST_MINUTES);
+  if (!Number.isInteger(minimum) || minimum < 480 || minimum > 900) return true; // extensions disabled
+  return parts.every(({ context: { day } }) => {
+    const prior = parts.find(p => p.context.day.day === day.day - 1);
+    if (!prior) return true;
+    const priorDay = prior.context.day;
+    const unchanged = priorDay.start === prior.originalStart && priorDay.deadline === prior.originalCutoff &&
+      priorDay.saved.stops.filter(s => s.kind==='visit').map(s=>s.ref).join() === prior.actual.map(venueRef).join();
+    const arrival = unchanged ? priorDay.saved.arrival ?? prior.validation.proposed!.arrival : prior.validation.proposed!.arrival;
+    return 1440 + day.start - arrival >= minimum;
+  });
 }
 
 export async function prepareElasticSchedule(contexts: DailyOptimizationContextService, scope: Scope, quote: string, stay: Stay,
@@ -163,7 +158,9 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     if (!target?.eligible.some(venue => venue.id === item.entranceId)) return [];
     return [{ ...item, source: 'auto' as const, entrances: new Map([[item.routeId, item.entranceId]]) }];
   });
-  const requested: ElasticVisit[] = draft.requests.map(item => {
+  const preserved = stay.policy.controls.filter(c => draft.confirmed?.includes(venueKey(c.id)) &&
+    !movable.includes(c)).map(c => venueKey(c.id));
+  const requested: ElasticVisit[] = draft.requests.filter(r => !preserved.includes(r.venueId)).map(item => {
     const existing = existingRequested.find(visit => visit.venueId === item.venueId);
     if (existing) return { ...existing, manualSequence: item.sequence };
     const candidate = stay.all.find(venue => venue.id === item.venueId);
@@ -171,14 +168,30 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
       entrances: new Map(candidate?.availability.filter(slot => slot.requestable && contextsByRoute.has(slot.routeId))
         .map(slot => [slot.routeId, slot.entranceId])) };
   });
+  for (const visit of requested) {
+    const route = draft.placements?.[visit.venueId];
+    if (route) visit.entrances = new Map([...visit.entrances].filter(([id]) => id === route));
+  }
   const evaluate = (sequence: ElasticSequence, normalOnly: boolean) => {
     const target = contextsByRoute.get(sequence.routeId)!;
+    const ranks = sequence.stops.map(v => draft.order?.indexOf(v.venueId) ?? -1).filter(rank => rank >= 0);
+    if (ranks.some((rank, i) => i > 0 && rank < ranks[i-1])) return { status: 'no_fit' as const };
     const chosen = sequence.stops.map(visit => visit.entrances.get(sequence.routeId)!);
     const manual = chosen.filter((_, index) => sequence.stops[index].source === 'manual');
     const selected = chosen.filter((_, index) => sequence.stops[index].source === 'manual' ||
       sequence.stops[index].routeId !== sequence.routeId);
     const saved = target.context.day;
     const initial = baseline.find(day => day.routeId === sequence.routeId);
+    const hours = draft.hours?.find(h => h.routeId === sequence.routeId);
+    if (hours) {
+      const start = hours.start ?? saved.start;
+      const cutoff = hours.cutoff ?? target.bounds.latest;
+      if (start < target.bounds.earliest || start > (target.bounds.latestStart ?? saved.start) || cutoff < saved.deadline ||
+          cutoff > target.bounds.latest || (normalOnly && start !== saved.start)) return { status: 'no_fit' as const };
+      return elasticAtBounds(target.context, saved, chosen, selected, manual,
+        { earliest: hours.start ?? target.bounds.earliest, latest: cutoff, exactStart: hours.start ?? undefined },
+        stay.policy.rules.maxKm, normalOnly, deadline);
+    }
     if (!legacy && initial && (initial.start > saved.start || initial.deadline < saved.deadline)) {
       const ordinary = { ...saved, start: Math.max(saved.start, initial.start), deadline: Math.min(saved.deadline, initial.deadline) };
       const contracted = elasticAtBounds(target.context, ordinary, chosen, selected, manual,
@@ -203,6 +216,8 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
   const canAllocate = (routeId: number, stops: readonly ElasticVisit[]) => {
     const target = contextsByRoute.get(routeId)!;
     const day = target.context.day;
+    const ranks = stops.map(v => draft.order?.indexOf(v.venueId) ?? -1).filter(rank => rank >= 0);
+    if (ranks.some((rank, i) => i > 0 && rank < ranks[i-1])) return false;
     const dwell = stops.reduce((minutes, visit) => minutes +
       (day.candidates.find(candidate => candidate.id === visit.entrances.get(routeId))?.duration ?? 0), 0);
     const fixed = day.fixed.reduce((minutes, stop) => minutes + stop.end - stop.start, 0);
@@ -213,15 +228,20 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     return dwell + fixed + driving <= targetTime - target.bounds.earliest;
   };
   return { requested, scheduled: [...scheduled.filter(item => item.source !== 'manual'), ...existingRequested, ...restore],
-    withdrawn, routeIds, evaluate, canAllocate, incomplete, contextsByRoute, legacy };
+    withdrawn, routeIds, accept: respectsRest, evaluate, canAllocate, incomplete, contextsByRoute, legacy };
 }
 
 export const showElasticDay = ({ context: { day }, validation }: ElasticPart): ElasticPreviewDay => ({
+  date: day.date, pickup: day.points.find(p => p.ref === 'start')?.name ?? day.route.from,
+  destination: day.points.find(p => p.ref === END)?.name ?? day.route.to,
+  previousArrival: day.saved.arrival, warnings: validation.warnings,
+  visitMinutes: validation.proposed!.stops.reduce((sum, stop) => sum + (stop.id === null ? 0 : stop.end - stop.start), 0),
+  ...(day.lunch && { lunch: { start: LUNCH_START_SECONDS / 60, end: LUNCH_END_SECONDS / 60 } }),
   routeId: day.routeId, day: day.day, start: day.start, arrival: validation.proposed!.arrival, target: validation.policy.target,
   cutoff: day.deadline, waiting: validation.proposed!.waitingMinutes, roadKm: validation.proposed!.road!.km,
   roadMinutes: validation.proposed!.road!.minutes, previousKm: day.saved.recordedKm, previousMinutes: day.saved.recordedDriveMinutes,
-  stops: validation.proposed!.stops.map(({ id, name, kind, start, end, departPrevious, arrive, km }) =>
-    ({ id, name, kind, start, end, departPrevious, arrive, km })),
+  stops: validation.proposed!.stops.map(({ id, name, kind, start, end, departPrevious, arrive, km, roadMinutes, bufferedDriveMinutes }) =>
+    ({ id, ...(id !== null && { venueId: venueKey(id) }), roadMinutes, bufferedDriveMinutes, name, kind, start, end, departPrevious, arrive, km })),
 });
 
 export const elasticContextHash = (stay: Stay) => approvalHash([
@@ -253,6 +273,9 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     const timeChanges = parts.flatMap(({ context: { day }, validation, originalStart, originalCutoff }) => {
       const required: ElasticBoundary[] = [];
       if (day.start < originalStart) required.push('EARLY_START');
+      if (day.start > originalStart && draft.hours?.some(h => h.routeId === day.routeId && h.start === day.start)) {
+        required.push('LATE_START');
+      }
       if (day.deadline > originalCutoff) required.push('LATE_RETURN');
       if (day.start === originalStart && day.deadline === originalCutoff) return [];
       return [{ routeId: day.routeId, oldStart: originalStart, newStart: day.start,
@@ -289,6 +312,7 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
       const candidate = await prepareElasticSchedule(contexts, scope, quote, stay, draft, input, deadline, false, ledger, baseline, target);
       if (candidate.incomplete) { result.coverage = 'limited'; break; }
       if (candidate.withdrawn.length || candidate.routeIds.length !== 1 ||
+          candidate.requested.length !== requested.length ||
           candidate.requested.some(visit => !visit.entrances.size)) continue;
       const conditional = solveElasticStay({ ...candidate, saved: candidate.scheduled, preference: draft.preference,
         deadline, maxChecks: remaining, keepAllOnly: true });
@@ -310,19 +334,23 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
       if (conditional.coverage !== 'complete') { result.coverage = conditional.coverage; break; }
     }
   }
+  for (const { option } of options) {
+    if (result.coverage !== 'complete' && (option.removed.length || option.omitted.length)) option.status = 'provisional';
+  }
   const reasons = requested.flatMap<PreviewResponse['reasons'][number]>(visit => {
     if (options.some(value => value.option.included.includes(visit.venueId))) return [];
     const known = stay.all.find(value => value.id === visit.venueId);
-    const explanation = known?.availability.map(slot => slot.reason)[0];
+    const explanation = known?.availability.filter(slot => !slot.requestable && routeIds.includes(slot.routeId))
+      .map(slot => slot.date + ' · ' + slot.reason).join(' ') || undefined;
     if (result.coverage === 'limited') return [{ venueId: visit.venueId, code: 'LIMITED', reason: 'The search budget ran out before the full result could be determined.' }];
     if (result.coverage === 'missing_data' || !visit.entrances.size) return [{
       venueId: visit.venueId, code: known ? 'MISSING_DATA' : 'UNAVAILABLE',
       reason: explanation ?? 'This venue is unavailable in the current scope.',
     }];
-    return [{ venueId: visit.venueId, code: 'NO_FIT', reason: 'No measured itinerary fits this selection within the allowed schedule.' }];
+    return [{ venueId: visit.venueId, code: 'NO_FIT', reason: 'No measured route covers this request within the opening hours, travel time and protected commitments. Try another day or adjust the requested order.' }];
   });
   const previewId = randomUUID();
-  const response: PreviewResponse = { ...input, source: 'rules', draftId, previewId, requestedIds: requested.map(visit => visit.venueId),
+  const response: PreviewResponse = { ...input, source: 'rules', draftId, previewId, requestedIds: draft.requests.map(visit => visit.venueId),
     coverage: result.coverage, options: options.map(option => option.option), recommendedOptionId: options[0]?.option.optionId ?? null,
     expiresAt: new Date(Date.now() + duration).toISOString(), reasons, checks: result.checks };
   const snapshot: PreviewSnapshot = { response, savedHash: row.saved_hash, contextHash: elasticContextHash(stay),

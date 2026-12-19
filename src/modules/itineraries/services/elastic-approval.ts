@@ -30,7 +30,7 @@ type State = Awaited<ReturnType<typeof protectedItineraryState>>;
 type Plan = NonNullable<State['plan']>;
 const reviewKind = 'elastic-review';
 const reviewDuration = 5 * 60_000;
-const malformed = () => new BadRequestException('Invalid Elastic review or approval.');
+const malformed = () => new BadRequestException('Invalid Smart Add review or approval.');
 const keyed = (values: ElasticApproval[]) => values.map(approvalHash).sort();
 export const elasticConsentMatches = (expected: ElasticApproval[], received: ElasticApproval[]) =>
   approvalHash(keyed(expected)) === approvalHash(keyed(received));
@@ -48,6 +48,7 @@ function approval(value: unknown): value is ElasticApproval {
   if (!elasticOnly(value, ['type', 'routeId', 'value', 'rowId', 'toRouteId', 'venueId', 'hash', 'start', 'end'])) return false;
   switch (value.type) {
     case 'EARLY_START':
+    case 'LATE_START':
     case 'LATE_RETURN': return elasticOnly(value, ['type', 'routeId', 'value']) && elasticId(value.routeId) && wallTime(value.value);
     case 'RETIME_LEGACY': return elasticOnly(value, ['type', 'rowId', 'routeId', 'start', 'end']) &&
       elasticId(value.rowId) && elasticId(value.routeId) && wallTime(value.start) && wallTime(value.end) &&
@@ -158,7 +159,8 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     if (!schedule.legacy && old.actual.join() === originalOrder.join() && !shifted.includes(saved.routeId)) continue;
     const start = old.context.day.start, cutoff = old.context.day.deadline;
     const initial = elasticInitialDays(row.baseline.snapshot).find(item => item.routeId === saved.routeId);
-    if (start < target.bounds.earliest || start > Math.max(saved.start, initial?.start ?? saved.start) ||
+    if (start < target.bounds.earliest || start > Math.max(saved.start, initial?.start ?? saved.start,
+          draft.hours?.some(h => h.routeId === saved.routeId && h.start === start) ? target.bounds.latestStart ?? saved.start : saved.start) ||
         cutoff < Math.min(saved.deadline, initial?.deadline ?? saved.deadline) || cutoff > target.bounds.latest) throw elasticStale();
     const day = elasticDayVariant(saved, start, cutoff);
     const roads = target.context.roads;
@@ -184,6 +186,8 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     fresh.push(part);
     maps.push({ routeId: day.routeId, legs });
   }
+  const checked = selected.parts.map(old => fresh.find(p => p.context.day.routeId === old.context.day.routeId) ?? old);
+  if (!schedule.accept(checked)) throw elasticStale();
   if (!fresh.length) throw new ConflictException('This option does not change the saved itinerary.');
   const routeIds = fresh.map(part => part.context.day.routeId);
   const final = new Map<number, number[]>();
@@ -219,7 +223,7 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   const selectedOption = selected.option;
   const required: ElasticApproval[] = [
     ...selectedOption.timeChanges.flatMap(change => change.required.map(type => ({
-      type, routeId: change.routeId, value: type === 'EARLY_START' ? change.newStart : change.newCutoff!,
+      type, routeId: change.routeId, value: type === 'LATE_RETURN' ? change.newCutoff! : change.newStart,
     }))),
     ...(legacyRetiming ? [{ type: 'RETIME_LEGACY' as const, routeId: legacyRetiming.routeId, rowId: legacyRetiming.rowId,
       start: legacyRetiming.start, end: legacyRetiming.end }] : []),
@@ -400,8 +404,17 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
     const next = structuredClone(prior);
     const removed = new Set(computed.selectedOption.removed.map(item => item.venueId));
     const omitted = new Set(computed.selectedOption.omitted.filter(id => removed.has(id) || !next.confirmed?.includes(id)));
-    next.requests = next.requests.filter(item => !omitted.has(item.venueId));
+    next.requests = next.requests.filter(item => !omitted.has(item.venueId) && !removed.has(item.venueId));
+    // A day-only edit must retain the saved sequence of manual visits on untouched dates.
+    for (const request of prior.savedRequests ?? []) {
+      if (prior.confirmed?.includes(request.venueId) && !removed.has(request.venueId) &&
+          !next.requests.some(item => item.venueId === request.venueId)) next.requests.push(request);
+    }
+    next.requests.sort((a,b) => a.sequence-b.sequence);
     next.confirmed = [...new Set([...(next.confirmed ?? []).filter(id => !removed.has(id)), ...computed.selectedOption.included])];
+    delete next.hours;
+    delete next.order;
+    delete next.placements;
     next.savedRequests = next.requests.filter(item => next.confirmed!.includes(item.venueId));
     next.displaced = [...(next.displaced ?? []).filter(item => !computed.fresh.some(part =>
       part.validation.proposed!.stops.some(stop => stop.id && venueKey(stop.id) === item.venueId))),
@@ -414,7 +427,8 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
       state: destinationJson(next), version: { increment: 1 }, saved_hash: approvalHash([afterState.hash, allAfter]),
     } });
     const elastic: ElasticUndoSnapshot = { draftId: draft.id,
-      state: { ...prior, requests: prior.savedRequests ?? prior.requests }, baselineId: draft.baseline_id,
+      state: { ...prior, requests: prior.savedRequests ?? prior.requests,
+        ...(prior.savedRequests && {hours:[],order:[],placements:{}}) }, baselineId: draft.baseline_id,
       draftVersion: draft.version, appliedVersion: draft.version + 1, timeRows, vehiclePrices: lockedCosts.vehicles };
     const result = await tx.dvi_destination_planning_runs.create({ data: {
       kind: 'apply', scope: quote, actor_id: scope.actor, context_hash: applicationKey,

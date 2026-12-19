@@ -2,7 +2,7 @@ import { requiresLunch } from '../engines/helpers/timeline-lunch-policy';
 import { arrivalPolicy, dailyRoadEligibility, validateDailyDraft } from './daily-optimization-scheduler';
 import { END, MAX_DRAFT_STOPS, START, venueRef, type DraftRoadContext, type SavedDay } from './daily-optimization.types';
 
-export type ElasticBounds = { earliest: number; latest: number };
+export type ElasticBounds = { earliest: number; latest: number; latestStart?: number; exactStart?: number };
 export type ElasticPart = {
   context: DraftRoadContext;
   validation: ReturnType<typeof validateDailyDraft>;
@@ -21,7 +21,7 @@ function operatorMinutes(name: string, min: number, max: number) {
 
 export function permittedElasticBounds(day: SavedDay, pickupHotel: boolean, overnightHotel: boolean,
   previousArrival: number | null, nextDeparture: number | null): ElasticBounds {
-  const bounds = { earliest: day.start, latest: day.deadline };
+  const bounds: ElasticBounds = { earliest: day.start, latest: day.deadline };
   // Without verified hotel locations and rest-period evidence the saved hours are the bounds.
   if (day.day <= 1 || day.arrival !== null || day.departureKind || !day.sightseeingAllowed ||
       day.vehicle !== 'active' || day.blockers.length || !pickupHotel || !overnightHotel) return bounds;
@@ -30,7 +30,10 @@ export function permittedElasticBounds(day: SavedDay, pickupHotel: boolean, over
   const ceiling = operatorMinutes('ELASTIC_HOTEL_LATEST_CUTOFF_MINUTE', 720, 1439);
   if (!rest) return bounds;
   if (floor !== undefined && previousArrival !== null) {
-    bounds.earliest = Math.min(day.start, Math.max(floor, previousArrival - 1440 + rest));
+    const rested = Math.max(floor, previousArrival - 1440 + rest);
+    bounds.earliest = Math.min(day.start, rested);
+    // A user may shorten an eligible hotel day. The full schedule still needs to fit.
+    if (rested <= day.start) bounds.latestStart = Math.max(day.start, arrivalPolicy(day).target - 1);
   }
   if (ceiling !== undefined && nextDeparture !== null) {
     bounds.latest = Math.max(day.deadline, Math.min(ceiling, nextDeparture + 1440 - rest));
@@ -84,7 +87,7 @@ export function elasticAtBounds(roadContext: DraftRoadContext, day: SavedDay, ac
   let bestExtra = Infinity;
   const min = normalOnly ? day.start : bounds.earliest;
   const limit = normalOnly ? day.deadline : bounds.latest;
-  for (let start = day.start; start >= min && day.start - start <= bestExtra; start--) {
+  for (let start = bounds.exactStart ?? day.start; start >= min && day.start - start <= bestExtra; start--) {
     if (Date.now() >= until) return { status: 'limited' as const };
     const changed = elasticDayVariant(day, start, limit);
     const eligibility = dailyRoadEligibility(changed, refTable, undefined, false, true, true, new Set(manual));
@@ -95,7 +98,7 @@ export function elasticAtBounds(roadContext: DraftRoadContext, day: SavedDay, ac
       elasticDayVariant(day, start, neededCutoff), refTable, undefined, false, true, true, new Set(manual)),
     actual, selected, manual, day, maxKm);
     if (!exact) continue;
-    const extra = day.start - start + neededCutoff - day.deadline;
+    const extra = Math.abs(day.start - start) + neededCutoff - day.deadline;
     if (extra < bestExtra) { best = exact; bestExtra = extra; }
   }
   if (!best) return { status: missingLeg ? 'missing_data' as const : 'no_fit' as const };
@@ -103,7 +106,7 @@ export function elasticAtBounds(roadContext: DraftRoadContext, day: SavedDay, ac
   return { status: 'fit' as const, value: {
     data: best,
     extraMinutes: bestExtra,
-    earlyMinutes: day.start - best.context.day.start,
+    earlyMinutes: Math.max(0, day.start - best.context.day.start),
     lateMinutes: best.context.day.deadline - day.deadline,
     waiting: proposed.waitingMinutes,
     driving: proposed.road!.minutes,

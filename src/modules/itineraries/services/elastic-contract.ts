@@ -2,13 +2,17 @@
 export const ELASTIC_CONTRACT_VERSION = 3 as const;
 export type ElasticMode = 'stay' | 'day';
 export type ElasticPreference = 'neutral' | 'earlier-return' | 'avoid-early' | 'less-waiting' | 'less-driving';
-export type ElasticBoundary = 'EARLY_START' | 'LATE_RETURN';
+export type ElasticBoundary = 'EARLY_START' | 'LATE_START' | 'LATE_RETURN';
 export type ElasticCoverage = 'complete' | 'limited' | 'missing_data';
 export type ElasticSource = 'rules' | 'ai_placement' | 'ai_ranked' | 'cached';
 export const ELASTIC_PREFERENCES: readonly ElasticPreference[] = [
   'neutral', 'earlier-return', 'avoid-early', 'less-waiting', 'less-driving',
 ];
+export type ElasticConstraint = { routeId: number; start: number | null; cutoff: number | null };
 export type ElasticAction =
+  | { type: 'place'; venueId: number; routeId: number | null }
+  | { type: 'order'; ids: number[] }
+  | ({ type: 'hours' } & ElasticConstraint)
   | { type: 'add' | 'remove'; venueId: number }
   | { type: 'preference'; value: ElasticPreference }
   | { type: 'decline'; routeId: number; boundary: ElasticBoundary; declined: boolean }
@@ -28,6 +32,9 @@ export type ElasticDraft = {
   declined: ElasticDecline[];
   declinedRetimings?: ElasticSavedVisit[];
   confirmed?: number[];
+  placements?: Record<number, number>;
+  order?: number[];
+  hours?: ElasticConstraint[];
 };
 export type ElasticOpenInput = { mode?: ElasticMode; resumeId?: string; search?: string; offset?: number; limit?: number };
 export type ElasticEventsInput = { expectedVersion: number; mutationId: string; actions: ElasticAction[] };
@@ -85,8 +92,11 @@ export type ElasticConfirmInput = {
 };
 export type ElasticPreviewDay = {
   routeId: number; day: number; start: number; arrival: number; target: number; cutoff: number; waiting: number;
+  date?: string; pickup?: string; destination?: string; previousArrival?: number | null;
+  lunch?: { start: number; end: number }; visitMinutes?: number; warnings?: string[];
   roadKm: number; roadMinutes: number; previousKm: number | null; previousMinutes: number | null;
   stops: { id: number | null; name: string; kind: string; start: number; end: number;
+    venueId?: number; roadMinutes?: number; bufferedDriveMinutes?: number;
     departPrevious: number; arrive: number; km: number }[];
 };
 export type ElasticPreviewResponse = Omit<ElasticPreview, 'options'> & {
@@ -118,3 +128,12 @@ export type ElasticUsageResponse = {
   breakdown: (ElasticUsageTotals & { operation: string; mode: string; model: string; dayGroup: string;
     rateVersion: string; revision: boolean })[];
 };
+
+export type NightRequest = ElasticProofInput & { draftId: string };
+export type NightConsent = NightRequest & { fingerprint: string; operationId: string; confirmed: true };
+export type NightOffer = {
+  nights: number; from: string; oldEnd: string; newEnd: string; days: ElasticPreviewDay[];
+  currency: string; before: string; after: string; delta: string; expiresAt: string;
+};
+export type NightPreview = { reason: string } | (NightOffer & { fingerprint: string });
+export type NightReceipt = { child: number; quote: string; operationId: string };

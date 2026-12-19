@@ -35,3 +35,15 @@ test('draft inputs reject forged source, invalid IDs and unknown keys', () => {
   assert.throws(() => advanceElasticState(empty, [{ type: 'decline', routeId: 24, boundary: 'LATE_RETURN', declined: true }], context, 5));
   assert.throws(() => advanceElasticState(empty, [{ type: 'add', venueId: 123 }], context, 5));
 });
+
+test('T27 · only requested stops and authorized hotel hours can be constrained', () => {
+  const scope = {...context, editable:new Map([[22,{start:540,deadline:1080,earliest:450,latest:1200}]])};
+  const first = advanceElasticState(empty,[{type:'add',venueId:71}],scope,5);
+  assert.throws(()=>advanceElasticState(first,[{type:'place',venueId:50,routeId:22}],scope,5));
+  assert.throws(()=>advanceElasticState(first,[{type:'place',venueId:71,routeId:23}],scope,5));
+  assert.throws(()=>advanceElasticState(first,[{type:'hours',routeId:22,start:449,cutoff:null}],scope,5));
+  assert.throws(()=>advanceElasticState(first,[{type:'hours',routeId:22,start:450,cutoff:1201}],scope,5));
+  const changed=advanceElasticState(first,[{type:'hours',routeId:22,start:450,cutoff:1140}],scope,5);
+  assert.equal(changed.hours?.[0].start,450);
+  assert.deepEqual(changed.requests,first.requests);
+});
