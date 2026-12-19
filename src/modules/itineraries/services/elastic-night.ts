@@ -1,0 +1,317 @@
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import type { PrismaService } from '../../../prisma.service';
+import { readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
+import { approvalHash, protectedItineraryState } from './itinerary-approval-state';
+import {
+  createPendingItineraryRevision,
+  getRevisionSaveState,
+  publishItineraryRevision,
+  type RevisionPriceSnapshot,
+} from './itinerary-revision.service';
+import { elasticDraftId, elasticDraftView, elasticOnly } from './elastic-draft';
+import { elasticHash } from './elastic-preview';
+import type {
+  ElasticDraft,
+  NightConsent,
+  NightOffer,
+  NightPreview,
+  NightReceipt,
+  NightRequest,
+} from './elastic-contract';
+import type { Scope } from './smart-add.service';
+
+type Tx = Prisma.TransactionClient;
+type Pending = Awaited<ReturnType<typeof createPendingItineraryRevision>>;
+type Dependency =
+  'rooms' | 'rates' | 'vehicles' | 'driverRest' | 'transfers' | 'bookings' | 'laterDays' | 'openings' | 'roads';
+type Evaluation = {
+  offer: NightOffer;
+  frozen: RevisionPriceSnapshot;
+  // Opaque versioned evidence from the server-side planner only. Never returned to the browser.
+  evidence: Record<Dependency, string>;
+  stage: (tx: Tx, child: Pending) => Promise<{ total: string; searchId: string }>;
+};
+// Only a complete quote planner may supply this port. A hotel search alone cannot implement it.
+// The stage callback may write only to the pending child through the supplied transaction.
+export abstract class NightPlanner {
+  abstract evaluate(tx: Tx, scope: Scope, draft: ElasticDraft): Promise<Evaluation | { reason: string }>;
+}
+
+export function parseNight(body: unknown): NightRequest | NightConsent {
+  if (
+    !elasticOnly(body, ['version', 'stateHash', 'draftId', 'fingerprint', 'operationId', 'confirmed']) ||
+    !elasticDraftId(body.draftId) ||
+    !elasticHash(body.stateHash) ||
+    !Number.isSafeInteger(body.version) ||
+    Number(body.version) < 0 ||
+    (Object.keys(body).length !== 3 &&
+      !(body.confirmed === true && elasticHash(body.fingerprint) && elasticDraftId(body.operationId)))
+  ) {
+    throw new BadRequestException('Invalid additional night request.');
+  }
+  return body as NightRequest | NightConsent;
+}
+const stale = () =>
+  new ConflictException('The quote, inventory, timing or price changed. Check the extra night again.');
+const dependencies: Dependency[] = [
+  'rooms',
+  'rates',
+  'vehicles',
+  'driverRest',
+  'transfers',
+  'bookings',
+  'laterDays',
+  'openings',
+  'roads',
+];
+async function snapshot(tx: Tx, id: number) {
+  const saved = await protectedItineraryState(tx, id);
+  const rows = await readApprovedRebuildRows(
+    tx,
+    id,
+    saved.routes.map((r) => r.itinerary_route_ID),
+  );
+  return { saved, rows, hash: approvalHash([saved.hash, rows]) };
+}
+const date = (d: Date) => d.toISOString().slice(0, 10);
+function check(result: Evaluation, draft: ElasticDraft, baseline: Awaited<ReturnType<typeof snapshot>>) {
+  const offer = result.offer;
+  const plan = baseline.saved.plan;
+  if (
+    dependencies.some((k) => !result.evidence[k]?.trim()) ||
+    !plan?.trip_start_date_and_time ||
+    !plan.trip_end_date_and_time ||
+    offer.from !== date(plan.trip_start_date_and_time) ||
+    offer.oldEnd !== date(plan.trip_end_date_and_time) ||
+    offer.newEnd !== date(new Date(plan.trip_end_date_and_time.getTime() + 86400000)) ||
+    offer.nights !== Number(plan.no_of_nights) + 1 ||
+    offer.days.length !== offer.nights + 1 ||
+    offer.currency !== 'INR' ||
+    ![offer.before, offer.after].every((v) => /^\d{1,14}\.\d\d$/.test(v)) ||
+    !new Prisma.Decimal(offer.before).eq(result.frozen.overallCost) ||
+    new Prisma.Decimal(offer.after).sub(offer.before).toFixed(2) !== offer.delta ||
+    !(Date.parse(offer.expiresAt) > Date.now())
+  )
+    throw stale();
+  const visits: number[] = [];
+  for (const [index, d] of offer.days.entries()) {
+    if (
+      d.date !== date(new Date(Date.parse(offer.from) + 86400000 * index)) ||
+      d.day !== index + 1 ||
+      d.arrival > d.target ||
+      d.target > d.cutoff ||
+      d.stops.at(-1)?.kind !== 'end' ||
+      d.stops.at(-1)?.end !== d.arrival
+    )
+      throw stale();
+    let at = d.start;
+    for (const s of d.stops) {
+      if (!(
+        at <= s.departPrevious &&
+        s.departPrevious <= s.arrive &&
+        s.arrive <= s.start &&
+        s.start <= s.end &&
+        s.km >= 0 &&
+        s.roadMinutes != null &&
+        s.roadMinutes >= 0
+      ))
+        throw stale();
+      at = s.end;
+      if (s.id !== null) visits.push(s.venueId ?? s.id);
+    }
+  }
+  if (draft.requests.some((r) => visits.filter((id) => id === r.venueId).length !== 1)) throw stale();
+}
+type Receipt = NightReceipt & { parentHash: string; childHash: string; requestHash: string };
+const lookup = (scope: Scope, operationId: string) => ({
+  actor_id: scope.actor,
+  scope: String(scope.planId),
+  context_hash: approvalHash([scope, operationId]),
+});
+
+export async function checkNight(
+  db: PrismaService,
+  planner: NightPlanner | undefined,
+  scope: Scope,
+  request: NightRequest | NightConsent,
+): Promise<NightPreview | NightReceipt> {
+  if (!scope.costs) throw new ForbiddenException();
+  const applying = 'confirmed' in request;
+  return db.$transaction(
+    async (tx) => {
+      if (applying) {
+        await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${scope.planId} FOR UPDATE`;
+        const prior = await tx.dvi_destination_planning_runs.findFirst({
+          where: { kind: 'night-applied', ...lookup(scope, request.operationId) },
+        });
+        if (prior) {
+          const receipt = prior.result as unknown as Receipt;
+          if (receipt.requestHash !== approvalHash(request) || prior.response) throw stale();
+          return { child: receipt.child, quote: receipt.quote, operationId: receipt.operationId };
+        }
+      }
+      if (applying) await tx.$queryRaw`SELECT id FROM dvi_elastic_draft WHERE id = ${request.draftId} FOR UPDATE`;
+      const row = await tx.dvi_elastic_draft.findFirst({
+        where: {
+          id: request.draftId,
+          actor_id: scope.actor,
+          baseline: { plan_id: scope.planId },
+          discarded_at: null,
+          expires_at: { gt: new Date() },
+        },
+        include: { baseline: true },
+      });
+      if (!row) throw stale();
+      const draft = elasticDraftView(row);
+      const routes = (row.baseline.snapshot as { routes?: { routeId: number }[] }).routes;
+      const before = await snapshot(tx, scope.planId);
+      if (
+        row.saved_hash !== before.hash ||
+        draft.version !== request.version ||
+        draft.stateHash !== request.stateHash ||
+        !routes?.some((r) => r.routeId === scope.routeId) ||
+        before.saved.confirmed ||
+        before.saved.revision?.superseded_at ||
+        (before.saved.revision && before.saved.revision.status !== 'READY')
+      )
+        throw stale();
+      const blocked = (reason: string) => {
+        if (applying) throw stale();
+        return { reason };
+      };
+      if (process.env.ITINERARY_ELASTIC_EXTRA_NIGHT_ENABLED !== 'true' || !planner) {
+        return blocked('Full-stay room rates, transport and later dates cannot be rechecked by this server.');
+      }
+      if (
+        before.saved.routes.some(
+          (r) => r.status === 1 && !r.deleted && r.own_transport_confirmed && !r.itinerary_route_date,
+        )
+      ) {
+        return blocked('A saved transfer has no verified date.');
+      }
+      const result = await planner.evaluate(tx, scope, draft);
+      if ('reason' in result) return blocked(result.reason);
+      check(result, draft, before);
+      const fingerprint = approvalHash([
+        scope,
+        draft.stateHash,
+        before.hash,
+        result.offer,
+        result.evidence,
+        result.frozen,
+      ]);
+      if (!applying) return { ...result.offer, fingerprint };
+      if (fingerprint !== request.fingerprint) throw stale();
+      const revision = await getRevisionSaveState(tx, scope.planId);
+      if (revision.pending) throw stale();
+      const child = await createPendingItineraryRevision(
+        tx,
+        scope.planId,
+        revision,
+        scope.actor,
+        ['One additional night approved in Smart Add'],
+        fingerprint,
+        async () => result.frozen,
+      );
+      const staged = await result.stage(tx, child);
+      const updated = await tx.dvi_itinerary_plan_details.findUniqueOrThrow({
+        where: { itinerary_plan_ID: child.planId },
+      });
+      if (
+        !staged.searchId ||
+        staged.total !== result.offer.after ||
+        !updated.trip_end_date_and_time ||
+        date(updated.trip_end_date_and_time) !== result.offer.newEnd ||
+        updated.no_of_nights !== result.offer.nights ||
+        Date.parse(result.offer.expiresAt) <= Date.now()
+      )
+        throw stale();
+      const active = await tx.dvi_itinerary_route_details.findMany({
+        where: { itinerary_plan_ID: child.planId, deleted: 0, status: 1 },
+        orderBy: { itinerary_route_date: 'asc' },
+      });
+      if (active.length !== result.offer.days.length) throw stale();
+      for (const [index, route] of active.entries()) {
+        const day = result.offer.days[index];
+        if (!route.itinerary_route_date || date(route.itinerary_route_date) !== day.date) throw stale();
+        const rows = await tx.dvi_itinerary_route_hotspot_details.findMany({
+          where: {
+            itinerary_plan_ID: child.planId,
+            itinerary_route_ID: route.itinerary_route_ID,
+            deleted: 0,
+            status: 1,
+            item_type: 4,
+          },
+          orderBy: { hotspot_order: 'asc' },
+        });
+        const visits = day.stops.filter((s) => s.id !== null);
+        const minutes = (d: Date | null) => d && d.getUTCHours() * 60 + d.getUTCMinutes();
+        if (
+          rows.length !== visits.length ||
+          rows.some(
+            (r, i) =>
+              r.hotspot_ID !== visits[i].id ||
+              minutes(r.hotspot_start_time) !== visits[i].start ||
+              minutes(r.hotspot_end_time) !== visits[i].end,
+          )
+        )
+          throw stale();
+      }
+      await publishItineraryRevision(
+        { $transaction: (fn) => fn(tx) },
+        child.planId,
+        staged.searchId,
+        staged.total,
+      );
+      const receipt = { child: child.planId, quote: child.quoteId, operationId: request.operationId };
+      await tx.dvi_destination_planning_runs.create({
+        data: {
+          kind: 'night-applied',
+          ...lookup(scope, request.operationId),
+          request: { fingerprint, draftId: request.draftId },
+          result: {
+            ...receipt,
+            requestHash: approvalHash(request),
+            parentHash: (await snapshot(tx, scope.planId)).hash,
+            childHash: (await snapshot(tx, child.planId)).hash,
+          },
+        },
+      });
+      return receipt;
+    },
+    { timeout: 25000 },
+  );
+}
+
+export async function undoNight(db: PrismaService, scope: Scope, operationId: string, child: number) {
+  if (!scope.costs || !elasticDraftId(operationId)) throw new ForbiddenException();
+  return db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID IN (${scope.planId},${child}) ORDER BY itinerary_plan_ID FOR UPDATE`;
+    const run = await tx.dvi_destination_planning_runs.findFirst({
+      where: { kind: 'night-applied', ...lookup(scope, operationId) },
+    });
+    const receipt = run?.result as unknown as Receipt;
+    if (!run || receipt.child !== child) throw stale();
+    if (run.response) return { restored: true };
+    if (
+      (await snapshot(tx, scope.planId)).hash !== receipt.parentHash ||
+      (await snapshot(tx, child)).hash !== receipt.childHash ||
+      (await getRevisionSaveState(tx, child)).pending
+    )
+      throw stale();
+    await tx.dvi_itinerary_quote_revision.update({
+      where: { plan_id: child, status: 'READY', parent_plan_id: scope.planId, superseded_at: null },
+      data: { superseded_at: new Date() },
+    });
+    await tx.dvi_itinerary_quote_revision.update({
+      where: { plan_id: scope.planId, status: 'READY' },
+      data: { superseded_at: null },
+    });
+    await tx.dvi_destination_planning_runs.update({
+      where: { id: run.id },
+      data: { response: { restored: true } },
+    });
+    return { restored: true };
+  });
+}

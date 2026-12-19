@@ -26,6 +26,7 @@ type Input<T> = {
   preference: ElasticPreference;
   alternatives?: boolean;
   keepAllOnly?: boolean;
+  accept?: (parts: T[]) => boolean;
   canAllocate?: (routeId: number, stops: readonly ElasticVisit[]) => boolean;
 };
 const compare = (a: readonly number[], b: readonly number[]) => {
@@ -129,7 +130,7 @@ export function solveElasticStay<T>(input: Input<T>) {
           }
           days.push(outcome.value);
         }
-        if (days.length !== order.length) continue;
+        if (days.length !== order.length || (input.accept && !input.accept(days.map(d => d.data)))) continue;
         const disruption = order.reduce((sum, day) => sum + day.stops.reduce((count, visit, index) =>
           count + Number(visit.routeId !== undefined && (visit.routeId !== day.routeId ||
             kept.filter(v => v.routeId === day.routeId)[index]?.venueId !== visit.venueId)), 0), 0);

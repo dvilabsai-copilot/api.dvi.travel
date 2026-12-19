@@ -93,17 +93,20 @@ function recheckPlacement(prepared: Prepared, placements: Placement[], facts: No
         }
       });
     }
-    if (parts.length !== facts.routes.size) continue;
+    if (parts.length !== facts.routes.size || !prepared.accept(parts)) continue;
     const timeChanges = parts.flatMap(({ context: { day }, validation, originalStart, originalCutoff }) => {
       const required: ElasticBoundary[] = [];
       if (day.start < originalStart) required.push('EARLY_START');
+      if (day.start > originalStart && draft.hours?.some(h => h.routeId === day.routeId && h.start === day.start)) {
+        required.push('LATE_START');
+      }
       if (day.deadline > originalCutoff) required.push('LATE_RETURN');
       return day.start !== originalStart || day.deadline !== originalCutoff ? [{ routeId: day.routeId, required, oldStart: originalStart, newStart: day.start,
         oldArrival: day.saved.arrival, newArrival: validation.proposed!.arrival, oldCutoff: originalCutoff, newCutoff: day.deadline }] : [];
     });
     const option: StoredOption['option'] = {
       optionId: randomUUID(), status: timeChanges.length || moves.length ? 'needs_consent' : 'verified', removed: [], omitted: [],
-      included: draft.requests.map(item => item.venueId), timeChanges, moves, days: parts.map(showElasticDay),
+      included: prepared.requested.map(item => item.venueId), timeChanges, moves, days: parts.map(showElasticDay),
       evidenceCodes: ['KEEP_ALL_MANUAL', 'VERIFIED_AI_PLACEMENT', ...(moves.length ? ['MOVED_VISIT'] : []),
         ...(timeChanges.length ? ['BOUNDARY_CHANGE'] : [])],
     };

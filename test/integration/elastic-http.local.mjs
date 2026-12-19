@@ -531,6 +531,66 @@ test('T22 · five new requests coexist with an earlier confirmed visit and a gen
   assert.deepEqual(cleared.requests, []);
   const result = accepted(await preview(fixture, cleared));
   assert.ok(result.options.some(option => option.removed.some(item => item.venueId === savedVisit)));
+  accepted(await wire(path(fixture, fixture.routes[0], 'drafts/' + cleared.id + '/discard'), {
+    expectedVersion: cleared.version, mutationId: randomUUID(),
+  }));
+  const recovered = (await open(fixture)).draft;
+  assert.deepEqual(recovered.requests, resumed.requests);
+  assert.deepEqual(recovered.confirmed, [savedVisit]);
   const restored = await wire(fixture.path(fixture.routes[0]) + 'applications/' + applied.id + '/undo', { confirmed: true });
   assert.equal(accepted(restored).state, 'rolled-back');
+});
+
+test('T25 T27 T34 · placement and order are separate from FIFO, saved map is read-only and prior review expires', async () => {
+  const fixture = await seed();
+  const other = await seed();
+  const before = await fixture.state();
+  const initial = (await open(fixture)).draft;
+  const [a,b] = fixture.places.slice(8);
+  const draft = accepted(await edit(fixture,initial,[a,b].map(venueId => ({type:'add',venueId}))));
+  const initialPreview = accepted(await preview(fixture,draft));
+  const ticket = accepted(await review(fixture,draft,initialPreview));
+  assert.equal((await preview(other,draft)).status,404);
+  assert.equal((await edit(fixture,draft,[{type:'order',ids:[a,a]}])).status,400);
+  assert.equal((await edit(fixture,draft,[{type:'place',venueId:a,routeId:other.routes[0]}])).status,400);
+  const changed = accepted(await edit(fixture,draft,[{type:'place',venueId:a,routeId:fixture.routes[0]},{type:'order',ids:[b,a]}]));
+  assert.deepEqual(changed.requests,draft.requests);
+  assert.equal((await confirm(fixture,ticket,consent(ticket))).status,409);
+  const result = accepted(await preview(fixture,changed));
+  const full = result.options.filter(o=>!o.omitted.length);
+  assert.ok(full.length);
+  for (const option of full) {
+    const day = option.days[0];
+    assert.deepEqual(day.stops.map(s=>s.venueId).filter(id=>[a,b].includes(id)),[b,a]);
+    assert.equal(day.visitMinutes,150);
+    assert.equal(day.date,'2099-02-01');
+    assert.ok(day.stops.every(s=>Number.isFinite(s.roadMinutes)));
+  }
+  const map = accepted(await wire(path(fixture,fixture.routes[0],'saved-map')),200);
+  assert.equal(map.roads.length,map.stops.length-1);
+  assert.deepEqual((await fixture.state()).rows,before.rows);
+});
+
+test('T27 T29 · a later hotel departure requires exact consent and cannot change an arrival day', async () => {
+  const fixture = await seed('?conditional=true');
+  const route = fixture.routes[1];
+  const original = await fixture.state();
+  const editor = await open(fixture, route, 'day');
+  const start = 570;
+  const hours = { type: 'hours', routeId: route, start, cutoff: null };
+  assert.ok(editor.beforeDays[0].bounds.latestStart >= start);
+  const arrival = await open(fixture, fixture.routes[0], 'day');
+  assert.equal((await edit(fixture, arrival.draft, [{...hours, routeId: fixture.routes[0]}])).status, 400);
+  const current = accepted(await edit(fixture, editor.draft, [{type: 'add', venueId: fixture.places[14]}, hours],
+    undefined, undefined, route));
+  const proposal = accepted(await preview(fixture, current, {}, route));
+  const exact = accepted(await review(fixture, current, proposal, route));
+  assert.equal(exact.days[0].start, start);
+  assert.deepEqual(exact.required.filter(a => a.type === 'LATE_START'), [{ type: 'LATE_START', routeId: route, value: start }]);
+  assert.equal((await confirm(fixture, exact, { ...consent(exact), approvals: exact.required.filter(a => a.type !== 'LATE_START') }, route)).status, 409);
+  assert.deepEqual((await fixture.state()).rows, original.rows);
+  const applied = accepted(await confirm(fixture, exact, consent(exact), route));
+  assert.equal((await open(fixture, route, 'day')).beforeDays[0].start, start);
+  accepted(await wire(fixture.path(route) + 'applications/' + applied.id + '/undo', { confirmed: true }));
+  assert.equal((await open(fixture, route, 'day')).beforeDays[0].start, 540);
 });

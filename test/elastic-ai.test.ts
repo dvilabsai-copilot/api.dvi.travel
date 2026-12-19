@@ -1,3 +1,4 @@
+import { calculateNanoUsd } from '../src/modules/itineraries/services/elastic-cost';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { decodeElasticPlacement, decodeElasticRank } from '../src/modules/itineraries/services/elastic-ai-provider';
@@ -41,4 +42,9 @@ test('model rates match the supplied calculator exactly, and missing usage remai
   assert.equal(normalizeElasticUsage({ output_tokens: 50 }), undefined);
   assert.equal(elasticNanoUsd('gpt-6-luna'), null);
   assert.equal(normalizeElasticUsage({ input_tokens: 100, output_tokens: 25, input_tokens_details: { cached_tokens: 101 } }), undefined);
+});
+
+test('T32 · 2000 input including 400 cached and 300 output costs USD 0.0029', () => {
+  assert.equal(calculateNanoUsd({input:1000n, read:250n, write:1000n, output:4000n},
+    {input:2000,read:400,write:0,output:300}), 2_900_000n);
 });

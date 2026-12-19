@@ -158,3 +158,56 @@ test('T13 · split windows and last admission require the full visit before clos
   const oneMinuteShort = dailyRoadEligibility(day, roads, undefined, false, true, true, new Set([1]));
   assert.equal(elasticAtBounds(oneMinuteShort, day, [1], [1], [1], bounds, 450, true, Infinity).status, 'no_fit');
 });
+
+test('T10 · Pamban Bridge manual road evidence overrides only routine detours', () => {
+  for (const [minutes,km] of [[276,323.9],[284,331.1]]) {
+    const {day,roads} = dayAndRoads();
+    day.candidates[1].name='Pamban Bridge';
+    day.candidates[1].windows=[{start:360,end:1200}];
+    day.start=360;
+    day.deadline=1200;
+    roads.matrix[0][2]=[minutes,km];
+    roads.matrix[2][3]=[20,8];
+    const check = () => elasticAtBounds(dailyRoadEligibility(day,roads,undefined,false,true,true,new Set([2])),
+      day,[2],[2],[2],{earliest:360,latest:1200},450,true,Infinity);
+    assert.equal(check().status,'fit');
+    day.candidates[1].windows=[{start:360,end:420}];
+    assert.equal(check().status,'no_fit');
+  }
+});
+
+test('T03 T04 · 07:30 departure preserves temple, A and museum, then only the 18:45 return changes', () => {
+  const { day } = dayAndRoads();
+  // The 18:00 return is the arrival target. Keep the 20-minute protected margin on both days.
+  day.deadline = 1100;
+  const windows: [string, number, number, number][] = [
+    ['Temple', 300, 720, 60], ['A', 570, 630, 60], ['Museum', 660, 720, 60],
+    ['Afternoon commitment', 840, 1020, 180], ['B', 1035, 1080, 45],
+  ];
+  day.candidates = windows.map(([name, start, end, duration], i) => ({
+    ...day.candidates[0], id: i + 1, name, duration, windows: [{start, end}],
+  }));
+  const refs = ['start', 'h1', 'h2', 'h3', 'h4', 'h5', 'end'];
+  day.points = refs.map((ref, i) => ({ref, name:ref, point:{lat:10 + i / 100, lon:77}}));
+  // Road minutes are raw. DVi's drive buffers bring the three morning legs to 30 minutes each.
+  const matrix = refs.map((_, i) => refs.map((__, j): [number, number] => i === j ? [0,0] : [18,5]));
+  matrix[3][4] = [7,2];
+  matrix[4][5] = [7,2];
+  matrix[4][6] = [33,12];
+  matrix[5][6] = [22,8];
+  const solve = (ids: number[], manual: number[]) => elasticAtBounds(
+    dailyRoadEligibility(day, {refs, matrix}, undefined, false, true, true, new Set(manual)),
+    day, ids, manual, manual, { earliest: 420, latest: 1200 }, 450, false, Infinity);
+  const first = solve([1,2,3,4], [2]);
+  assert.equal(first.status, 'fit');
+  if (first.status !== 'fit') return;
+  const plan = first.value.data.validation.proposed!;
+  assert.deepEqual([first.value.earlyMinutes, first.value.lateMinutes, plan.arrival], [90,0,1080]);
+  assert.deepEqual(plan.stops.slice(0,3).map(s => [s.start,s.end]), [[480,540],[570,630],[660,720]]);
+  day.start = first.value.data.context.day.start;
+  const second = solve([1,2,3,4,5], [2,5]);
+  assert.equal(second.status, 'fit');
+  if (second.status !== 'fit') return;
+  assert.deepEqual([second.value.earlyMinutes, second.value.lateMinutes,
+    second.value.data.validation.proposed!.arrival], [0,45,1125]);
+});
