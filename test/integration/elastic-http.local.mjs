@@ -34,6 +34,27 @@ const review = async (fixture, draft, preview, route = fixture.routes[0], option
     { draftId: draft.id, previewId: preview.previewId, version: draft.version, stateHash: draft.stateHash });
 };
 
+test('quick pick checks the full catalogue without writing the itinerary or changing the draft', async () => {
+  const fixture = await seed();
+  const route = fixture.routes[0];
+  const before = await fixture.state();
+  const shown = await open(fixture, route, 'day', { limit: 1 });
+  const { draft } = shown;
+  const endpoint = path(fixture, route, 'drafts/' + draft.id + '/quick-pick');
+  const input = { count: 5, mode: 'day', version: draft.version, stateHash: draft.stateHash };
+  const result = accepted(await wire(endpoint, input));
+  assert.equal(result.venueIds.length, 5);
+  assert.ok(result.venueIds.some(id => !shown.catalogue.some(item => item.id === id)));
+  assert.deepEqual((await open(fixture, route, 'day')).draft, draft);
+  assert.deepEqual((await fixture.state()).rows, before.rows);
+  assert.equal((await wire(endpoint, input, 'other')).status, 404);
+  assert.equal((await wire(endpoint, { ...input, count: 6 })).status, 400);
+  const selected = accepted(await edit(fixture, draft, result.venueIds.map(venueId => ({ type: 'add', venueId }))));
+  const comparison = accepted(await preview(fixture, selected));
+  assert.deepEqual(comparison.comparisonCards.map(card => card.kind), ['CURRENT_HOURS', 'CHANGE_TIME', 'EXTRA_NIGHT']);
+  assert.ok(comparison.options.some(option => option.included.length === 5 && !option.removed.length));
+});
+
 test('T14 T18 · exact vehicle mileage, timing, tariff freshness, atomic save and Undo', async () => {
   const fixture = await seed('?conditional=true&priced=true');
   const route = fixture.routes[1];
@@ -262,7 +283,7 @@ test('T06 T18 · measured cross-day move preserves a legacy visit and reprices b
 test('T16 · mocked malformed, timed-out and stale paid recommendations retain verified rules', async () => {
   const fixture = await seed();
   const editor = (await open(fixture)).draft;
-  const draft = accepted(await edit(fixture, editor, [
+  let draft = accepted(await edit(fixture, editor, [
     { type: 'add', venueId: fixture.places[8] }, { type: 'add', venueId: fixture.places[9] },
     { type: 'preference', value: 'less-driving' },
   ]));
@@ -281,6 +302,13 @@ test('T16 · mocked malformed, timed-out and stale paid recommendations retain v
       const rules = accepted(await preview(fixture, draft));
       assert.ok(rules.options.length > 1);
       rulesOnly(accepted(await recommend(rules)), rules);
+      if (fault === 'unknown') {
+        const repeated = accepted(await preview(fixture, draft));
+        rulesOnly(accepted(await recommend(repeated)), repeated);
+        assert.equal((await fixture.state()).usage.length, 1);
+      }
+      const preference = draft.preference === 'less-driving' ? 'less-waiting' : 'less-driving';
+      draft = accepted(await edit(fixture, draft, [{ type: 'preference', value: preference }]));
     }
     await ai('pause');
     const rules = accepted(await preview(fixture, draft));

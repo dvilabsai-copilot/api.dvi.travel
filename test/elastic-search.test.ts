@@ -53,6 +53,26 @@ test('the first complete normal cross-day plan keeps all priority visits', () =>
   assert.ok(result.options.some(option => option.days.some(day => day.extraMinutes === 30)));
 });
 
+test('keeps an explicitly verified timing variant alongside the same normal-hour route', () => {
+  const result = solveElasticStay({
+    ...common(), saved: [auto(101, 1)], requested: [manual(1, 1)],
+    evaluate: (sequence, _normalOnly, differentHours) =>
+      fit(sequence.stops.map(stop => stop.venueId), differentHours ? 30 : 0),
+  });
+  assert.ok(result.options.some(option => option.days[0].extraMinutes === 0));
+  assert.ok(result.options.some(option => option.days[0].extraMinutes === 30));
+  assert.ok(result.options.every(option => !option.omitted.length && !option.removed.length));
+});
+
+test('Keep all rejects plans that only fit by removing a saved automatic visit', () => {
+  const result = solveElasticStay({
+    ...common(), saved: [auto(101, 1)], requested: [manual(1, 1)], keepAllOnly: true,
+    evaluate: sequence => sequence.stops.length > 1
+      ? { status: 'no_fit' } : fit(sequence.stops.map(stop => stop.venueId)),
+  });
+  assert.deepEqual(result.options, []);
+});
+
 test('priority removal is proven before FIFO, with selection sequence independent of IDs', () => {
   const priorities = [auto(101, 8), auto(102, 5), auto(103, 3), auto(104, 1)];
   const requests = [manual(61, 1), manual(35, 2), manual(20, 3), manual(7, 4), manual(2, 5)];

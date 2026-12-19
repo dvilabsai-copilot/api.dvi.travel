@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { elasticComparisonCards } from './elastic-comparison';
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { DailyOptimizationContextService } from './daily-optimization-context';
@@ -7,8 +8,8 @@ import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-pol
 import { LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
 import { END, START, MAX_DRAFT_STOPS, venueRef, type DraftRoadContext } from './daily-optimization.types';
 import { destinationJson } from './destination-intelligence.service';
-import type { ElasticBoundary, ElasticDraft, ElasticPlanBlocker, ElasticPreviewDay, ElasticPreviewInput, ElasticPreviewResponse, ElasticRetiming, ElasticSavedVisit } from './elastic-contract';
-import { timingBounds, elasticContext, elasticDraftView, elasticOnly, readElasticDraft, type ElasticDraftState } from './elastic-draft';
+import type { ElasticBoundary, ElasticDraft, ElasticPlanBlocker, ElasticPreviewDay, ElasticPreviewInput, ElasticPreviewResponse, ElasticQuickPickInput, ElasticQuickPickResponse, ElasticRetiming, ElasticSavedVisit } from './elastic-contract';
+import { timingBounds, elasticBatchLimit, elasticContext, elasticDraftView, elasticOnly, elasticRequestInScope, readElasticDraft, type ElasticDraftState } from './elastic-draft';
 import { elasticAtBounds, type ElasticBounds, type ElasticPart } from './elastic-policy';
 import { solveElasticStay, type ElasticSequence, type ElasticVisit } from './elastic-stay-search';
 import { approvalHash } from './itinerary-approval-state';
@@ -35,6 +36,15 @@ export function parseElasticPreview(body: unknown): ElasticPreviewInput {
       (body.alternatives !== undefined && typeof body.alternatives !== 'boolean') ||
       (body.deeper !== undefined && typeof body.deeper !== 'boolean')) throw new BadRequestException('Invalid Smart Add preview request.');
   return body as ElasticPreviewInput;
+}
+
+export function parseElasticQuickPick(body: unknown): ElasticQuickPickInput {
+  if (!elasticOnly(body, ['version', 'stateHash', 'mode', 'count', 'search']) ||
+      !Number.isSafeInteger(body.count) || Number(body.count) < 1 || Number(body.count) > 5 ||
+      (body.search !== undefined && (typeof body.search !== 'string' || body.search.length > 80)))
+    throw new BadRequestException('Invalid Smart Add quick pick.');
+  const { count, search, ...proof } = body;
+  return { ...parseElasticPreview(proof), count: count as number, ...(typeof search === 'string' && { search }) };
 }
 
 type PreviewResponse = ElasticPreviewResponse;
@@ -152,7 +162,7 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     return [{ venueId, routeId: control.route, rowId: control.rowId, source: control.rowId === legacy?.rowId ? 'protected' as const : control.auto ? 'auto' as const : 'manual' as const,
       priority: original.candidates.find(item => item.id === control.id)?.priority ?? 0, entrances }];
   });
-  const withdrawn = scheduled.filter(item => item.source === 'manual' && !wanted.has(item.venueId));
+  const withdrawn = scheduled.filter(item => item.source === 'manual' && !wanted.has(item.venueId) && !draft.keepAll);
   const existingRequested = scheduled.filter(item => item.source === 'manual' && wanted.has(item.venueId));
   const restore = displaced.flatMap<ElasticVisit>(item => {
     const target = contextsByRoute.get(item.routeId)?.context;
@@ -161,7 +171,10 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
   });
   const preserved = stay.policy.controls.filter(c => draft.confirmed?.includes(venueKey(c.id)) &&
     !movable.includes(c)).map(c => venueKey(c.id));
-  const requested: ElasticVisit[] = draft.requests.filter(r => !preserved.includes(r.venueId)).map(item => {
+  const requested: ElasticVisit[] = draft.requests.filter(({ venueId }) => !preserved.includes(venueId) && (
+    input.mode === 'stay' || existingRequested.some(visit => visit.venueId === venueId) ||
+    elasticRequestInScope(stay, draft, scope.routeId, venueId)
+  )).map(item => {
     const existing = existingRequested.find(visit => visit.venueId === item.venueId);
     if (existing) return { ...existing, manualSequence: item.sequence };
     const candidate = stay.all.find(venue => venue.id === item.venueId);
@@ -177,7 +190,7 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     !draft.hours?.some(hours => hours.routeId === day.routeId) &&
     !baseline.some(initial => initial.routeId === day.routeId && (initial.start > day.start || initial.deadline < day.deadline)) &&
     day.saved.stops.filter(stop => stop.kind === 'visit').map(stop => stop.ref).join() === chosen.map(venueRef).join();
-  const evaluate = (sequence: ElasticSequence, normalOnly: boolean) => {
+  const evaluate = (sequence: ElasticSequence, normalOnly: boolean, differentHours = false) => {
     const target = contextsByRoute.get(sequence.routeId)!;
     const ranks = sequence.stops.map(v => draft.order?.indexOf(v.venueId) ?? -1).filter(rank => rank >= 0);
     if (ranks.some((rank, i) => i > 0 && rank < ranks[i-1])) return { status: 'no_fit' as const };
@@ -193,6 +206,32 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     } };
     const initial = baseline.find(day => day.routeId === sequence.routeId);
     const hours = draft.hours?.find(h => h.routeId === sequence.routeId);
+    if (differentHours) {
+      if (legacy || hours) return { status: 'no_fit' as const };
+      const bounds = target.bounds;
+      const starts = [...new Set([
+        Math.max(bounds.earliest, saved.start - 60),
+        Math.max(bounds.earliest, saved.start - 30),
+        Math.min(bounds.latestStart ?? saved.start, saved.start + 30),
+      ])].filter(start => start !== saved.start);
+      const compare = draft.preference === 'avoid-early' ? starts.reverse() : starts;
+      if (!compare.length) return { status: 'no_fit' as const };
+      const normal = elasticAtBounds(target.context, saved, chosen, selected, manual,
+        bounds, stay.policy.rules.maxKm, true, deadline);
+      if (normal.status !== 'fit') return normal;
+      for (const start of compare) {
+        const candidate = elasticAtBounds(target.context, saved, chosen, selected, manual,
+          { ...bounds, earliest: start, exactStart: start }, stay.policy.rules.maxKm, false, deadline);
+        if (candidate.status === 'limited') return candidate;
+        if (candidate.status === 'fit') {
+          if (
+            candidate.value.data.validation.proposed!.arrival < normal.value.data.validation.proposed!.arrival ||
+            candidate.value.waiting < normal.value.waiting || (draft.preference === 'avoid-early' && start > saved.start)
+          ) return candidate;
+        }
+      }
+      return { status: 'no_fit' as const };
+    }
     if (hours) {
       const start = hours.start ?? saved.start;
       const cutoff = hours.cutoff ?? target.bounds.latest;
@@ -296,6 +335,53 @@ export const elasticContextHash = (stay: Stay) => approvalHash([
   process.env.ELASTIC_HOTEL_MIN_REST_MINUTES,
 ]);
 
+export async function quickPickElastic(db: Prisma.TransactionClient, contexts: DailyOptimizationContextService, scope: Scope,
+  quote: string, stay: Stay, draftId: string, input: ElasticQuickPickInput): Promise<ElasticQuickPickResponse> {
+  const context = elasticContext(stay);
+  const row = await readElasticDraft(db, scope, context, draftId);
+  const draft = elasticDraftView(row);
+  if (row.discarded_at || row.expires_at <= new Date() || row.saved_hash !== context.savedHash ||
+      draft.version !== input.version || draft.stateHash !== input.stateHash) throw elasticStale();
+  const reply = { version: draft.version, stateHash: draft.stateHash };
+  const selected = new Set(draft.requests.map(item => item.venueId));
+  const search = input.search?.trim().toLowerCase() ?? '';
+  const available = stay.visibleCatalogue.filter(venue => !selected.has(venue.id) && venue.name.toLowerCase().includes(search) &&
+    venue.availability.some(slot => slot.requestable && (input.mode === 'stay' || slot.routeId === scope.routeId)));
+  const limit = Math.min(input.count, elasticBatchLimit() - draft.requests.filter(item => !draft.confirmed?.includes(item.venueId)).length);
+  if (limit <= 0 || !available.length) return { ...reply, venueIds: [], reason: 'No more places can be requested in this scope.' };
+  const ledger = row.state as unknown as ElasticDraftState;
+  const deadline = Date.now() + 8500;
+  // Pick from the unpaged catalogue within a fixed road-evidence and search budget.
+  const pool = available.slice(0, 32);
+  const prepared = await prepareElasticSchedule(contexts, scope, quote, stay, {
+    ...draft, requests: [...draft.requests, ...pool.map(({ id }, index) => ({ venueId: id, sequence: ledger.nextSequence + index }))],
+  }, input, deadline, false, ledger, elasticInitialDays(row.baseline.snapshot));
+  const existing = prepared.requested.filter(item => selected.has(item.venueId));
+  const candidates = prepared.requested.filter(item => !selected.has(item.venueId) && item.entrances.size);
+  const fits = (group: ElasticVisit[]) => solveElasticStay({
+    ...prepared, saved: prepared.scheduled, requested: [...existing, ...group], preference: draft.preference,
+    deadline: Math.min(deadline, Date.now() + 320), maxChecks: 220, keepAllOnly: true,
+  }).options.some(solution => !solution.removed.length && !solution.omitted.length);
+  let kept: ElasticVisit[] = [];
+  if (!prepared.incomplete && !prepared.withdrawn.length) {
+    for (const first of candidates.slice(0, 4)) {
+      const group: ElasticVisit[] = [];
+      for (const candidate of [first, ...candidates.filter(item => item !== first)]) {
+        if (Date.now() >= deadline || group.length >= limit) break;
+        if (fits([...group, candidate])) group.push(candidate);
+      }
+      if (group.length > kept.length) kept = group;
+      if (kept.length === limit || Date.now() >= deadline) break;
+    }
+  }
+  const latest = await readElasticDraft(db, scope, context, draftId);
+  if (latest.version !== draft.version || latest.discarded_at) throw elasticStale();
+  return { ...reply, venueIds: kept.map(item => item.venueId),
+    ...(kept.length < input.count && { reason: kept.length
+      ? 'Only this smaller group could be verified in the bounded check. You can still request other places manually.'
+      : 'No group was verified in this check. Select places manually to see route-specific reasons.' }) };
+}
+
 export async function createElasticPreview(db: Prisma.TransactionClient, contexts: DailyOptimizationContextService, scope: Scope,
   quote: string, stay: Stay, draftId: string, input: ElasticPreviewInput) {
   const context = elasticContext(stay);
@@ -312,14 +398,14 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
   const { requested, scheduled, routeIds } = prepared;
   const readFailure = prepared.incomplete || !routeIds.length;
   const result = readFailure ? { coverage: 'limited' as const, checks: { states: 0, evaluated: 0, cached: 0 }, options: [] }
-    : solveElasticStay({ ...prepared, saved: scheduled, preference: draft.preference, alternatives: input.alternatives,
+    : solveElasticStay({ ...prepared, saved: scheduled, preference: draft.preference, alternatives: input.alternatives, keepAllOnly: draft.keepAll,
       deadline, maxChecks });
   const options = result.options.slice(0, 64).map<StoredOption>(solution => {
     const parts = solution.days.flatMap(day => day.data ? [day.data] : []);
     const timeChanges = parts.flatMap(({ context: { day }, validation, originalStart, originalCutoff }) => {
       const required: ElasticBoundary[] = [];
       if (day.start < originalStart) required.push('EARLY_START');
-      if (day.start > originalStart && draft.hours?.some(h => h.routeId === day.routeId && h.start === day.start)) {
+      if (day.start > originalStart) {
         required.push('LATE_START');
       }
       if (day.deadline > originalCutoff) required.push('LATE_RETURN');
@@ -447,6 +533,7 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
   const response: PreviewResponse = { ...input, source: 'rules', draftId, previewId, requestedIds: draft.requests.map(visit => visit.venueId),
     coverage: result.coverage, options: options.map(option => option.option), recommendedOptionId: options[0]?.option.optionId ?? null,
     expiresAt: new Date(Date.now() + duration).toISOString(), reasons, ...(blockers.length && { blockers }), checks: result.checks };
+  response.comparisonCards = elasticComparisonCards(response);
   const snapshot: PreviewSnapshot = { response, savedHash: row.saved_hash, contextHash: elasticContextHash(stay),
     planId: scope.planId, anchorRouteId: scope.routeId, options };
   const latest = await readElasticDraft(db, scope, context, draftId);

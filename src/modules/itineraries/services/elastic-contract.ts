@@ -10,6 +10,7 @@ export const ELASTIC_PREFERENCES: readonly ElasticPreference[] = [
 ];
 export type ElasticConstraint = { routeId: number; start: number | null; cutoff: number | null };
 export type ElasticAction =
+  | { type: 'keep-all'; value: boolean }
   | { type: 'place'; venueId: number; routeId: number | null }
   | { type: 'order'; ids: number[] }
   | ({ type: 'hours' } & ElasticConstraint)
@@ -24,6 +25,7 @@ export type ElasticRetiming = ElasticSavedVisit & {
 export type ElasticRequest = { venueId: number; sequence: number };
 export type ElasticDecline = { routeId: number; boundary: ElasticBoundary };
 export type ElasticDraft = {
+  keepAll?: boolean;
   id: string;
   version: number;
   stateHash: string;
@@ -41,6 +43,8 @@ export type ElasticEventsInput = { expectedVersion: number; mutationId: string; 
 export type ElasticDiscardInput = { expectedVersion: number; mutationId: string };
 export type ElasticProofInput = { version: number; stateHash: string };
 export type ElasticPreviewInput = ElasticProofInput & { mode: ElasticMode; alternatives?: boolean; deeper?: boolean };
+export type ElasticQuickPickInput = ElasticProofInput & { mode: ElasticMode; count: number; search?: string };
+export type ElasticQuickPickResponse = ElasticProofInput & { venueIds: number[]; reason?: string };
 export type ElasticReviewInput = ElasticProofInput & { draftId: string; previewId: string };
 export type ElasticTimeChange = {
   routeId: number;
@@ -70,6 +74,14 @@ export type ElasticOption = {
   legacyRetiming?: ElasticRetiming;
   timeChanges: ElasticTimeChange[];
   evidenceCodes: string[];
+};
+export type ElasticPlanKind = 'CURRENT_HOURS' | 'CHANGE_TIME' | 'EXTRA_NIGHT';
+export type ElasticComparisonCard = {
+  kind: ElasticPlanKind;
+  state: 'available' | 'unavailable' | 'unverified' | 'requires_check';
+  optionIds: string[];
+  preferredOptionId?: string;
+  reason?: string;
 };
 export type ElasticPreview = ElasticProofInput & {
   draftId: string;
@@ -107,6 +119,7 @@ export type ElasticPreviewDay = {
 };
 export type ElasticPreviewResponse = Omit<ElasticPreview, 'options'> & {
   options: (ElasticOption & { days: ElasticPreviewDay[] })[];
+  comparisonCards?: ElasticComparisonCard[];
   blockers?: ElasticPlanBlocker[];
   reasons: { venueId: number; code: 'MISSING_DATA' | 'LIMITED' | 'UNAVAILABLE' | 'NO_FIT'; reason: string }[];
   checks: { states: number; evaluated: number; cached: number };
@@ -121,7 +134,7 @@ export type ElasticReviewResponse = ElasticProofInput & {
   omissionReasons?: ElasticOmissionReason[];
   expiresAt: string;
   days: ElasticPreviewDay[];
-  maps?: { routeId: number; legs: { coordinates: [number, number][]; km: number; minutes: number }[] }[];
+  maps?: { routeId: number; legs: ElasticMapLeg[] }[];
   price?: { entryBefore: number; entryAfter: number; parkingBefore: number; parkingAfter: number;
     vehicleBefore?: number; vehicleAfter?: number };
 };
@@ -139,10 +152,12 @@ export type ElasticUsageResponse = {
 
 export type NightRequest = ElasticProofInput & { draftId: string };
 export type NightConsent = NightRequest & { fingerprint: string; operationId: string; confirmed: true };
+export type ElasticMapLeg = { coordinates: [number, number][]; km: number; minutes: number };
 export type NightOffer = {
   nights: number; from: string; oldEnd: string; newEnd: string; days: ElasticPreviewDay[];
   currency: string; before: string; after: string; delta: string; expiresAt: string;
   hotel?: { name: string; rooms: number; night: string };
+  maps?: { date: string; legs: ElasticMapLeg[] }[];
   components?: { before: { hotel: number; vehicle: number }; after: { hotel: number; vehicle: number } };
 };
 export type NightPreview = { reason: string } | (NightOffer & { fingerprint: string });

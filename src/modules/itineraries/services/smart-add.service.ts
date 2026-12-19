@@ -22,9 +22,9 @@ import { remainingVenues, venueKey } from './smart-add-remaining';
 import { itineraryAiModel } from './trip-advisor-luna';
 import { discoverStay, prepareStay, type StayQuery } from './smart-stay';
 import { compareStay, readOption, type Consent, type StayRequest } from './smart-stay-options';
-import type { ElasticConfirmInput, ElasticDiscardInput, ElasticEventsInput, ElasticOpenInput, ElasticPreviewInput, ElasticReviewInput } from './elastic-contract';
+import type { ElasticConfirmInput, ElasticDiscardInput, ElasticEventsInput, ElasticOpenInput, ElasticPreviewInput, ElasticQuickPickInput, ElasticReviewInput } from './elastic-contract';
 import { elasticContext, elasticSmartAddEnabled, mutateElasticDraft, openElasticDraft } from './elastic-draft';
-import { createElasticPreview } from './elastic-preview';
+import { createElasticPreview, quickPickElastic } from './elastic-preview';
 import { reviewElasticOption } from './elastic-approval';
 import { recommendElastic } from './elastic-recommend';
 import { readElasticUsage } from './elastic-usage';
@@ -178,6 +178,13 @@ export class SmartAddService {
     return this.runStay(scope, 'elastic-review', [id, input], async () => {
       const { stay, quote, state, plan } = await this.elasticStay(scope);
       return reviewElasticOption(this.db, this.contexts, quote, scope, stay, state, plan, id, input);
+    });
+  }
+
+  elasticQuickPick(scope: Scope, id: string, input: ElasticQuickPickInput) {
+    return this.runStay(scope, 'elastic-quick-pick', [id, input], async () => {
+      const { stay, quote } = await this.elasticStay(scope);
+      return quickPickElastic(this.db, this.contexts, scope, quote, stay, id, input);
     });
   }
 

@@ -33,6 +33,7 @@ export type NightEvaluation = {
   stage: (tx: Tx, child: Pending) => Promise<NightPricing>;
   // The evidence is included in the approval fingerprint and never returned to the browser.
   complete: (pricing: NightPricing) => PricedNight;
+  loadMaps?: () => Promise<NonNullable<NightOffer['maps']>>;
 };
 // Only a complete quote planner may supply this port. A hotel search alone cannot implement it.
 // The stage callback may write only to the pending child through the supplied transaction.
@@ -132,7 +133,9 @@ function check(result: PricedNight & Pick<NightEvaluation, 'frozen' | 'unchanged
 }
 type Receipt = NightReceipt & { parentHash: string; childHash: string; requestHash: string };
 class NightPreviewRollback extends Error {
-  constructor(readonly preview: NightPreview) { super('Rollback unpublished extra-night preview'); }
+  constructor(readonly preview: NightPreview, readonly loadMaps?: NightEvaluation['loadMaps']) {
+    super('Rollback unpublished extra-night preview');
+  }
 }
 const lookup = (scope: Scope, operationId: string) => ({
   actor_id: scope.actor,
@@ -230,7 +233,8 @@ export async function checkNight(
       const complete = result.complete(staged);
       check({ ...complete, frozen: result.frozen, unchangedDays: result.unchangedDays }, draft, before);
       const { offer } = complete;
-      const fingerprint = approvalHash([scope, draft.stateHash, before.hash, offer, complete.evidence, result.frozen]);
+      const { maps: _displayOnly, ...reviewableOffer } = offer;
+      const fingerprint = approvalHash([scope, draft.stateHash, before.hash, reviewableOffer, complete.evidence, result.frozen]);
       if (applying && fingerprint !== request.fingerprint) throw stale();
       const updated = await tx.dvi_itinerary_plan_details.findUniqueOrThrow({
         where: { itinerary_plan_ID: child.planId },
@@ -277,7 +281,7 @@ export async function checkNight(
       }
       // Prisma's prepared-statement protocol does not support MariaDB savepoints.
       // Roll back the entire preview transaction, including its temporary revision.
-      if (!applying) throw new NightPreviewRollback({ ...offer, fingerprint });
+      if (!applying) throw new NightPreviewRollback({ ...offer, fingerprint }, result.loadMaps);
       await publishItineraryRevision(
         { $transaction: (fn) => fn(tx) },
         child.planId,
@@ -303,7 +307,14 @@ export async function checkNight(
     { timeout: 45_000 },
     );
   } catch (error) {
-    if (!applying && error instanceof NightPreviewRollback) return error.preview;
+    if (!applying && error instanceof NightPreviewRollback) {
+      const { preview, loadMaps } = error;
+      if ('fingerprint' in preview && loadMaps) {
+        const maps = await loadMaps().catch(() => []);
+        if (maps.length) return { ...preview, maps };
+      }
+      return preview;
+    }
     throw error;
   }
 }
