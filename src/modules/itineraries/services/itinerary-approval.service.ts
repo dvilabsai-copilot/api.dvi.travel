@@ -95,30 +95,20 @@ export function assertEditable(state: Awaited<ReturnType<typeof protectedItinera
   return state.plan;
 }
 
-type HotelEndpoints = { pickupHotel: string | null; selectedHotel: string | null; departureDay: boolean };
-
-function usesVehicleOnlyEndpoints(fact: HotelEndpoints, preference: number, kind: ApprovalDraft['kind'] | 'automatic') {
-  return (kind === 'manual-fit' || kind === 'smart-add') && preference === VEHICLE_ONLY_PREFERENCE &&
+export function assertApprovalEndpoints(day: ApprovedDay['day'],
+  fact: { pickupHotel: string | null; selectedHotel: string | null; departureDay: boolean },
+  preference: number, kind: ApprovalDraft['kind'] | 'automatic', allowSavedHotelEndpoints = false) {
+  const routeOnly = (kind === 'manual-fit' || kind === 'smart-add') && preference === VEHICLE_ONLY_PREFERENCE &&
     !fact.pickupHotel && !fact.selectedHotel;
-}
-
-export function approvalHotelMessage(day: ApprovedDay['day'], fact: HotelEndpoints, preference: number,
-  kind: ApprovalDraft['kind'] | 'automatic') {
-  if (usesVehicleOnlyEndpoints(fact, preference, kind)) return;
-  const missing = [day.day > 1 && !fact.pickupHotel ? 'pickup' : '',
-    !fact.departureDay && !fact.selectedHotel ? 'overnight' : ''].filter(Boolean);
-  if (missing.length) return `Set the actual ${missing.join(' and ')} ${missing.length === 1 ? 'hotel' : 'hotels'} for Day ${day.day} before applying.`;
-}
-
-export function assertApprovalEndpoints(day: ApprovedDay['day'], fact: HotelEndpoints, preference: number,
-  kind: ApprovalDraft['kind'] | 'automatic', preview = false) {
-  const hotelMessage = approvalHotelMessage(day, fact, preference, kind);
-  if (hotelMessage && !preview) throw stale(`Set the actual pickup and overnight hotels for Day ${day.day} before applying.`);
+  const needsHotel = (day.day > 1 && !fact.pickupHotel) || (!fact.departureDay && !fact.selectedHotel);
+  if (!routeOnly && needsHotel && !allowSavedHotelEndpoints) {
+    throw stale(`Set the actual pickup and overnight hotels for Day ${day.day} before applying.`);
+  }
   const start = day.points[0], end = day.points.at(-1);
   if (start?.ref !== START || !start.point || end?.ref !== END || !end.point) {
     throw stale(`Day ${day.day} needs verified start and end coordinates.`);
   }
-  return usesVehicleOnlyEndpoints(fact, preference, kind) || Boolean(hotelMessage);
+  return routeOnly || needsHotel;
 }
 
 export function proposedMapStops(day: ApprovedDay['day'], proposed: ApprovedDay['proposed'], pickupTime: number) {

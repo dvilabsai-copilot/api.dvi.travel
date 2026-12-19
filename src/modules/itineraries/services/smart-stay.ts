@@ -139,7 +139,7 @@ async function recommendations(days: InventoryDay[], all: ReturnType<typeof stay
 
 export function stayProtection(day: SavedDay, fact: Parameters<typeof assertApprovalEndpoints>[1],
   plan: Pick<NonNullable<State['plan']>, 'itinerary_preference' | 'transport_trip_type'>,
-  timeline: Parameters<typeof commitmentConflict>[1], explicitVia: boolean, previewUsingSavedEndpoints = false) {
+  timeline: Parameters<typeof commitmentConflict>[1], explicitVia: boolean, allowSavedHotelEndpoints = false) {
   const protectedBy = [...day.blockers];
   const held = stagingPinHolds();
   for (const stop of day.saved.stops) {
@@ -153,7 +153,7 @@ export function stayProtection(day: SavedDay, fact: Parameters<typeof assertAppr
   const conflict = commitmentConflict(day, timeline);
   if (conflict) protectedBy.push(conflict);
   let routeOnly = false;
-  try { routeOnly = assertApprovalEndpoints(day, fact, plan.itinerary_preference, 'smart-add', previewUsingSavedEndpoints); }
+  try { routeOnly = assertApprovalEndpoints(day, fact, plan.itinerary_preference, 'smart-add', allowSavedHotelEndpoints); }
   catch (error) {
     if (!(error instanceof ConflictException)) throw error;
     protectedBy.push(error.message);

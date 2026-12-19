@@ -117,7 +117,6 @@ export type ElasticReviewResponse = ElasticProofInput & {
   optionId: string;
   fingerprint: string;
   required: ElasticApproval[];
-  applyWarnings?: string[];
   legacyRetiming?: ElasticRetiming;
   omissionReasons?: ElasticOmissionReason[];
   expiresAt: string;

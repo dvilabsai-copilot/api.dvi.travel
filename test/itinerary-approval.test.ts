@@ -63,7 +63,7 @@ test('hotel and terminal rules remain in force for manual fit reviews', () => {
   assert.equal(assertApprovalEndpoints({ ...route, day: 2 }, { pickupHotel: 'Hotel', selectedHotel: null, departureDay: true }, 3, 'manual-fit'), false);
 });
 
-test('Smart Add preview uses saved coordinates without changing the hotel requirements at Apply', () => {
+test('Elastic Smart Add uses verified saved coordinates without changing other hotel policies', () => {
   const route = { ...day, day: 2, points: [
     { ref: 'start', name: 'Saved pickup', point: { lat: 8.48, lon: 76.92 } },
     { ref: 'end', name: 'Saved destination', point: { lat: 8.74, lon: 76.7 } },
