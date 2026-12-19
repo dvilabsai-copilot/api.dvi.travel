@@ -32,7 +32,9 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
   const expiresAt = new Date(Date.now() + 600000).toISOString();
   let inventory = 'sold out',
     rate = 500,
-    fail = false;
+    fail = false,
+    mapFailure = false,
+    mapReads = 0;
   process.env.ITINERARY_ELASTIC_EXTRA_NIGHT_ENABLED = 'true';
   // Controlled full-quote adapter. Real revision services, transactions and row checks.
   const planner: NightPlanner = {
@@ -107,6 +109,15 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
         },
         }),
         frozen: { overallCost: '1000.00', costBreakdown: { vehicle: 1000 }, hotels: [] },
+        async loadMaps() {
+          mapReads++;
+          const revisions = await db.dvi_itinerary_quote_revision.count({ where: { original_plan_id: fixture.plan } });
+          assert.equal(revisions, 0);
+          if (mapFailure) throw new Error('Controlled map timeout');
+          return [{ date: '2099-02-03', legs: [{
+            coordinates: [[76.95, 10.01], [76.96, 10.02]], km: 1, minutes: 15,
+          }] }];
+        },
         async stage(tx, child) {
           await tx.dvi_itinerary_plan_details.update({
             where: { itinerary_plan_ID: child.planId },
@@ -140,6 +151,13 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
   inventory = 'available';
   const result = await evaluate();
   assert.ok('fingerprint' in result);
+  assert.equal(result.maps?.length, 1);
+  mapFailure = true;
+  const withoutMap = await evaluate();
+  assert.ok('fingerprint' in withoutMap);
+  assert.equal(withoutMap.fingerprint, result.fingerprint);
+  assert.equal(withoutMap.maps, undefined);
+  assert.equal(mapReads, 2);
   const consent = {
     ...request,
     confirmed: true as const,
@@ -163,6 +181,7 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
   const [receipt, duplicate] = await Promise.all([apply(), apply()]);
   assert.ok('child' in receipt);
   assert.deepEqual(receipt, duplicate);
+  assert.equal(mapReads, 2);
   const revisions = await history();
   assert.equal(revisions.length, 2);
   assert.ok(revisions[0].superseded_at);

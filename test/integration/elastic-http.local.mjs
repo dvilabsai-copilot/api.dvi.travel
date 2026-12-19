@@ -49,6 +49,8 @@ test('quick pick checks the full catalogue without writing the itinerary or chan
   assert.deepEqual((await fixture.state()).rows, before.rows);
   assert.equal((await wire(endpoint, input, 'other')).status, 404);
   assert.equal((await wire(endpoint, { ...input, count: 6 })).status, 400);
+  const filtered = accepted(await wire(endpoint, { ...input, search: 'No matching fixture name' }));
+  assert.deepEqual(filtered.venueIds, []);
   const selected = accepted(await edit(fixture, draft, result.venueIds.map(venueId => ({ type: 'add', venueId }))));
   const comparison = accepted(await preview(fixture, selected));
   assert.deepEqual(comparison.comparisonCards.map(card => card.kind), ['CURRENT_HOURS', 'CHANGE_TIME', 'EXTRA_NIGHT']);
