@@ -6803,6 +6803,104 @@ model dvi_destination_planning_runs {
   @@index([kind, scope, context_hash, id], map: "idx_destination_planning_lookup")
 }
 
+model dvi_elastic_baseline {
+  id          String   @id @db.Char(36)
+  plan_id     Int
+  stay_key    String   @db.Char(64)
+  saved_hash  String   @db.Char(64)
+  snapshot    Json
+  created_at  DateTime @default(now()) @db.DateTime(3)
+  drafts      dvi_elastic_draft[]
+
+  @@unique([plan_id, stay_key, saved_hash], map: "uniq_elastic_baseline")
+}
+
+model dvi_elastic_draft {
+  id           String   @id @db.Char(36)
+  baseline_id  String   @db.Char(36)
+  actor_id     Int
+  version      Int      @default(0)
+  state        Json
+  saved_hash   String   @db.Char(64)
+  discarded_at DateTime? @db.DateTime(3)
+  expires_at   DateTime @db.DateTime(3)
+  created_at   DateTime @default(now()) @db.DateTime(3)
+  baseline     dvi_elastic_baseline @relation(fields: [baseline_id], references: [id], onDelete: Restrict)
+  events       dvi_elastic_event[]
+
+  @@index([baseline_id, actor_id, discarded_at, expires_at], map: "idx_elastic_draft_owner")
+}
+
+model dvi_elastic_event {
+  id            Int      @id @default(autoincrement())
+  draft_id      String   @db.Char(36)
+  version       Int
+  mutation_id   String   @db.Char(36)
+  request_hash  String   @db.Char(64)
+  actions       Json
+  response      Json
+  created_at    DateTime @default(now()) @db.DateTime(3)
+  draft         dvi_elastic_draft @relation(fields: [draft_id], references: [id], onDelete: Restrict)
+
+  @@unique([draft_id, version], map: "uniq_elastic_event_version")
+  @@unique([draft_id, mutation_id], map: "uniq_elastic_event_mutation")
+}
+
+model dvi_elastic_time_approval {
+  id             Int      @id @default(autoincrement())
+  plan_id        Int
+  route_id       Int
+  application_id Int
+  travel_date    DateTime @db.Date
+  actor_id       Int
+  fingerprint    String   @db.Char(64)
+  prior_start    Int
+  approved_start Int
+  prior_cutoff   Int
+  approved_cutoff Int
+  actual_arrival Int
+  status         String   @db.VarChar(12)
+  created_at     DateTime @default(now()) @db.DateTime(3)
+
+  @@unique([application_id, route_id], map: "uniq_elastic_approved_route")
+  @@index([plan_id, route_id, status], map: "idx_elastic_time_approval")
+}
+
+model dvi_elastic_ai_budget {
+  family_plan_id Int @id
+  attempts dvi_elastic_ai_usage[]
+}
+
+model dvi_elastic_ai_usage {
+  id                String   @id @db.Char(36)
+  family_plan_id    Int
+  plan_id           Int
+  operation         String   @db.VarChar(12)
+  request_hash      String   @db.Char(64)
+  group_hash        String   @db.Char(64)
+  model             String   @db.VarChar(100)
+  mode              String   @db.VarChar(8)
+  outcome           String   @db.VarChar(24)
+  provider_id       String?  @unique(map: "uniq_elastic_provider_attempt") @db.VarChar(128)
+  rate_version      String   @db.VarChar(40)
+  reserved_nano_usd BigInt
+  known_nano_usd    BigInt?
+  latency_ms        Int?
+  input_tokens      Int?
+  read_tokens       Int?
+  write_tokens      Int?
+  output_tokens     Int?
+  adopted           Boolean @default(false)
+  local_reuses      Int @default(0)
+  result            Json?
+  expires_at        DateTime @db.DateTime(3)
+  created_at        DateTime @default(now()) @db.DateTime(3)
+  budget            dvi_elastic_ai_budget @relation(fields: [family_plan_id], references: [family_plan_id], onDelete: Restrict)
+
+  @@unique([family_plan_id, operation, request_hash], map: "uniq_elastic_ai_dispatch")
+  @@index([family_plan_id, plan_id, created_at], map: "idx_elastic_quote_ai_usage")
+}
+
 model dvi_itinerary_reusable_templates {
   template_id          BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
   source_location      String   @db.VarChar(255)

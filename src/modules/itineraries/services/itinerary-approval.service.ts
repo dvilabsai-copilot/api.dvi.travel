@@ -32,6 +32,7 @@ import { planDestinationStay } from './destination-stay.optimizer';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
 import { proposedRoadShapes, proposedSmartAddRoadShapes, type RoutedLeg } from './trip-advisor-road';
 import { validateMappedFit } from './mapped-sightseeing-fit';
+import { confirmElasticReview, restoreElasticApproval, type ElasticUndoSnapshot } from './elastic-approval';
 
 export { validateMappedFit } from './mapped-sightseeing-fit';
 
@@ -41,7 +42,8 @@ type ApplyOutcome = { state: 'applied' | 'blocked' | 'no-change'; id: number; du
   baseline?: string; source?: AutomaticApplyEvidence['source']; reason?: string; templateIds?: number[] };
 export type ApprovalDraft = { kind: 'smart-add'; id: number; day: number; routeId: number; actor: number } | { kind: 'manual-fit'; id: number; day: number } | { kind: 'daily'; id: number; day: number } | { kind: 'stay'; id: number };
 type ReviewTicket = { staySessionId?: number; removals?: number[]; consent?: Consent; draft: ApprovalDraft; planId: number; fingerprint: string };
-type ApplicationSnapshot = { before: RebuildRows; after: RebuildRows; afterHash: string; protectedHash: string; routeIds: number[]; parkingPrices?: ParkingPriceSnapshot };
+type ApplicationSnapshot = { before: RebuildRows; after: RebuildRows; afterHash: string; protectedHash: string;
+  routeIds: number[]; parkingPrices?: ParkingPriceSnapshot; elastic?: ElasticUndoSnapshot };
 const REVIEW_MINUTES = 15;
 const operation = { review: 'apply-review', applied: 'apply', rolledBack: 'apply-rollback' };
 const stale = (message: string) => new ConflictException(message);
@@ -169,6 +171,11 @@ export class ItineraryApprovalService {
 
   private guard(manualFit = false) {
     if (!(manualFit ? manualAiFitEnabled() : itineraryApprovalEnabled())) throw new NotFoundException();
+  }
+
+  confirmElastic(...args: Parameters<typeof confirmElasticReview> extends [unknown, unknown, ...infer Rest] ? Rest : never) {
+    this.guard();
+    return confirmElasticReview(this.db, this.engine, ...args);
   }
 
   private async savedDraft(db: Tx, quote: string, draft: ApprovalDraft, planId: number) {
@@ -619,6 +626,7 @@ export class ItineraryApprovalService {
       const { saved } = await this.engine.rebuildApprovedHotspots(tx, planId, snapshot.routeIds, snapshot.before);
       if (approvalHash(saved) !== approvalHash(snapshot.before)) throw stale('The original rows could not be restored. The transaction was rolled back.');
       if (snapshot.parkingPrices) await restoreApprovedRouteParking(tx, snapshot.parkingPrices);
+      if (snapshot.elastic) await restoreElasticApproval(tx, planId, id, snapshot.elastic);
       const undo = await tx.dvi_destination_planning_runs.create({ data: { kind: operation.rolledBack, scope: quote,
         actor_id: actor, context_hash: approvalHash(id), request: destinationJson({ applicationId: id, planId }),
         snapshot: destinationJson({ before: snapshot.after, after: saved }), result: destinationJson({ apiRequests: 0 }) } });

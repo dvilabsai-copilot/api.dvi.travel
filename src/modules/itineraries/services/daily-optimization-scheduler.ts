@@ -142,7 +142,7 @@ function explainDetourRejection(day: SavedDay, measured: Detour[], limits: { min
 }
 
 export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDetoursFor?: number, manualDetour = false,
-  preserveSavedDetours = false, explainAll = false): DraftRoadContext {
+  preserveSavedDetours = false, explainAll = false, manualVenueIds?: ReadonlySet<number>): DraftRoadContext {
   let detour: DraftRoadContext['detour'];
   const travel = lookup(roads);
   const anchors = [START, ...day.vias.map(via => via.ref), END];
@@ -189,8 +189,13 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
     const detours = savedVisits.has(ref) ? measuredDetours :
       measuredDetours.filter(leg => leg.minutes <= limits.minutes && leg.km <= limits.km);
     // A manually selected addition can exceed the cap when all relevant legs are measured.
+    const explicitManual = manualVenueIds?.has(candidate.id);
     const exception = manualDetour && candidate.id === explainDetoursFor && !missingRoadLeg && !detours.length
       ? quickestDetour(measuredDetours) : undefined;
+    if (explicitManual) {
+      // Each phase still has to have both driving legs and a measured bypass.
+      detours.splice(0, detours.length, ...measuredDetours);
+    }
     if (exception) detours.push(exception);
     if (!detours.length) {
       let reason = 'Road travel is unavailable.';
@@ -200,7 +205,7 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
           : 'There is no routed insertion within the day’s detour limits.';
       }
       ineligible.push({ id: candidate.id, name: candidate.name, reason,
-        ...(roads && candidate.id === explainDetoursFor && missingRoadLeg && { missingRoadLeg: true }) });
+        ...(roads && (candidate.id === explainDetoursFor || explicitManual) && missingRoadLeg && { missingRoadLeg: true }) });
       continue;
     }
     const earliest = Math.round(shopping.schedulingStartSeconds / 60);

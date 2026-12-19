@@ -1,0 +1,111 @@
+/** Versioned wire types. The frontend copy is verified by the contract check. */
+export const ELASTIC_CONTRACT_VERSION = 3 as const;
+export type ElasticMode = 'stay' | 'day';
+export type ElasticPreference = 'neutral' | 'earlier-return' | 'avoid-early' | 'less-waiting' | 'less-driving';
+export type ElasticBoundary = 'EARLY_START' | 'LATE_RETURN';
+export type ElasticCoverage = 'complete' | 'limited' | 'missing_data';
+export type ElasticSource = 'rules' | 'ai_placement' | 'ai_ranked' | 'cached';
+export const ELASTIC_PREFERENCES: readonly ElasticPreference[] = [
+  'neutral', 'earlier-return', 'avoid-early', 'less-waiting', 'less-driving',
+];
+export type ElasticAction =
+  | { type: 'add' | 'remove'; venueId: number }
+  | { type: 'preference'; value: ElasticPreference }
+  | { type: 'decline'; routeId: number; boundary: ElasticBoundary; declined: boolean };
+export type ElasticRequest = { venueId: number; sequence: number };
+export type ElasticDecline = { routeId: number; boundary: ElasticBoundary };
+export type ElasticDraft = {
+  id: string;
+  version: number;
+  stateHash: string;
+  requests: ElasticRequest[];
+  preference: ElasticPreference;
+  declined: ElasticDecline[];
+  confirmed?: number[];
+};
+export type ElasticOpenInput = { mode?: ElasticMode; resumeId?: string; search?: string; offset?: number; limit?: number };
+export type ElasticEventsInput = { expectedVersion: number; mutationId: string; actions: ElasticAction[] };
+export type ElasticDiscardInput = { expectedVersion: number; mutationId: string };
+export type ElasticProofInput = { version: number; stateHash: string };
+export type ElasticPreviewInput = ElasticProofInput & { mode: ElasticMode; alternatives?: boolean; deeper?: boolean };
+export type ElasticReviewInput = ElasticProofInput & { draftId: string; previewId: string };
+export type ElasticTimeChange = {
+  routeId: number;
+  oldStart: number;
+  newStart: number;
+  oldArrival: number | null;
+  newArrival: number;
+  oldCutoff?: number;
+  newCutoff?: number;
+  required: ElasticBoundary[];
+};
+export type ElasticMove = { venueId: number; rowId: number; fromRouteId: number; toRouteId: number };
+export type ElasticRemoval = { venueId: number; rowId: number; routeId: number; source: 'auto' | 'manual'; reason: string };
+export type ElasticOption = {
+  optionId: string;
+  status: 'verified' | 'needs_consent' | 'provisional';
+  included: number[];
+  omitted: number[];
+  removed: ElasticRemoval[];
+  moves: ElasticMove[];
+  timeChanges: ElasticTimeChange[];
+  evidenceCodes: string[];
+};
+export type ElasticPreview = ElasticProofInput & {
+  draftId: string;
+  previewId: string;
+  mode: ElasticMode;
+  coverage: ElasticCoverage;
+  source: ElasticSource;
+  requestedIds: number[];
+  options: ElasticOption[];
+  recommendedOptionId: string | null;
+  expiresAt: string;
+};
+export type ElasticApproval =
+  | { type: ElasticBoundary; routeId: number; value: number }
+  | { type: 'MOVE'; rowId: number; toRouteId: number }
+  | { type: 'REMOVE'; rowId: number }
+  | { type: 'OMIT'; venueId: number }
+  | { type: 'PRICE'; hash: string };
+export type ElasticConfirmInput = {
+  version: number;
+  mutationId: string;
+  fingerprint: string;
+  confirmed: true;
+  approvals: ElasticApproval[];
+};
+export type ElasticPreviewDay = {
+  routeId: number; day: number; start: number; arrival: number; target: number; cutoff: number; waiting: number;
+  roadKm: number; roadMinutes: number; previousKm: number | null; previousMinutes: number | null;
+  stops: { id: number | null; name: string; kind: string; start: number; end: number;
+    departPrevious: number; arrive: number; km: number }[];
+};
+export type ElasticPreviewResponse = Omit<ElasticPreview, 'options'> & {
+  options: (ElasticOption & { days: ElasticPreviewDay[] })[];
+  reasons: { venueId: number; code: 'MISSING_DATA' | 'LIMITED' | 'UNAVAILABLE' | 'NO_FIT'; reason: string }[];
+  checks: { states: number; evaluated: number; cached: number };
+};
+export type ElasticReviewResponse = ElasticProofInput & {
+  reviewId: string;
+  previewId: string;
+  optionId: string;
+  fingerprint: string;
+  required: ElasticApproval[];
+  expiresAt: string;
+  days: ElasticPreviewDay[];
+  maps?: { routeId: number; legs: { coordinates: [number, number][]; km: number; minutes: number }[] }[];
+  price?: { entryBefore: number; entryAfter: number; parkingBefore: number; parkingAfter: number;
+    vehicleBefore?: number; vehicleAfter?: number };
+};
+export type ElasticUsageTotals = {
+  attempts: number; localReuses: number; adopted: number; unknown: number; knownNanoUsd: string;
+  unresolvedNanoUsd: string; input: number; cachedRead: number; cacheWrite: number; output: number;
+};
+export type ElasticUsageResponse = {
+  revision: ElasticUsageTotals; family: ElasticUsageTotals; budgetNanoUsd: string; callLimit: number;
+  rateVersion: string; rates: { model: string; input: number; read: number; write: number; output: number }[];
+  fx: { inrPerUsd: number; source: string; date: string } | null;
+  breakdown: (ElasticUsageTotals & { operation: string; mode: string; model: string; dayGroup: string;
+    rateVersion: string; revision: boolean })[];
+};

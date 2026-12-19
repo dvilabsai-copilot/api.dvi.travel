@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { solveElasticStay, type ElasticSequence, type ElasticVisit } from '../src/modules/itineraries/services/elastic-stay-search';
+import { permittedElasticBounds, elasticAtBounds } from '../src/modules/itineraries/services/elastic-policy';
+import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
+import type { DraftRoads, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
+
+const auto = (venueId: number, priority: number, routeId = 22, routes = [22]): ElasticVisit => ({
+  venueId, source: 'auto', rowId: 100 + venueId, routeId, priority, entrances: new Map(routes.map(route => [route, venueId])),
+});
+const manual = (venueId: number, manualSequence: number, routes = [22]): ElasticVisit => ({
+  venueId, source: 'manual', manualSequence, priority: 2, entrances: new Map(routes.map(route => [route, venueId])),
+});
+const fit = (ids: number[], extraMinutes = 0) => ({ status: 'fit' as const,
+  value: { data: ids, extraMinutes, earlyMinutes: extraMinutes, lateMinutes: 0, waiting: 0, driving: 10, km: 2 } });
+const common = () => ({ routeIds: [22], deadline: Date.now() + 5_000, maxChecks: 20_000, preference: 'neutral' as const });
+
+test('the first complete normal cross-day plan keeps all priority visits', () => {
+  const result = solveElasticStay({
+    ...common(), routeIds: [22, 23],
+    saved: [auto(101, 8, 22, [22,23]), auto(102, 1)], requested: [manual(1, 1)],
+    evaluate: (sequence, normalOnly) => {
+      const ids = sequence.stops.map(item => item.venueId);
+      return ids.length <= 2 ? fit(ids) : normalOnly ? { status: 'no_fit' } : fit(ids, 30);
+    },
+  });
+  assert.equal(result.options[0].removed.length, 0);
+  assert.equal(result.options[0].days[0].extraMinutes, 0);
+  assert.ok(result.options[0].order[1].stops.some(visit => visit.venueId === 101));
+  assert.ok(result.options.some(option => option.days.some(day => day.extraMinutes === 30)));
+});
+
+test('priority removal is proven before FIFO, with selection sequence independent of IDs', () => {
+  const priorities = [auto(101, 8), auto(102, 5), auto(103, 3), auto(104, 1)];
+  const requests = [manual(61, 1), manual(35, 2), manual(20, 3), manual(7, 4), manual(2, 5)];
+  const evaluate = (sequence: ElasticSequence) => sequence.stops.length <= 4
+    ? fit(sequence.stops.map(item => item.venueId)) : { status: 'no_fit' as const };
+  for (let count = 1; count <= 5; count++) {
+    const result = solveElasticStay({ ...common(), saved: priorities, requested: requests.slice(0, count), evaluate,
+      canAllocate: (_route, stops) => stops.length <= 4 });
+    assert.deepEqual(result.options[0].removed.map(item => item.venueId), [101, 102, 103, 104, 61].slice(0, count));
+    assert.deepEqual(result.options[0].omitted, count === 5 ? [61] : []);
+  }
+});
+
+test('five feasible requests do not trigger FIFO and limited or missing evidence cannot justify a removal', () => {
+  const saved = [auto(101, 8)];
+  const requested = [10, 50, 8, 2, 17].map((id, index) => manual(id, index + 1));
+  const options = solveElasticStay({ ...common(), saved: [], requested, evaluate: () => fit([]) });
+  assert.equal(options.options[0].omitted.length, 0);
+  for (const status of ['limited', 'missing_data'] as const) {
+    const result = solveElasticStay({ ...common(), saved, requested,
+      evaluate: sequence => sequence.stops.length >= 6 ? { status } : fit([]), alternatives: true });
+    assert.equal(result.coverage, status);
+    assert.ok(result.options.every(option => option.removed.length === 0));
+  }
+});
+
+function dayAndRoads(): { day: SavedDay; roads: NonNullable<DraftRoads> } {
+  const points = ['start', 'h1', 'h2', 'end'].map((ref, i) => ({ ref, name: ref, point: { lat: 10 + i / 100, lon: 77 } }));
+  const date = '2099-01-02';
+  const day: SavedDay = { quoteId: 'Synthetic', routeId: 22, day: 2, savedDate: date, date, route: { from: 'A', to: 'A' },
+    start: 540, deadline: 1080, arrival: null, departureKind: null, departure: null, lunch: true, vehicle: 'active',
+    sightseeingAllowed: true, points, vias: [], fixed: [], blockers: [], warnings: [], approved: [],
+    candidates: [1, 2].map(id => ({ id, name: 'Visit ' + id, membership: ['destination'], type: 'temple',
+      priority: 1, rating: 4, duration: 30, windows: id === 1 ? [{ start: 480, end: 520 }] : [{ start: 1040, end: 1070 }],
+      weeklyClosures: [], hours: 'official', sources: [], preference: null })),
+    saved: { stops: [{ ref: 'h1', kind: 'visit', name: 'Visit 1', start: 480, end: 510 }], arrival: 1080,
+      scheduledDriveMinutes: 60, recordedDriveMinutes: 60, recordedKm: 10, discrepancies: [] },
+  };
+  const roads = { refs: points.map(p => p.ref), matrix: points.map((_, i) =>
+    points.map((__, j): [number, number] => i === j ? [0, 0] : [10, 5])) };
+  return { day, roads };
+}
+
+test('measured schedule needs both early and late changes and keeps the operational margin', () => {
+  const { day, roads } = dayAndRoads();
+  const context = dailyRoadEligibility(day, roads, undefined, false, true, true);
+  const bounds = { earliest: 450, latest: 1140 };
+  assert.equal(elasticAtBounds(context, day, [1, 2], [2], [2], bounds, 450, true, Infinity).status, 'no_fit');
+  const result = elasticAtBounds(context, day, [1, 2], [2], [2], bounds, 450, false, Infinity);
+  assert.equal(result.status, 'fit');
+  if (result.status !== 'fit') return;
+  assert.ok(result.value.earlyMinutes > 0 && result.value.lateMinutes > 0);
+  assert.equal(result.value.data.validation.proposed!.arrival, result.value.data.validation.policy.target);
+  assert.deepEqual(result.value.data.validation.proposed!.stops.filter(stop => stop.id).map(stop => stop.id), [1, 2]);
+});
+
+test('T05 · measured Whole Stay keeps an automatic early temple and late garden together or on separate days', () => {
+  const { day, roads } = dayAndRoads();
+  day.candidates[0].name = 'Early temple';
+  day.candidates[1].name = 'Late garden';
+  day.candidates[1].type = 'garden';
+  const days = [day, { ...day, routeId: 23, day: 3, date: '2099-01-03', savedDate: '2099-01-03' }];
+  const contexts = new Map(days.map(item => [item.routeId, {
+    day: item, roads: dailyRoadEligibility(item, roads, undefined, false, true, true),
+  }]));
+  for (const split of [false, true]) {
+    const result = solveElasticStay({
+      ...common(), routeIds: [22, 23], requested: [], saved: [auto(1, 1), auto(2, 2, 22, split ? [23] : [22])],
+      evaluate: (sequence, normalOnly) => {
+        const ctx = contexts.get(sequence.routeId)!;
+        const ids = sequence.stops.map(stop => stop.venueId);
+        return elasticAtBounds(ctx.roads, ctx.day, ids, [], ids, { earliest: 450, latest: 1140 }, 450, normalOnly, Infinity);
+      },
+    });
+    const option = result.options[0];
+    assert.ok(option);
+    assert.deepEqual(option.removed, []);
+    const newOrder = option.order.map(item => item.stops.map(stop => stop.venueId));
+    assert.deepEqual(newOrder, split ? [[1], [2]] : [[1, 2], []]);
+    assert.ok(option.days[0].earlyMinutes > 0);
+    assert.ok(option.days[split ? 1 : 0].lateMinutes > 0);
+  }
+});
+
+test('the explicit detour allowance cannot override hard kilometres or flight hours', () => {
+  const { day, roads } = dayAndRoads();
+  roads.matrix[0][2] = [80, 40];
+  roads.matrix[2][3] = [60, 50];
+  const ordinary = dailyRoadEligibility(day, roads, undefined, false, true, true);
+  assert.equal(ordinary.eligible.some(item => item.id === 2), false);
+  const explicit = dailyRoadEligibility(day, roads, undefined, false, true, true, new Set([2]));
+  assert.equal(explicit.eligible.some(item => item.id === 2), true);
+  assert.equal(elasticAtBounds(explicit, day, [2], [2], [2], { earliest: 450, latest: 1250 }, 450, false, Infinity).status, 'fit');
+  assert.equal(elasticAtBounds(explicit, day, [2], [2], [2], { earliest: 450, latest: 1250 }, 30, false, Infinity).status, 'no_fit');
+  assert.deepEqual(permittedElasticBounds({ ...day, departureKind: 'flight', departure: 1110 }, true, true, 900, 500),
+    { earliest: day.start, latest: day.deadline });
+});
+
+test('T11 · conditional full coverage outranks a normal-hours partial option', () => {
+  const requested = [manual(40, 1), manual(30, 2), manual(20, 3)];
+  const result = solveElasticStay({ ...common(), saved: [], requested, alternatives: true,
+    evaluate: (sequence, normalOnly) => {
+      const ids = sequence.stops.map(item => item.venueId);
+      if (ids.length < 3) return fit(ids);
+      return normalOnly ? { status: 'no_fit' } : fit(ids, 25);
+    } });
+  assert.equal(result.options[0].days[0].extraMinutes, 25);
+  assert.equal(result.options[0].omitted.length, 0);
+  const standardPartial = result.options.find(option => option.omitted.length && option.days[0].extraMinutes === 0);
+  assert.deepEqual(standardPartial?.omitted, [40]);
+});
+
+test('T13 · split windows and last admission require the full visit before closing', () => {
+  const { day, roads } = dayAndRoads();
+  day.candidates[0].duration = 30;
+  day.candidates[0].windows = [{ start: 560, end: 590, lastEntry: 560 }, { start: 940, end: 945 }];
+  const exact = dailyRoadEligibility(day, roads, undefined, false, true, true, new Set([1]));
+  const bounds = { earliest: day.start, latest: day.deadline };
+  const result = elasticAtBounds(exact, day, [1], [1], [1], bounds, 450, true, Infinity);
+  assert.equal(result.status, 'fit');
+  if (result.status === 'fit') {
+    assert.equal(result.value.data.validation.proposed!.stops[0].start, 560);
+    assert.equal(result.value.data.validation.proposed!.stops[0].end, 590);
+  }
+  day.candidates[0].windows[0].end = 589;
+  const oneMinuteShort = dailyRoadEligibility(day, roads, undefined, false, true, true, new Set([1]));
+  assert.equal(elasticAtBounds(oneMinuteShort, day, [1], [1], [1], bounds, 450, true, Infinity).status, 'no_fit');
+});

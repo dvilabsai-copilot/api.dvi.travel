@@ -19,6 +19,12 @@ import { remainingVenues, venueKey } from './smart-add-remaining';
 import { itineraryAiModel } from './trip-advisor-luna';
 import { discoverStay, prepareStay, type StayQuery } from './smart-stay';
 import { compareStay, readOption, type Consent, type StayRequest } from './smart-stay-options';
+import type { ElasticConfirmInput, ElasticDiscardInput, ElasticEventsInput, ElasticOpenInput, ElasticPreviewInput, ElasticReviewInput } from './elastic-contract';
+import { elasticContext, elasticSmartAddEnabled, mutateElasticDraft, openElasticDraft } from './elastic-draft';
+import { createElasticPreview } from './elastic-preview';
+import { reviewElasticOption } from './elastic-approval';
+import { recommendElastic } from './elastic-recommend';
+import { readElasticUsage } from './elastic-usage';
 
 export type Scope = { planId: number; routeId: number; actor: number; costs: boolean };
 export type Selection = { sessionId: number; selectedHotspotIds: number[]; requestVersion: number };
@@ -57,10 +63,10 @@ export class SmartAddService {
     const { quote } = await this.quote(planId);
     const last = await this.db.dvi_destination_planning_runs.findFirst({ where: { scope: quote, kind: { in: ['apply','apply-rollback'] } },
       orderBy: { id: 'desc' }, select: { id: true, kind: true, request: true, actor_id: true } });
-    const req = last?.request as { planId?: number; reviewId?: number; applicationId?: number; draft?: { kind?: string; routeId: number } } | null;
+    const req = last?.request as { planId?: number; reviewId?: number; elasticReviewId?: string; applicationId?: number; draft?: { kind?: string; routeId: number } } | null;
     const own = last?.actor_id === actor && req?.planId === planId;
     const undo = own && last.kind === 'apply' && req.draft?.kind === 'smart-add'
-      ? { applicationId: last.id, routeId: req.draft.routeId, reviewId: req.reviewId } : null;
+      ? { applicationId: last.id, routeId: req.draft.routeId, reviewId: req.reviewId, elasticReviewId: req.elasticReviewId } : null;
     const restoredApplicationId = own && last.kind === 'apply-rollback' ? req.applicationId : undefined;
     return { enabled: true, undo, restoredApplicationId };
   }
@@ -113,6 +119,62 @@ export class SmartAddService {
   private async discover(scope: Scope, query: StayQuery) {
     const { quote, state, plan } = await this.quote(scope.planId, scope.routeId);
     return discoverStay(this.db, this.advisor, this.contexts, scope, query, quote, state, plan);
+  }
+
+  private async elasticStay(scope: Scope, page: ElasticOpenInput = {}) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    const { quote, state, plan } = await this.quote(scope.planId, scope.routeId);
+    const stay = await prepareStay(this.db, this.advisor, this.contexts, scope,
+      { mode: 'stay', offset: page.offset, limit: page.limit, search: page.search }, quote, state, plan, true, page.mode);
+    return { stay, quote, state, plan };
+  }
+
+  elasticOpen(scope: Scope, input: ElasticOpenInput) {
+    return this.runStay(scope, 'elastic-open', input, async () => {
+      const { stay } = await this.elasticStay(scope, input);
+      return openElasticDraft(this.db, scope, stay, input);
+    });
+  }
+
+  elasticMutate(scope: Scope, id: string, input: ElasticEventsInput | ElasticDiscardInput) {
+    return this.runStay(scope, 'elastic-event', [id, input], async () => {
+      const { stay } = await this.elasticStay(scope);
+      return mutateElasticDraft(this.db, scope, elasticContext(stay), id, input);
+    });
+  }
+
+  elasticPreview(scope: Scope, id: string, input: ElasticPreviewInput) {
+    return this.runStay(scope, 'elastic-preview', [id, input], async () => {
+      const { stay, quote } = await this.elasticStay(scope);
+      return createElasticPreview(this.db, this.contexts, scope, quote, stay, id, input);
+    });
+  }
+
+  elasticReview(scope: Scope, id: string, input: ElasticReviewInput) {
+    return this.runStay(scope, 'elastic-review', [id, input], async () => {
+      const { stay, quote, state, plan } = await this.elasticStay(scope);
+      return reviewElasticOption(this.db, this.contexts, quote, scope, stay, state, plan, id, input);
+    });
+  }
+
+  elasticRecommend(scope: Scope, id: string, input: Parameters<typeof recommendElastic>[7]) {
+    return this.runStay(scope, 'elastic-recommend', [id, input], async () => {
+      const { stay, quote, state } = await this.elasticStay(scope);
+      return recommendElastic(this.db, this.contexts, scope, quote, stay, state, id, input);
+    });
+  }
+
+  async elasticUsage(scope: Scope) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    const { state } = await this.quote(scope.planId, scope.routeId);
+    return readElasticUsage(this.db, scope.planId, state.revision?.original_plan_id ?? scope.planId, scope.costs);
+  }
+
+  elasticConfirm(scope: Scope, id: string, input: ElasticConfirmInput) {
+    return this.runStay(scope, 'elastic-confirm', [id, input], async () => {
+      const { stay, quote, state, plan } = await this.elasticStay(scope);
+      return this.approvals.confirmElastic(this.contexts, quote, scope, stay, state, plan, id, input);
+    });
   }
 
   stayOptions(scope: Scope, request: StayRequest) {
