@@ -139,7 +139,7 @@ async function recommendations(days: InventoryDay[], all: ReturnType<typeof stay
 
 export function stayProtection(day: SavedDay, fact: Parameters<typeof assertApprovalEndpoints>[1],
   plan: Pick<NonNullable<State['plan']>, 'itinerary_preference' | 'transport_trip_type'>,
-  timeline: Parameters<typeof commitmentConflict>[1], explicitVia: boolean) {
+  timeline: Parameters<typeof commitmentConflict>[1], explicitVia: boolean, allowSavedHotelEndpoints = false) {
   const protectedBy = [...day.blockers];
   const held = stagingPinHolds();
   for (const stop of day.saved.stops) {
@@ -153,7 +153,7 @@ export function stayProtection(day: SavedDay, fact: Parameters<typeof assertAppr
   const conflict = commitmentConflict(day, timeline);
   if (conflict) protectedBy.push(conflict);
   let routeOnly = false;
-  try { routeOnly = assertApprovalEndpoints(day, fact, plan.itinerary_preference, 'smart-add'); }
+  try { routeOnly = assertApprovalEndpoints(day, fact, plan.itinerary_preference, 'smart-add', allowSavedHotelEndpoints); }
   catch (error) {
     if (!(error instanceof ConflictException)) throw error;
     protectedBy.push(error.message);
@@ -196,7 +196,7 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
     created_at: { gt: new Date(Date.now() - lifetime) } },
     select: { id: true, created_at: true, context_hash: true, request: true } }) : null;
   if (sessionId && !prior) throw expired();
-  const trip = await advisor.load(quote);
+  const trip = await advisor.load(quote, planId, elastic);
   if (trip.planId !== planId) throw expired();
   const facts = trip.context.travelDays;
   const indexes = stayIndexes(facts, trip.endpointSources.findIndex(e => e.routeId === routeId), mode);
@@ -218,7 +218,7 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
     if (!input.inventory || input.planId !== planId || input.day.routeId !== route ||
       input.day.date !== fact.date || input.day.savedDate !== fact.date) throw expired();
     const day = tripDay({ ...input.day, candidates: input.inventory }, policy.rules);
-    const { protectedBy, routeOnly } = stayProtection(day, fact, plan, rows.timeline, viaRoutes.has(route));
+    const { protectedBy, routeOnly } = stayProtection(day, fact, plan, rows.timeline, viaRoutes.has(route), elastic);
     days.push({ day, protectedBy, graph:input.corridorGraph });
     const names = new Map(day.candidates.map(c => [c.id, c.name]));
     const controls = policy.controls.filter(c => c.route === route).map(c => {

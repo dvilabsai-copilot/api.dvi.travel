@@ -199,8 +199,12 @@ export class DailyOptimizationContextService {
     if (!startPoint.point || !endPoint.point) blockers.push('The start or end coordinates are missing.');
     if (facts.pickupHotel && !pickupHotelPoint) blockers.push('Coordinates for the selected pickup hotel are unavailable.');
     if (facts.selectedHotel && !facts.departureDay && !overnightHotelPoint) blockers.push('Coordinates for the selected overnight hotel are unavailable.');
-    if (number > 1 && !facts.pickupHotel) warnings.push('Pickup uses the saved route location because a pickup hotel is not selected.');
-    if (!facts.departureDay && !facts.selectedHotel) warnings.push('Arrival uses the saved route location because an overnight hotel is not selected.');
+    if (!terminalStart && !facts.pickupHotel && startPoint.point && evidence.cityPickup) {
+      warnings.push(`Pickup uses the saved coordinates for ${startPoint.name} because a pickup hotel is not selected.`);
+    } else if (number > 1 && !facts.pickupHotel) warnings.push('Pickup uses the saved route location because a pickup hotel is not selected.');
+    if (!facts.departureDay && !facts.selectedHotel) warnings.push(endPoint.point && evidence.cityArrival
+      ? `Arrival uses the saved coordinates for ${endPoint.name} because an overnight hotel is not selected.`
+      : 'Arrival uses the saved route location because an overnight hotel is not selected.');
     for (const via of routeVias) if (!via.point) blockers.push(`Coordinates for required via stop ${via.name} are unavailable.`);
     if (date !== facts.date && facts.savedActivities.length) warnings.push('Saved activity times are held for this date scenario. Confirm activity availability for the alternate date.');
 

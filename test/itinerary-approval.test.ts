@@ -8,6 +8,7 @@ import { ItineraryApprovalController } from '../src/modules/itineraries/itinerar
 import { ManualAiFitController } from '../src/modules/itineraries/manual-ai-fit.controller';
 import { assertApprovalEndpoints, ItineraryApprovalService, markNewManualVisits, proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
 import type { PrismaService } from '../src/prisma.service';
+import { fixedOpeningGapReason } from '../src/modules/itineraries/services/elastic-option-evidence';
 
 const day: SavedDay = {
   quoteId: 'PHASE4-TEST', routeId: 8, day: 1, date: '2026-12-28', savedDate: '2026-12-28', route: { from: 'Airport', to: 'City' },
@@ -60,6 +61,32 @@ test('hotel and terminal rules remain in force for manual fit reviews', () => {
     assert.throws(() => assertApprovalEndpoints(route, { ...facts, pickupHotel: 'Hotel', selectedHotel: null }, preference, 'manual-fit'), /overnight hotels/);
   }
   assert.equal(assertApprovalEndpoints({ ...route, day: 2 }, { pickupHotel: 'Hotel', selectedHotel: null, departureDay: true }, 3, 'manual-fit'), false);
+});
+
+test('Elastic Smart Add uses verified saved coordinates without changing other hotel policies', () => {
+  const route = { ...day, day: 2, points: [
+    { ref: 'start', name: 'Saved pickup', point: { lat: 8.48, lon: 76.92 } },
+    { ref: 'end', name: 'Saved destination', point: { lat: 8.74, lon: 76.7 } },
+  ] };
+  const facts = { pickupHotel: null, selectedHotel: null, departureDay: false };
+  assert.equal(assertApprovalEndpoints(route, facts, 3, 'smart-add', true), true);
+  assert.throws(() => assertApprovalEndpoints(route, facts, 3, 'smart-add'), /hotels.*before applying/);
+  assert.throws(() => assertApprovalEndpoints({ ...route, points: [] }, facts, 3, 'smart-add', true), /verified start and end/);
+  assert.equal(assertApprovalEndpoints(route, facts, 2, 'smart-add'), true);
+});
+
+test('a four-hour visit reports the measured schedule gap between fixed stops', () => {
+  const fixed = [
+    { ref: 'h1', id: 1, name: 'Garden', start: 582, end: 672 },
+    { ref: 'h2', id: 2, name: 'Museum', start: 687, end: 747 },
+    { ref: 'h3', id: 3, name: 'Elephant Junction', start: 957, end: 1017 },
+    { ref: 'h4', id: 4, name: 'Performance', start: 1032, end: 1092 },
+  ];
+  const hours = { earliest: 540, latest: 1200 };
+  const park = { duration: 240, windows: [{ start: 360, end: 1020 }] };
+  const route = { ...day, day: 3, start: 540, arrival: null, fixed };
+  assert.match(fixedOpeningGapReason(route, hours, park) ?? '', /needs 240 minutes.*longest open gap is 210 minutes before driving or lunch/);
+  assert.equal(fixedOpeningGapReason(route, hours, { ...park, duration: 210 }), undefined);
 });
 
 test('manual fit map follows validated refs including via and destination, preserving wait and road data', () => {

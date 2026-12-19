@@ -97,18 +97,18 @@ export function assertEditable(state: Awaited<ReturnType<typeof protectedItinera
 
 export function assertApprovalEndpoints(day: ApprovedDay['day'],
   fact: { pickupHotel: string | null; selectedHotel: string | null; departureDay: boolean },
-  preference: number, kind: ApprovalDraft['kind'] | 'automatic') {
-  // The daily context already resolved the saved route and any airport/rail overrides.
+  preference: number, kind: ApprovalDraft['kind'] | 'automatic', allowSavedHotelEndpoints = false) {
   const routeOnly = (kind === 'manual-fit' || kind === 'smart-add') && preference === VEHICLE_ONLY_PREFERENCE &&
     !fact.pickupHotel && !fact.selectedHotel;
-  if (!routeOnly && ((day.day > 1 && !fact.pickupHotel) || (!fact.departureDay && !fact.selectedHotel))) {
+  const needsHotel = (day.day > 1 && !fact.pickupHotel) || (!fact.departureDay && !fact.selectedHotel);
+  if (!routeOnly && needsHotel && !allowSavedHotelEndpoints) {
     throw stale(`Set the actual pickup and overnight hotels for Day ${day.day} before applying.`);
   }
   const start = day.points[0], end = day.points.at(-1);
   if (start?.ref !== START || !start.point || end?.ref !== END || !end.point) {
     throw stale(`Day ${day.day} needs verified start and end coordinates.`);
   }
-  return routeOnly;
+  return routeOnly || needsHotel;
 }
 
 export function proposedMapStops(day: ApprovedDay['day'], proposed: ApprovedDay['proposed'], pickupTime: number) {

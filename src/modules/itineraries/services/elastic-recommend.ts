@@ -78,22 +78,23 @@ function recheckPlacement(prepared: Prepared, placements: Placement[], facts: No
     const parts: ElasticPart[] = [];
     const moves: StoredOption['option']['moves'] = [];
     let extra = 0;
+    let evaluated = 0;
     for (const day of proposal.days) {
       const routeId = facts.routes.get(day.day)!;
       const stops = day.order.map(token => facts.tokens.get(token)!);
       const result = prepared.evaluate({ routeId, stops }, day.mode === 'normal');
       if (result.status !== 'fit') break;
       if ((day.mode === 'early' && result.value.lateMinutes) || (day.mode === 'late' && result.value.earlyMinutes)) break;
-      const route = result.value.data.context.day;
-      parts.push(result.value.data);
+      evaluated++;
+      if (result.value.data) parts.push(result.value.data);
       extra += result.value.extraMinutes;
       stops.forEach(stop => {
-        if (stop.rowId && stop.routeId && stop.routeId !== route.routeId) {
-          moves.push({ venueId: stop.venueId, rowId: stop.rowId, fromRouteId: stop.routeId, toRouteId: route.routeId });
+        if (stop.rowId && stop.routeId && stop.routeId !== routeId) {
+          moves.push({ venueId: stop.venueId, rowId: stop.rowId, fromRouteId: stop.routeId, toRouteId: routeId });
         }
       });
     }
-    if (parts.length !== facts.routes.size || !prepared.accept(parts)) continue;
+    if (!parts.length || evaluated !== facts.routes.size || !prepared.accept(parts)) continue;
     const timeChanges = parts.flatMap(({ context: { day }, validation, originalStart, originalCutoff }) => {
       const required: ElasticBoundary[] = [];
       if (day.start < originalStart) required.push('EARLY_START');

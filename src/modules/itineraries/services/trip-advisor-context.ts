@@ -134,7 +134,7 @@ export class TripAdvisorContextService {
     };
   }
 
-  async load(quoteId: string, expectedPlanId?: number) {
+  async load(quoteId: string, expectedPlanId?: number, useCityEndpoints = false) {
     const plan = await this.loadPlan(quoteId, expectedPlanId);
     const planId = plan.itinerary_plan_ID;
     const [routes, timeline, vias, bookedActivities, hotels, catalogue] = await Promise.all([
@@ -220,6 +220,42 @@ export class TripAdvisorContextService {
       const conflict = conflictingSupplierLocation(point, supplierCity, destination, route?.next_visiting_location ?? null);
       return [id, name ? { name, point: conflict ? null : point, supplierCity, conflict } : null];
     }));
+    const cityPoints = new Map<string, TripPoint | null>();
+    if (useCityEndpoints) {
+      const unresolved = [...new Set(routes.flatMap((route, index) => {
+        const stored = storedRoutes.find(row => row.location_ID === route.location_id);
+        const from = label(route.location_name), to = label(route.next_visiting_location);
+        const terminalPickup = index === 0 && (plan.arrival_type === 1 || plan.arrival_type === 2);
+        const terminalArrival = index === routes.length - 1 && (plan.departure_type === 1 || plan.departure_type === 2);
+        const pickupHotel = index > 0 && hotelByRoute.get(routes[index - 1].itinerary_route_ID);
+        return [
+          !terminalPickup && !pickupHotel && !tripPoint(stored?.source_location_lattitude, stored?.source_location_longitude) ? from : '',
+          !terminalArrival && !hotelByRoute.get(route.itinerary_route_ID) &&
+            !tripPoint(stored?.destination_location_lattitude, stored?.destination_location_longitude) ? to : '',
+        ].filter(name => name && !known.has(locationKey(name)));
+      }))];
+      if (unresolved.length) {
+        const cityKeys = new Set(unresolved.map(locationKey));
+        const locations = await this.db.dvi_stored_locations.findMany({ where: { ...active, OR: [
+          { source_location: { in: unresolved } }, { destination_location: { in: unresolved } },
+        ] }, select: { source_location: true, source_location_city: true, source_location_lattitude: true,
+          source_location_longitude: true, destination_location: true, destination_location_city: true,
+          destination_location_lattitude: true, destination_location_longitude: true } });
+        for (const row of locations) {
+          for (const [name, city, lat, lon] of [
+            [row.source_location, row.source_location_city, row.source_location_lattitude, row.source_location_longitude],
+            [row.destination_location, row.destination_location_city, row.destination_location_lattitude, row.destination_location_longitude],
+          ]) {
+            const key = locationKey(name);
+            const point = tripPoint(lat, lon);
+            if (!point || !cityKeys.has(key) || key !== locationKey(city)) continue;
+            const existing = cityPoints.get(key);
+            if (existing === undefined) cityPoints.set(key, point);
+            else if (existing && (existing.lat !== point.lat || existing.lon !== point.lon)) cityPoints.set(key, null);
+          }
+        }
+      }
+    }
 
     const master = new Map(catalogue.map(row => [row.hotspot_ID, row]));
     const visited = new Set<number>();
@@ -235,9 +271,11 @@ export class TripAdvisorContextService {
       const pickupHotel = index ? hotelByRoute.get(routes[index - 1].itinerary_route_ID) ?? null : null;
       const endHotel = hotelByRoute.get(id) ?? null;
       const start = pointLabel(pickupHotel?.name || from, pickupHotel ? pickupHotel.point :
-        tripPoint(stored?.source_location_lattitude, stored?.source_location_longitude) ?? known.get(locationKey(from)) ?? null);
+        tripPoint(stored?.source_location_lattitude, stored?.source_location_longitude) ?? known.get(locationKey(from)) ??
+        cityPoints.get(locationKey(from)) ?? null);
       const end = pointLabel(endHotel?.name || to, endHotel ? endHotel.point :
-        tripPoint(stored?.destination_location_lattitude, stored?.destination_location_longitude) ?? known.get(locationKey(to)) ?? null);
+        tripPoint(stored?.destination_location_lattitude, stored?.destination_location_longitude) ?? known.get(locationKey(to)) ??
+        cityPoints.get(locationKey(to)) ?? null);
       const waypoints = via.map(name => pointLabel(name, viaPoints.get(locationKey(name)) ?? null));
       const anchors = [start, ...waypoints, end].flatMap(row => row.point ? [row.point] : []);
       const pool = buildCandidateMap(route, rows, via, catalogue, stored, visited);
@@ -288,6 +326,13 @@ export class TripAdvisorContextService {
         overnightHotelId: selectedHotels.get(route.itinerary_route_ID)?.hotelId ?? null,
         pickupHotelPoint: index > 0 ? hotelByRoute.get(routes[index - 1].itinerary_route_ID)?.point ?? null : null,
         overnightHotelPoint: hotelByRoute.get(route.itinerary_route_ID)?.point ?? null,
+        cityPickup: useCityEndpoints && (Boolean(cityPoints.get(locationKey(route.location_name))) ||
+          storedRoutes.some(row => row.location_ID === route.location_id && locationKey(row.source_location) === locationKey(route.location_name) &&
+            locationKey(row.source_location_city) === locationKey(route.location_name))),
+        cityArrival: useCityEndpoints && (Boolean(cityPoints.get(locationKey(route.next_visiting_location))) ||
+          storedRoutes.some(row => row.location_ID === route.location_id &&
+          locationKey(row.destination_location) === locationKey(route.next_visiting_location) &&
+          locationKey(row.destination_location_city) === locationKey(route.next_visiting_location))),
         ...(index > 0 && hotelByRoute.get(routes[index - 1].itinerary_route_ID)?.conflict && { pickupHotelConflict: true }),
         ...(hotelByRoute.get(route.itinerary_route_ID)?.conflict && { overnightHotelConflict: true }),
       })),
