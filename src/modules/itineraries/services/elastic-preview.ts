@@ -16,7 +16,7 @@ import { venueKey } from './smart-add-remaining';
 import type { Scope } from './smart-add.service';
 import { policyHash, routingHash, type prepareStay } from './smart-stay';
 import { tripDay } from './whole-trip-policy';
-import { capacityBlocker, omissionReasons, wallClock } from './elastic-option-evidence';
+import { capacityBlocker, omissionReasons } from './elastic-option-evidence';
 
 type Stay = Awaited<ReturnType<typeof prepareStay>>;
 type InitialDay = { routeId: number; start: number; deadline: number };
@@ -47,13 +47,12 @@ export type PreviewSnapshot = {
   options: StoredOption[];
 };
 
-function retimableLegacyVisits(stay: Stay, routeId: number, draft: ElasticDraft) {
+function retimableLegacyVisits(stay: Stay, routeId: number) {
   const route = stay.days.find(({ day }) => day.routeId === routeId);
   if (!route || route.protectedBy.length) return [];
   return stay.policy.controls.filter(control => {
     if (control.route !== routeId || control.locked || control.source !== 'unknown' ||
-        stay.policy.excluded.has(venueKey(control.id)) ||
-        draft.declinedRetimings?.some(item => item.routeId === routeId && item.rowId === control.rowId)) return false;
+        stay.policy.excluded.has(venueKey(control.id))) return false;
     const venue = route.day.candidates.find(item => item.id === control.id);
     return venue && !venue.bookedAdmission && !venue.routingHold && !route.day.fixed.some(item => item.id === control.id) &&
       route.day.saved.stops.some(stop => stop.ref === venueRef(control.id) && stop.kind === 'visit' &&
@@ -91,7 +90,7 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
   draft: ElasticDraft, input: ElasticPreviewInput, deadline: number, fresh = false, ledger?: ElasticDraftState,
   baseline: InitialDay[] = [], retiming?: ElasticSavedVisit) {
   const legacy = retiming && retiming.routeId === scope.routeId
-    ? retimableLegacyVisits(stay, scope.routeId, draft).find(item => item.rowId === retiming.rowId)
+    ? retimableLegacyVisits(stay, scope.routeId).find(item => item.rowId === retiming.rowId)
     : undefined;
   if (retiming && !legacy) throw elasticStale();
   const scoped = stay.days.filter(({ day, protectedBy }) =>
@@ -306,19 +305,18 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
   const blockers: ElasticPlanBlocker[] = [];
   const includesEveryone = () => options.some(({ option }) => !option.omitted.length && !option.removed.length);
   type LegacyControl = ReturnType<typeof retimableLegacyVisits>[number];
-  async function searchRetimed(control: LegacyControl, preferences: ElasticDraft, alternatives: boolean) {
+  async function searchRetimed(control: LegacyControl) {
     const remaining = maxChecks - result.checks.states;
     if (Date.now() >= deadline || remaining <= 0) return { complete: false, proposals: [] as StoredOption[] };
     const target = { routeId: control.route, rowId: control.rowId };
-    const candidate = await prepareElasticSchedule(contexts, scope, quote, stay, preferences, input, deadline, false, ledger, baseline, target);
+    const candidate = await prepareElasticSchedule(contexts, scope, quote, stay, draft, input, deadline, false, ledger, baseline, target);
     if (candidate.incomplete) return { complete: false, proposals: [] as StoredOption[] };
     if (candidate.withdrawn.length || candidate.routeIds.length !== 1 ||
         candidate.requested.length !== requested.length || !candidate.requested.some(visit => visit.entrances.size)) {
       return { complete: true, proposals: [] as StoredOption[] };
     }
     const conditional = solveElasticStay({
-      ...candidate, saved: candidate.scheduled, preference: preferences.preference, deadline, maxChecks: remaining,
-      keepAllOnly: !alternatives, keepSavedOnly: true,
+      ...candidate, saved: candidate.scheduled, preference: draft.preference, deadline, maxChecks: remaining, keepSavedOnly: true,
       accept: parts => candidate.accept(parts) && Boolean(measuredLegacyRetiming(parts[0], target, control.id)),
     });
     result.checks.states += conditional.checks.states;
@@ -347,8 +345,8 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
 
   if (requested.length && result.coverage === 'complete' && !prepared.withdrawn.length && !includesEveryone()) {
     // A saved legacy visit is unlocked only for the named, same-day review. Keep it in every result.
-    for (const control of retimableLegacyVisits(stay, scope.routeId, draft)) {
-      const { complete, proposals } = await searchRetimed(control, draft, true);
+    for (const control of retimableLegacyVisits(stay, scope.routeId)) {
+      const { complete, proposals } = await searchRetimed(control);
       options.push(...proposals);
       const full = proposals.find(value => !value.option.omitted.length);
       if (full) {
@@ -357,27 +355,6 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
         break;
       }
       if (!complete) { result.coverage = 'limited'; break; }
-    }
-    // A previously declined legacy move can explain the conflict. Do not publish an option for it.
-    if (!includesEveryone() && draft.declinedRetimings?.length) {
-      const open = { ...draft, declinedRetimings: [] };
-      const declined = retimableLegacyVisits(stay, scope.routeId, open).filter(control =>
-        draft.declinedRetimings?.some(item => item.routeId === control.route && item.rowId === control.rowId));
-      for (const control of declined) {
-        const day = stay.days.find(value => value.day.routeId === control.route)?.day;
-        const fixed = day?.saved.stops.find(stop => stop.ref === venueRef(control.id));
-        if (!day || !fixed || fixed.start == null || fixed.end == null) continue;
-        const { proposals } = await searchRetimed(control, open, false);
-        const move = proposals[0]?.option.legacyRetiming;
-        blockers.push({
-          code: 'SAVED_VISIT_TIME', day: day.day, date: day.date,
-          reason: fixed.name + ' stays at ' + wallClock(fixed.start) + '–' + wallClock(fixed.end) + '. ' +
-            (move
-              ? 'The requested visits fit if it moves to ' + wallClock(move.start) + '–' + wallClock(move.end) +
-                '. Choose Reconsider changing the time to review that option.'
-              : 'Smart Add checks every option with this saved time held. You can reconsider the time or change the requested places.'),
-        });
-      }
     }
   }
 

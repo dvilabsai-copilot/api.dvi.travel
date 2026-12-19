@@ -87,7 +87,7 @@ test('T14 T18 · exact vehicle mileage, timing, tariff freshness, atomic save an
     earlyVehicle: day.before_6_am_charges_for_vehicle }));
 });
 
-test('T23 · retiming a protected legacy visit requires its exact consent, and supports decline and Undo', async () => {
+test('T23 · legacy draft refusal does not hide verified retiming, and exact approval and Undo still apply', async () => {
   const fixture = await seed('?legacy=eligible');
   const [route, nextDay] = fixture.routes;
   const [museum, temple] = [fixture.places[0], fixture.places[12]];
@@ -109,13 +109,15 @@ test('T23 · retiming a protected legacy visit requires its exact consent, and s
   const refuse = { type: 'decline-retiming', routeId, rowId, declined: true };
   draft = accepted(await edit(fixture, draft, [refuse]));
   assert.deepEqual(draft.requests.map(item => item.venueId), [temple]);
-  const declined = await stayPreview();
-  assert.equal(declined.options.some(option => option.legacyRetiming), false);
-  assert.ok(declined.blockers.some(item => item.code === 'SAVED_VISIT_TIME' && /Elastica Stop 01.*09:14–09:39/.test(item.reason)));
+  draft = (await open(fixture)).draft;
+  assert.deepEqual(draft.declinedRetimings, [{ routeId, rowId }]);
+  const reopened = await stayPreview();
+  assert.equal(reopened.options[0].status, 'needs_consent');
+  assert.deepEqual(reopened.options[0].included, [temple]);
+  assert.deepEqual(reopened.options[0].legacyRetiming, choice.legacyRetiming);
   assert.equal((await confirm(fixture, rejectedReview, consent(rejectedReview))).status, 409);
+  const exact = accepted(await review(fixture, draft, reopened));
   assert.deepEqual((await fixture.state()).rows, original.rows);
-  draft = accepted(await edit(fixture, draft, [{ ...refuse, declined: false }]));
-  const exact = accepted(await review(fixture, draft, await stayPreview()));
   assert.ok(exact.maps[0].legs.length > 1);
   const required = exact.required.find(item => item.type === 'RETIME_LEGACY');
   assert.deepEqual(required, { type: 'RETIME_LEGACY', routeId, rowId, start: exact.legacyRetiming.start, end: exact.legacyRetiming.end });
