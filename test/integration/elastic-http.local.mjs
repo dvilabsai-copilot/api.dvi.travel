@@ -87,6 +87,66 @@ test('T14 T18 · exact vehicle mileage, timing, tariff freshness, atomic save an
     earlyVehicle: day.before_6_am_charges_for_vehicle }));
 });
 
+test('T23 · retiming a protected legacy visit requires its exact consent, and supports decline and Undo', async () => {
+  const fixture = await seed('?legacy=eligible');
+  const [route, nextDay] = fixture.routes;
+  const [museum, temple] = [fixture.places[0], fixture.places[12]];
+  const original = await fixture.state();
+  const originalDraft = (await open(fixture)).draft;
+  let draft = accepted(await edit(fixture, originalDraft, [{ type: 'add', venueId: temple }]));
+  const stayPreview = async () => accepted(await preview(fixture, draft, { mode: 'stay' }));
+  const first = await stayPreview();
+  const choice = first.options[0];
+  assert.equal(choice.status, 'needs_consent');
+  assert.deepEqual(choice.included, [temple]);
+  assert.deepEqual(choice.days.map(day => day.routeId), [route]);
+  assert.deepEqual(choice.days[0].stops.filter(stop => stop.id !== null).map(stop => stop.id), [temple, museum]);
+  assert.equal(choice.legacyRetiming.oldStart, 9 * 60 + 14);
+  assert.ok(choice.legacyRetiming.start > choice.legacyRetiming.oldStart);
+  assert.equal(choice.legacyRetiming.end - choice.legacyRetiming.start, 25);
+  const rejectedReview = accepted(await review(fixture, draft, first));
+  const { routeId, rowId } = choice.legacyRetiming;
+  const refuse = { type: 'decline-retiming', routeId, rowId, declined: true };
+  draft = accepted(await edit(fixture, draft, [refuse]));
+  assert.deepEqual(draft.requests.map(item => item.venueId), [temple]);
+  assert.equal((await stayPreview()).options.some(option => option.legacyRetiming), false);
+  assert.equal((await confirm(fixture, rejectedReview, consent(rejectedReview))).status, 409);
+  assert.deepEqual((await fixture.state()).rows, original.rows);
+  draft = accepted(await edit(fixture, draft, [{ ...refuse, declined: false }]));
+  const exact = accepted(await review(fixture, draft, await stayPreview()));
+  assert.ok(exact.maps[0].legs.length > 1);
+  const required = exact.required.find(item => item.type === 'RETIME_LEGACY');
+  assert.deepEqual(required, { type: 'RETIME_LEGACY', routeId, rowId, start: exact.legacyRetiming.start, end: exact.legacyRetiming.end });
+  for (const approvals of [exact.required.filter(item => item !== required),
+    exact.required.map(item => item === required ? { ...item, start: item.start + 1 } : item)]) {
+    assert.equal((await confirm(fixture, exact, { ...consent(exact), approvals })).status, 409);
+  }
+  assert.deepEqual((await fixture.state()).rows, original.rows);
+  const applied = accepted(await confirm(fixture, exact, consent(exact)));
+  try {
+    const saved = await fixture.state();
+    const decisions = saved.learn.selected;
+    assert.match(decisions.find(item => item.id === museum).reason, /explicit approval/);
+    assert.equal(decisions.find(item => item.id === museum).source, 'unknown');
+    assert.equal(decisions.find(item => item.id === temple).source, 'elastic-manual');
+    assert.deepEqual(saved.rows.timeline.filter(row => row.itinerary_route_ID === nextDay),
+      original.rows.timeline.filter(row => row.itinerary_route_ID === nextDay));
+  } finally {
+    assert.equal(accepted(await wire(fixture.path(route) + 'applications/' + applied.id + '/undo', { confirmed: true })).state, 'rolled-back');
+  }
+  const restored = await fixture.state();
+  assert.deepEqual(restored.rows, original.rows);
+  assert.deepEqual(restored.learn.selected, original.learn.selected);
+});
+
+test('T23 · an explicit visit lock cannot be overridden by the legacy approval flow', async () => {
+  const fixture = await seed('?legacy=locked');
+  const original = await fixture.state();
+  const draft = accepted(await edit(fixture, (await open(fixture)).draft, [{ type: 'add', venueId: fixture.places[12] }]));
+  assert.ok(accepted(await preview(fixture, draft)).options.every(option => !option.legacyRetiming));
+  assert.deepEqual((await fixture.state()).rows, original.rows);
+});
+
 test('T14 · changed road evidence and saved visit invalidate independent review receipts', async () => {
   const fixture = await seed();
   const original = (await open(fixture)).draft;

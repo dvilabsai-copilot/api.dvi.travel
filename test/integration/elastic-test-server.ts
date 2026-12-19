@@ -108,7 +108,7 @@ class ElasticQaModule {}
 const clock = (hours: number, minutes = 0) => new Date(Date.UTC(1970, 0, 1, hours, minutes));
 const future = (day: number, hour = 0) => new Date(Date.UTC(2099, 1, day, hour));
 const fixtures = new Map<number, Awaited<ReturnType<typeof seed>>>();
-async function seed(conditional = false, gap = false, fourSlots = false, priced = false, cross = false) {
+async function seed(conditional = false, gap = false, fourSlots = false, priced = false, cross = false, legacy?: string) {
   return db.$transaction(async tx => {
     const code = randomUUID().slice(0, 10);
     const city = 'Elastica ' + code;
@@ -150,9 +150,9 @@ async function seed(conditional = false, gap = false, fourSlots = false, priced 
       return Array.from({ length: 7 }, (_, weekday) => ({
         hotspot_ID: id, hotspot_timing_day: weekday,
         hotspot_start_time: conditional && !cross && i === 13 ? clock(7,50) : conditional && !cross && i === 14 ? clock(17,40) : clock(8),
-        hotspot_end_time: cross && i === 13 ? clock(10, 10) : conditional && i === 13 ? clock(8,30)
+        hotspot_end_time: legacy && i === 13 ? clock(9, 50) : cross && i === 13 ? clock(10, 10) : conditional && i === 13 ? clock(8,30)
           : conditional && i === 14 && !cross ? clock(18,15) : clock(19),
-        ...(cross && i === 13 && weekday !== future(1).getUTCDay() ? { hotspot_closed: 1 } : {}),
+        ...((legacy || cross) && i === 13 && weekday !== (future(1).getUTCDay() + (legacy ? 6 : 0)) % 7 ? { hotspot_closed: 1 } : {}),
         status: 1,
       }));
     }) });
@@ -169,14 +169,15 @@ async function seed(conditional = false, gap = false, fourSlots = false, priced 
         itinerary_plan_id: plan, itinerary_route_id: route, hotel_id: hotel.hotel_id, group_type: 1, hotel_required: 1,
         itinerary_route_date: future(day), itinerary_route_location: city, status: 1,
       } });
-      const visits = cross ? day === 1 ? 3 : 1 : 4;
+      const visits = legacy ? 1 : cross ? day === 1 ? 3 : 1 : 4;
       for (let i = 0; i < visits; i++) {
         const id = places[(day - 1) * 4 + i];
         await tx.dvi_itinerary_route_hotspot_details.create({ data: { itinerary_plan_ID: plan, itinerary_route_ID: route,
           item_type: 4, hotspot_order: i + 1, hotspot_ID: id,
-          selection_source: cross && day === 1 && i === 0 ? 'legacy-manual' : 'automatic',
-          hotspot_start_time: fourSlots || cross && day === 1 ? clock(9, 14 + 39 * i) : clock(9 + i, 15),
-          hotspot_end_time: fourSlots || cross && day === 1 ? clock(9, 39 + 39 * i) : clock(9 + i, 40), status: 1 } });
+          selection_source: legacy && day === 1 ? null : cross && day === 1 && i === 0 ? 'legacy-manual' : 'automatic',
+          ...(legacy === 'locked' && day === 1 && { selection_locked: true }),
+          hotspot_start_time: fourSlots || (cross || legacy) && day === 1 ? clock(9, 14 + 39 * i) : clock(9 + i, 15),
+          hotspot_end_time: fourSlots || (cross || legacy) && day === 1 ? clock(9, 39 + 39 * i) : clock(9 + i, 40), status: 1 } });
       }
       await tx.dvi_itinerary_route_hotspot_details.create({ data: { itinerary_plan_ID: plan, itinerary_route_ID: route,
         item_type: day === days ? 7 : 6, hotspot_order: visits + 1,
@@ -232,7 +233,7 @@ async function main() {
       if (req.path === '/fixture/ready') return res.json({ isolated: true });
       if (req.path === '/fixture/seed' && req.method === 'POST') {
         const fixture = await seed(req.query.conditional === 'true', req.query.gap === 'true', req.query.fifo === 'true',
-          req.query.priced === 'true', req.query.cross === 'true');
+          req.query.priced === 'true', req.query.cross === 'true', typeof req.query.legacy === 'string' ? req.query.legacy : undefined);
         fixtures.set(fixture.plan, fixture);
         return res.json(fixture);
       }
