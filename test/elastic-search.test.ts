@@ -5,6 +5,7 @@ import { permittedElasticBounds, elasticAtBounds } from '../src/modules/itinerar
 import { capacityBlocker, longestOpenGap } from '../src/modules/itineraries/services/elastic-option-evidence';
 import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import type { DraftRoads, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
+import { changesPolicy } from '../src/modules/itineraries/services/smart-arrangement';
 
 const auto = (venueId: number, priority: number, routeId = 22, routes = [22]): ElasticVisit => ({
   venueId, source: 'auto', rowId: 100 + venueId, routeId, priority, entrances: new Map(routes.map(route => [route, venueId])),
@@ -15,6 +16,27 @@ const manual = (venueId: number, manualSequence: number, routes = [22]): Elastic
 const fit = (ids: number[], extraMinutes = 0) => ({ status: 'fit' as const,
   value: { data: ids, extraMinutes, earlyMinutes: extraMinutes, lateMinutes: 0, waiting: 0, driving: 10, km: 2 } });
 const common = () => ({ routeIds: [22], deadline: Date.now() + 5_000, maxChecks: 20_000, preference: 'neutral' as const });
+
+test('retained automatic visits are movable while locked, booked and manual visits stay protected', async () => {
+  const db = {
+    dvi_global_settings: { findFirst: async () => null },
+    dvi_destination_planning_runs: { findMany: async () => [] },
+    dvi_destination_intelligence_versions: { findMany: async () => [] },
+    dvi_hotspot_place: { findMany: async () => [] },
+    dvi_itinerary_route_activity_details: { findMany: async () => [{ route_hotspot_ID: 3, hotspot_ID: 103 }] },
+  } as unknown as Parameters<typeof changesPolicy>[0];
+  const state = {
+    plan: { itinerary_plan_ID: 1 }, routes: [{ itinerary_route_ID: 22 }],
+  } as unknown as Parameters<typeof changesPolicy>[1];
+  const rows = [1, 2, 3, 4, 5].map(id => ({
+    status: 1, deleted: 0, item_type: 4, hotspot_ID: 100 + id, route_hotspot_ID: id,
+    itinerary_route_ID: 22, selection_source: id === 5 ? 'elastic-manual' : 'retained',
+    selection_locked: id === 2, hotspot_plan_own_way: id === 4 ? 1 : 0,
+  })) as Parameters<typeof changesPolicy>[2];
+  const policy = await changesPolicy(db, state, rows);
+  assert.deepEqual(policy.controls.filter(stop => stop.auto).map(stop => stop.id), [101]);
+  assert.deepEqual(policy.controls.filter(stop => stop.locked).map(stop => stop.id), [102, 103, 104]);
+});
 
 test('the first complete normal cross-day plan keeps all priority visits', () => {
   const result = solveElasticStay({
@@ -42,6 +64,29 @@ test('priority removal is proven before FIFO, with selection sequence independen
     assert.deepEqual(result.options[0].removed.map(item => item.venueId), [101, 102, 103, 104, 61].slice(0, count));
     assert.deepEqual(result.options[0].omitted, count === 5 ? [61] : []);
   }
+});
+
+test('replacement leaves a lower-priority stop on an unrelated day in the saved plan', () => {
+  const unrelated = auto(101, 9, 23, [23]);
+  const nearby = auto(102, 3);
+  const result = solveElasticStay({
+    ...common(), routeIds: [22, 23], saved: [unrelated, nearby], requested: [manual(1, 1)],
+    evaluate: sequence => sequence.routeId === 22 && sequence.stops.length > 1
+      ? { status: 'no_fit' } : fit(sequence.stops.map(v => v.venueId)),
+  });
+  assert.deepEqual(result.options[0].removed.map(stop => stop.venueId), [102]);
+  assert.ok(result.options[0].order[1].stops.includes(unrelated));
+});
+
+test('a definite failure on a completed day does not exhaust the budget on other days', () => {
+  const unrelated = Array.from({ length: 6 }, (_, index) => auto(101 + index, 9, 23, [23]));
+  const result = solveElasticStay({
+    ...common(), maxChecks: 10, routeIds: [22, 23], saved: unrelated, requested: [manual(1, 1)],
+    evaluate: sequence => sequence.routeId === 22 ? { status: 'no_fit' } : fit([]),
+  });
+  assert.equal(result.coverage, 'complete');
+  assert.equal(result.options.length, 0);
+  assert.equal(result.checks.evaluated, 2);
 });
 
 test('five feasible requests do not trigger FIFO and limited or missing evidence cannot justify a removal', () => {
