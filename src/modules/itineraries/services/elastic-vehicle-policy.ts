@@ -58,6 +58,19 @@ export type ElasticVehiclePrices = {
   selectedAfter: number;
 };
 
+function selectedVehicleOffers(fleet: State['fleet']) {
+  return [...new Set(fleet.vehicles.filter(active).map(vehicle => vehicle.vehicle_type_id))].flatMap(vehicleType => {
+    const offers = fleet.vendors.filter(row => active(row) && row.vehicle_type_id === vehicleType && row.vehicle_grand_total > 0);
+    const assigned = offers.filter(row => row.itineary_plan_assigned_status === 1);
+    const cheapest = offers.sort((a,b) => a.vehicle_grand_total - b.vehicle_grand_total ||
+      a.itinerary_plan_vendor_eligible_ID - b.itinerary_plan_vendor_eligible_ID)[0];
+    const selected = assigned.length ? assigned : cheapest ? [cheapest] : [];
+    const required = fleet.vehicles.filter(row => active(row) && row.vehicle_type_id === vehicleType)
+      .reduce((sum, row) => sum + row.vehicle_count, 0);
+    return selected.map(offer => ({ offer, quantity: selected.length === 1 ? required : offer.total_vehicle_qty || offer.vehicle_count }));
+  });
+}
+
 function vehicleDayPrice(rate: number, price: Awaited<ReturnType<typeof priceRouteVehicleUsage>>): DayPrice {
   return {
     time_limit_id: price.time_limit_id,
@@ -148,6 +161,8 @@ export async function planElasticVehiclePrices(tx: Prisma.TransactionClient, sta
   const changed = new Map(parts.map(part => [part.context.day.routeId, part]));
   const affected = state.fleet.vehicleDays.filter(day => active(day) && changed.has(day.itinerary_route_id));
   if (!affected.length) return result;
+  const selected = selectedVehicleOffers(state.fleet);
+  const selectedIds = new Set(selected.map(({ offer }) => offer.itinerary_plan_vendor_eligible_ID));
   const tripType = readTransportTripType(plan.transport_trip_type);
   if (tripType === 'transfer') throw invalid();
   const settings = await tx.dvi_global_settings.findFirst({ where: { deleted: 0 }, orderBy: { global_settings_ID: 'asc' },
@@ -161,7 +176,7 @@ export async function planElasticVehiclePrices(tx: Prisma.TransactionClient, sta
     const key = row.itinerary_route_ID + ':' + row.vehicle_type;
     parking.set(key, (parking.get(key) ?? 0) + number(row.parking_charges_amt ?? 0) / Math.max(1, row.vehicle_qty ?? 1));
   }
-  for (const vendorId of new Set(affected.map(day => day.itinerary_plan_vendor_eligible_ID))) {
+  repriceVendor: for (const vendorId of new Set(affected.map(day => day.itinerary_plan_vendor_eligible_ID))) {
     const vendor = state.fleet.vendors.find(item => active(item) && item.itinerary_plan_vendor_eligible_ID === vendorId);
     if (!vendor) throw invalid();
     const rows = state.fleet.vehicleDays.filter(day => active(day) && day.itinerary_plan_vendor_eligible_ID === vendorId);
@@ -183,6 +198,7 @@ export async function planElasticVehiclePrices(tx: Prisma.TransactionClient, sta
     };
     const dates = new Set(rows.filter(day => changed.has(day.itinerary_route_id)).map(day => dateKey(day.itinerary_route_date)));
     const pricedDays: Day[] = [];
+    const dayChanges: ElasticVehiclePrices['days'] = [];
     const repricedRoutes = new Set<number>();
     for (const day of [...rows].sort((a,b) => routes.findIndex(r => r.itinerary_route_ID === a.itinerary_route_id) -
       routes.findIndex(r => r.itinerary_route_ID === b.itinerary_route_id))) {
@@ -224,30 +240,29 @@ export async function planElasticVehiclePrices(tx: Prisma.TransactionClient, sta
           VEHICLE_PARKING_CHARGE: part ? round(parking.get(day.itinerary_route_id + ':' + day.vehicle_type_id) ?? 0) : day.vehicle_parking_charges,
           permit_charges: day.vehicle_permit_charges, tollBreakup: [],
         });
-      if (!Number.isFinite(tariff.TOTAL_VEHICLE_AMOUNT) || (tariff.vehicle_cost_for_the_day <= 0 && tripType !== 'local')) throw invalid();
+      if (!Number.isFinite(tariff.TOTAL_VEHICLE_AMOUNT)) throw invalid();
+      if (tariff.vehicle_cost_for_the_day <= 0 && tripType !== 'local') {
+        // An already unpriced alternative cannot contribute to the selected charge.
+        // Leave its entire saved offer intact if any affected day still lacks a tariff.
+        if (vendor.itineary_plan_assigned_status !== 1 && !selectedIds.has(vendorId) && day.vehicle_rental_charges === 0) {
+          continue repriceVendor;
+        }
+        throw invalid();
+      }
       const after = vehicleDayPrice(ctx.extra_km_charge, tariff);
       pricedDays.push({ ...day, ...after });
-      result.days.push({ id: day.itinerary_plan_vendor_vehicle_details_ID, before: beforeValues(day, after), after });
+      dayChanges.push({ id: day.itinerary_plan_vendor_vehicle_details_ID, before: beforeValues(day, after), after });
     }
     const after = await vendorTotals(tx, vendor, pricedDays, tripType === 'local', ctx.extra_km_charge, config);
+    result.days.push(...dayChanges);
     result.vendors.push({ id: vendorId, before: beforeValues(vendor, after), after });
   }
   // Use the same per-type choice as the existing vehicle summary. Alternatives
   // remain in the fingerprint, but should not be added to the customer's total.
-  for (const vehicleType of new Set(state.fleet.vehicles.filter(active).map(vehicle => vehicle.vehicle_type_id))) {
-    const offers = state.fleet.vendors.filter(row => active(row) && row.vehicle_type_id === vehicleType && row.vehicle_grand_total > 0);
-    const assigned = offers.filter(row => row.itineary_plan_assigned_status === 1);
-    const cheapest = offers.sort((a,b) => a.vehicle_grand_total - b.vehicle_grand_total ||
-      a.itinerary_plan_vendor_eligible_ID - b.itinerary_plan_vendor_eligible_ID)[0];
-    const selected = assigned.length ? assigned : cheapest ? [cheapest] : [];
-    const required = state.fleet.vehicles.filter(row => active(row) && row.vehicle_type_id === vehicleType)
-      .reduce((sum, row) => sum + row.vehicle_count, 0);
-    for (const chosen of selected) {
-      const quantity = selected.length === 1 ? required : chosen.total_vehicle_qty || chosen.vehicle_count;
-      const update = result.vendors.find(vendor => vendor.id === chosen.itinerary_plan_vendor_eligible_ID);
-      result.selectedBefore += round(chosen.vehicle_grand_total * quantity);
-      result.selectedAfter += round((update?.after.vehicle_grand_total ?? chosen.vehicle_grand_total) * quantity);
-    }
+  for (const { offer, quantity } of selected) {
+    const update = result.vendors.find(vendor => vendor.id === offer.itinerary_plan_vendor_eligible_ID);
+    result.selectedBefore += round(offer.vehicle_grand_total * quantity);
+    result.selectedAfter += round((update?.after.vehicle_grand_total ?? offer.vehicle_grand_total) * quantity);
   }
   result.selectedBefore = round(result.selectedBefore);
   result.selectedAfter = round(result.selectedAfter);
