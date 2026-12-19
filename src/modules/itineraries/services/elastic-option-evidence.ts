@@ -36,6 +36,19 @@ export function longestOpenGap(day: DayView, windows: readonly {start: number; e
   return largest;
 }
 
+export function fixedOpeningGapReason(day: SavedDay, bounds: ElasticBounds,
+  venue: { duration: number | null; windows: readonly {start: number; end: number; lastEntry?: number}[] }) {
+  if (!venue.duration || !venue.windows.length || !day.fixed.length) return;
+  // Ignore driving and lunch here. This is an upper bound, even with the most generous allowed hours.
+  const gap = longestOpenGap({
+    day: day.day, routeId: day.routeId, start: bounds.exactStart ?? bounds.earliest,
+    target: arrivalPolicy({ ...day, deadline: bounds.latest }).target,
+    stops: day.fixed.map(stop => ({ id: stop.id, name: stop.name, kind: 'fixed',
+      start: stop.start, end: stop.end, departPrevious: stop.start, arrive: stop.start, km: 0 })),
+  }, venue.windows);
+  if (gap < venue.duration) return `This visit needs ${venue.duration} minutes. With fixed visits kept, the longest open gap is ${gap} minutes before driving or lunch.`;
+}
+
 export function omissionReasons(stay: Stay, scheduled: DayView[], omitted: readonly number[]): ElasticOmissionReason[] {
   return omitted.map(venueId => {
     const venue = stay.all.find(item => item.id === venueId);

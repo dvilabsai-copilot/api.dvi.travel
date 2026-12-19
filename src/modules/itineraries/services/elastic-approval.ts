@@ -19,6 +19,7 @@ import { elasticContextHash, elasticHash, elasticInitialDays, elasticPreviewKind
 import { elasticDayVariant, evaluateElasticPart, type ElasticPart } from './elastic-policy';
 import { captureSelection, persistSelection } from './hotspot-selection-evidence';
 import { approvalHash, approvedTimelineHash, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
+import { approvalHotelMessage } from './itinerary-approval.service';
 import { venueKey } from './smart-add-remaining';
 import type { Scope } from './smart-add.service';
 import { policyHash, stayReservations, type prepareStay } from './smart-stay';
@@ -190,6 +191,11 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   const checked = selected.parts.map(old => fresh.find(p => p.context.day.routeId === old.context.day.routeId) ?? old);
   if (!schedule.accept(checked)) throw elasticStale();
   if (!fresh.length) throw new ConflictException('This option does not change the saved itinerary.');
+  const applyWarnings = fresh.flatMap(({ context: { day } }) => {
+    const fact = stay.trip.context.travelDays[day.day - 1];
+    const message = approvalHotelMessage(day, fact, plan.itinerary_preference, 'smart-add');
+    return message ? [message] : [];
+  });
   const routeIds = fresh.map(part => part.context.day.routeId);
   const final = new Map<number, number[]>();
   for (const part of fresh) for (const stop of part.validation.proposed!.stops) {
@@ -239,10 +245,10 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   const ids = stopIds(fresh);
   const priceHash = approvalHash(await quoteVenuePrices(db, ids));
   const venueHash = await reviewedVenueFacts(db, ids);
-  const changesHash = approvalHash([exact, maps, selectedOption, required]);
+  const changesHash = approvalHash([exact, maps, selectedOption, required, ...(applyWarnings.length ? [applyWarnings] : [])]);
   const fingerprint = approvalHash([scope, row.saved_hash, draft.stateHash, stored.contextHash, priceHash, venueHash,
     changesHash, approvedRowsEvidence(planned), costs]);
-  return { draft, row, fresh, maps, costs, required, routeIds, before, planned, exact, changesHash, fingerprint, priceHash, venueHash,
+  return { draft, row, fresh, maps, costs, required, applyWarnings, routeIds, before, planned, exact, changesHash, fingerprint, priceHash, venueHash,
     selectedOption, legacyRetiming, source: stored.response.source, contextHash: stored.contextHash, previewId: stored.response.previewId, state, stay };
 }
 
@@ -253,6 +259,7 @@ export async function reviewElasticOption(db: PrismaService, contexts: DailyOpti
   const response: ElasticReviewResponse = {
     reviewId, optionId, previewId: input.previewId, version: input.version, stateHash: input.stateHash,
     required: computed.required, fingerprint: computed.fingerprint, days: computed.exact, maps: computed.maps,
+    ...(computed.applyWarnings.length && { applyWarnings: computed.applyWarnings }),
     ...(computed.legacyRetiming && { legacyRetiming: computed.legacyRetiming }),
     ...(computed.selectedOption.omissionReasons && { omissionReasons: computed.selectedOption.omissionReasons }),
     expiresAt: new Date(Date.now() + reviewDuration).toISOString(), ...(scope.costs && { price: computed.costs.price }),
@@ -354,9 +361,11 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
   const response = ticket.response;
   if (Date.parse(response.expiresAt) <= Date.now() || input.version !== response.version ||
       input.fingerprint !== response.fingerprint || !elasticConsentMatches(response.required, input.approvals)) throw elasticStale();
+  if (response.applyWarnings?.length) throw new ConflictException(response.applyWarnings.join(' '));
   const computed = await computeElasticReview(db, contexts, quote, scope, stay, state, plan, response.optionId, {
     previewId: response.previewId, draftId: ticket.draftId, version: response.version, stateHash: response.stateHash,
   });
+  if (computed.applyWarnings.length) throw new ConflictException(computed.applyWarnings.join(' '));
   if (computed.fingerprint !== input.fingerprint || computed.changesHash !== ticket.changesHash ||
       computed.priceHash !== ticket.priceHash) throw elasticStale();
 
