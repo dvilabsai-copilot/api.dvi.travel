@@ -82,6 +82,7 @@ export function respectsRest(parts: (ElasticPart | null)[], savedDays: SavedDay[
     if (!previous || (!changed.has(day.day) && !changed.has(previous.day))) return true;
     const start = changed.get(day.day)?.context.day.start ?? day.start;
     const arrival = changed.get(previous.day)?.validation.proposed?.arrival ?? previous.saved.arrival;
+    if (start === day.start && arrival === previous.saved.arrival) return true;
     return arrival === null || 1440 + start - arrival >= minimum;
   });
 }

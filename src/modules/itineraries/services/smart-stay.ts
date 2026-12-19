@@ -196,7 +196,7 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
     created_at: { gt: new Date(Date.now() - lifetime) } },
     select: { id: true, created_at: true, context_hash: true, request: true } }) : null;
   if (sessionId && !prior) throw expired();
-  const trip = await advisor.load(quote);
+  const trip = await advisor.load(quote, planId, elastic);
   if (trip.planId !== planId) throw expired();
   const facts = trip.context.travelDays;
   const indexes = stayIndexes(facts, trip.endpointSources.findIndex(e => e.routeId === routeId), mode);
