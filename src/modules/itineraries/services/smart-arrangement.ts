@@ -7,7 +7,7 @@ import { createDailyScheduleEvaluator, validateDailyDraft } from './daily-optimi
 import { venueKey } from './smart-add-remaining';
 import { commitmentConflict, flexible } from './smart-add-planner';
 import { skippedDecision } from './sightseeing-skip-evidence';
-import type { SelectionInput } from './hotspot-selection-evidence';
+import { automaticVisit, type SelectionInput } from './hotspot-selection-evidence';
 import type { protectedItineraryState } from './itinerary-approval-state';
 import { tripRules, protectedDeadline } from './whole-trip-policy';
 import { DestinationIntelligenceService } from './destination-intelligence.service';
@@ -44,7 +44,9 @@ export async function changesPolicy(db: Prisma.TransactionClient, state: State, 
       !!normaliseViaSelectedHotspotIds(route?.via_selected_hotspot_ids).length ||
       active.filter(r => venueKey(r.hotspot_ID) === venueKey(id)).length !== 1;
     return { id, rowId:row.route_hotspot_ID, route:row.itinerary_route_ID, locked,
-      auto:!locked && ['whole-trip','auto','automatic'].includes(row.selection_source ?? ''),
+      // Retention does not erase automatic provenance. A generic moved record
+      // still needs evidence of its original source before it can be released.
+      auto:!locked && row.selection_source !== 'moved' && automaticVisit(row),
       source: row.selection_source ?? 'unknown' };
   });
   return {controls,excluded,rules};

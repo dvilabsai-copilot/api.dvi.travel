@@ -50,39 +50,55 @@ function score<T>(solution: Solution<T>, preference: ElasticPreference) {
     ...solution.order.flatMap(day => [day.routeId, ...day.stops.map(stop => stop.venueId)])];
 }
 
-/** Enumerate interleaved route assignments and orders without materializing the search tree. */
+/** Complete one day at a time so an impossible day never multiplies later permutations. */
 function* allocations(routeIds: number[], visits: ElasticVisit[], takeNode: () => boolean,
-  canAllocate?: Input<unknown>['canAllocate']): Generator<ElasticSequence[]> {
-  const ordered = [...visits].sort((a, b) => a.entrances.size - b.entrances.size);
+  canAllocate: Input<unknown>['canAllocate'],
+  isImpossible: (day: ElasticSequence) => boolean): Generator<ElasticSequence[]> {
+  const ordered = [...visits].sort((a, b) => a.entrances.size - b.entrances.size ||
+    Number(b.source === 'manual') - Number(a.source === 'manual'));
   const slots: ElasticSequence[] = routeIds.map(routeId => ({ routeId, stops: [] }));
-  function* insert(position: number): Generator<ElasticSequence[]> {
-    if (position === ordered.length) {
-      yield slots.map(day => ({ routeId: day.routeId, stops: [...day.stops] }));
+  const lastDay = new Map(ordered.map(visit => [visit, routeIds.reduce((last, id, index) =>
+    visit.entrances.has(id) ? index : last, -1)]));
+  function* allocateDay(index: number, remaining: ElasticVisit[]): Generator<ElasticSequence[]> {
+    if (index === slots.length) {
+      if (!remaining.length) yield slots.map(day => ({ routeId: day.routeId, stops: [...day.stops] }));
       return;
     }
-    const visit = ordered[position];
-    for (const day of slots) {
-      if (!visit.entrances.has(day.routeId)) continue;
-      for (let i = day.stops.length; i >= 0; i--) {
-        if (!takeNode()) return;
-        day.stops.splice(i, 0, visit);
-        if (!canAllocate || canAllocate(day.routeId, day.stops)) yield* insert(position + 1);
-        day.stops.splice(i, 1);
+    if (remaining.some(visit => lastDay.get(visit)! < index)) return;
+    const day = slots[index];
+    const eligible = remaining.filter(visit => visit.entrances.has(day.routeId));
+    function* place(position: number): Generator<ElasticSequence[]> {
+      if (position === eligible.length) {
+        if (!isImpossible(day)) yield* allocateDay(index + 1, remaining.filter(visit => !day.stops.includes(visit)));
+        return;
+      }
+      const visit = eligible[position];
+      const here = visit.routeId === day.routeId;
+      for (const insert of lastDay.get(visit) === index ? [true] : [here, !here]) {
+        if (!insert) {
+          if (!takeNode()) return;
+          yield* place(position + 1);
+          continue;
+        }
+        for (let i = day.stops.length; i >= 0; i--) {
+          if (!takeNode()) return;
+          day.stops.splice(i, 0, visit);
+          if (!canAllocate || canAllocate(day.routeId, day.stops)) yield* place(position + 1);
+          day.stops.splice(i, 1);
+        }
       }
     }
+    yield* place(0);
   }
-  yield* insert(0);
+  yield* allocateDay(0, ordered);
 }
 
-function* subsets<T>(values: readonly T[]): Generator<T[]> {
-  for (let count = values.length - 1; count > 0; count--) {
-    function* choose(index: number, chosen: T[]): Generator<T[]> {
-      if (chosen.length === count) yield chosen;
-      else for (let i = index; i <= values.length - count + chosen.length; i++) {
-        yield* choose(i + 1, [...chosen, values[i]]);
-      }
+function* combinations<T>(values: readonly T[], count: number, index = 0, chosen: T[] = []): Generator<T[]> {
+  if (chosen.length === count) yield chosen;
+  else {
+    for (let i = index; i <= values.length - count + chosen.length; i++) {
+      yield* combinations(values, count, i + 1, [...chosen, values[i]]);
     }
-    yield* choose(0, []);
   }
 }
 
@@ -98,6 +114,20 @@ export function solveElasticStay<T>(input: Input<T>) {
   const updateCoverage = (status: ElasticCoverage) => {
     if (coverage === 'complete' || status === 'missing_data') coverage = status;
   };
+  function evaluate(day: ElasticSequence, normalOnly: boolean) {
+    const key = [day.routeId, normalOnly ? 'normal' : 'elastic', ...day.stops.map(stop => stop.venueId)].join(':');
+    const cached = memo.get(key);
+    if (cached) {
+      checks.cached++;
+      return cached;
+    }
+    const result = input.evaluate(day, normalOnly);
+    memo.set(key, result);
+    checks.evaluated++;
+    return result;
+  }
+  const impossible = (day: ElasticSequence) =>
+    evaluate(day, true).status === 'no_fit' && evaluate(day, false).status === 'no_fit';
 
   function search(removed: ElasticVisit[], wanted: ElasticVisit[], tier: number, recordAlternatives = false) {
     const removedVenues = new Set(removed.map(visit => visit.venueId));
@@ -110,7 +140,7 @@ export function solveElasticStay<T>(input: Input<T>) {
     const normalAndExpanded: [Solution<T>[], Solution<T>[]] = [[], []];
     let status: ElasticCoverage = 'complete';
     const seen = new Set<string>();
-    for (const order of allocations(input.routeIds, visits, takeNode, input.canAllocate)) {
+    for (const order of allocations(input.routeIds, visits, takeNode, input.canAllocate, impossible)) {
       if (expired()) { if (status === 'complete') status = 'limited'; break; }
       checks.states++;
       const allocation = order.map(day => day.routeId + ':' + day.stops.map(stop => stop.venueId).join(',')).join('|');
@@ -119,13 +149,7 @@ export function solveElasticStay<T>(input: Input<T>) {
       for (const normalOnly of [true, false]) {
         const days: ElasticDayResult<T>[] = [];
         for (const day of order) {
-          const key = [day.routeId, normalOnly ? 'normal' : 'elastic', ...day.stops.map(stop => stop.venueId)].join(':');
-          let outcome = memo.get(key);
-          if (!outcome) {
-            outcome = input.evaluate(day, normalOnly);
-            memo.set(key, outcome);
-            checks.evaluated++;
-          } else checks.cached++;
+          const outcome = evaluate(day, normalOnly);
           if (outcome.status !== 'fit') {
             if (outcome.status === 'missing_data') status = 'missing_data';
             else if (outcome.status === 'limited' && status === 'complete') status = 'limited';
@@ -164,12 +188,14 @@ export function solveElasticStay<T>(input: Input<T>) {
   if (exhausted) {
     const autos = input.saved.filter(visit => visit.source === 'auto')
       .sort((a, b) => (b.priority || Infinity) - (a.priority || Infinity) || (a.rowId ?? 0) - (b.rowId ?? 0));
-    for (const auto of autos) {
-      removed.push(auto);
-      const next = search([...removed], input.requested, 1);
-      exhausted = !next.found && next.status === 'complete';
-      if (!exhausted) break;
+    for (let count = 1; count <= autos.length && exhausted; count++) {
+      for (const candidates of combinations(autos, count)) {
+        const next = search(candidates, input.requested, 1);
+        exhausted = !next.found && next.status === 'complete';
+        if (!exhausted) break;
+      }
     }
+    if (exhausted) removed.push(...autos);
   }
   if (exhausted) {
     // A previously confirmed Elastic request can also be in the saved set.
@@ -189,7 +215,10 @@ export function solveElasticStay<T>(input: Input<T>) {
     const fixed = input.requested.filter(visit => savedIds.has(visit.venueId));
     let subsetCounter = 0;
     let matchedCount = 0;
-    for (const subset of subsets(optional)) {
+    const subsets = function* () {
+      for (let count = optional.length - 1; count > 0; count--) yield* combinations(optional, count);
+    };
+    for (const subset of subsets()) {
       // When explaining a blocked group, show different choices at the best measured coverage.
       if (input.keepSavedOnly && subset.length < matchedCount) break;
       if (expired() || ++subsetCounter > 31) {

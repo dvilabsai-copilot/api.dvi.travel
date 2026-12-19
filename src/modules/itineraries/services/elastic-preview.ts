@@ -5,7 +5,7 @@ import type { DailyOptimizationContextService } from './daily-optimization-conte
 import { arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-policy';
 import { LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
-import { END, MAX_DRAFT_STOPS, venueRef, type DraftRoadContext } from './daily-optimization.types';
+import { END, START, MAX_DRAFT_STOPS, venueRef, type DraftRoadContext } from './daily-optimization.types';
 import { destinationJson } from './destination-intelligence.service';
 import type { ElasticBoundary, ElasticDraft, ElasticPlanBlocker, ElasticPreviewDay, ElasticPreviewInput, ElasticPreviewResponse, ElasticRetiming, ElasticSavedVisit } from './elastic-contract';
 import { timingBounds, elasticContext, elasticDraftView, elasticOnly, readElasticDraft, type ElasticDraftState } from './elastic-draft';
@@ -223,6 +223,20 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
       return [ref, values.length ? Math.min(...values) : 0];
     }))];
   }));
+  const travelFloors = new Map([...contextsByRoute].flatMap(([routeId, { context: { roads } }]) => {
+    if (!roads) return [];
+    // Use the shortest possible travel via any point and ignore buffers and
+    // lunch. A later insertion can never make this optimistic bound shorter.
+    const floors = roads.matrix.map(row => row.map(leg => leg?.[0] ?? 0));
+    for (let via = 0; via < floors.length; via++) {
+      for (let from = 0; from < floors.length; from++) {
+        for (let to = 0; to < floors.length; to++) {
+          floors[from][to] = Math.min(floors[from][to], floors[from][via] + floors[via][to]);
+        }
+      }
+    }
+    return [[routeId, { index: new Map(roads.refs.map((ref, i) => [ref, i])), floors }] as const];
+  }));
   const canAllocate = (routeId: number, stops: readonly ElasticVisit[]) => {
     const target = contextsByRoute.get(routeId)!;
     const day = target.context.day;
@@ -236,7 +250,27 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     const inbound = (ref: string) => inboundByRoute.get(routeId)?.get(ref) ?? 0;
     const driving = inbound(END) + stops.reduce((minutes, visit) => minutes + inbound(venueRef(visit.entrances.get(routeId)!)), 0);
     const targetTime = arrivalPolicy({ ...day, deadline: target.bounds.latest }).target;
-    return dwell + fixed + driving <= targetTime - target.bounds.earliest;
+    if (dwell + fixed + driving > targetTime - target.bounds.earliest) return false;
+    const travel = travelFloors.get(routeId);
+    const minutes = (from: string, to: string) =>
+      travel?.floors[travel.index.get(from) ?? -1]?.[travel.index.get(to) ?? -1] ?? 0;
+    let time = target.bounds.earliest;
+    let from = START;
+    for (const stop of stops) {
+      const id = stop.entrances.get(routeId)!;
+      const candidate = day.candidates.find(venue => venue.id === id);
+      if (!candidate?.duration || !candidate.windows.length) return true;
+      const to = venueRef(id);
+      const arrival = time + minutes(from, to);
+      time = Math.min(...candidate.windows.flatMap(window => {
+        const start = Math.max(arrival, window.start);
+        return start <= (window.lastEntry ?? window.end) && start + candidate.duration! <= window.end
+          ? [start + candidate.duration!] : [];
+      }));
+      if (time > targetTime) return false;
+      from = to;
+    }
+    return time + minutes(from, END) <= targetTime;
   };
   return { requested, scheduled: [...scheduled.filter(item => item.source !== 'manual'), ...existingRequested, ...restore],
     withdrawn, routeIds, accept: (parts: (ElasticPart | null)[]) => respectsRest(parts, stay.days.map(({ day }) => day)),
