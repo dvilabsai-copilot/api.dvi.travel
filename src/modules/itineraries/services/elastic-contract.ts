@@ -142,6 +142,8 @@ export type NightConsent = NightRequest & { fingerprint: string; operationId: st
 export type NightOffer = {
   nights: number; from: string; oldEnd: string; newEnd: string; days: ElasticPreviewDay[];
   currency: string; before: string; after: string; delta: string; expiresAt: string;
+  hotel?: { name: string; rooms: number; night: string };
+  components?: { before: { hotel: number; vehicle: number }; after: { hotel: number; vehicle: number } };
 };
 export type NightPreview = { reason: string } | (NightOffer & { fingerprint: string });
 export type NightReceipt = { child: number; quote: string; operationId: string };

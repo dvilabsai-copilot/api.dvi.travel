@@ -1,6 +1,8 @@
 import { SmartAddController, WholeTripSettingsController } from './smart-add.controller';
 import { WholeTripService } from './services/whole-trip.service';
 import { SmartAddService } from './services/smart-add.service';
+import { NightPlanner } from './services/elastic-night';
+import { ElasticNightPlannerService } from './services/elastic-night-planner.service';
 import { ManualAiFitController } from './manual-ai-fit.controller';
 import { ManualAiFitService } from './services/manual-ai-fit.service';
 // REPLACE-WHOLE-FILE
@@ -163,6 +165,7 @@ import { TboVoucherRetryScheduler } from './services/tbo-voucher-retry.scheduler
     TripAdvisorService,
     DailyOptimizationContextService,
     SmartAddService,
+    { provide: NightPlanner, useClass: ElasticNightPlannerService },
     WholeTripService,
     ManualAiFitService,
     DailyOptimizationService,
