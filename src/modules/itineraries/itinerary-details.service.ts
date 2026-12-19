@@ -2834,6 +2834,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             allow_via_route,
             via_location_name,
             hotspot_plan_own_way,
+            selection_source,
             is_conflict,
             conflict_reason,
             createdby,
@@ -4250,6 +4251,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             isConflict: (rh as any).is_conflict === 1,
             conflictReason: (rh as any).conflict_reason ?? null,
             isManual: hotspotPlanOwnWay === 1,
+            smartAddManual: rh.selection_source === 'elastic-manual',
             isDeleted: (rh as any).deleted === 1,
           });
 
