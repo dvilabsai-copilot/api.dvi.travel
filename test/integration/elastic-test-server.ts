@@ -139,7 +139,7 @@ async function seed(conditional = false, gap = false, fourSlots = false, priced 
     await tx.dvi_hotspot_place.createMany({ data: Array.from({ length: 20 }, (_, index) => {
       const i = index + 1;
       return { hotspot_name: 'Elastica Stop ' + String(i).padStart(2, '0'),
-        hotspot_location: city, hotspot_to_location: city, hotspot_type: 'museum', hotspot_duration: clock(0, 25),
+        hotspot_location: city, hotspot_to_location: city, hotspot_type: 'museum', hotspot_duration: legacy === 'alternatives' && i >= 16 ? clock(4) : clock(0, 25),
         hotspot_priority: i, hotspot_latitude: String(latitude + 0.001 * i), hotspot_longitude: String(longitude + 0.001 * i),
         hotspot_adult_entry_cost: i, status: 1 };
     }) });

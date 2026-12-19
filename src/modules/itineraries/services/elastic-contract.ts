@@ -54,11 +54,17 @@ export type ElasticTimeChange = {
 };
 export type ElasticMove = { venueId: number; rowId: number; fromRouteId: number; toRouteId: number };
 export type ElasticRemoval = { venueId: number; rowId: number; routeId: number; source: 'auto' | 'manual'; reason: string };
+export type ElasticOmissionReason = { venueId: number; name: string; reason: string };
+export type ElasticPlanBlocker = {
+  code: 'DAY_CAPACITY' | 'PROTECTED_DAY' | 'SAVED_VISIT_TIME';
+  day: number; date: string; reason: string;
+};
 export type ElasticOption = {
   optionId: string;
   status: 'verified' | 'needs_consent' | 'provisional';
   included: number[];
   omitted: number[];
+  omissionReasons?: ElasticOmissionReason[];
   removed: ElasticRemoval[];
   moves: ElasticMove[];
   legacyRetiming?: ElasticRetiming;
@@ -101,6 +107,7 @@ export type ElasticPreviewDay = {
 };
 export type ElasticPreviewResponse = Omit<ElasticPreview, 'options'> & {
   options: (ElasticOption & { days: ElasticPreviewDay[] })[];
+  blockers?: ElasticPlanBlocker[];
   reasons: { venueId: number; code: 'MISSING_DATA' | 'LIMITED' | 'UNAVAILABLE' | 'NO_FIT'; reason: string }[];
   checks: { states: number; evaluated: number; cached: number };
 };
@@ -111,6 +118,7 @@ export type ElasticReviewResponse = ElasticProofInput & {
   fingerprint: string;
   required: ElasticApproval[];
   legacyRetiming?: ElasticRetiming;
+  omissionReasons?: ElasticOmissionReason[];
   expiresAt: string;
   days: ElasticPreviewDay[];
   maps?: { routeId: number; legs: { coordinates: [number, number][]; km: number; minutes: number }[] }[];
