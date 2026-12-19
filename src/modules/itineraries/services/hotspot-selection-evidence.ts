@@ -7,6 +7,8 @@ import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
 import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { savedRouteStops } from './learn-route-map';
 import { TripAdvisorContextService } from './trip-advisor-context';
+import { automaticVisit } from './hotspot-selection-source';
+export { automaticVisit } from './hotspot-selection-source';
 
 type Tx = Prisma.TransactionClient;
 type Row = RebuildRows['timeline'][number];
@@ -60,11 +62,6 @@ async function savedRows(tx: Tx, planId: number, routeId?: number) {
 }
 
 type Trip = Awaited<ReturnType<TripAdvisorContextService['load']>>;
-const automaticSources = new Set(['auto','automatic','whole-trip','retained','moved']);
-export function automaticVisit(row: Pick<Row,'hotspot_plan_own_way'|'selection_locked'|'selection_source'>) {
-  return !row.hotspot_plan_own_way && !row.selection_locked && automaticSources.has(row.selection_source ?? '');
-}
-
 function snapshotDays(trip: Trip, rows: Row[]) {
   const days = trip.context.travelDays.flatMap((facts,i) => {
     const endpoints = trip.endpointSources[i];
