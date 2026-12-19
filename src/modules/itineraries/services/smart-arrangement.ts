@@ -7,7 +7,8 @@ import { createDailyScheduleEvaluator, validateDailyDraft } from './daily-optimi
 import { venueKey } from './smart-add-remaining';
 import { commitmentConflict, flexible } from './smart-add-planner';
 import { skippedDecision } from './sightseeing-skip-evidence';
-import { automaticVisit, type SelectionInput } from './hotspot-selection-evidence';
+import type { SelectionInput } from './hotspot-selection-evidence';
+import { automaticVisit } from './hotspot-selection-source';
 import type { protectedItineraryState } from './itinerary-approval-state';
 import { tripRules, protectedDeadline } from './whole-trip-policy';
 import { DestinationIntelligenceService } from './destination-intelligence.service';
