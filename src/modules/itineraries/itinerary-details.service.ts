@@ -1,5 +1,6 @@
 // FILE: src/modules/itineraries/itinerary-details.service.ts
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import { savedVisitAdmissionPending } from './services/saved-visit-admission';
 import {
   canViewItineraryCostBreakdown,
   isAgentRole,
@@ -2859,6 +2860,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             via_location_name,
             hotspot_plan_own_way,
             selection_source,
+            selection_evidence,
             is_conflict,
             conflict_reason,
             createdby,
@@ -4269,6 +4271,7 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
             conflictReason: (rh as any).conflict_reason ?? null,
             isManual: hotspotPlanOwnWay === 1,
             smartAddManual: rh.selection_source === 'elastic-manual',
+            ...(savedVisitAdmissionPending(rh.selection_evidence, route.itinerary_route_date) && { admissionPending: true }),
             isDeleted: (rh as any).deleted === 1,
           });
 
