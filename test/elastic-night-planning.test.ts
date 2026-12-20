@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RebuildRows } from '../src/modules/itineraries/engines/helpers/approved-hotspot-rebuild';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
-import { extendedRoutePlan, makeExtraHotelDay, savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
+import type { HotelSearchResult } from '../src/modules/hotels/interfaces/hotel-provider.interface';
+import { verifyTboNight } from '../src/modules/itineraries/services/elastic-night-hotel';
+import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
 import { HotelStayBlockValidationService, type StayBlockCandidate } from '../src/modules/itineraries/services/hotel-stay-block-validation.service';
 
 const time = (value: number) => new Date(Date.UTC(1970, 0, 1, 0, value));
@@ -81,4 +83,66 @@ test('the route preview inserts a local hotel day before the shifted departure',
   assert.equal(preview?.departureTime, 1260);
   assert.equal(extendedRoutePlan(plan, rows, 13), undefined);
   assert.equal(rows[2].next_visiting_location, 'Airport');
+});
+
+test('a planned airport endpoint can shift while a rail terminal stays protected', () => {
+  assert.equal(canMovePlanningDeparture(1, 'Cochin International Airport', 'Cochin International Airport'), true);
+  assert.equal(canMovePlanningDeparture(3, 'Cochin Air Port', 'Cochin Air Port'), true);
+  assert.equal(canMovePlanningDeparture(2, 'Cochin Railway Station'), false);
+  assert.equal(canMovePlanningDeparture(3, 'Railway Station'), false);
+  assert.equal(canMovePlanningDeparture(3, 'City'), true);
+});
+
+test('the extra day can take saved local visits so a requested destination stop fits before the airport cutoff', async () => {
+  const museum = { ...day.candidates[0], id: 17, membership: ['same-city'] };
+  const synagogue = { ...museum, id: 18, membership: ['destination'] };
+  const local = { ...day, date: '2027-01-04', vehicle: 'active', candidates: [museum] } as SavedDay;
+  const transfer = { ...day, day: 2, routeId: 12, date: '2027-01-05', deadline: 990,
+    departureKind: 'flight', departure: 1260, candidates: [museum, synagogue] } as SavedDay;
+  const attempts: { date: string; ids: number[] }[] = [];
+  const result = await chooseNightRoutes(local, transfer, [17], [18], 'City', Date.now() + 5000,
+    async (candidate, ids) => {
+      attempts.push({ date: candidate.date, ids });
+      if (candidate.departureKind) {
+        assert.equal(candidate.departure, 1260);
+        assert.equal(candidate.deadline, 990);
+        if (ids.length > 1) return { reason: 'The route would miss the airport cutoff.' };
+      }
+      return { actual: ids } as never;
+    });
+  assert.deepEqual(attempts, [
+    { date: '2027-01-04', ids: [] }, { date: '2027-01-05', ids: [17, 18] },
+    { date: '2027-01-04', ids: [17] }, { date: '2027-01-05', ids: [18] },
+  ]);
+  assert.ok('local' in result);
+  assert.deepEqual(result.local.actual, [17]);
+  assert.deepEqual(result.final.actual, [18]);
+});
+
+test('extra-night TBO pricing uses the same room and meal for all dates and binds only stable pricing evidence', async () => {
+  const stayDates = ['2027-01-03', '2027-01-04', '2027-01-05'];
+  const routeIds = [11, 12, 13];
+  const selected = { hotel_provider: 'tbo', hotel_code: '51', hotel_margin_percentage: 10,
+    selected_price_snapshot: JSON.stringify({ roomType: 'Deluxe', mealPlan: 'CP', isRefundable: false }) };
+  const offer = { hotelCode: '51', hotelName: 'Hotel', currency: 'INR', roomType: 'Deluxe',
+    mealPlan: 'CP', isRefundable: false, isLiveBookable: true, roomCount: 1, totalFare: 300,
+    tboRoomNightBreakdown: stayDates.map(date => ({ date, roomNumber: 1, allInAmount: 100, nightTotal: 100 })),
+  } as HotelSearchResult;
+  const plan = { itinerary_plan_ID: 20, preferred_room_count: 1 };
+  const check = (code: string, override = {}) => verifyTboNight({
+    async searchSelectedHotelForContinuousStay(query) {
+      assert.deepEqual(query, { planId: 20, routeIds, hotelCode: '51', provider: 'tbo',
+        checkInDate: '2027-01-03', checkOutDate: '2027-01-06', requestedMealPlanCode: 'CP' });
+      return [{ ...offer, bookingCode: code, ...override }];
+    },
+  }, plan as never, [selected, selected] as never, routeIds, stayDates, '2027-01-06', 1);
+  const first = await check('rate!TB!1');
+  const second = await check('rate!TB!2');
+  assert.ok('rows' in first && first.rows && 'rows' in second && second.rows);
+  assert.deepEqual(first.rates, second.rates);
+  assert.deepEqual(first.rows.map(row => [row.itinerary_route_id, row.selected_total_price]), [[11, 110], [12, 110], [13, 110]]);
+  assert.equal(JSON.parse(second.rows[2].selected_price_snapshot).bookingCode, 'rate!TB!2');
+  for (const override of [{ mealPlan: 'EP' }, { roomType: 'Suite' }, { totalFare: 200 }, { roomCount: 2 }]) {
+    assert.ok('reason' in await check('rate!TB!3', override));
+  }
 });
