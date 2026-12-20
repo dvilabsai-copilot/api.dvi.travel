@@ -15,7 +15,8 @@ import { destinationJson } from './destination-intelligence.service';
 import type { ElasticApproval, ElasticConfirmInput, ElasticReviewInput, ElasticReviewResponse } from './elastic-contract';
 import { elasticContext, elasticDraftId, elasticDraftView, elasticId, elasticOnly, readElasticDraft, type ElasticDraftState } from './elastic-draft';
 import { omissionReasons } from './elastic-option-evidence';
-import { elasticContextHash, elasticHash, elasticInitialDays, elasticPreviewKind, elasticStale, measuredLegacyRetiming, prepareElasticSchedule, showElasticDay, type PreviewSnapshot } from './elastic-preview';
+import { elasticContextHash, elasticHash, elasticInitialDays, elasticPreviewKind, elasticStale, measuredLegacyRetiming, prepareElasticSchedule, retimableLegacyVisits, showElasticDay, type PreviewSnapshot } from './elastic-preview';
+import { legacyChangeDay } from './elastic-legacy-day';
 import { elasticDayVariant, evaluateElasticPart, type ElasticPart } from './elastic-policy';
 import { captureSelection, persistSelection } from './hotspot-selection-evidence';
 import { approvalHash, approvedTimelineHash, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
@@ -149,13 +150,27 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   const until = Date.now() + 19_000;
   const schedule = await prepareElasticSchedule(contexts, scope, quote, stay, draft, stored.response, until, true,
     row.state as unknown as ElasticDraftState, elasticInitialDays(row.baseline.snapshot), selected.option.legacyRetiming);
+  const legacyChanges = selected.option.legacyRetimings;
+  const legacyRemovals = selected.option.removed.filter(item => item.source === 'legacy');
+  const legacyControls = retimableLegacyVisits(stay, scope.routeId);
+  const legacyRow = ({ routeId, rowId }: { routeId: number; rowId: number }) => {
+    const control = legacyControls.find(item => item.route === routeId && item.rowId === rowId);
+    if (!control || draft.declinedRetimings?.some(item => item.routeId === routeId && item.rowId === rowId)) throw elasticStale();
+    return control;
+  };
+  const retimeRows = (legacyChanges ?? []).map(legacyRow);
+  const removeRows = legacyRemovals.map(legacyRow);
+  if ((legacyChanges || legacyRemovals.length) && (selected.parts.length !== 1 ||
+    selected.parts[0].context.day.routeId !== scope.routeId || (draft.keepAll && removeRows.length))) throw elasticStale();
   const fresh: ElasticPart[] = [];
   const maps: { routeId: number; legs: RoutedLeg[] }[] = [];
   const shifted = selected.option.timeChanges.map(item => item.routeId);
   for (const old of selected.parts) {
     const target = schedule.contextsByRoute.get(old.context.day.routeId);
     if (!target || !target.context.roads) throw elasticStale();
-    const saved = target.context.day;
+    const saved = legacyChanges || legacyRemovals.length
+      ? legacyChangeDay(target.context, retimeRows, removeRows) : target.context.day;
+    if (!saved) throw elasticStale();
     const originalOrder = saved.saved.stops.filter(stop => stop.kind === 'visit').map(stop => Number(stop.ref.slice(1)));
     if (!schedule.legacy && old.actual.join() === originalOrder.join() && !shifted.includes(saved.routeId)) continue;
     const start = old.context.day.start, cutoff = old.context.day.deadline;
@@ -219,12 +234,17 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     ? measuredLegacyRetiming(fresh[0], { routeId: schedule.legacy.route, rowId: schedule.legacy.rowId }, schedule.legacy.id)
     : undefined;
   if (selected.option.legacyRetiming && !legacyRetiming) throw elasticStale();
+  const legacyRetimings = legacyChanges?.map((item, index) => {
+    const retiming = measuredLegacyRetiming(fresh[0], item, retimeRows[index].id);
+    if (!retiming) throw elasticStale();
+    return retiming;
+  });
   const before = onRoutes(stay.rows, routeIds);
   const planned = await planApprovedHotspotRebuild(db, plan, scope.actor, appliedDays(fresh), before);
   const costs = await quotedPrices(db, state, fresh, before, planned);
   if (costs.changed && !scope.costs) throw new ForbiddenException('An authorized staff member must approve the changed charges.');
   const exact = fresh.map(showElasticDay);
-  const selectedOption = selected.option.omitted.length
+  const selectedOption = legacyRetimings ? { ...selected.option, legacyRetimings } : selected.option.omitted.length
     ? { ...selected.option, omissionReasons: omissionReasons(stay, exact, selected.option.omitted) }
     : selected.option;
   const required: ElasticApproval[] = [
@@ -233,6 +253,7 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     }))),
     ...(legacyRetiming ? [{ type: 'RETIME_LEGACY' as const, routeId: legacyRetiming.routeId, rowId: legacyRetiming.rowId,
       start: legacyRetiming.start, end: legacyRetiming.end }] : []),
+    ...(legacyRetimings ?? []).map(({ routeId, rowId, start, end }) => ({ type: 'RETIME_LEGACY' as const, routeId, rowId, start, end })),
     ...selectedOption.moves.map(({ rowId, toRouteId }) => ({ type: 'MOVE' as const, rowId, toRouteId })),
     ...selectedOption.removed.map(({ rowId }) => ({ type: 'REMOVE' as const, rowId })),
     ...selectedOption.omitted.map(venueId => ({ type: 'OMIT' as const, venueId })),
@@ -256,6 +277,7 @@ export async function reviewElasticOption(db: PrismaService, contexts: DailyOpti
     reviewId, optionId, previewId: input.previewId, version: input.version, stateHash: input.stateHash,
     required: computed.required, fingerprint: computed.fingerprint, days: computed.exact, maps: computed.maps,
     ...(computed.legacyRetiming && { legacyRetiming: computed.legacyRetiming }),
+    ...(computed.selectedOption.legacyRetimings && { legacyRetimings: computed.selectedOption.legacyRetimings }),
     ...(computed.selectedOption.omissionReasons && { omissionReasons: computed.selectedOption.omissionReasons }),
     expiresAt: new Date(Date.now() + reviewDuration).toISOString(), ...(scope.costs && { price: computed.costs.price }),
   };
@@ -288,8 +310,8 @@ function evidence(scope: Scope, computed: Computed) {
         const venue = venueKey(stop.id);
         const move = option.moves.find(item => item.venueId === venue);
         const existing = computed.stay.policy.controls.find(item => venueKey(item.id) === venue);
-        const retiming = computed.legacyRetiming && existing?.rowId === computed.legacyRetiming.rowId
-          ? computed.legacyRetiming : undefined;
+        const retiming = option.legacyRetimings?.find(item => item.rowId === existing?.rowId) ??
+          (computed.legacyRetiming && existing?.rowId === computed.legacyRetiming.rowId ? computed.legacyRetiming : undefined);
         const requested = included.has(venue);
         const restored = (computed.row.state as unknown as ElasticDraftState).displaced?.some(item => item.venueId === venue);
         return [{ id: stop.id, source: requested ? 'elastic-manual' : existing?.auto || restored ? 'automatic' : existing?.source ?? 'retained',
@@ -311,7 +333,8 @@ function evidence(scope: Scope, computed: Computed) {
             'Left out with explicit approval.'].filter(Boolean).join(' '), reasonCode: 'OMITTED' })),
         ...option.removed.filter(item => item.routeId === day.routeId).map(item => ({
           id: item.venueId, name: day.candidates.find(candidate => venueKey(candidate.id) === item.venueId)?.name ?? 'Hotspot #' + item.venueId,
-          reason: item.reason, reasonCode: item.source === 'auto' ? 'PRIORITY_REPLACEMENT' : 'FIFO_REPLACEMENT',
+          reason: item.reason, reasonCode: item.source === 'legacy' ? 'APPROVED_REPLACEMENT' :
+            item.source === 'auto' ? 'PRIORITY_REPLACEMENT' : 'FIFO_REPLACEMENT',
         })),
         ...option.moves.filter(item => item.fromRouteId === day.routeId).map(item => ({
           id: item.venueId, name: day.candidates.find(venue => venueKey(venue.id) === item.venueId)?.name ?? 'Hotspot #' + item.venueId,
