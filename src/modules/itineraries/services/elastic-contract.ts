@@ -123,7 +123,7 @@ export type ElasticPreviewResponse = Omit<ElasticPreview, 'options'> & {
   options: (ElasticOption & { days: ElasticPreviewDay[] })[];
   comparisonCards?: ElasticComparisonCard[];
   blockers?: ElasticPlanBlocker[];
-  reasons: { venueId: number; code: 'MISSING_DATA' | 'LIMITED' | 'UNAVAILABLE' | 'NO_FIT'; reason: string }[];
+  reasons: { venueId: number; code: 'MISSING_DATA' | 'LIMITED' | 'UNAVAILABLE' | 'NO_FIT' | 'GROUP_CONFLICT'; reason: string }[];
   detourDays?: { venueId: number; routes: { routeId: number; day: number; date: string }[] }[];
   checks: { states: number; evaluated: number; cached: number };
 };
@@ -131,6 +131,7 @@ export type ElasticDetourDetails = {
   venueId: number; routeId: number; day: number; date: string; name: string; reason: string;
   visitMinutes: number | null;
   windows: { start: number; end: number; lastEntry?: number }[];
+  groupDrive?: { from: string; to: string; departure: number; arrival: number; minutes: number; km: number };
   gap?: { start?: number; end?: number; minutes: number; shortfall: number };
   insertion?: {
     from: string; to: string; minutes: number; km: number;

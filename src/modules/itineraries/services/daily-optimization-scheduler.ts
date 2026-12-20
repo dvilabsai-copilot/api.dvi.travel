@@ -347,6 +347,36 @@ export function timeSavedInsertion(context: DraftRoadContext, selected: number,
   return { start, end, openingConflict: !slot, nextArrival, nextDue, nextIsDestination: to === END };
 }
 
+/** Explain a measured direct check of the requested visits in one specific order. */
+export function directRequestConflict(context: DraftRoadContext, requested: readonly number[]) {
+  const { day, roads } = context;
+  const travel = lookup(roads);
+  let from = START;
+  let at = day.start;
+  for (const [completed, id] of requested.entries()) {
+    const ref = venueRef(id);
+    const venue = context.eligible.find(item => item.id === id);
+    const road = travel(from, ref);
+    if (!road || !venue?.duration) return;
+    const leg = timedLeg(road, at, false, day.lunch);
+    const slot = visitOptions({ ...venue, duration: venue.duration, preference: undefined, phase: 0 }, leg.arrive, day.lunch)
+      .filter(item => venue.admissionStart === undefined || item.start === venue.admissionStart)
+      .sort((a, b) => a.start - b.start)[0];
+    if (!slot) {
+      const latestStart = Math.max(...venue.windows.map(window => Math.min(window.lastEntry ?? Infinity, window.end - venue.duration!)));
+      return { kind: 'opening' as const, id, from, to: ref, completed, leg, latest: latestStart, duration: venue.duration };
+    }
+    from = ref;
+    at = slot.end;
+  }
+  const final = travel(from, END);
+  if (!final || !requested.length) return;
+  const leg = timedLeg(final, at, true, day.lunch);
+  const latest = arrivalPolicy(day).target;
+  if (leg.arrive > latest) return { kind: 'arrival' as const, id: requested[requested.length - 1],
+    from, to: END, completed: requested.length, leg, latest };
+}
+
 /** Validate the saved clock times with the same directional legs and lunch policy as proposals. */
 export function savedSightseeingConflict(context: DraftRoadContext) {
   const { day, roads, eligible } = context;

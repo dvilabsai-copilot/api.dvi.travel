@@ -244,9 +244,12 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   const costs = await quotedPrices(db, state, fresh, before, planned);
   if (costs.changed && !scope.costs) throw new ForbiddenException('An authorized staff member must approve the changed charges.');
   const exact = fresh.map(showElasticDay);
-  const selectedOption = legacyRetimings ? { ...selected.option, legacyRetimings } : selected.option.omitted.length
-    ? { ...selected.option, omissionReasons: omissionReasons(stay, exact, selected.option.omitted) }
-    : selected.option;
+  const fifoLegacy = selected.option.evidenceCodes.includes('LEGACY_DAY_CHANGE') && selected.option.evidenceCodes.includes('FIFO');
+  const selectedOption = {
+    ...selected.option,
+    ...(legacyRetimings && { legacyRetimings }),
+    ...(selected.option.omitted.length && !fifoLegacy && { omissionReasons: omissionReasons(stay, exact, selected.option.omitted) }),
+  };
   const required: ElasticApproval[] = [
     ...selectedOption.timeChanges.flatMap(change => change.required.map(type => ({
       type, routeId: change.routeId, value: type === 'LATE_RETURN' ? change.newCutoff! : change.newStart,

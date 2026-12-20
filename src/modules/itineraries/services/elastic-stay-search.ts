@@ -11,6 +11,9 @@ export type ElasticVisit = {
   entrances: ReadonlyMap<number, number>;
 };
 export type ElasticSequence = { routeId: number; stops: ElasticVisit[] };
+export function automaticRemovalOrder(a: { priority: number; rowId?: number }, b: { priority: number; rowId?: number }) {
+  return (b.priority || Infinity) - (a.priority || Infinity) || (a.rowId ?? 0) - (b.rowId ?? 0);
+}
 export type ElasticDayResult<T> = { data: T; extraMinutes: number; earlyMinutes: number; lateMinutes: number;
   waiting: number; driving: number; km: number };
 type Outcome<T> = { status: 'fit'; value: ElasticDayResult<T> } | { status: 'no_fit' | 'limited' | 'missing_data' };
@@ -202,7 +205,7 @@ export function solveElasticStay<T>(input: Input<T>) {
   let exhausted = !input.keepAllOnly && !input.keepSavedOnly && !result.found && result.status === 'complete';
   if (exhausted) {
     const autos = input.saved.filter(visit => visit.source === 'auto')
-      .sort((a, b) => (b.priority || Infinity) - (a.priority || Infinity) || (a.rowId ?? 0) - (b.rowId ?? 0));
+      .sort(automaticRemovalOrder);
     for (let count = 1; count <= autos.length && exhausted; count++) {
       for (const candidates of combinations(autos, count)) {
         const next = search(candidates, input.requested, 1);

@@ -1,6 +1,7 @@
 import { admissionUnconfirmed, dailyRoadEligibility, validateDailyDraft } from './daily-optimization-scheduler';
 import { venueRef, type DraftRoadContext } from './daily-optimization.types';
 import { elasticAtBounds, elasticDayVariant, type ElasticPart } from './elastic-policy';
+import { automaticRemovalOrder } from './elastic-stay-search';
 
 type LegacyVisit = { rowId: number; id: number };
 
@@ -46,31 +47,39 @@ export function searchLegacyDay({ context, visits, manual, start, cutoff, maxKm,
   const { day, roads } = context;
   const mandatory = day.fixed.filter(stop => day.candidates.some(venue => venue.id === stop.id && admissionUnconfirmed(venue)));
   const pending = visits.filter(visit => mandatory.some(stop => stop.id === visit.id));
-  const flexible = visits.filter(visit => !pending.includes(visit));
+  const priority = new Map(day.candidates.map(candidate => [candidate.id, candidate.priority]));
+  const flexible = visits.filter(visit => !pending.includes(visit)).sort((a, b) => automaticRemovalOrder(
+    { rowId: a.rowId, priority: priority.get(a.id) ?? 0 }, { rowId: b.rowId, priority: priority.get(b.id) ?? 0 }));
   let checks = 0;
   const exhausted = () => Date.now() >= deadline || ++checks > maxChecks;
-  if (!roads || !manual.length || pending.length !== mandatory.length || (pending.length && keepAll)) return { checks };
+  if (!roads) return { checks, missing: true };
+  if (!manual.length || pending.length !== mandatory.length || (pending.length && keepAll)) return { checks };
   const reserve = new Set(manual);
-  // First minimize removals, then minimize saved times changed. Finish the tier before claiming the best route.
+  let missing = false;
+  // Minimize removals and try lower-priority sets first, even if they need more retiming.
   for (let removes = 0; removes <= (keepAll ? 0 : flexible.length); removes++) {
-    for (let moves = 0; moves <= flexible.length - removes; moves++) {
-      let best: { part: ElasticPart; retime: LegacyVisit[]; remove: LegacyVisit[]; arrival: number; km: number } | undefined;
-      for (const removed of combinations(flexible, removes)) {
-        const remove = [...pending, ...removed];
+    for (const removed of combinations(flexible, removes)) {
+      const remove = [...pending, ...removed];
+      for (let moves = 0; moves <= flexible.length - removes; moves++) {
+        let best: { part: ElasticPart; retime: LegacyVisit[]; remove: LegacyVisit[]; arrival: number; km: number } | undefined;
         for (const retime of combinations(flexible.filter(visit => !removed.includes(visit)), moves)) {
           if (exhausted()) return { checks, limited: true };
           const changed = legacyChangeDay(context, retime, remove);
           if (!changed) continue;
           const variant = dailyRoadEligibility(elasticDayVariant(changed, start, cutoff), roads, undefined, false, true, true, reserve);
           const wanted = [...manual, ...retime.map(visit => visit.id)];
-          if (wanted.some(id => !variant.eligible.some(venue => venue.id === id)) ||
-            validateDailyDraft(variant, [], reserve).blockers.length) continue;
+          if (wanted.some(id => variant.ineligible.some(venue => venue.id === id && venue.missingRoadLeg))) missing = true;
+          if (wanted.some(id => !variant.eligible.some(venue => venue.id === id))) continue;
+          const base = validateDailyDraft(variant, [], reserve);
+          if (!base.saved.road) missing = true;
+          if (base.blockers.length) continue;
           for (const ordered of orders(wanted)) {
             if (exhausted()) return { checks, limited: true };
             if (!inOrder(ordered)) continue;
             const evaluated = elasticAtBounds(variant, changed, ordered, manual, manual,
               { earliest: start, exactStart: start, latest: cutoff }, maxKm, false, deadline);
             if (evaluated.status === 'limited') return { checks, limited: true };
+            if (evaluated.status === 'missing_data') missing = true;
             if (evaluated.status !== 'fit') continue;
             const { data: part, km } = evaluated.value;
             const proposed = part.validation.proposed!;
@@ -81,9 +90,30 @@ export function searchLegacyDay({ context, visits, manual, start, cutoff, maxKm,
             }
           }
         }
+        if (best) return { checks, best };
       }
-      if (best) return { checks, best };
     }
   }
-  return { checks };
+  return { checks, ...(missing && { missing: true }) };
+}
+
+/** Order the oldest-first fallback only after every full-request schedule has been checked. */
+export function legacyRequestSearch<T>(
+  manual: number[], timings: { start: number; cutoff: number }[], keepAll: boolean,
+  evaluate: (selected: number[], timing: { start: number; cutoff: number }) => { best?: T; limited?: boolean; missing?: boolean },
+) {
+  for (let count = 0; count < (keepAll ? 1 : manual.length); count++) {
+    const omitted = manual.slice(0, count);
+    const found: T[] = [];
+    let missing = false;
+    let limited = false;
+    for (const timing of timings) {
+      const result = evaluate(manual.slice(count), timing);
+      if (result.best != null) found.push(result.best);
+      missing ||= !!result.missing;
+      limited ||= !!result.limited;
+    }
+    if (found.length || missing || limited) return { found, omitted, missing, limited };
+  }
+  return { found: [], omitted: [], missing: false, limited: false };
 }
