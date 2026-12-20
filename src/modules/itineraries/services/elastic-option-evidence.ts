@@ -13,6 +13,11 @@ export const wallClock = (minutes: number) =>
 
 /** The largest opening-hours gap in the displayed route with all its stops and routed journeys left in place. */
 export function longestOpenGap(day: DayView, windows: readonly {start: number; end: number; lastEntry?: number}[]) {
+  const gap = longestOpenInterval(day, windows);
+  return gap ? gap.end - gap.start : 0;
+}
+
+function longestOpenInterval(day: DayView, windows: readonly {start: number; end: number; lastEntry?: number}[]) {
   const occupied = day.stops.flatMap(stop => [
     { start: stop.departPrevious, end: stop.arrive },
     { start: stop.start, end: stop.end },
@@ -27,26 +32,33 @@ export function longestOpenGap(day: DayView, windows: readonly {start: number; e
     cursor = Math.max(cursor, period.end);
   }
   if (cursor < day.target) gaps.push({start: cursor, end: day.target});
-  let largest = 0;
+  let largest: { start: number; end: number } | undefined;
   for (const gap of gaps) for (const window of windows) {
     const start = Math.max(gap.start, window.start);
     if (window.lastEntry !== undefined && start > window.lastEntry) continue;
-    largest = Math.max(largest, Math.min(gap.end, window.end) - start);
+    const end = Math.min(gap.end, window.end);
+    if (end - start > (largest ? largest.end - largest.start : 0)) largest = { start, end };
   }
   return largest;
 }
 
-export function fixedOpeningGapReason(day: SavedDay, bounds: ElasticBounds,
+export function fixedOpeningGap(day: SavedDay, bounds: ElasticBounds,
   venue: { duration: number | null; windows: readonly {start: number; end: number; lastEntry?: number}[] }) {
   if (!venue.duration || !venue.windows.length || !day.fixed.length) return;
   // Ignore driving and lunch here. This is an upper bound, even with the most generous allowed hours.
-  const gap = longestOpenGap({
+  const interval = longestOpenInterval({
     day: day.day, routeId: day.routeId, start: bounds.exactStart ?? bounds.earliest,
     target: arrivalPolicy({ ...day, deadline: bounds.latest }).target,
     stops: day.fixed.map(stop => ({ id: stop.id, name: stop.name, kind: 'fixed',
       start: stop.start, end: stop.end, departPrevious: stop.start, arrive: stop.start, km: 0 })),
   }, venue.windows);
-  if (gap < venue.duration) return `This visit needs ${venue.duration} minutes. With fixed visits kept, the longest open gap is ${gap} minutes before driving or lunch.`;
+  const minutes = interval ? interval.end - interval.start : 0;
+  if (minutes < venue.duration) return { interval, minutes, shortfall: venue.duration - minutes,
+    reason: `This visit needs ${venue.duration} minutes. With fixed visits kept, the longest open gap is ${minutes} minutes before driving or lunch.` };
+}
+
+export function fixedOpeningGapReason(...args: Parameters<typeof fixedOpeningGap>) {
+  return fixedOpeningGap(...args)?.reason;
 }
 
 export function omissionReasons(stay: Stay, scheduled: DayView[], omitted: readonly number[]): ElasticOmissionReason[] {

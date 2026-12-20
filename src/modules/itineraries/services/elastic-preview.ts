@@ -20,6 +20,7 @@ import { policyHash, routingHash, type prepareStay } from './smart-stay';
 import { tripDay } from './whole-trip-policy';
 import { capacityBlocker, fixedOpeningGapReason, omissionReasons } from './elastic-option-evidence';
 import type { SavedDay } from './daily-optimization.types';
+import { explainElasticDetour, type StoredElasticDetour } from './elastic-detour';
 
 type Stay = Awaited<ReturnType<typeof prepareStay>>;
 type InitialDay = { routeId: number; start: number; deadline: number };
@@ -57,6 +58,7 @@ export type PreviewSnapshot = {
   savedHash: string;
   contextHash: string;
   options: StoredOption[];
+  detours?: StoredElasticDetour[];
 };
 
 export function retimableLegacyVisits(stay: Stay, routeId: number) {
@@ -589,12 +591,33 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     return [{ venueId: visit.venueId, code: 'NO_FIT', reason: explanation ?? 'No measured route fits this visit within its opening hours and the saved route commitments.' }];
   });
   const previewId = randomUUID();
+  const detours: StoredElasticDetour[] = [];
+  const detourDays = requested.flatMap(({ venueId }) => {
+    const rejection = reasons.find(reason => reason.venueId === venueId);
+    const omission = options.find(({ option }) => option.omitted.includes(venueId))?.option.omissionReasons
+      ?.find(item => item.venueId === venueId);
+    if (!rejection && !omission) return [];
+    const venue = stay.all.find(item => item.id === venueId);
+    const placement = draft.placements?.[venueId];
+    const routes = venue?.availability.flatMap(slot => {
+      if ((input.mode === 'day' && slot.routeId !== scope.routeId) || (placement && placement !== slot.routeId)) return [];
+      const original = stay.days.find(item => item.day.routeId === slot.routeId);
+      if (!original) return [];
+      const target = prepared.contextsByRoute.get(slot.routeId);
+      const reason = (!slot.requestable && slot.reason) || original.protectedBy.join(' ') ||
+        rejection?.reason || 'This route option leaves this request out.';
+      detours.push(explainElasticDetour(venueId, venue.name, target?.context.day ?? original.day, slot, target, reason));
+      return [{ routeId: slot.routeId, day: original.day.day, date: original.day.date }];
+    }) ?? [];
+    return routes.length ? [{ venueId, routes }] : [];
+  });
   const response: PreviewResponse = { ...input, source: 'rules', draftId, previewId, requestedIds: draft.requests.map(visit => visit.venueId),
     coverage: result.coverage, options: options.map(option => option.option), recommendedOptionId: options[0]?.option.optionId ?? null,
-    expiresAt: new Date(Date.now() + duration).toISOString(), reasons, ...(blockers.length && { blockers }), checks: result.checks };
+    expiresAt: new Date(Date.now() + duration).toISOString(), reasons, ...(blockers.length && { blockers }),
+    ...(detourDays.length && { detourDays }), checks: result.checks };
   response.comparisonCards = elasticComparisonCards(response);
   const snapshot: PreviewSnapshot = { response, savedHash: row.saved_hash, contextHash: elasticContextHash(stay),
-    planId: scope.planId, anchorRouteId: scope.routeId, options };
+    planId: scope.planId, anchorRouteId: scope.routeId, options, ...(detours.length && { detours }) };
   const latest = await readElasticDraft(db, scope, context, draftId);
   if (latest.version !== draft.version || latest.discarded_at) throw elasticStale();
   await db.dvi_destination_planning_runs.create({ data: {

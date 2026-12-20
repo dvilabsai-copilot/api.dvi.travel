@@ -4,6 +4,7 @@ import { dailyRoadEligibility, loadDailyRoadContext } from '../src/modules/itine
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 import { exactAdditions, planSmart, smartChoices } from '../src/modules/itineraries/services/smart-add-planner';
 import type { RoadLeg } from '../src/modules/itineraries/services/trip-advisor-road';
+import { explainElasticDetour } from '../src/modules/itineraries/services/elastic-detour';
 
 function fixture() {
   const refs = ['start', 'h1', 'h2', 'h3', 'h4', 'end'];
@@ -29,6 +30,27 @@ function fixture() {
   }));
   return { day, roads: { refs, matrix } };
 }
+
+test('a rejected insertion keeps the measured road delta and the fixed-visit gap separate', () => {
+  const { day, roads } = fixture();
+  day.fixed = [{ ...day.saved.stops[1], id: 2, start: 625, end: 655 }];
+  day.candidates[2] = { ...day.candidates[2], duration: 60, windows: [{ start: 582, end: 660 }] };
+  const slot = { entranceId: 3, requestable: true, reason: '', duration: 60, windows: day.candidates[2].windows };
+  const target = { context: dailyRoadEligibility(day, roads, undefined, false, true),
+    bounds: { earliest: day.start, latest: day.deadline } };
+  const saved = JSON.stringify(day);
+  const result = explainElasticDetour(3, 'Temple 3', day, slot, target, 'No fit');
+  assert.deepEqual(result.details.gap, { start: 582, end: 625, minutes: 43, shortfall: 17 });
+  assert.match(result.details.reason, /longest open gap is 43 minutes/);
+  assert.equal(result.details.insertion?.minutes, 8);
+  assert.equal(result.details.insertion?.km, 3);
+  assert.equal(result.points?.length, 3);
+  assert.equal(JSON.stringify(day), saved);
+  const missing = explainElasticDetour(3, 'Temple 3', day, slot, undefined, 'Road evidence is missing.');
+  assert.equal(missing.details.reason, 'Road evidence is missing.');
+  assert.ok(missing.pin);
+  assert.equal(missing.details.insertion, undefined);
+});
 
 test('Smart Add keeps a saved over-limit stop in order and still rejects a new over-limit stop', async t => {
   const { day, roads } = fixture();
