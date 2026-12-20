@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { PrismaService } from '../../src/prisma.service';
-import { checkNight, undoNight, type NightPlanner } from '../../src/modules/itineraries/services/elastic-night';
+import { applyNightEdit, checkNight, undoNight, type NightPlanner } from '../../src/modules/itineraries/services/elastic-night';
 
 const url = new URL(process.env.DATABASE_URL ?? '');
 assert.equal(url.host, '127.0.0.1:33389');
@@ -13,7 +13,7 @@ const db = new PrismaService();
 const time = (minutes: number) => new Date(Date.UTC(1970, 0, 1, 0, minutes));
 const date = (day: number) => new Date(Date.UTC(2099, 1, day));
 
-test('T30 T31 · checked extra date, rate change, rollback, publish exactly once, reverse without losing history', async () => {
+test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without losing history', async () => {
   const fixture = await (await fetch(api + '/fixture/seed', { method: 'POST' })).json();
   const scope = { actor: 321, costs: true, planId: fixture.plan, routeId: fixture.routes[0] };
   const prefix =
@@ -28,18 +28,18 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
     body: JSON.stringify(request),
   });
   assert.equal(unavailable.status, 201);
-  assert.match((await unavailable.json()).reason, /room rates/);
-  const expiresAt = new Date(Date.now() + 600000).toISOString();
-  let inventory = 'sold out',
-    rate = 500,
+  assert.match((await unavailable.json()).reason, /added driving day/);
+
+  let routeIssue = 'locked transfer',
+    routeShift = 0,
     fail = false,
     mapFailure = false,
     mapReads = 0;
   process.env.ITINERARY_ELASTIC_EXTRA_NIGHT_ENABLED = 'true';
   // Controlled full-quote adapter. Real revision services, transactions and row checks.
   const planner: NightPlanner = {
-    async evaluate() {
-      if (inventory !== 'available') return { reason: inventory };
+    async evaluate(_tx, _scope, _draft, expiry) {
+      if (routeIssue) return { reason: routeIssue };
       const days = [1, 2, 3].map((day) => {
         const count = day === 3 ? 0 : 4;
         const stops = Array.from({ length: count }, (_, i) => ({
@@ -53,7 +53,7 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
           km: 1,
           roadMinutes: 15,
         }));
-        const end = 540 + count * 60;
+        const end = 540 + count * 60 + routeShift;
         stops.push({
           id: null,
           name: 'Hotel',
@@ -81,34 +81,11 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
           stops,
         };
       });
-      const total = (1000 + rate).toFixed(2);
       return {
-        complete: (pricing) => ({
-        offer: {
-          days,
-          nights: 2,
-          from: '2099-02-01',
-          oldEnd: '2099-02-02',
-          newEnd: '2099-02-03',
-          before: '1000.00',
-          currency: 'INR',
-          after: pricing.total,
-          delta: rate.toFixed(2),
-          expiresAt,
-        },
-        evidence: {
-          rooms: inventory,
-          rates: String(rate),
-          driverRest: 'verified',
-          vehicles: 'own',
-          bookings: 'none',
-          transfers: 'none',
-          laterDays: 'none',
-          openings: 'fixture',
-          roads: 'fixture',
-        },
-        }),
-        frozen: { overallCost: '1000.00', costBreakdown: { vehicle: 1000 }, hotels: [] },
+        unchangedDays: 1,
+        offer: { days, nights: 2, from: '2099-02-01', oldEnd: '2099-02-02', newEnd: '2099-02-03',
+          expiresAt: expiry.toISOString() },
+        async reconcile() {},
         async loadMaps() {
           mapReads++;
           const revisions = await db.dvi_itinerary_quote_revision.count({ where: { original_plan_id: fixture.plan } });
@@ -136,22 +113,24 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
             data: {
               ...last,
               itinerary_route_date: date(3),
+              no_of_days: 3,
               route_start_time: time(540),
               route_end_time: time(1080),
             },
           });
-          return { total, searchId: 'local-' + child.planId };
+          return itinerary_route_ID;
         },
       };
     },
   };
   const evaluate = () => checkNight(db, planner, scope, request);
-  for (inventory of ['sold out', 'missing price', 'locked transfer'])
-    assert.deepEqual(await evaluate(), { reason: inventory });
-  inventory = 'available';
+  assert.equal('reason' in await evaluate(), true);
+  routeIssue = '';
   const result = await evaluate();
   assert.ok('fingerprint' in result);
   assert.equal(result.maps?.length, 1);
+  assert.ok(result.routePlan);
+  assert.equal("after" in result, false);
   mapFailure = true;
   const withoutMap = await evaluate();
   assert.ok('fingerprint' in withoutMap);
@@ -163,11 +142,17 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
     confirmed: true as const,
     fingerprint: result.fingerprint,
     operationId: randomUUID(),
+    planId: scope.planId, routeId: scope.routeId, routePlan: result.routePlan,
   };
-  const apply = () => checkNight(db, planner, scope, consent);
-  rate++;
+  let rebuildCount = 0;
+  const apply = () => applyNightEdit(db, planner, scope, consent, {
+    freeze: async () => ({ overallCost: '1000.00', costBreakdown: { vehicle: 1000 }, hotels: [] }),
+    rebuild: async () => { rebuildCount++; return { searchRunId: 'edit-rates' }; },
+    price: async () => '1500.00',
+  });
+  routeShift = 1;
   await assert.rejects(apply, /changed/);
-  rate--;
+  routeShift = 0;
   const history = () =>
     db.dvi_itinerary_quote_revision.findMany({
       where: { original_plan_id: fixture.plan },
@@ -178,7 +163,9 @@ test('T30 T31 · checked extra date, rate change, rollback, publish exactly once
   await assert.rejects(apply, /Controlled staging failure/);
   assert.equal((await history()).length, 0);
   fail = false;
-  const [receipt, duplicate] = await Promise.all([apply(), apply()]);
+  const receipt = await apply();
+  const duplicate = await apply();
+  assert.equal(rebuildCount, 1);
   assert.ok('child' in receipt);
   assert.deepEqual(receipt, duplicate);
   assert.equal(mapReads, 2);

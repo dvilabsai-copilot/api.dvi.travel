@@ -1,6 +1,6 @@
 import { Optional } from '@nestjs/common';
-import { checkNight, NightPlanner, undoNight } from './elastic-night';
-import type { NightConsent, NightRequest } from './elastic-contract';
+import { applyNightEdit, checkNight, NightPlanner, undoNight, type NightEditRebuild } from './elastic-night';
+import type { NightEdit, NightRequest } from './elastic-contract';
 import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
@@ -49,10 +49,15 @@ export class SmartAddService {
     private readonly approvals: ItineraryApprovalService, private readonly advisor: TripAdvisorContextService,
     @Optional() private readonly nightPlanner?: NightPlanner) {}
 
-  async night(scope: Scope, input: NightRequest | NightConsent) {
+  async night(scope: Scope, input: NightRequest) {
     if (!elasticSmartAddEnabled()) throw new NotFoundException();
     await this.quote(scope.planId, scope.routeId);
     return checkNight(this.db, this.nightPlanner, scope, input);
+  }
+
+  editExtraNight(scope: Scope, input: NightEdit, rebuild: NightEditRebuild) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    return applyNightEdit(this.db, this.nightPlanner, scope, input, rebuild);
   }
 
   reverseNight(scope: Scope, operation: string, child: number) {

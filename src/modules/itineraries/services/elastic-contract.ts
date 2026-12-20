@@ -168,20 +168,18 @@ export type ElasticUsageResponse = {
 
 export type NightRequest = ElasticProofInput & { draftId: string };
 export type NightConsent = NightRequest & { fingerprint: string; operationId: string; confirmed: true };
+export type NightEdit = NightConsent & { planId: number; routeId: number; routePlan: NightRoutePlan };
 export type ElasticMapLeg = { coordinates: [number, number][]; km: number; minutes: number };
 export type NightRoutePlan = {
   departureTime: number;
   routes: { day: number; date: string; from: string; to: string; added?: true }[];
 };
-export type NightHotelAvailability = { name: string; rooms: number; night: string };
 export type NightOffer = {
   nights: number; from: string; oldEnd: string; newEnd: string; days: ElasticPreviewDay[];
-  currency: string; before: string; after: string; delta: string; expiresAt: string;
-  hotel?: NightHotelAvailability;
+  expiresAt: string;
   routePlan?: NightRoutePlan;
   maps?: { date: string; legs: ElasticMapLeg[] }[];
-  components?: { before: { hotel: number; vehicle: number }; after: { hotel: number; vehicle: number } };
 };
-export type NightPreview = { reason: string; routePlan?: NightRoutePlan; hotel?: NightHotelAvailability } |
+export type NightPreview = { reason: string; routePlan?: NightRoutePlan } |
   (NightOffer & { fingerprint: string });
-export type NightReceipt = { child: number; quote: string; operationId: string };
+export type NightReceipt = { child: number; quote: string; operationId: string; addedRoute: number };
