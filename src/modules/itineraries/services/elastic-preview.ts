@@ -3,7 +3,7 @@ import { elasticComparisonCards } from './elastic-comparison';
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { DailyOptimizationContextService } from './daily-optimization-context';
-import { arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
+import { admissionUnconfirmed, arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-policy';
 import { LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
 import { END, START, MAX_DRAFT_STOPS, venueRef, type DraftRoadContext } from './daily-optimization.types';
@@ -11,6 +11,7 @@ import { destinationJson } from './destination-intelligence.service';
 import type { ElasticBoundary, ElasticDraft, ElasticPlanBlocker, ElasticPreviewDay, ElasticPreviewInput, ElasticPreviewResponse, ElasticQuickPickInput, ElasticQuickPickResponse, ElasticRetiming, ElasticSavedVisit } from './elastic-contract';
 import { timingBounds, elasticBatchLimit, elasticContext, elasticDraftView, elasticOnly, elasticRequestInScope, readElasticDraft, type ElasticDraftState } from './elastic-draft';
 import { elasticAtBounds, type ElasticBounds, type ElasticPart } from './elastic-policy';
+import { searchLegacyDay } from './elastic-legacy-day';
 import { solveElasticStay, type ElasticSequence, type ElasticVisit } from './elastic-stay-search';
 import { approvalHash } from './itinerary-approval-state';
 import { venueKey } from './smart-add-remaining';
@@ -58,7 +59,7 @@ export type PreviewSnapshot = {
   options: StoredOption[];
 };
 
-function retimableLegacyVisits(stay: Stay, routeId: number) {
+export function retimableLegacyVisits(stay: Stay, routeId: number) {
   const route = stay.days.find(({ day }) => day.routeId === routeId);
   if (!route || route.protectedBy.length) return [];
   return stay.policy.controls.filter(control => {
@@ -490,7 +491,50 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     }
   }
 
-  if (!includesEveryone() && requested.length) {
+  const earlier = prepared.contextsByRoute.get(scope.routeId);
+  if (earlier && !includesEveryone() && result.coverage === 'complete' && !prepared.withdrawn.length && requested.length) {
+    const { day } = earlier.context;
+    const hours = draft.hours?.find(item => item.routeId === scope.routeId);
+    const start = hours?.start ?? Math.max(earlier.bounds.earliest, day.start - 60);
+    const cutoff = hours?.cutoff ?? day.deadline;
+    const available = requested.flatMap(visit => visit.entrances.has(day.routeId) ? [visit.entrances.get(day.routeId)!] : []);
+    const visits = retimableLegacyVisits(stay, day.routeId).filter(control =>
+      !draft.declinedRetimings?.some(item => item.routeId === day.routeId && item.rowId === control.rowId));
+    // The fallback rebuilds only the selected day. Leave any independently managed visit to the regular solver.
+    if (visits.length && available.length === requested.length && day.saved.stops.every(stop => stop.kind !== 'visit') &&
+      start < day.start && start >= earlier.bounds.earliest && cutoff >= day.deadline && cutoff <= earlier.bounds.latest) {
+      const search = searchLegacyDay({ context: earlier.context, visits, manual: available, start, cutoff,
+        maxKm: stay.policy.rules.maxKm, deadline, maxChecks: input.deeper ? 25_000 : 12_000, keepAll: !!draft.keepAll,
+        accepts: part => prepared.accept([part]), inOrder: order => {
+          const ranks = order.map(id => draft.order?.indexOf(venueKey(id)) ?? -1).filter(rank => rank >= 0);
+          return ranks.every((rank, index) => !index || rank >= ranks[index - 1]);
+        },
+      });
+      result.checks.states += search.checks;
+      if (search.limited) result.coverage = 'limited';
+      if (search.best) {
+        const { part, retime, remove, arrival } = search.best;
+        const legacyRetimings = retime.map(row => measuredLegacyRetiming(part, { routeId: day.routeId, rowId: row.rowId }, row.id)!);
+        const removed = remove.map(row => {
+          const stop = day.fixed.find(visit => visit.id === row.id)!;
+          const venue = day.candidates.find(candidate => candidate.id === row.id)!;
+          return { rowId: row.rowId, venueId: venueKey(row.id), routeId: day.routeId, source: 'legacy' as const,
+            name: stop.name, oldStart: stop.start, oldEnd: stop.end,
+            reason: admissionUnconfirmed(venue) ? 'Admission needs separate confirmation.' :
+              'Leaving this visit out allows the requested stops to fit with the required arrival margin.',
+          };
+        });
+        const required: ElasticBoundary[] = cutoff > day.deadline ? ['EARLY_START', 'LATE_RETURN'] : ['EARLY_START'];
+        options.push({ option: { optionId: randomUUID(), status: 'needs_consent', included: requested.map(visit => visit.venueId),
+          omitted: [], moves: [], removed, legacyRetimings, evidenceCodes: ['KEEP_ALL_MANUAL', 'BOUNDARY_CHANGE', 'LEGACY_DAY_CHANGE'],
+          timeChanges: [{ routeId: day.routeId, oldStart: day.start, newStart: start, oldArrival: day.saved.arrival,
+            newArrival: arrival, oldCutoff: day.deadline, newCutoff: cutoff, required }], days: [showElasticDay(part)],
+        }, parts: [part] });
+      }
+    }
+  }
+
+  if (!options.some(({ option }) => !option.omitted.length) && requested.length) {
     if (prepared.routeIds.length === 1) {
       const target = prepared.contextsByRoute.get(prepared.routeIds[0]);
       const capacity = target && capacityBlocker(target.context.day, target.bounds, requested.map(visit => visit.venueId));

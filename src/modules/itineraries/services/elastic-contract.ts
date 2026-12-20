@@ -20,7 +20,7 @@ export type ElasticAction =
   | ({ type: 'decline-retiming'; declined: boolean } & ElasticSavedVisit);
 export type ElasticSavedVisit = { routeId: number; rowId: number };
 export type ElasticRetiming = ElasticSavedVisit & {
-  name: string; oldStart: number; oldEnd: number; start: number; end: number;
+  name: string; oldStart: number; oldEnd: number; start: number; end: number; reason?: string;
 };
 export type ElasticRequest = { venueId: number; sequence: number };
 export type ElasticDecline = { routeId: number; boundary: ElasticBoundary };
@@ -57,7 +57,8 @@ export type ElasticTimeChange = {
   required: ElasticBoundary[];
 };
 export type ElasticMove = { venueId: number; rowId: number; fromRouteId: number; toRouteId: number };
-export type ElasticRemoval = { venueId: number; rowId: number; routeId: number; source: 'auto' | 'manual'; reason: string };
+export type ElasticRemoval = { venueId: number; rowId: number; routeId: number; source: 'auto' | 'manual' | 'legacy'; reason: string;
+  name?: string; oldStart?: number; oldEnd?: number };
 export type ElasticOmissionReason = { venueId: number; name: string; reason: string };
 export type ElasticPlanBlocker = {
   code: 'DAY_CAPACITY' | 'PROTECTED_DAY' | 'SAVED_VISIT_TIME';
@@ -72,6 +73,7 @@ export type ElasticOption = {
   removed: ElasticRemoval[];
   moves: ElasticMove[];
   legacyRetiming?: ElasticRetiming;
+  legacyRetimings?: ElasticRetiming[];
   timeChanges: ElasticTimeChange[];
   evidenceCodes: string[];
 };
@@ -131,6 +133,7 @@ export type ElasticReviewResponse = ElasticProofInput & {
   fingerprint: string;
   required: ElasticApproval[];
   legacyRetiming?: ElasticRetiming;
+  legacyRetimings?: ElasticRetiming[];
   omissionReasons?: ElasticOmissionReason[];
   expiresAt: string;
   days: ElasticPreviewDay[];

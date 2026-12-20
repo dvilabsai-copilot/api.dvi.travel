@@ -10,6 +10,7 @@ import { DailyOptimizationService } from '../src/modules/itineraries/services/da
 import { adaptTemplate, resolveTemplateOrder, reusableProfileKey, SightseeingTemplatesService } from '../src/modules/itineraries/services/sightseeing-templates.service';
 import { findAutomaticSequence, invalidateAutomaticSequence, saveAutomaticSequence } from '../src/modules/itineraries/services/itinerary-automatic-reuse';
 import { appliedAdmissionIds, parseAdmissionConfirmation, withManualFitAdmission } from '../src/modules/itineraries/services/manual-fit-admission';
+import { legacyChangeDay, searchLegacyDay } from '../src/modules/itineraries/services/elastic-legacy-day';
 import type { Candidate, DraftRoads, ReuseProfile, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 
 const candidate = (id: number, extra: Partial<Candidate> = {}): Candidate => ({
@@ -81,6 +82,30 @@ function fixture(candidates: Candidate[] = [candidate(1), candidate(2)], extra: 
     matrix: points.map((_, i) => points.map((__, j) => i === j ? [0, 0] : [12 + j, 5 + j])) };
   return { day, roads };
 }
+
+test('early preview can retime several eligible legacy visits and leave out an unconfirmed admission', () => {
+  const candidates = [1, 2, 3, 4].map(id => candidate(id, { duration: 30,
+    hours: id === 4 ? 'admission-unverified' : 'master', windows: [{ start: 420, end: 1180 }] }));
+  const fixed = [2, 3, 4].map((id, index) => ({ id, ref: 'h' + id, name: 'Attraction ' + id,
+    start: 440 + index * 30, end: 470 + index * 30 }));
+  const { day, roads } = fixture(candidates, { fixed, vias: [], lunch: false });
+  day.saved.stops = fixed.map(stop => ({ ...stop, kind: 'fixed' }));
+  roads.matrix[0] = roads.refs.map((ref, index) => !index ? [0, 0] : ref === 'h2' || ref === 'h3' ? [80, 5] : [10, 5]);
+  const visits = [2, 3, 4].map(id => ({ id, rowId: 100 + id }));
+  const context = dailyRoadEligibility(day, roads);
+  const args = { context, visits, manual: [1], start: 420, cutoff: 1200, maxKm: 200,
+    deadline: Date.now() + 4000, maxChecks: 1000, keepAll: false, accepts: () => true, inOrder: () => true };
+  const result = searchLegacyDay(args);
+  assert.deepEqual(result.best?.retime.map(row => row.id), [2, 3]);
+  assert.deepEqual(result.best?.remove.map(row => row.id), [4]);
+  assert.ok(result.best?.part.validation.proposed?.stops.some(stop => stop.id === 1));
+  assert.equal(searchLegacyDay({ ...args, keepAll: true }).best, undefined);
+  assert.equal(searchLegacyDay({ ...args, visits: visits.slice(1) }).best, undefined, 'an ineligible saved visit remains fixed');
+  assert.equal(legacyChangeDay({ ...context, day: { ...day, candidates: candidates.map(venue => venue.id === 4
+    ? { ...venue, bookedAdmission: true } : venue) } }, visits.slice(0, 2), visits.slice(2)), undefined);
+  assert.equal(day.fixed.length, 3);
+  assert.equal(day.saved.stops[0].kind, 'fixed');
+});
 
 test('manual fit checks only the next saved day and reviews that day when the visit fits', async t => {
   const park = candidate(218, { name: 'Eravikulam National Park', hours: 'admission-unverified', duration: 180 });
