@@ -15,6 +15,8 @@ const date = (day: number) => new Date(Date.UTC(2099, 1, day));
 
 test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without losing history', async () => {
   const fixture = await (await fetch(api + '/fixture/seed', { method: 'POST' })).json();
+  await Promise.all(fixture.routes.map((routeId: number, index: number) =>
+    db.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: routeId }, data: { no_of_days: index + 1 } })));
   const scope = { actor: 321, costs: true, planId: fixture.plan, routeId: fixture.routes[0] };
   const prefix =
     api + '/api/v1/itineraries/' + fixture.plan + '/routes/' + fixture.routes[0] + '/smart-add/elastic/';
@@ -127,7 +129,7 @@ test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without
   assert.equal('reason' in await evaluate(), true);
   routeIssue = '';
   const result = await evaluate();
-  assert.ok('fingerprint' in result);
+  assert.ok('fingerprint' in result, 'reason' in result ? result.reason : 'Missing preview fingerprint');
   assert.equal(result.maps?.length, 1);
   assert.ok(result.routePlan);
   assert.equal("after" in result, false);
