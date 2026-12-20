@@ -160,8 +160,10 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     if (!schedule.legacy && old.actual.join() === originalOrder.join() && !shifted.includes(saved.routeId)) continue;
     const start = old.context.day.start, cutoff = old.context.day.deadline;
     const initial = elasticInitialDays(row.baseline.snapshot).find(item => item.routeId === saved.routeId);
+    const approvedLaterStart = selected.option.timeChanges.some(change => change.routeId === saved.routeId &&
+      change.oldStart === saved.start && change.newStart === start && change.required.includes('LATE_START'));
     if (start < target.bounds.earliest || start > Math.max(saved.start, initial?.start ?? saved.start,
-          draft.hours?.some(h => h.routeId === saved.routeId && h.start === start) ? target.bounds.latestStart ?? saved.start : saved.start) ||
+          approvedLaterStart ? target.bounds.latestStart ?? saved.start : saved.start) ||
         cutoff < Math.min(saved.deadline, initial?.deadline ?? saved.deadline) || cutoff > target.bounds.latest) throw elasticStale();
     const day = elasticDayVariant(saved, start, cutoff);
     const roads = target.context.roads;

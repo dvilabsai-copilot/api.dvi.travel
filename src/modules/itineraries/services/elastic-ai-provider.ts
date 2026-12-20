@@ -40,6 +40,15 @@ export function elasticAiConfig() {
   };
 }
 
+export function elasticAiCapability() {
+  const config = elasticAiConfig();
+  const reason = config.mode === 'off' ? 'disabled' : !process.env.OPENAI_API_KEY?.trim() ? 'missing_key'
+    : !elasticRate(config.model) ? 'unknown_rate'
+      : !config.callLimit || !config.budget || !config.timeout || !config.input || (!config.rank && !config.placement) ? 'budget_off'
+        : undefined;
+  return { mode: config.mode, usable: !reason, ...(reason && { reason }) };
+}
+
 type JsonRecord = Record<string, unknown>;
 function exact(value: unknown, fields: string[]): value is JsonRecord {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value) &&

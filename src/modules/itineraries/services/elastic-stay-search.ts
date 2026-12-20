@@ -20,7 +20,7 @@ type Input<T> = {
   routeIds: number[];
   saved: ElasticVisit[];
   requested: ElasticVisit[];
-  evaluate: (sequence: ElasticSequence, normalOnly: boolean) => Outcome<T>;
+  evaluate: (sequence: ElasticSequence, normalOnly: boolean, differentHours?: boolean) => Outcome<T>;
   deadline: number;
   maxChecks: number;
   preference: ElasticPreference;
@@ -114,14 +114,15 @@ export function solveElasticStay<T>(input: Input<T>) {
   const updateCoverage = (status: ElasticCoverage) => {
     if (coverage === 'complete' || status === 'missing_data') coverage = status;
   };
-  function evaluate(day: ElasticSequence, normalOnly: boolean) {
-    const key = [day.routeId, normalOnly ? 'normal' : 'elastic', ...day.stops.map(stop => stop.venueId)].join(':');
+  function evaluate(day: ElasticSequence, normalOnly: boolean, differentHours = false) {
+    const key = [day.routeId, differentHours ? 'different' : normalOnly ? 'normal' : 'elastic',
+      ...day.stops.map(stop => stop.venueId)].join(':');
     const cached = memo.get(key);
     if (cached) {
       checks.cached++;
       return cached;
     }
-    const result = input.evaluate(day, normalOnly);
+    const result = input.evaluate(day, normalOnly, differentHours);
     memo.set(key, result);
     checks.evaluated++;
     return result;
@@ -139,6 +140,7 @@ export function solveElasticStay<T>(input: Input<T>) {
     const fifoAlternative = input.requested.slice(0, omitted.length).every((visit, index) => visit.venueId === omitted[index]);
     const normalAndExpanded: [Solution<T>[], Solution<T>[]] = [[], []];
     let status: ElasticCoverage = 'complete';
+    let timingChecks = 0;
     const seen = new Set<string>();
     for (const order of allocations(input.routeIds, visits, takeNode, input.canAllocate, impossible)) {
       if (expired()) { if (status === 'complete') status = 'limited'; break; }
@@ -171,6 +173,19 @@ export function solveElasticStay<T>(input: Input<T>) {
           bucket.push(candidate);
           bucket.sort(byPreference);
           if (bucket.length > 3) bucket.pop();
+        }
+        if (normalOnly && recordAlternatives && wanted.length && timingChecks < 12) {
+          for (const [dayIndex, day] of order.entries()) {
+            if (timingChecks >= 12 || expired()) break;
+            timingChecks++;
+            const alternative = evaluate(day, false, true);
+            if (alternative.status !== 'fit' || alternative.value.extraMinutes <= 0) continue;
+            const changed = days.map((value, i) => i === dayIndex ? alternative.value : value);
+            if (input.accept && !input.accept(changed.map(d => d.data))) continue;
+            normalAndExpanded[1].push({ ...candidate, days: changed });
+            normalAndExpanded[1].sort(byPreference);
+            if (normalAndExpanded[1].length > 3) normalAndExpanded[1].pop();
+          }
         }
         if (normalOnly && !recordAlternatives) break;
       }
@@ -236,7 +251,7 @@ export function solveElasticStay<T>(input: Input<T>) {
     coverage: coverage as ElasticCoverage, checks,
     options: options.sort(byPreference).filter(option => {
       const key = JSON.stringify([option.order.map(day => day.stops.map(stop => stop.venueId)), option.omitted,
-        option.removed.map(visit => visit.venueId), option.days.map(day => [day.earlyMinutes, day.lateMinutes])]);
+        option.removed.map(visit => visit.venueId), option.days.map(day => [day.extraMinutes, day.earlyMinutes, day.lateMinutes])]);
       if (unique.has(key)) return false;
       unique.add(key);
       return true;

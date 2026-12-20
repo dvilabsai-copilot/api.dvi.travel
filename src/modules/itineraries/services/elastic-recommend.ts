@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { elasticComparisonCards } from './elastic-comparison';
 import { BadRequestException } from '@nestjs/common';
 import type { PrismaService } from '../../../prisma.service';
 import type { DailyOptimizationContextService } from './daily-optimization-context';
@@ -141,7 +142,9 @@ export async function recommendElastic(db: PrismaService, contexts: DailyOptimiz
   const deadline = Date.now() + 5000;
   const reservation = {
     family: state.revision?.original_plan_id ?? scope.planId, planId: scope.planId,
-    groupHash: context.stayKey, key: [scope.actor, scope.costs, context.stayKey, stored.contextHash, input],
+    groupHash: context.stayKey, key: [scope.actor, scope.costs, scope.routeId, context.stayKey, stored.contextHash,
+      stored.savedHash, draft.id, draft.version, draft.stateHash, stored.response.mode, stored.response.coverage,
+      draft.requests, draft.preference],
     expiresAt: stored.response.expiresAt,
   };
   let options = [...stored.options], recommended = stored.response.recommendedOptionId;
@@ -178,7 +181,9 @@ export async function recommendElastic(db: PrismaService, contexts: DailyOptimiz
         driving: option.days.reduce((sum, day) => sum + day.roadMinutes, 0),
         pickupChange: option.timeChanges.map(item => item.oldStart - item.newStart),
         returnChange: option.timeChanges.map(item => item.newArrival - (item.oldArrival ?? item.newArrival)) })) };
-    const answer = await requestElasticAi(db, 'rank', { ...reservation, anonymous }, deadline, data => decodeElasticRank(data, allowed));
+    const peerFacts = [...aliases.values()].map(({ optionId: _optionId, ...facts }) => facts);
+    const answer = await requestElasticAi(db, 'rank', { ...reservation, key: [reservation.key, peerFacts], anonymous },
+      deadline, data => decodeElasticRank(data, allowed));
     if (answer && answer.result.optionId !== current) {
       recommended = aliases.get(answer.result.optionId)!.optionId;
       source = answer.cached ? 'cached' : 'ai_ranked';
@@ -198,6 +203,7 @@ export async function recommendElastic(db: PrismaService, contexts: DailyOptimiz
   }
   const previewId = randomUUID();
   const response = { ...stored.response, previewId, source, recommendedOptionId: recommended, options: options.map(item => item.option) };
+  response.comparisonCards = elasticComparisonCards(response);
   await db.dvi_destination_planning_runs.create({ data: { kind: elasticPreviewKind, scope: quote,
     actor_id: scope.actor, context_hash: approvalHash(previewId), snapshot: destinationJson({ ...stored, response, options }) } });
   for (const attempt of adoption) if (!attempt.cached) await recordElasticAdoption(db, attempt.id, attempt.output, true);

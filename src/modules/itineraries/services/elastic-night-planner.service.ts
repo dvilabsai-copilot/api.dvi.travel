@@ -13,6 +13,7 @@ import { extensionHotelGroup, verifyExtendedHotel } from './elastic-night-hotel'
 import { NightPlanner, type NightEvaluation } from './elastic-night';
 import { makeExtraHotelDay, measureNightDay, nextNightDate, nightDate, savedNightDay } from './elastic-night-schedule';
 import { showElasticDay } from './elastic-preview';
+import { proposedSmartAddRoadShapes } from './trip-advisor-road';
 import { cityKey, destinationJson } from './destination-intelligence.service';
 import { HotelAvailabilitySnapshotService } from './hotel-availability-snapshot.service';
 import { HotelStayBlockValidationService } from './hotel-stay-block-validation.service';
@@ -150,6 +151,21 @@ export class ElasticNightPlannerService extends NightPlanner {
     if (1440 + localDay.start - previous.at(-1)!.arrival < rest || 1440 + finalDay.start - localDay.arrival < rest) {
       throw blocked('The revised dates do not leave the required rest before pickup or departure.');
     }
+    const loadMaps = async () => {
+      const routeMaps = await Promise.all([local, final].map(async ({ context: { day, roads }, validation }) => {
+        const points = new Map(day.points.map(item => [item.ref, item.point]));
+        const stops = validation.proposed!.stops;
+        const legs = await proposedSmartAddRoadShapes(
+          ['start', ...stops.map(stop => stop.ref)].map(ref => points.get(ref) ?? null),
+          (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(3500) }), roads?.graph,
+        ).catch(() => null);
+        // The shape must describe the measured route. A display failure leaves its timeline usable.
+        return legs?.length === stops.length && legs.every((leg, index) =>
+          Math.abs(leg.km - stops[index].km) <= 0.1 && Math.abs(leg.minutes - stops[index].roadMinutes) <= 1)
+          ? { date: day.date, legs } : null;
+      }));
+      return routeMaps.flatMap(map => map ? [map] : []);
+    };
     const [before, frozenHotels, rooms] = await Promise.all([
       this.details.getItineraryDetails(quote, group.group),
       this.hotelSnapshots.readPersisted(quote, { page: 1, pageSize: 0, groupType: group.group }),
@@ -258,7 +274,7 @@ export class ElasticNightPlannerService extends NightPlanner {
       };
     };
     return {
-      frozen, stage, unchangedDays: previous.length,
+      frozen, stage, loadMaps, unchangedDays: previous.length,
       complete(priced) {
         return {
           offer: { nights: plan.no_of_nights + 1, from, oldEnd, newEnd: nightDate(newEnd), currency: 'INR',

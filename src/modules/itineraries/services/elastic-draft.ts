@@ -16,6 +16,7 @@ import type { prepareStay } from './smart-stay';
 import { permittedElasticBounds, type ElasticBounds } from './elastic-policy';
 import type { DraftRoadContext } from './daily-optimization.types';
 import { venueKey } from './smart-add-remaining';
+import { elasticAiCapability } from './elastic-ai-provider';
 
 const minute = (time?: string | null) => {
   const match = time?.match(/^(\d{2}):(\d{2})/);
@@ -39,7 +40,7 @@ export function timingBounds(stay: Stay, day: DraftRoadContext['day'], draft: Pi
 }
 
 type Stay = Awaited<ReturnType<typeof prepareStay>>;
-export type ElasticDraftState = Pick<ElasticDraft, 'order' | 'hours' | 'placements'> & {
+export type ElasticDraftState = Pick<ElasticDraft, 'order' | 'hours' | 'placements' | 'keepAll'> & {
   requests: ElasticRequest[]; preference: ElasticPreference; declined: ElasticDecline[]; nextSequence: number;
   confirmed?: number[];
   declinedRetimings?: ElasticSavedVisit[];
@@ -73,6 +74,12 @@ export function elasticBatchLimit() {
   return Number.isInteger(value) && value >= 1 && value <= 5 ? value : 5;
 }
 
+export function elasticRequestInScope(stay: Stay, draft: ElasticDraft, routeId: number, venueId: number) {
+  const assigned = draft.placements?.[venueId];
+  if (assigned) return assigned === routeId;
+  return stay.all.some(venue => venue.id === venueId && venue.availability.some(slot => slot.routeId === routeId));
+}
+
 export function parseElasticOpen(body: unknown): ElasticOpenInput {
   if (!elasticOnly(body, ['mode', 'resumeId', 'search', 'offset', 'limit']) ||
       (body.mode !== undefined && body.mode !== 'day' && body.mode !== 'stay') ||
@@ -86,6 +93,7 @@ export function parseElasticOpen(body: unknown): ElasticOpenInput {
 function isAction(v: unknown): v is ElasticAction {
   if (!elasticOnly(v, ['type', 'venueId', 'value', 'routeId', 'boundary', 'rowId', 'declined', 'ids', 'start', 'cutoff'])) return false;
   switch (v.type) {
+    case 'keep-all': return elasticOnly(v, ['type', 'value']) && typeof v.value === 'boolean';
     case 'place': return elasticOnly(v, ['type', 'venueId', 'routeId']) && elasticId(v.venueId) &&
       (v.routeId === null || elasticId(v.routeId));
     case 'order': return elasticOnly(v, ['type', 'ids']) && Array.isArray(v.ids) && v.ids.length <= 120 &&
@@ -116,9 +124,9 @@ export function parseElasticDiscard(body: unknown): ElasticDiscardInput {
 }
 
 export function elasticDraftView(row: DraftRow): ElasticDraft {
-  const { requests, preference, declined, declinedRetimings, placements, order, hours } = row.state as unknown as State;
+  const { requests, preference, declined, declinedRetimings, placements, order, hours, keepAll } = row.state as unknown as State;
   return { id: row.id, version: row.version, placements, order, hours, requests, preference, declined, declinedRetimings,
-    confirmed: (row.state as unknown as State).confirmed ?? [],
+    confirmed: (row.state as unknown as State).confirmed ?? [], ...(keepAll && { keepAll }),
     stateHash: approvalHash([ELASTIC_CONTRACT_VERSION, row.id, row.version, row.saved_hash, row.state]) };
 }
 
@@ -126,7 +134,9 @@ export function advanceElasticState(state: State, actions: ElasticAction[], cont
   limit: number, confirmed: ReadonlySet<number> = new Set()): State {
   const next: State = structuredClone(state);
   for (const action of actions) {
-    if (action.type === 'place') {
+    if (action.type === 'keep-all') {
+      next.keepAll = action.value;
+    } else if (action.type === 'place') {
       if (!next.requests.some(r => r.venueId === action.venueId) ||
           (action.routeId !== null && (!context.routeIds.includes(action.routeId) ||
           (context.editable && !context.editable.has(action.routeId))))) throw invalid();
@@ -242,13 +252,19 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
   const requestedIds = new Set(draft.requests.map(request => request.venueId));
   const selectable = stay.visibleCatalogue.filter(venue => venue.availability.some(slot =>
     (!dayOnly || slot.routeId === scope.routeId) && slot.requestable)).length;
-  const photoIds = [...new Set([...requestedIds, ...beforeDays.flatMap(d => d.controls.map(c => c.id))])];
+  const requestedVenues = stay.all.filter(venue => requestedIds.has(venue.id));
+  const photoIds = [...new Set([...requestedIds, ...beforeDays.flatMap(d => d.controls.map(c => c.id)),
+    ...requestedVenues.flatMap(venue => venue.availability.map(slot => slot.entranceId))])];
   const photos = await db.dvi_hotspot_gallery_details.findMany({
     where: { hotspot_ID: { in: photoIds }, status: 1, deleted: 0 },
     select: { hotspot_ID: true, hotspot_gallery_name: true }, orderBy: { hotspot_gallery_details_id: 'asc' },
   });
   const covers: Record<number, string> = {};
   for (const photo of photos) if (photo.hotspot_gallery_name) covers[photo.hotspot_ID] ??= photo.hotspot_gallery_name;
+  for (const venue of requestedVenues) {
+    const photo = venue.availability.find(slot => covers[slot.entranceId]);
+    if (photo) covers[venue.id] ??= covers[photo.entranceId];
+  }
   const counts = {
     remaining: stay.visibleCatalogue.filter(venue => venue.availability.some(slot => !dayOnly || slot.routeId === scope.routeId)).length,
     selectable,
@@ -261,6 +277,8 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
       availability: venue.availability.filter(slot => !dayOnly || slot.routeId === scope.routeId),
       requestable: venue.availability.some(slot => (!dayOnly || slot.routeId === scope.routeId) && slot.requestable),
     }));
+  const scopedRequestIds = draft.requests.filter(({ venueId }) => !dayOnly ||
+    elasticRequestInScope(stay, draft, scope.routeId, venueId)).map(({ venueId }) => venueId);
   return {
     version: ELASTIC_CONTRACT_VERSION, draft, mode: body.mode ?? 'stay', counts, catalogue, warnings, covers, manualEditing: true,
     beforeDays: beforeDays.map(saved => {
@@ -268,8 +286,10 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
       return { ...saved, bounds: source && !source.protectedBy.length ? timingBounds(stay, source.day, draft) : undefined,
         controls: saved.controls.map(c => ({ ...c, venueId: venueKey(c.id) })) };
     }),
-    requestedVenues: stay.all.filter(venue => requestedIds.has(venue.id)).map(({ id, name }) => ({ id, name })),
-    aiAvailable: ['shadow', 'assist'].includes(process.env.ITINERARY_ELASTIC_AI_MODE ?? ''),
+    requestedVenues: requestedVenues.map(({ id, name }) => ({ id, name })),
+    scopedRequestIds,
+    aiAvailable: elasticAiCapability().usable,
+    ...(scope.costs && { aiCapability: elasticAiCapability() }),
     paging: { total: stay.response.matching, offset: body.offset ?? 0, limit: body.limit ?? 25 },
     selectionLimit: elasticBatchLimit(), expiresAt: row.expires_at.toISOString(),
   };
