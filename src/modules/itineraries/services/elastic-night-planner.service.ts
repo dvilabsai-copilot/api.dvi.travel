@@ -5,20 +5,14 @@ import {
 } from '../engines/helpers/approved-hotspot-rebuild';
 import { ItineraryVehiclesEngine } from '../engines/itinerary-vehicles.engine';
 import { RouteEngineService } from '../engines/route-engine.service';
-import { HotelPricingService } from '../hotels/hotel-pricing.service';
-import { ItineraryDetailsService } from '../itinerary-details.service';
-import { ItineraryHotelDetailsTboService } from '../itinerary-hotel-details-tbo.service';
 import { DailyOptimizationContextService } from './daily-optimization-context';
-import type { ElasticDraft, NightHotelAvailability } from './elastic-contract';
-import { extensionHotelGroup, verifyExtendedHotel } from './elastic-night-hotel';
+import type { ElasticDraft } from './elastic-contract';
 import { NightPlanner, type NightEvaluation } from './elastic-night';
-import { canMovePlanningDeparture, chooseNightRoutes, nextNightDate, nightDate, savedNightDay } from './elastic-night-schedule';
+import { canMovePlanningDeparture, chooseNightRoutes, measureNightDay, nextNightDate, nightDate, savedNightDay } from './elastic-night-schedule';
 import { showElasticDay } from './elastic-preview';
 import { proposedSmartAddRoadShapes } from './trip-advisor-road';
-import { cityKey, destinationJson } from './destination-intelligence.service';
-import { HotelAvailabilitySnapshotService } from './hotel-availability-snapshot.service';
-import { HotelStayBlockValidationService } from './hotel-stay-block-validation.service';
-import { approvalHash, protectedItineraryState } from './itinerary-approval-state';
+import { cityKey } from './destination-intelligence.service';
+import { protectedItineraryState } from './itinerary-approval-state';
 import { venueKey } from './smart-add-remaining';
 import type { Scope } from './smart-add.service';
 import { TripAdvisorContextService } from './trip-advisor-context';
@@ -33,28 +27,21 @@ export class ElasticNightPlannerService extends NightPlanner {
   private readonly log = new Logger(ElasticNightPlannerService.name);
 
   constructor(
-    private readonly availability: HotelStayBlockValidationService,
-    private readonly hotels: HotelPricingService,
-    private readonly details: ItineraryDetailsService,
-    private readonly hotelSnapshots: HotelAvailabilitySnapshotService,
     private readonly vehicles: ItineraryVehiclesEngine,
     private readonly permits: RouteEngineService,
-    private readonly tbo: ItineraryHotelDetailsTboService,
   ) { super(); }
 
   async evaluate(tx: Tx, scope: Scope, draft: ElasticDraft, expiresAt: Date) {
-    let hotel: NightHotelAvailability | undefined;
     try {
-      return await this.price(tx, scope, draft, expiresAt, verified => { hotel = verified; });
+      return await this.preview(tx, scope, draft, expiresAt);
     } catch (error) {
-      if (error instanceof ConflictException || error instanceof BadRequestException) return { reason: error.message, hotel };
-      this.log.error('Extra-night quote verification failed', error instanceof Error ? error.stack : undefined);
-      return { reason: 'The revised itinerary or its charges could not be verified. Check the quote again.', hotel };
+      if (error instanceof ConflictException || error instanceof BadRequestException) return { reason: error.message };
+      this.log.error('Extra-night route verification failed', error instanceof Error ? error.stack : undefined);
+      return { reason: 'The revised routes could not be verified. Check the quote again.' };
     }
   }
 
-  private async price(tx: Tx, scope: Scope, draft: ElasticDraft, expiresAt: Date,
-    onHotelVerified: (hotel: NightHotelAvailability) => void): Promise<NightEvaluation> {
+  private async preview(tx: Tx, scope: Scope, draft: ElasticDraft, expiresAt: Date): Promise<NightEvaluation> {
     const { planId, routeId, actor } = scope;
     const state = await protectedItineraryState(tx, planId);
     const plan = state.plan;
@@ -94,7 +81,7 @@ export class ElasticNightPlannerService extends NightPlanner {
       tx.dvi_itinerary_route_guide_details.count({ where: departureWhere }),
       tx.dvi_itinerary_via_route_details.count({ where: departureWhere }),
       tx.dvi_itinerary_plan_hotel_details.findMany({ where: {
-        ...overnightWhere, OR: [{ hotel_id: { gt: 0 } }, { hotel_provider: 'tbo', hotel_code: { not: '' } }],
+        ...overnightWhere, OR: [{ hotel_id: { gt: 0 } }, { hotel_code: { not: '' } }],
       } }),
       readApprovedRebuildRows(tx, planId, routes.map(route => route.itinerary_route_ID)),
     ]);
@@ -107,13 +94,6 @@ export class ElasticNightPlannerService extends NightPlanner {
     if (departure.own_transport_confirmed || activities || guides || vias || departureVisits.some(row => row.hotspot_plan_own_way === 1)) {
       throw blocked('A saved departure-day visit, transfer, guide or activity needs rebooking before the date can move.');
     }
-    const group = extensionHotelGroup(hotelRows, plan, routes);
-    if (!group) throw blocked('Select a priced hotel for each saved night before checking the extended quote.');
-    const hotel = await verifyExtendedHotel(tx, this.availability, this.hotels, this.tbo, plan, routes, group.rows, newEnd);
-    if ('reason' in hotel) throw blocked(hotel.reason!);
-    const verifiedHotel = { name: hotel.name, rooms: hotel.quantity, night: oldEnd };
-    onHotelVerified(verifiedHotel);
-
     const advisor = new TripAdvisorContextService(tx);
     const contexts = new DailyOptimizationContextService(tx, advisor);
     const trip = await advisor.load(quote, planId, true);
@@ -161,22 +141,13 @@ export class ElasticNightPlannerService extends NightPlanner {
       }));
       return routeMaps.flatMap(map => map ? [map] : []);
     };
-    const [before, frozenHotels, rooms] = await Promise.all([
-      this.details.getItineraryDetails(quote, group.group),
-      this.hotelSnapshots.readPersisted(quote, { page: 1, pageSize: 0, groupType: group.group }),
-      tx.dvi_itinerary_plan_hotel_room_details.findMany({ where: { ...overnightWhere, group_type: group.group } }),
-    ]);
-    const frozen = { overallCost: before.overallCost, costBreakdown: destinationJson(before.costBreakdown), hotels: destinationJson(frozenHotels) };
-    const cost = (facts: typeof before.costBreakdown) => ({
-      hotel: facts.totalHotelAmount ?? 0, vehicle: facts.totalVehicleAmount ?? 0,
-    });
     const stage: NightEvaluation['stage'] = async (db, child) => {
       const savedDepartureId = child.routeIds.get(departure.itinerary_route_ID);
       if (!savedDepartureId) throw blocked('The departure route changed while preparing the revision.');
       const overnight = { itinerary_route_ID: savedDepartureId };
       await db.dvi_itinerary_plan_details.update({ where: { itinerary_plan_ID: child.planId }, data: {
         trip_end_date_and_time: newEnd, no_of_days: routes.length + 1, no_of_nights: plan.no_of_nights + 1,
-        no_of_routes: routes.length + 1, selected_hotel_group_type: group.group,
+        no_of_routes: routes.length + 1, selected_hotel_group_type: null,
       } });
       await db.dvi_itinerary_route_details.update({ where: overnight, data: {
         location_id: 0, location_name: city, next_visiting_location: city, route_start_time: time(localDay.start),
@@ -210,30 +181,59 @@ export class ElasticNightPlannerService extends NightPlanner {
         }
       }
       await persistApprovedHotspotRebuild(db, child.planId, touched, rebuilt);
-      for (const { itinerary_plan_hotel_details_ID: original, ...row } of hotel.rows) {
-        const route = child.routeIds.get(row.itinerary_route_id);
-        if (!route) throw blocked('The selected hotel no longer matches the itinerary dates.');
-        const persisted = await db.dvi_itinerary_plan_hotel_details.create({ data: {
-          ...row, itinerary_plan_id: child.planId, itinerary_route_id: route,
-        } });
-        const originalRooms = rooms.filter(room => room.itinerary_plan_hotel_details_id === original);
-        const repriced = hotel.candidate.routeIds.includes(row.itinerary_route_id);
-        if (!repriced && originalRooms.length) {
-          await db.dvi_itinerary_plan_hotel_room_details.createMany({ data: originalRooms.map(
-            ({ itinerary_plan_hotel_room_details_ID: _, ...room }) => ({
-              ...room, itinerary_plan_hotel_details_id: persisted.itinerary_plan_hotel_details_ID,
-              itinerary_plan_id: child.planId, itinerary_route_id: route, itinerary_route_date: row.itinerary_route_date,
-            })) });
-        } else if (repriced && hotel.roomId) {
-          await db.dvi_itinerary_plan_hotel_room_details.create({ data: {
-            ...active, itinerary_plan_hotel_details_id: persisted.itinerary_plan_hotel_details_ID,
-            itinerary_plan_id: child.planId, itinerary_route_id: route, itinerary_route_date: row.itinerary_route_date,
-            group_type: group.group, hotel_id: row.hotel_id, room_id: hotel.roomId, room_type_id: hotel.roomId,
-            room_qty: hotel.quantity, room_rate: row.total_room_cost / hotel.quantity,
-            total_room_cost: row.total_room_cost, createdby: actor, createdon: new Date(),
-          } });
-        }
+      return savedDepartureId;
+    };
+
+    const reconcile: NightEvaluation['reconcile'] = async (db, child) => {
+      const childAdvisor = new TripAdvisorContextService(db);
+      const childContexts = new DailyOptimizationContextService(db, childAdvisor);
+      const childTrip = await childAdvisor.load(child.quoteId, child.planId, true);
+      const expected = [...unchanged.map(entry => entry.day), local.context.day, final.context.day];
+      const loaded = await Promise.all(expected.map((_, i) =>
+        childContexts.load(child.quoteId, i + 1, undefined, [], undefined, undefined, true, childTrip)));
+      const routeIds = loaded.map(({ day }) => day.routeId);
+      const rows = await readApprovedRebuildRows(db, child.planId, routeIds);
+      const endpoints = (day: (typeof expected)[number]) =>
+        [day.points[0], day.points.at(-1)].map(item => [item?.point?.lat, item?.point?.lon]);
+      const changes = new Map<number, Awaited<ReturnType<typeof measureNightDay>>>();
+      const until = Date.now() + 12000;
+      for (const [i, { day }] of loaded.entries()) {
+        if (JSON.stringify(endpoints(day)) === JSON.stringify(endpoints(expected[i]))) continue;
+        const fixed = day.fixed.filter(stop => !request.includes(venueKey(stop.id)));
+        const locked = new Set(fixed.map(stop => stop.id));
+        const ids = rows.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.item_type === 4 &&
+          row.status === 1 && !row.deleted && !locked.has(row.hotspot_ID))
+          .sort((a, b) => a.hotspot_order - b.hotspot_order).map(row => row.hotspot_ID);
+        const result = await measureNightDay({ ...day, fixed }, ids, until);
+        if ('reason' in result) throw blocked(`Day ${day.day} · ${result.reason}`);
+        changes.set(i, result);
       }
+      const planRow = await db.dvi_itinerary_plan_details.findUniqueOrThrow({ where: { itinerary_plan_ID: child.planId } });
+      let lastArrival: number | undefined;
+      for (const [i, { day }] of loaded.entries()) {
+        const changed = changes.get(i);
+        const verified = changed && !('reason' in changed) ? showElasticDay(changed) : savedNightDay(day, rows);
+        if (!verified || (lastArrival !== undefined && 1440 + verified.start - lastArrival < rest)) {
+          throw blocked('The rebuilt routes need verified travel times and overnight driver rest.');
+        }
+        lastArrival = verified.arrival;
+        if (!changed || 'reason' in changed) continue;
+        const schedule = [{ day: changed.context.day, proposed: changed.validation.proposed!,
+          policy: changed.validation.policy, warnings: changed.validation.warnings }];
+        const rebuilt = await planApprovedHotspotRebuild(db, planRow, actor, schedule, rows);
+        for (const item of rebuilt.timeline.filter(row => row.item_type === 4 && row.status === 1 && !row.deleted)) {
+          const prior = rows.timeline.find(row => row.itinerary_route_ID === day.routeId && row.item_type === 4 &&
+            row.status === 1 && !row.deleted && row.hotspot_ID === item.hotspot_ID);
+          if (!prior) throw blocked('A saved visit could not be matched after the hotel rebuild.');
+          item.hotspot_plan_own_way = prior.hotspot_plan_own_way;
+          item.selection_source = prior.selection_source;
+          item.selection_reason = prior.selection_reason;
+        }
+        await persistApprovedHotspotRebuild(db, child.planId, [day.routeId], rebuilt);
+        await db.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: day.routeId },
+          data: { no_of_km: verified.roadKm.toFixed(2) } });
+      }
+      const touched = routeIds;
       const vehicleTypes = [...new Set(state.fleet.vehicles.filter(row => row.status === 1 && !row.deleted)
         .map(vehicle => vehicle.vehicle_type_id))];
       if (vehicleTypes.length) {
@@ -263,36 +263,11 @@ export class ElasticNightPlannerService extends NightPlanner {
           }
         }
       }
-      const result = await this.details.pricePendingRevision(db, child.quoteId, group.group);
-      if (!/^\d+\.\d\d$/.test(result.overallCost) || Number(result.overallCost) <= 0 ||
-          !result.costBreakdown.totalHotelAmount || (vehicleTypes.length && !result.costBreakdown.totalVehicleAmount)) {
-        throw blocked('The revised quote is missing room or vehicle charges.');
-      }
-      return { total: result.overallCost, searchId: approvalHash([hotel.candidate, hotel.rates]),
-        components: cost(result.costBreakdown),
-        pricingHash: approvalHash(Object.fromEntries(Object.entries(result.costBreakdown)
-          .filter(([, value]) => typeof value === 'number'))),
-      };
     };
     return {
-      frozen, stage, loadMaps, unchangedDays: previous.length, hotel: verifiedHotel,
-      complete(priced) {
-        return {
-          offer: { nights: plan.no_of_nights + 1, from, oldEnd, newEnd: nightDate(newEnd), currency: 'INR',
-            before: before.overallCost, after: priced.total,
-            delta: new Prisma.Decimal(priced.total).sub(before.overallCost).toFixed(2), expiresAt: expiresAt.toISOString(),
-            days: [...previous.map(day => day!), localDay, finalDay],
-            hotel: verifiedHotel,
-            ...(priced.components && { components: { before: cost(before.costBreakdown), after: priced.components } }),
-          },
-          evidence: {
-            rooms: approvalHash(hotel.candidate), rates: approvalHash(hotel.rates), vehicles: priced.pricingHash ?? '',
-            driverRest: String(rest), transfers: approvalHash([departure, finalDay]), bookings: approvalHash([bookings, tboBookings, blocks, activities, guides]),
-            laterDays: approvalHash([routes, newEnd]), openings: approvalHash([local.context.day.candidates, final.context.day.candidates]),
-            roads: approvalHash([localDay, finalDay]),
-          },
-        };
-      },
+      stage, reconcile, loadMaps, unchangedDays: previous.length,
+      offer: { nights: plan.no_of_nights + 1, from, oldEnd, newEnd: nightDate(newEnd),
+        expiresAt: expiresAt.toISOString(), days: [...previous.map(day => day!), localDay, finalDay] },
     };
   }
 }

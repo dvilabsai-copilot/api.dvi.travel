@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RebuildRows } from '../src/modules/itineraries/engines/helpers/approved-hotspot-rebuild';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
-import type { HotelSearchResult } from '../src/modules/hotels/interfaces/hotel-provider.interface';
-import { verifyTboNight } from '../src/modules/itineraries/services/elastic-night-hotel';
+import { parseNight, parseNightEdit } from '../src/modules/itineraries/services/elastic-night';
 import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
 import { HotelStayBlockValidationService, type StayBlockCandidate } from '../src/modules/itineraries/services/hotel-stay-block-validation.service';
 
@@ -119,30 +118,14 @@ test('the extra day can take saved local visits so a requested destination stop 
   assert.deepEqual(result.final.actual, [18]);
 });
 
-test('extra-night TBO pricing uses the same room and meal for all dates and binds only stable pricing evidence', async () => {
-  const stayDates = ['2027-01-03', '2027-01-04', '2027-01-05'];
-  const routeIds = [11, 12, 13];
-  const selected = { hotel_provider: 'tbo', hotel_code: '51', hotel_margin_percentage: 10,
-    selected_price_snapshot: JSON.stringify({ roomType: 'Deluxe', mealPlan: 'CP', isRefundable: false }) };
-  const offer = { hotelCode: '51', hotelName: 'Hotel', currency: 'INR', roomType: 'Deluxe',
-    mealPlan: 'CP', isRefundable: false, isLiveBookable: true, roomCount: 1, totalFare: 300,
-    tboRoomNightBreakdown: stayDates.map(date => ({ date, roomNumber: 1, allInAmount: 100, nightTotal: 100 })),
-  } as HotelSearchResult;
-  const plan = { itinerary_plan_ID: 20, preferred_room_count: 1 };
-  const check = (code: string, override = {}) => verifyTboNight({
-    async searchSelectedHotelForContinuousStay(query) {
-      assert.deepEqual(query, { planId: 20, routeIds, hotelCode: '51', provider: 'tbo',
-        checkInDate: '2027-01-03', checkOutDate: '2027-01-06', requestedMealPlanCode: 'CP' });
-      return [{ ...offer, bookingCode: code, ...override }];
-    },
-  }, plan as never, [selected, selected] as never, routeIds, stayDates, '2027-01-06', 1);
-  const first = await check('rate!TB!1');
-  const second = await check('rate!TB!2');
-  assert.ok('rows' in first && first.rows && 'rows' in second && second.rows);
-  assert.deepEqual(first.rates, second.rates);
-  assert.deepEqual(first.rows.map(row => [row.itinerary_route_id, row.selected_total_price]), [[11, 110], [12, 110], [13, 110]]);
-  assert.equal(JSON.parse(second.rows[2].selected_price_snapshot).bookingCode, 'rate!TB!2');
-  for (const override of [{ mealPlan: 'EP' }, { roomType: 'Suite' }, { totalFare: 200 }, { roomCount: 2 }]) {
-    assert.ok('reason' in await check('rate!TB!3', override));
-  }
+test('the preview is read-only and the existing Edit endpoint requires the approved revised routes', () => {
+  const proof = { draftId: 'e86a5c88-3665-4f7e-b80d-d5c5c7068164', version: 0, stateHash: 'a'.repeat(64) };
+  const input = { ...proof, planId: 10, routeId: 20, confirmed: true as const, fingerprint: 'b'.repeat(64),
+    operationId: '56db78a2-a02b-4fe7-a27c-fe4cf48c6352',
+    routePlan: { departureTime: 1260, routes: [{ day: 1, date: '2026-12-22', from: 'Munnar', to: 'Munnar', added: true }] } };
+  assert.deepEqual(parseNight(proof), proof);
+  assert.throws(() => parseNight(input), /additional night request/);
+  assert.deepEqual(parseNightEdit(input), input);
+  assert.throws(() => parseNightEdit({ ...input, price: 100 }), /extra-night edit/);
+  assert.throws(() => parseNightEdit({ ...input, routePlan: undefined }), /extra-night edit/);
 });

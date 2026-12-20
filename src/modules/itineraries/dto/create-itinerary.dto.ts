@@ -402,24 +402,33 @@ export class CreateTravellerDto {
 }
 
 export class CreateItineraryDto {
+  @ApiPropertyOptional({ description: 'The verified Smart Add extra-night edit.' })
+  @IsOptional()
+  @IsObject()
+  smartAddExtraNight?: Record<string, unknown>;
+
   @ApiProperty({ type: () => CreatePlanDto })
+  @ValidateIf((dto: CreateItineraryDto) => dto.smartAddExtraNight === undefined)
   @ValidateNested()
   @Type(() => CreatePlanDto)
   plan!: CreatePlanDto;
 
   @ApiProperty({ type: () => [CreateRouteDto] })
+  @ValidateIf((dto: CreateItineraryDto) => dto.smartAddExtraNight === undefined)
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => CreateRouteDto)
   routes!: CreateRouteDto[];
 
   @ApiProperty({ type: () => [CreateVehicleDto] })
+  @ValidateIf((dto: CreateItineraryDto) => dto.smartAddExtraNight === undefined)
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => CreateVehicleDto)
   vehicles!: CreateVehicleDto[];
 
   @ApiProperty({ type: () => [CreateTravellerDto] })
+  @ValidateIf((dto: CreateItineraryDto) => dto.smartAddExtraNight === undefined)
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => CreateTravellerDto)

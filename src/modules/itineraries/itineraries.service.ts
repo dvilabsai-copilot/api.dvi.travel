@@ -107,6 +107,7 @@ import {
 } from "./helpers/manual-fit-here-preview.helper";
 import { createHash, randomUUID } from "crypto";
 import { assertRevisionEditable, publishItineraryRevision } from './services/itinerary-revision.service';
+import type { NightEditRebuild } from './services/elastic-night';
 import { ItineraryGuideAssignmentService } from './services/itinerary-guide-assignment.service';
 import { ItineraryGuideAssignmentWriteService, SaveGuideAssignmentPayload } from './services/itinerary-guide-assignment-write.service';
 import { ItineraryConfirmedGuideAssignmentService } from './services/itinerary-confirmed-guide-assignment.service';
@@ -1650,6 +1651,39 @@ private getGuideSlotLabel(slotId: number): string {
       );
   }
 
+  private rebuildEditedHotels(quoteId: string, actor: number) {
+    return this.hotelAvailabilitySnapshotService.resetAndPersist(quoteId, actor);
+  }
+
+  extraNightEditRebuild(actor: number): NightEditRebuild {
+    return {
+      freeze: async quoteId => {
+        const [details, hotels] = await Promise.all([
+          this.itineraryDetails.getItineraryDetails(quoteId),
+          this.hotelAvailabilitySnapshotService.readPersisted(quoteId, { page: 1, pageSize: 0 }),
+        ]);
+        return {
+          overallCost: details.overallCost, costBreakdown: JSON.parse(JSON.stringify(details.costBreakdown)),
+          hotels: JSON.parse(JSON.stringify(hotels)),
+        };
+      },
+      rebuild: async child => {
+        const result = await this.rebuildEditedHotels(child.quoteId, actor);
+        if (!result.response.hotelSelectionState?.some(group => group.selectionStatus === 'SELECTED')) {
+          throw new ConflictException('Edit could not select priced hotels for every revised overnight date.');
+        }
+        return { searchRunId: result.searchRunId };
+      },
+      price: async child => {
+        const details = await this.itineraryDetails.getItineraryDetails(child.quoteId);
+        if (!(Number(details.costBreakdown.totalHotelAmount) > 0)) {
+          throw new ConflictException('Edit could not find a priced hotel for the revised stay.');
+        }
+        return Number(details.overallCost).toFixed(2);
+      },
+    };
+  }
+
   async createPlan(
     dto: CreateItineraryDto,
     req: any,
@@ -1859,7 +1893,7 @@ timingStepStartedAt =
               String(result.quoteId), 'CREATE', Number(req?.user?.userId || 0),
               false, false, new Set(houseboatPreferenceRouteIds),
             )
-          : await this.hotelAvailabilitySnapshotService.resetAndPersist(
+          : await this.rebuildEditedHotels(
               String(result.quoteId), Number(req?.user?.userId || 0),
             );
         await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
