@@ -12,6 +12,8 @@ import { resolveIntercityDisplayDistanceKm } from './utils/itinerary-distance.ut
 import { displayVenueSegments, learnVenueNames } from './services/sightseeing-venue-identity';
 import { resolveTimelineDistance } from './utils/itinerary-timeline-distance.util';
 import { loadAppliedItineraryDays, matchingAppliedDay } from './services/itinerary-approval-state';
+import { savedLunchVenue } from './services/en-route-lunch';
+import { LUNCH_END_SECONDS, LUNCH_LABEL, LUNCH_START_SECONDS } from './engines/helpers/timeline-lunch-policy';
 import { ItineraryPricingService, money } from './itinerary-pricing.service';
 import { PrismaService } from '../../prisma.service';
 import type { Prisma } from '@prisma/client';
@@ -2210,30 +2212,42 @@ const foodTypeMap: Record<string, string> = {
   }
 
   /** Recognise a persisted sightseeing journey split around the fixed lunch. */
-  private resolveSightseeingLunchParts(rows: readonly any[]): Map<number, 'before-lunch' | 'after-lunch'> {
-    const parts = new Map<number, 'before-lunch' | 'after-lunch'>();
+  private resolveSightseeingLunchParts(rows: readonly any[]) {
+    const parts = new Map<number, { side: 'before-lunch' | 'after-lunch'; venue?: string }>();
+    const lunchStart = LUNCH_START_SECONDS / 60;
+    const lunchEnd = LUNCH_END_SECONDS / 60;
     const minutes = (value: any) => {
       const text = this.formatTime(value ?? null);
       return text ? this.timeToMinutes(text) : -1;
     };
     const travel = (row: any) => Number(row?.item_type) === 3 &&
-      Number(row?.allow_break_hours ?? 0) === 0 && Number(row?.allow_via_route ?? 0) === 0 &&
-      Number(row?.is_conflict ?? 0) !== 1 && Number(row?.hotspot_ID) > 0 &&
+      Number(row?.allow_break_hours ?? 0) === 0 && Number(row?.is_conflict ?? 0) !== 1 &&
       Number(row?.route_hotspot_ID) > 0 && (this.parseStoredDistanceKm(row?.hotspot_travelling_distance) ?? 0) > 0;
-    for (let i = 0; i + 2 < rows.length; i++) {
-      const [before, lunch, after] = rows.slice(i, i + 3);
-      if (!travel(before) || !travel(after) || Number(before.hotspot_ID) !== Number(after.hotspot_ID) ||
-          Number(lunch?.item_type) !== 3 || Number(lunch?.allow_break_hours) !== 1 ||
-          String(lunch?.via_location_name ?? '').trim() !== 'Lunch Break' ||
-          minutes(lunch.hotspot_start_time) !== 780 || minutes(lunch.hotspot_end_time) !== 825 ||
-          minutes(before.hotspot_start_time) < 0 || minutes(before.hotspot_start_time) >= 780 ||
-          minutes(before.hotspot_end_time) !== 780 || minutes(after.hotspot_start_time) !== 825 ||
-          minutes(after.hotspot_end_time) <= 825 ||
-          !rows.slice(i + 3).some(visit => Number(visit?.item_type) === 4 &&
+    const toHotspot = (row: any) => travel(row) && Number(row.allow_via_route ?? 0) === 0 && Number(row.hotspot_ID) > 0;
+    const isBreak = (row: any) => Number(row?.item_type) === 3 && Number(row?.allow_break_hours) === 1;
+    for (let i = 1; i + 1 < rows.length; i++) {
+      const [preceding, lunch, after] = rows.slice(i - 1, i + 2);
+      if (!isBreak(lunch) || String(lunch.via_location_name ?? '').trim() !== LUNCH_LABEL ||
+          minutes(lunch.hotspot_start_time) !== lunchStart || minutes(lunch.hotspot_end_time) !== lunchEnd ||
+          !toHotspot(after) || minutes(after.hotspot_start_time) !== lunchEnd || minutes(after.hotspot_end_time) <= lunchEnd ||
+          !rows.slice(i + 2).some(visit => Number(visit?.item_type) === 4 &&
             Number(visit.hotspot_ID) === Number(after.hotspot_ID) &&
             minutes(visit.hotspot_start_time) >= minutes(after.hotspot_end_time))) continue;
-      parts.set(Number(before.route_hotspot_ID), 'before-lunch');
-      parts.set(Number(after.route_hotspot_ID), 'after-lunch');
+
+      // Smart Add can arrive at a named lunch waypoint before the break starts.
+      const arrival = isBreak(preceding) && !preceding.via_location_name &&
+        minutes(preceding.hotspot_end_time) === lunchStart ? rows[i - 2] : preceding;
+      const named = arrival && travel(arrival) && Number(arrival.allow_via_route) === 1 &&
+        Number(arrival.hotspot_ID ?? 0) === 0 && savedLunchVenue(arrival.via_location_name);
+      const before = named ? arrival : preceding;
+      const arrivalTime = minutes(before.hotspot_end_time);
+      const expectedArrival = named && arrival !== preceding ? minutes(preceding.hotspot_start_time) : lunchStart;
+      const start = minutes(before.hotspot_start_time);
+      if (start < 0 || start >= arrivalTime || arrivalTime !== expectedArrival || arrivalTime > lunchStart ||
+          (!named && (!toHotspot(before) || Number(before.hotspot_ID) !== Number(after.hotspot_ID)))) continue;
+      const venue = named ? named.name.replace(/^Lunch at /, '') : undefined;
+      parts.set(Number(before.route_hotspot_ID), { side: 'before-lunch', venue });
+      parts.set(Number(after.route_hotspot_ID), { side: 'after-lunch', venue });
     }
     return parts;
   }
@@ -3517,20 +3531,21 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
           }
 
           const sightseeingLunchPart = sightseeingLunchParts.get(Number(rh.route_hotspot_ID));
-          if (sightseeingLunchPart && master?.hotspot_name?.trim()) {
+          const target = master?.hotspot_name?.trim();
+          if (sightseeingLunchPart && (target || (sightseeingLunchPart.side === 'before-lunch' && sightseeingLunchPart.venue))) {
             const semantic = travelSegmentSemantics.get(rh.route_hotspot_ID);
-            const target = master.hotspot_name.trim();
-            const lunchStop = `Lunch stop (en route to ${target})`;
-            const from = sightseeingLunchPart === 'after-lunch' ? lunchStop :
-              (semantic?.from || previousStopName || transferSourceName);
-            const to = sightseeingLunchPart === 'before-lunch' ? lunchStop : target;
+            const lunchStop = sightseeingLunchPart.venue ?? `Lunch stop (en route to ${target})`;
+            const from = sightseeingLunchPart.side === 'after-lunch' ? lunchStop :
+              ((sightseeingLunchPart.venue ? previousStopName : semantic?.from) || previousStopName || transferSourceName);
+            const to = sightseeingLunchPart.side === 'before-lunch' ? lunchStop : target!;
             const travelSegment = {
               type: 'travel' as const, from, to, fromName: from, toName: to,
               displayFromName: from, displayToName: to,
               text: `Travelling from ${from} to ${to}`,
               timeRange: this.orderedTimeRange(startTimeText, endTimeText),
               distance: travelDistance, duration: this.formatDuration(travelDuration),
-              note: 'Split distance is a planning estimate; actual route may vary',
+              note: sightseeingLunchPart.venue ? 'This may vary due to traffic conditions' :
+                'Split distance is a planning estimate; actual route may vary',
               isConflict: false, conflictReason: null,
             };
             // Never remeasure either part as the full source-to-hotspot leg.
