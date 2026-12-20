@@ -1671,7 +1671,9 @@ private getGuideSlotLabel(slotId: number): string {
         if (!hotelsRequired) return { searchRunId: null };
         const result = await this.rebuildEditedHotels(child.quoteId, actor);
         const groups = result.response.hotelSelectionState ?? [];
-        if (!groups.some(group => group.selectionStatus === 'SELECTED')) {
+        const pricedGroups = groups.filter(group => group.selectionStatus === 'SELECTED' && Number(group.totalAmount) > 0)
+          .map(group => group.groupType);
+        if (!pricedGroups.length) {
           const missingDates = groups.map(group => group.routes
             .filter(route => route.selectionStatus !== 'SELECTED').map(route => route.routeDate).filter(Boolean))
             .filter(dates => dates.length).sort((a, b) => a.length - b.length)[0];
@@ -1679,7 +1681,7 @@ private getGuideSlotLabel(slotId: number): string {
             ? `No complete hotel rate was available for the revised stay. The closest hotel option was missing ${missingDates.join(', ')}.`
             : 'Edit returned no priced hotel options for the revised stay.');
         }
-        return { searchRunId: result.searchRunId };
+        return { searchRunId: result.searchRunId, pricedGroups };
       },
       price: async (child, hotelsRequired) => {
         const details = await this.itineraryDetails.getItineraryDetails(child.quoteId);

@@ -7,7 +7,7 @@ import { ItineraryVehiclesEngine } from '../engines/itinerary-vehicles.engine';
 import { RouteEngineService } from '../engines/route-engine.service';
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import type { ElasticDraft } from './elastic-contract';
-import { NightPlanner, type NightEvaluation } from './elastic-night';
+import { NightHotelRouteConflict, NightPlanner, type NightEvaluation } from './elastic-night';
 import {
   canMovePlanningDeparture, chooseNightRoutes, measureNightDay, measureSavedNightEndpoints,
   nextNightDate, nightDate, planSavedNightEndpoints, savedNightDay,
@@ -216,7 +216,7 @@ export class ElasticNightPlannerService extends NightPlanner {
           row.status === 1 && !row.deleted && !locked.has(row.hotspot_ID))
           .sort((a, b) => a.hotspot_order - b.hotspot_order).map(row => row.hotspot_ID);
         const result = await measureNightDay({ ...day, fixed }, ids, until);
-        if ('reason' in result) throw blocked(
+        if ('reason' in result) throw new NightHotelRouteConflict(
           `Day ${day.day} (${day.date}) · ${[saved?.reason, result.reason].filter(Boolean).join(' ')}`,
         );
         changes.set(i, result);
@@ -231,9 +231,9 @@ export class ElasticNightPlannerService extends NightPlanner {
           return edit ? { ...row, ...edit.data } : row;
         }) : rows.timeline;
         const verified = changed && !('reason' in changed) ? showElasticDay(changed) : savedNightDay(day, { ...rows, timeline });
-        if (!verified) throw blocked(`Day ${day.day} (${day.date}) · The saved arrival and travel times could not be verified.`);
+        if (!verified) throw new NightHotelRouteConflict(`Day ${day.day} (${day.date}) · The saved arrival and travel times could not be verified.`);
         if (lastArrival !== undefined && 1440 + verified.start - lastArrival < rest) {
-          throw blocked(`Day ${day.day} (${day.date}) · The hotel arrival and pickup leave less than ${rest} minutes of overnight driver rest.`);
+          throw new NightHotelRouteConflict(`Day ${day.day} (${day.date}) · The hotel arrival and pickup leave less than ${rest} minutes of overnight driver rest.`);
         }
         lastArrival = verified.arrival;
         if (endpointEdits.length) {
