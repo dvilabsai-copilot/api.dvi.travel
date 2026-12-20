@@ -150,6 +150,7 @@ export class ElasticNightPlannerService extends NightPlanner {
     if (revisedSource) previous[previous.length - 1] = revisedSource;
     const localDay = showElasticDay(local);
     const finalDay = showElasticDay(final);
+    const pendingAdmissions = redistributed?.pending.map(place => ({ id: place.id, name: place.name, date: localDay.date }));
     if (!restFits(previous.at(-1)!.arrival, localDay.start) || !restFits(localDay.arrival, finalDay.start)) {
       throw blocked('The revised dates do not leave the required rest before pickup or departure.');
     }
@@ -250,7 +251,10 @@ export class ElasticNightPlannerService extends NightPlanner {
         const ids = rows.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.item_type === 4 &&
           row.status === 1 && !row.deleted && !locked.has(row.hotspot_ID))
           .sort((a, b) => a.hotspot_order - b.hotspot_order).map(row => row.hotspot_ID);
-        const result = await measureNightDay({ ...day, fixed }, ids, until);
+        // The approved planning preview already disclosed these saved visits and dates.
+        // Hotel changes still require a fresh fit, including opening hours and road evidence.
+        const pending = pendingAdmissions?.filter(visit => visit.date === day.date && ids.includes(visit.id));
+        const result = await measureNightDay({ ...day, fixed }, ids, until, new Set(pending?.map(visit => visit.id)));
         if ('reason' in result) throw new NightHotelRouteConflict(
           `Day ${day.day} (${day.date}) · ${[saved?.reason, result.reason].filter(Boolean).join(' ')}`,
         );
@@ -345,7 +349,7 @@ export class ElasticNightPlannerService extends NightPlanner {
           movedVisits: redistributed.moved.map(id => ({
             id, name: localDay.stops.find(stop => stop.id === id)!.name, fromDay: source.day, toDay: localDay.day,
           })),
-          pendingAdmissions: redistributed.pending.map(place => ({ id: place.id, name: place.name, date: localDay.date })),
+          pendingAdmissions,
         }) },
     };
   }

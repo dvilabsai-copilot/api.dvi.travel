@@ -213,10 +213,6 @@ export async function applyNightEdit(
     if ('reason' in prepared) throw new ConflictException(prepared.reason);
     if (prepared.fingerprint !== request.fingerprint ||
         approvalHash(prepared.offer.routePlan) !== approvalHash(request.routePlan)) throw stale();
-    if (prepared.offer.pendingAdmissions?.length) {
-      const names = prepared.offer.pendingAdmissions.map(visit => visit.name).join(', ');
-      throw new ConflictException(`Confirm admission for ${names} before applying the extra night.`);
-    }
     const revision = await getRevisionSaveState(tx, scope.planId);
     const child = await createPendingItineraryRevision(tx, scope.planId, revision, scope.actor,
       ['One additional night approved in Smart Add'], requestHash, edit.freeze);

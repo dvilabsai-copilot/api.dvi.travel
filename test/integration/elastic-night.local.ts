@@ -93,7 +93,9 @@ for (const withHotels of [false, true]) test(
       return {
         unchangedDays: 1,
         offer: { days, nights: 2, from: '2099-02-01', oldEnd: '2099-02-02', newEnd: '2099-02-03',
-          expiresAt: expiry.toISOString() },
+          expiresAt: expiry.toISOString(),
+          ...(withHotels && { pendingAdmissions: [{ id: fixture.places[4], name: 'Visit 0', date: '2099-02-02' }] }),
+        },
         async reconcile(tx, child) {
           const saved = await tx.dvi_itinerary_plan_details.findUniqueOrThrow({ where: { itinerary_plan_ID: child.planId } });
           const group = saved.selected_hotel_group_type;
@@ -150,6 +152,8 @@ for (const withHotels of [false, true]) test(
   const result = await evaluate();
   assert.ok('fingerprint' in result, 'reason' in result ? result.reason : 'Missing preview fingerprint');
   assert.equal(result.maps?.length, 1);
+  assert.deepEqual(result.pendingAdmissions, withHotels
+    ? [{ id: fixture.places[4], name: 'Visit 0', date: '2099-02-02' }] : undefined);
   assert.ok(result.routePlan);
   assert.equal("after" in result, false);
   mapFailure = true;
