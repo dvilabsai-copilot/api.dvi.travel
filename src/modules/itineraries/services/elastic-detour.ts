@@ -1,5 +1,5 @@
 import type { ElasticDetourDetails } from './elastic-contract';
-import { dailyRoadEligibility, illustrateSavedInsertion, measureSavedInsertion } from './daily-optimization-scheduler';
+import { dailyRoadEligibility, measureSavedInsertion, timeSavedInsertion } from './daily-optimization-scheduler';
 import type { DraftRoadContext, SavedDay } from './daily-optimization.types';
 import { fixedOpeningGap, wallClock } from './elastic-option-evidence';
 import { elasticDayVariant, type ElasticBounds } from './elastic-policy';
@@ -17,7 +17,7 @@ type Slot = Pick<ElasticDetourDetails, 'windows'> & {
   entranceId: number; duration: number | null; requestable: boolean; reason: string;
 };
 
-/** An explanatory replay in saved stop order. It never becomes a reviewable option. */
+/** A display-only check of the measured insertion between surrounding saved stops. */
 export function explainElasticDetour(venueId: number, name: string, day: SavedDay, slot: Slot,
   target: { context: DraftRoadContext; bounds: ElasticBounds } | undefined, reason: string): StoredElasticDetour {
   const { routeId, date } = day;
@@ -45,17 +45,25 @@ export function explainElasticDetour(venueId: number, name: string, day: SavedDa
   const [from, position, to] = attempt.path.slice(attempt.index, attempt.index + 3).map(ref => points.get(ref));
   if (!from?.point || !position?.point || !to?.point) return evidence;
   evidence.points = [from.point, position.point, to.point];
-  const rows = illustrateSavedInsertion(manual, attempt.path);
-  const visit = rows?.find(row => row.kind === 'Visit' && row.hotspotId === slot.entranceId);
+  const timing = timeSavedInsertion(manual, slot.entranceId, attempt);
+  const conflicts: NonNullable<ElasticDetourDetails['insertion']>['conflicts'] = [];
+  if (timing?.openingConflict) {
+    const lastClosing = Math.max(...slot.windows.map(window => window.end));
+    const reason = timing.start >= lastClosing
+      ? `Reaches the hotspot at ${wallClock(timing.start)}, after it closes at ${wallClock(lastClosing)}.`
+      : `The full ${slot.duration}-minute visit does not fit an allowed opening window.`;
+    conflicts.push({ name, start: timing.start, end: timing.end, reason });
+  }
+  if (timing?.nextDue != null && timing.nextArrival > timing.nextDue) {
+    const late = timing.nextArrival - timing.nextDue;
+    const deadline = timing.nextIsDestination ? 'arrival target' : 'saved time';
+    conflicts.push({ name: to.name, start: timing.nextArrival, end: timing.nextArrival,
+      reason: `Would reach this stop ${late} min after its ${wallClock(timing.nextDue)} ${deadline}.` });
+  }
   details.insertion = {
     from: from.name, to: to.name, minutes: attempt.minutes, km: Math.round(attempt.km * 10) / 10,
-    ...(visit && { visit: { start: visit.start, end: visit.end } }),
-    conflicts: rows?.flatMap(row => row.conflict ? [{
-      name: row.name, start: row.start, end: row.end,
-      reason: row.hotspotId === slot.entranceId && row.conflict === 'No valid visit window'
-        ? `A ${slot.duration}-minute visit at ${wallClock(row.start)}–${wallClock(row.end)} does not fit the allowed window.`
-        : row.conflict === 'No valid visit window' ? 'This visit falls outside its allowed opening window.' : row.conflict,
-    }] : []) ?? [],
+    ...(timing && { visit: { start: timing.start, end: timing.end } }),
+    conflicts,
   };
   return evidence;
 }
