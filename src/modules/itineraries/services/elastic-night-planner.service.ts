@@ -169,16 +169,11 @@ export class ElasticNightPlannerService extends NightPlanner {
         proposed: validation.proposed!, policy: validation.policy, warnings: validation.warnings }));
       const rebuilt = await planApprovedHotspotRebuild(db, planRow, actor, schedule, rows);
       for (const item of rebuilt.timeline.filter(row => row.item_type === 4 && row.status === 1 && !row.deleted)) {
-        if (request.includes(venueKey(item.hotspot_ID))) {
-          item.hotspot_plan_own_way = 1;
-          item.selection_source = 'elastic-manual';
-          item.selection_reason = 'Requested visit verified on the revised itinerary.';
-        } else {
-          const original = departureVisits.find(row => row.hotspot_ID === item.hotspot_ID);
-          if (!original) throw blocked('A saved visit could not be matched when building the revised dates.');
-          item.selection_source = original.selection_source;
-          item.selection_reason = original.selection_reason;
-        }
+        if (request.includes(venueKey(item.hotspot_ID))) continue;
+        const original = departureVisits.find(row => row.hotspot_ID === item.hotspot_ID);
+        if (!original) throw blocked('A saved visit could not be matched when building the revised dates.');
+        item.selection_source = original.selection_source;
+        item.selection_reason = original.selection_reason;
       }
       await persistApprovedHotspotRebuild(db, child.planId, touched, rebuilt);
       return savedDepartureId;
@@ -220,10 +215,11 @@ export class ElasticNightPlannerService extends NightPlanner {
         if (!changed || 'reason' in changed) continue;
         const schedule = [{ day: changed.context.day, proposed: changed.validation.proposed!,
           policy: changed.validation.policy, warnings: changed.validation.warnings }];
-        const rebuilt = await planApprovedHotspotRebuild(db, planRow, actor, schedule, rows);
+        const dayRows = await readApprovedRebuildRows(db, child.planId, [day.routeId]);
+        const rebuilt = await planApprovedHotspotRebuild(db, planRow, actor, schedule, dayRows);
         for (const item of rebuilt.timeline.filter(row => row.item_type === 4 && row.status === 1 && !row.deleted)) {
-          const prior = rows.timeline.find(row => row.itinerary_route_ID === day.routeId && row.item_type === 4 &&
-            row.status === 1 && !row.deleted && row.hotspot_ID === item.hotspot_ID);
+          const prior = dayRows.timeline.find(row => row.item_type === 4 && row.status === 1 &&
+            !row.deleted && row.hotspot_ID === item.hotspot_ID);
           if (!prior) throw blocked('A saved visit could not be matched after the hotel rebuild.');
           item.hotspot_plan_own_way = prior.hotspot_plan_own_way;
           item.selection_source = prior.selection_source;
@@ -232,6 +228,17 @@ export class ElasticNightPlannerService extends NightPlanner {
         await persistApprovedHotspotRebuild(db, child.planId, [day.routeId], rebuilt);
         await db.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: day.routeId },
           data: { no_of_km: verified.roadKm.toFixed(2) } });
+      }
+      // Protect the new requests once the last route recheck against the selected hotels is complete.
+      const requestedIds = [...local.selected, ...final.selected].filter(id => request.includes(venueKey(id)));
+      if (requestedIds.length) {
+        const marked = await db.dvi_itinerary_route_hotspot_details.updateMany({
+          where: { itinerary_plan_ID: child.planId, itinerary_route_ID: { in: routeIds.slice(-2) },
+            hotspot_ID: { in: requestedIds }, item_type: 4, ...active },
+          data: { hotspot_plan_own_way: 1, selection_source: 'elastic-manual',
+            selection_reason: 'Requested visit verified on the revised itinerary.' },
+        });
+        if (marked.count !== request.length) throw blocked('The rebuilt routes did not preserve every requested visit.');
       }
       const touched = routeIds;
       const vehicleTypes = [...new Set(state.fleet.vehicles.filter(row => row.status === 1 && !row.deleted)
