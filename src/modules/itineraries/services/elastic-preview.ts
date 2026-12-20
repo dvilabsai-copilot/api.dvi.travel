@@ -491,46 +491,61 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     }
   }
 
-  const earlier = prepared.contextsByRoute.get(scope.routeId);
-  if (earlier && !includesEveryone() && result.coverage === 'complete' && !prepared.withdrawn.length && requested.length) {
-    const { day } = earlier.context;
+  const anchor = prepared.contextsByRoute.get(scope.routeId);
+  if (anchor && result.coverage === 'complete' && !prepared.withdrawn.length && requested.length) {
+    const { day } = anchor.context;
     const hours = draft.hours?.find(item => item.routeId === scope.routeId);
-    const start = hours?.start ?? Math.max(earlier.bounds.earliest, day.start - 60);
+    const earlierStart = hours?.start ?? Math.max(anchor.bounds.earliest, day.start - 60);
     const cutoff = hours?.cutoff ?? day.deadline;
+    const alreadyFitsAtSavedHours = options.some(({ option }) => !option.omitted.length &&
+      option.status !== 'provisional' && !option.timeChanges.length && !option.legacyRetiming);
+    const timings = [
+      ...(!includesEveryone() && earlierStart < day.start && earlierStart >= anchor.bounds.earliest &&
+        cutoff >= day.deadline && cutoff <= anchor.bounds.latest ? [{ start: earlierStart, cutoff }] : []),
+      ...(!alreadyFitsAtSavedHours && (hours?.start == null || hours.start === day.start) &&
+        cutoff === day.deadline ? [{ start: day.start, cutoff: day.deadline }] : []),
+    ];
     const available = requested.flatMap(visit => visit.entrances.has(day.routeId) ? [visit.entrances.get(day.routeId)!] : []);
     const visits = retimableLegacyVisits(stay, day.routeId).filter(control =>
       !draft.declinedRetimings?.some(item => item.routeId === day.routeId && item.rowId === control.rowId));
     // The fallback rebuilds only the selected day. Leave any independently managed visit to the regular solver.
-    if (visits.length && available.length === requested.length && day.saved.stops.every(stop => stop.kind !== 'visit') &&
-      start < day.start && start >= earlier.bounds.earliest && cutoff >= day.deadline && cutoff <= earlier.bounds.latest) {
-      const search = searchLegacyDay({ context: earlier.context, visits, manual: available, start, cutoff,
-        maxKm: stay.policy.rules.maxKm, deadline, maxChecks: input.deeper ? 25_000 : 12_000, keepAll: !!draft.keepAll,
-        accepts: part => prepared.accept([part]), inOrder: order => {
-          const ranks = order.map(id => draft.order?.indexOf(venueKey(id)) ?? -1).filter(rank => rank >= 0);
-          return ranks.every((rank, index) => !index || rank >= ranks[index - 1]);
-        },
-      });
-      result.checks.states += search.checks;
-      if (search.limited) result.coverage = 'limited';
-      if (search.best) {
-        const { part, retime, remove, arrival } = search.best;
-        const legacyRetimings = retime.map(row => measuredLegacyRetiming(part, { routeId: day.routeId, rowId: row.rowId }, row.id)!);
-        const removed = remove.map(row => {
-          const stop = day.fixed.find(visit => visit.id === row.id)!;
-          const venue = day.candidates.find(candidate => candidate.id === row.id)!;
-          return { rowId: row.rowId, venueId: venueKey(row.id), routeId: day.routeId, source: 'legacy' as const,
-            name: stop.name, oldStart: stop.start, oldEnd: stop.end,
-            reason: admissionUnconfirmed(venue) ? 'Admission needs separate confirmation.' :
-              'Leaving this visit out allows the requested stops to fit with the required arrival margin.',
-          };
+    if (visits.length && available.length === requested.length && day.saved.stops.every(stop => stop.kind !== 'visit')) {
+      let limited = false;
+      const initialOptionCount = options.length;
+      for (const { start, cutoff } of timings) {
+        const search = searchLegacyDay({ context: anchor.context, visits, manual: available, start, cutoff,
+          maxKm: stay.policy.rules.maxKm, deadline, maxChecks: input.deeper ? 25_000 : 12_000, keepAll: !!draft.keepAll,
+          accepts: part => prepared.accept([part]), inOrder: order => {
+            const ranks = order.map(id => draft.order?.indexOf(venueKey(id)) ?? -1).filter(rank => rank >= 0);
+            return ranks.every((rank, index) => !index || rank >= ranks[index - 1]);
+          },
         });
-        const required: ElasticBoundary[] = cutoff > day.deadline ? ['EARLY_START', 'LATE_RETURN'] : ['EARLY_START'];
-        options.push({ option: { optionId: randomUUID(), status: 'needs_consent', included: requested.map(visit => visit.venueId),
-          omitted: [], moves: [], removed, legacyRetimings, evidenceCodes: ['KEEP_ALL_MANUAL', 'BOUNDARY_CHANGE', 'LEGACY_DAY_CHANGE'],
-          timeChanges: [{ routeId: day.routeId, oldStart: day.start, newStart: start, oldArrival: day.saved.arrival,
-            newArrival: arrival, oldCutoff: day.deadline, newCutoff: cutoff, required }], days: [showElasticDay(part)],
-        }, parts: [part] });
+        result.checks.states += search.checks;
+        limited ||= !!search.limited;
+        if (search.best) {
+          const { part, retime, remove, arrival } = search.best;
+          const legacyRetimings = retime.map(row => measuredLegacyRetiming(part, { routeId: day.routeId, rowId: row.rowId }, row.id)!);
+          const removed = remove.map(row => {
+            const stop = day.fixed.find(visit => visit.id === row.id)!;
+            const venue = day.candidates.find(candidate => candidate.id === row.id)!;
+            return { rowId: row.rowId, venueId: venueKey(row.id), routeId: day.routeId, source: 'legacy' as const,
+              name: stop.name, oldStart: stop.start, oldEnd: stop.end,
+              reason: admissionUnconfirmed(venue) ? 'Admission needs separate confirmation.' :
+                'Leaving this visit out allows the requested stops to fit with the required arrival margin.',
+            };
+          });
+          const required: ElasticBoundary[] = [];
+          if (start < day.start) required.push('EARLY_START');
+          if (cutoff > day.deadline) required.push('LATE_RETURN');
+          options.push({ option: { optionId: randomUUID(), status: 'needs_consent', included: requested.map(visit => visit.venueId),
+            omitted: [], moves: [], removed, legacyRetimings, evidenceCodes: ['KEEP_ALL_MANUAL', 'LEGACY_DAY_CHANGE',
+              ...(required.length ? ['BOUNDARY_CHANGE'] : [])],
+            timeChanges: required.length ? [{ routeId: day.routeId, oldStart: day.start, newStart: start, oldArrival: day.saved.arrival,
+              newArrival: arrival, oldCutoff: day.deadline, newCutoff: cutoff, required }] : [], days: [showElasticDay(part)],
+          }, parts: [part] });
+        }
       }
+      if (limited && options.length === initialOptionCount) result.coverage = 'limited';
     }
   }
 

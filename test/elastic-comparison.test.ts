@@ -32,6 +32,17 @@ test('missing data and provisional candidates do not grant a reviewable option',
   assert.equal(cards[1].state, 'unverified');
 });
 
+test('moving and removing saved stops can be offered under Current hours without changing the day boundaries', () => {
+  const retimings = [{ routeId: 1, rowId: 4, name: 'Echo Point', oldStart: 949, oldEnd: 994, start: 918, end: 963 }];
+  const removed = [{ routeId: 1, rowId: 5, venueId: 6, source: 'legacy' as const, reason: 'Admission needs confirmation.' }];
+  const current = { ...option('same-hours'), status: 'needs_consent' as const, legacyRetimings: retimings, removed };
+  const earlier = { ...current, optionId: 'earlier', timeChanges: [timing] };
+  const cards = elasticComparisonCards({ options: [current, earlier], recommendedOptionId: current.optionId,
+    coverage: 'complete', reasons: [] });
+  assert.deepEqual(cards.slice(0, 2).map(card => [card.state, card.preferredOptionId]),
+    [['available', 'same-hours'], ['available', 'earlier']]);
+});
+
 test('quick-pick accepts only a bounded count and an existing preview proof', () => {
   const proof = { version: 0, stateHash: 'a'.repeat(64), mode: 'day', count: 5 };
   assert.deepEqual(parseElasticQuickPick(proof), proof);
