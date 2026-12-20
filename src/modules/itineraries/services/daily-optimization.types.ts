@@ -32,7 +32,7 @@ export type Candidate = {
 };
 export type EligibleStop = Candidate & { legs: number[]; detourMinutes: number; detourKm: number };
 export type FixedStop = { ref: string; id: number; name: string; start: number; end: number };
-export type SavedStop = { ref: string; name: string; kind: 'visit' | 'via' | 'fixed'; start: number | null; end: number | null };
+export type SavedStop = { ref: string; name: string; kind: 'visit' | 'via' | 'fixed' | 'lunch'; start: number | null; end: number | null };
 export type SavedDay = {
   quoteId: string;
   routeId: number;
@@ -46,6 +46,7 @@ export type SavedDay = {
   departureKind: 'flight' | 'train' | 'road' | null;
   departure: number | null;
   lunch: boolean;
+  lunchStop?: RoutePoint;
   vehicle: 'active' | 'standby' | 'own' | 'unavailable';
   sightseeingAllowed: boolean;
   points: RoutePoint[];

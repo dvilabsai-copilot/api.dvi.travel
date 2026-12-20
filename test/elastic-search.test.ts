@@ -6,6 +6,7 @@ import { capacityBlocker, longestOpenGap } from '../src/modules/itineraries/serv
 import { dailyRoadEligibility } from '../src/modules/itineraries/services/daily-optimization-scheduler';
 import type { DraftRoads, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 import { changesPolicy } from '../src/modules/itineraries/services/smart-arrangement';
+import { lunchVenueCandidates } from '../src/modules/itineraries/services/en-route-lunch';
 
 const auto = (venueId: number, priority: number, routeId = 22, routes = [22]): ElasticVisit => ({
   venueId, source: 'auto', rowId: 100 + venueId, routeId, priority, entrances: new Map(routes.map(route => [route, venueId])),
@@ -158,6 +159,46 @@ function dayAndRoads(): { day: SavedDay; roads: NonNullable<DraftRoads> } {
     points.map((__, j): [number, number] => i === j ? [0, 0] : [10, 5])) };
   return { day, roads };
 }
+
+test('Smart Add routes both sides of a full lunch break before dropping a requested visit', () => {
+  const { day } = dayAndRoads();
+  day.start = 600;
+  day.deadline = 1200;
+  day.points[0].point = { lat: 9.93, lon: 76.27 };
+  day.points[3].point = { lat: 10.07, lon: 77.06 };
+  day.candidates[0].duration = 60;
+  day.candidates[0].windows = [{ start: 600, end: 720 }];
+  day.candidates[1].duration = 20;
+  day.candidates[1].windows = [{ start: 480, end: 1020 }];
+  day.saved.stops = [];
+  const [lunch] = lunchVenueCandidates(day);
+  const roads: NonNullable<DraftRoads> = {
+    refs: ['start', 'h1', 'h2', 'end', lunch.ref],
+    matrix: [
+      [[0, 0], [5, 3.6], [145, 125.7], [137, 120], [54, 53]],
+      [[5, 3.6], [0, 0], [150, 129.2], [141, 123.6], [58, 56.6]],
+      [[145, 125.7], [150, 129.2], [0, 0], [9, 5.9], [99, 81.5]],
+      [[137, 120], [141, 123.6], [9, 5.9], [0, 0], [95, 75]],
+      [[54, 53], [58, 56.6], [99, 81.5], [95, 75], [0, 0]],
+    ],
+  };
+  const run = (ids: number[], maxKm = 450) => {
+    const context = dailyRoadEligibility(day, roads, undefined, false, true, true, new Set(ids));
+    return elasticAtBounds(context, day, ids, ids, ids, { earliest: 600, latest: 1200 }, maxKm, true, Infinity);
+  };
+  const result = run([1, 2]);
+  assert.equal(result.status, 'fit');
+  if (result.status !== 'fit') return;
+  assert.deepEqual(result.value.data.validation.proposed!.stops.map(stop => [stop.kind, stop.start, stop.end]),
+    [['visit', 612, 672], ['lunch', 780, 825], ['visit', 964, 984], ['end', 1012, 1012]]);
+  const ordinary = run([1]);
+  assert.ok(ordinary.status === 'fit' && !ordinary.value.data.context.day.lunchStop);
+  assert.equal(run([1, 2], 145).status, 'no_fit');
+  roads.matrix[1][4] = null;
+  assert.equal(run([1, 2]).status, 'no_fit');
+  roads.matrix[1][4] = [100, 56.6];
+  assert.equal(run([1, 2]).status, 'no_fit');
+});
 
 test('an omission reports only the open gap left by driving, visits and lunch', () => {
   const day = { day: 1, routeId: 22, start: 540, target: 700, lunch: { start: 630, end: 660 },

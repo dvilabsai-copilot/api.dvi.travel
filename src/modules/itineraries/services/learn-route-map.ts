@@ -11,10 +11,11 @@ import { savedRoadShapes, tripPoint, type RoutedLeg } from './trip-advisor-road'
 import type { SelectionResult } from './hotspot-selection-evidence';
 import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
 import { hotelDriveAfterWait } from '../engines/helpers/timeline-hotel-wait-display';
-import { LUNCH_LABEL } from '../engines/helpers/timeline-lunch-policy';
+import { LUNCH_LABEL, LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
+import { savedLunchVenue } from './en-route-lunch';
 
 type Row = RebuildRows['timeline'][number];
-type Stop = { kind: 'start' | 'end' | 'visit' | 'via'; name: string; point: SavedDay['points'][number]['point'];
+type Stop = { kind: 'start' | 'end' | 'visit' | 'via' | 'lunch'; name: string; point: SavedDay['points'][number]['point'];
   hotspotId: number | null; start: number | null; end: number | null; manual?: boolean;
   incoming: { start: number | null; end: number | null; km: number | null } | null };
 const minutes = (value: Date | string | null) => value == null ? null : Math.floor(approvedWallClock(value));
@@ -60,8 +61,11 @@ export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias
     const end = minutes(row.hotspot_end_time);
     if (row.allow_via_route && !row.allow_break_hours) {
       const via = day.vias.find(p => p.name.toLowerCase() === row.via_location_name?.trim().toLowerCase());
-      stops.push({ kind: 'via', name: row.via_location_name || 'Via', point: via?.point ?? null,
-        hotspotId: null, start: end, end, incoming: incoming(row) });
+      const lunch = !via && savedLunchVenue(row.via_location_name);
+      stops.push(lunch ? { kind: 'lunch', name: lunch.name, point: lunch.point,
+        hotspotId: null, start: LUNCH_START_SECONDS / 60, end: LUNCH_END_SECONDS / 60, incoming: incoming(row) } :
+        { kind: 'via', name: row.via_location_name || 'Via', point: via?.point ?? null,
+          hotspotId: null, start: end, end, incoming: incoming(row) });
       drive = undefined;
     } else if (row.item_type === 3 && !row.allow_break_hours) {
       drive = row;

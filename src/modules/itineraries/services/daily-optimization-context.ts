@@ -13,6 +13,8 @@ import { approvedVenueRestrictions, type VenueRestrictions } from './destination
 import { excludedSightseeingFixtures, reviewedSightseeingVenue, sightseeingDisplayName } from './sightseeing-venue-identity';
 import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
 import { isSavedCityVia, recoverSavedViaStops } from './saved-via-evidence';
+import { LUNCH_LABEL, LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
+import { savedLunchVenue } from './en-route-lunch';
 import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
 const active = { status: 1, deleted: 0 };
@@ -374,18 +376,30 @@ export class DailyOptimizationContextService {
     }
     const savedStops: SavedStop[] = [];
     const viaMarkers = new Set<string>();
+    let lunchStop: RoutePoint | undefined;
     for (const row of rows) {
       const via = routeVias.find(item => key(item.name) === key(row.via_location_name) && !viaMarkers.has(item.ref));
       if (via && row.allow_via_route === 1) {
         viaMarkers.add(via.ref);
         savedStops.push({ ref: via.ref, name: via.name, kind: 'via', start: clock(row.hotspot_end_time), end: clock(row.hotspot_end_time) });
       }
+      if (!lunchStop && facts.lunch && row.item_type === 3 && row.allow_via_route === 1 && !row.allow_break_hours) {
+        const venue = savedLunchVenue(row.via_location_name);
+        const start = LUNCH_START_SECONDS / 60, end = LUNCH_END_SECONDS / 60;
+        if (venue && (clock(row.hotspot_end_time) ?? Infinity) <= start &&
+            rows.some(item => item.item_type === 3 && item.allow_break_hours === 1 && item.via_location_name === LUNCH_LABEL &&
+              clock(item.hotspot_start_time) === start && clock(item.hotspot_end_time) === end)) {
+          lunchStop = venue;
+          points.push(venue);
+          savedStops.push({ ref: venue.ref, name: venue.name, kind: 'lunch', start, end });
+        }
+      }
       if (row.item_type === 4 && row.hotspot_ID > 0) {
         savedStops.push({ ref: venueRef(row.hotspot_ID), name: nameFor(row.hotspot_ID),
           kind: (preserveSavedVisits ? fixedIds.has(row.hotspot_ID) : row.hotspot_plan_own_way === 1) ? 'fixed' : 'visit', start: clock(row.hotspot_start_time), end: clock(row.hotspot_end_time) });
       }
     }
-    const savedVisitEvidence = new Set(savedStops.filter(stop => stop.kind !== 'via'));
+    const savedVisitEvidence = new Set(savedStops.filter(stop => stop.kind === 'visit' || stop.kind === 'fixed'));
     for (const stop of fixed) {
       if (!savedStops.some(item => item.ref === stop.ref && item.start !== null && item.end !== null && item.start <= stop.start && item.end >= stop.end)) {
         const after = savedStops.findIndex(item => item.start !== null && item.start > stop.start);
@@ -411,6 +425,7 @@ export class DailyOptimizationContextService {
       departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch), vehicle,
       arrival: number === 1 ? wallClock(context.arrival.time) : null, sightseeingAllowed: !houseboat,
       points, vias: routeVias, fixed, candidates: inventory, approved, blockers, warnings,
+      ...(lunchStop && { lunchStop }),
       ...(skippedBeforeRouting && {skippedBeforeRouting}),
       saved: { stops: viaEvidence.stops, ...savedDrive(rows), arrival: clock(rows.filter(row => row.item_type === (facts.departureDay ? 7 : 6)).at(-1)
         ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } }, restrictions);
