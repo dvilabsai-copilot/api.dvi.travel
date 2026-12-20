@@ -1,5 +1,5 @@
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
-import { arrivalPolicy, dailyRoadEligibility, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
+import { admissionUnconfirmed, arrivalPolicy, dailyRoadEligibility, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
 import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-policy';
 import { END, START, venueRef, type SavedDay } from './daily-optimization.types';
 import type { ElasticPreviewDay, NightRoutePlan } from './elastic-contract';
@@ -215,11 +215,43 @@ export async function chooseNightRoutes(
   return { reason };
 }
 
-export async function measureNightDay(day: SavedDay, ids: number[], until: number): Promise<ElasticPart | { reason: string }> {
+export async function redistributeLastHotelVisits(source: SavedDay, extra: SavedDay, local: ElasticPart,
+  savedIds: number[], movableIds: number[], until: number, measure = measureNightDay) {
+  const movable = new Set(movableIds);
+  const candidates = savedIds.filter(id => movable.has(id) && extra.candidates.some(place =>
+    place.id === id && place.membership.length && !place.routingHold && !place.bookedAdmission));
+  // Keep the order within each day and prefer moving the fewest saved visits.
+  const subsets = (from: number, left: number, prefix: number[]): number[][] => {
+    if (!left) return [prefix];
+    return candidates.slice(from, candidates.length - left + 1)
+      .flatMap((id, index) => subsets(from + index + 1, left - 1, [...prefix, id]));
+  };
+  let checked = 0;
+  for (let count = 1; count <= candidates.length; count++) {
+    for (const moved of subsets(0, count, [])) {
+      if (Date.now() >= until || ++checked > 24) return;
+      const remaining = savedIds.filter(id => !moved.includes(id));
+      const order = [...moved, ...local.actual];
+      const added = makeExtraHotelDay(extra, local.context.day.routeId, extra.date, extra.route.to, order);
+      if (!added) continue;
+      const pending = added.candidates.filter(place => moved.includes(place.id) && admissionUnconfirmed(place));
+      const refs = new Set([START, END, ...remaining.map(venueRef)]);
+      const reduced = { ...source, points: source.points.filter(point => refs.has(point.ref)),
+        candidates: source.candidates.filter(place => remaining.includes(place.id)) };
+      const [prior, next] = await Promise.all([
+        measure(reduced, remaining, until), measure(added, order, until, new Set(pending.map(place => place.id))),
+      ]);
+      if (!('reason' in prior) && !('reason' in next)) return { prior, local: next, moved, pending };
+    }
+  }
+}
+
+export async function measureNightDay(day: SavedDay, ids: number[], until: number,
+  pendingAdmissionPreview?: ReadonlySet<number>): Promise<ElasticPart | { reason: string }> {
   const measured = await loadDailyRoadContext(day, true, { smartAdd: true, stayGraph: 'auto', deadlineMs: until });
   if (!measured.roads) return { reason: 'Road travel estimates are unavailable.' };
   const manual = new Set(ids);
-  const context = dailyRoadEligibility(day, measured.roads, undefined, false, true, true, manual);
+  const context = dailyRoadEligibility(day, measured.roads, undefined, false, true, true, manual, pendingAdmissionPreview);
   const validation = validateDailyDraft(context, ids.map(id => ({ id, preference: null })), manual, true);
   const route = validation.proposed;
   if (!route?.road || validation.blockers.length || validation.skipped.length || route.arrival > validation.policy.target ||

@@ -144,7 +144,8 @@ function explainDetourRejection(day: SavedDay, measured: Detour[], limits: { min
 }
 
 export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDetoursFor?: number, manualDetour = false,
-  preserveSavedDetours = false, explainAll = false, manualVenueIds?: ReadonlySet<number>): DraftRoadContext {
+  preserveSavedDetours = false, explainAll = false, manualVenueIds?: ReadonlySet<number>,
+  pendingAdmissionPreview?: ReadonlySet<number>): DraftRoadContext {
   let detour: DraftRoadContext['detour'];
   const travel = lookup(roads);
   const anchors = [START, ...day.vias.map(via => via.ref), END];
@@ -161,7 +162,7 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
     const reason = candidate.venueScheduledElsewhere && !candidate.explicitVenueRepeat ? 'This physical attraction is already on the itinerary.' :
       candidate.routingHold ? 'Venue entrance coordinates need review before routing.' :
       candidate.hours === 'closed' ? 'Closed on this date.' :
-      needsAdmission ? 'The session or admission needs separate confirmation.' :
+      needsAdmission && !pendingAdmissionPreview?.has(candidate.id) ? 'The session or admission needs separate confirmation.' :
       candidate.hours === 'unknown' ? 'Opening hours are unknown.' :
       !candidate.duration ? 'Visit duration is missing.' :
       day.vehicle === 'unavailable' || day.vehicle === 'standby' ? 'No available vehicle for sightseeing.' :
