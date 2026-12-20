@@ -276,7 +276,7 @@ export function measureSavedInsertion(context: DraftRoadContext, selected: numbe
   return { path, ...position };
 }
 
-export function illustrateSavedInsertion(context: DraftRoadContext, path: readonly string[]) {
+function illustrateSavedInsertion(context: DraftRoadContext, path: readonly string[]) {
   const { day, roads } = context;
   const travel = lookup(roads);
   type Row = { kind: string; name: string; start: number; end: number; km: number | null;
@@ -324,6 +324,27 @@ export function illustrateSavedInsertion(context: DraftRoadContext, path: readon
     rows.push({ kind: 'Visit', name: venue.name, start, end: at, km: null, hotspotId: id, openingWindows: original?.windows, conflict });
   }
   return rows;
+}
+
+/** Check only the changed edge, using the saved time at either end. */
+export function timeSavedInsertion(context: DraftRoadContext, selected: number,
+  position: NonNullable<ReturnType<typeof measureSavedInsertion>>) {
+  const { day, roads } = context;
+  const [from, ref, to] = position.path.slice(position.index, position.index + 3);
+  const travel = lookup(roads);
+  const before = travel(from, ref), after = travel(ref, to);
+  const venue = context.eligible.find(item => item.id === selected);
+  const departure = from === START ? day.start : day.saved.stops[position.index - 1]?.end;
+  if (departure == null || !before || !after || !venue?.duration) return;
+  const arrival = timedLeg(before, departure, false, day.lunch).arrive;
+  const slot = visitOptions({ ...venue, duration: venue.duration, preference: undefined, phase: 0 }, arrival, day.lunch)
+    .filter(item => venue.admissionStart === undefined || item.start === venue.admissionStart)
+    .sort((a, b) => a.start - b.start)[0];
+  const start = slot?.start ?? arrival, end = slot?.end ?? start + venue.duration;
+  const nextArrival = timedLeg(after, end, to === END, day.lunch).arrive;
+  const nextSaved = day.saved.stops[position.index];
+  const nextDue = to === END ? arrivalPolicy(day).target : nextSaved?.start;
+  return { start, end, openingConflict: !slot, nextArrival, nextDue, nextIsDestination: to === END };
 }
 
 /** Validate the saved clock times with the same directional legs and lunch policy as proposals. */

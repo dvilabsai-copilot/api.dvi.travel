@@ -52,6 +52,20 @@ test('a rejected insertion keeps the measured road delta and the fixed-visit gap
   assert.equal(missing.details.insertion, undefined);
 });
 
+test('the detour clock starts at the preceding saved visit and never reports upstream disruptions', () => {
+  const { day, roads } = fixture();
+  for (const from of ['start', 'h1']) roads.matrix[roads.refs.indexOf(from)][roads.refs.indexOf('h3')] = [70, 40];
+  const slot = { entranceId: 3, requestable: true, reason: '', duration: 30, windows: [{ start: 540, end: 650 }] };
+  day.candidates[2] = { ...day.candidates[2], windows: slot.windows };
+  const context = dailyRoadEligibility(day, roads, undefined, false, true);
+  const evidence = explainElasticDetour(3, 'Temple 3', day, slot,
+    { context, bounds: { earliest: day.start, latest: day.deadline } }, 'No fit');
+  assert.equal(evidence.details.insertion?.from, 'h2');
+  assert.ok(evidence.details.insertion!.visit!.start > day.saved.stops[1].end!);
+  assert.deepEqual(evidence.details.insertion?.conflicts.map(conflict => conflict.name), ['Temple 3']);
+  assert.match(evidence.details.insertion!.conflicts[0].reason, /after it closes at 10:50/);
+});
+
 test('Smart Add keeps a saved over-limit stop in order and still rejects a new over-limit stop', async t => {
   const { day, roads } = fixture();
   t.mock.method(globalThis, 'fetch', async () => Response.json({
