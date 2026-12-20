@@ -4,9 +4,16 @@ import { END, START, venueRef, type SavedDay } from './daily-optimization.types'
 import type { ElasticPreviewDay, NightRoutePlan } from './elastic-contract';
 import { cityKey } from './destination-intelligence.service';
 import { elasticDayVariant, type ElasticPart } from './elastic-policy';
+import { isTerminalLocation } from './same-city-cross-day-optimizer.shared';
+import { venueKey } from './smart-add-remaining';
 
 export const nightDate = (date: Date) => date.toISOString().slice(0, 10);
 export const nextNightDate = (date: Date) => new Date(date.getTime() + 86_400_000);
+
+export function canMovePlanningDeparture(type: number, ...locations: (string | null)[]) {
+  return type !== 2 && locations.every(location =>
+    !isTerminalLocation(location) || /\bair\s*port\b/i.test(location ?? ''));
+}
 
 export function extendedRoutePlan(
   plan: Pick<dvi_itinerary_plan_details, 'trip_start_date_and_time' | 'trip_end_date_and_time' | 'no_of_nights' | 'no_of_days'>,
@@ -78,12 +85,53 @@ export function makeExtraHotelDay(source: SavedDay, routeId: number, date: strin
   const refs = new Set(ids.map(venueRef));
   const points = source.points.filter(point => refs.has(point.ref));
   if (points.length !== ids.length || points.some(point => !point.point)) return null;
+  const { lunchStop: _savedLunch, ...local } = source;
   return elasticDayVariant({
-    ...source, routeId, day: source.day + 1, savedDate: date, date, route: { from: city, to: city },
+    ...local, routeId, day: source.day + 1, savedDate: date, date, route: { from: city, to: city },
     points: [{ ...hotel, ref: START }, ...points, hotel], candidates: source.candidates.filter(place => ids.includes(place.id)),
     arrival: null, departureKind: null, departure: null, approved: [], vias: [], fixed: [], blockers: [], warnings: [],
     saved: { stops: [], arrival: null, scheduledDriveMinutes: null, recordedDriveMinutes: null, recordedKm: null, discrepancies: [] },
   }, 480, 1200);
+}
+
+export async function chooseNightRoutes(
+  extra: SavedDay, departure: SavedDay, departureOrder: number[], requests: number[], city: string, until: number,
+  measure = measureNightDay,
+): Promise<{ local: ElasticPart; final: ElasticPart } | { reason: string }> {
+  const onDay = (day: SavedDay, venue: number) => day.candidates.find(candidate => venueKey(candidate.id) === venue &&
+    candidate.membership.some(member => !member.includes('corridor')) && !candidate.routingHold && !candidate.bookedAdmission);
+  const localRequests: number[] = [];
+  const finalRequests: number[] = [];
+  for (const venue of requests) {
+    const local = onDay(extra, venue);
+    const final = onDay(departure, venue);
+    if (local) localRequests.push(local.id);
+    else if (final) finalRequests.push(final.id);
+    else {
+      const name = extra.candidates.find(place => venueKey(place.id) === venue)?.name ??
+        departure.candidates.find(place => venueKey(place.id) === venue)?.name;
+      return { reason: `${name || 'A requested place'} needs verified location or admission details on the added hotel day or revised departure.` };
+    }
+  }
+  const moveable = departureOrder.filter(id => onDay(extra, venueKey(id))?.id === id);
+  let reason = 'The two revised days could not be measured in time. Check the quote again.';
+  for (let count = 0; count <= moveable.length && Date.now() < until; count++) {
+    const moved = new Set(moveable.slice(0, count));
+    const localOrder = [...moved, ...localRequests];
+    const finalOrder = [...departureOrder.filter(id => !moved.has(id)), ...finalRequests];
+    const added = makeExtraHotelDay(extra, departure.routeId, extra.date, city, localOrder);
+    if (!added) return { reason: 'The selected hotel or a place on the added day needs a verified map pin.' };
+    if (added.vehicle !== 'active' && added.vehicle !== 'own') {
+      return { reason: 'A vehicle or confirmed own transport must be available on the added day.' };
+    }
+    const [local, final] = await Promise.all([
+      measure(added, localOrder, until), measure({ ...departure, day: departure.day + 1 }, finalOrder, until),
+    ]);
+    if ('reason' in local) reason = `Added hotel day ${extra.date} · ${local.reason}`;
+    else if ('reason' in final) reason = `Revised departure ${departure.date} · ${final.reason}`;
+    else return { local, final };
+  }
+  return { reason };
 }
 
 export async function measureNightDay(day: SavedDay, ids: number[], until: number): Promise<ElasticPart | { reason: string }> {
