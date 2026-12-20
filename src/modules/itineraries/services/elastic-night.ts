@@ -11,9 +11,11 @@ import {
 } from './itinerary-revision.service';
 import { elasticDraftId, elasticDraftView, elasticOnly } from './elastic-draft';
 import { elasticHash } from './elastic-preview';
+import { extendedRoutePlan } from './elastic-night-schedule';
 import type {
   ElasticDraft,
   NightConsent,
+  NightHotelAvailability,
   NightOffer,
   NightPreview,
   NightReceipt,
@@ -34,11 +36,12 @@ export type NightEvaluation = {
   // The evidence is included in the approval fingerprint and never returned to the browser.
   complete: (pricing: NightPricing) => PricedNight;
   loadMaps?: () => Promise<NonNullable<NightOffer['maps']>>;
+  hotel?: NightHotelAvailability;
 };
 // Only a complete quote planner may supply this port. A hotel search alone cannot implement it.
 // The stage callback may write only to the pending child through the supplied transaction.
 export abstract class NightPlanner {
-  abstract evaluate(tx: Tx, scope: Scope, draft: ElasticDraft, expiresAt: Date): Promise<NightEvaluation | { reason: string }>;
+  abstract evaluate(tx: Tx, scope: Scope, draft: ElasticDraft, expiresAt: Date): Promise<NightEvaluation | { reason: string; hotel?: NightHotelAvailability }>;
 }
 
 export function parseNight(body: unknown): NightRequest | NightConsent {
@@ -190,9 +193,12 @@ export async function checkNight(
         (before.saved.revision && before.saved.revision.status !== 'READY')
       )
         throw stale();
-      const blocked = (reason: string) => {
+      const routePlan = before.saved.plan && extendedRoutePlan(before.saved.plan,
+        before.saved.routes.filter(route => route.status === 1 && !route.deleted)
+          .sort((a, b) => a.no_of_days - b.no_of_days), scope.routeId);
+      const blocked = (reason: string, hotel?: NightHotelAvailability) => {
         if (applying) throw stale();
-        return { reason };
+        return { reason, ...(routePlan && { routePlan }), ...(hotel && { hotel }) };
       };
       if (process.env.ITINERARY_ELASTIC_EXTRA_NIGHT_ENABLED !== 'true' || !planner) {
         return blocked('Full-stay room rates, transport and later dates cannot be rechecked by this server.');
@@ -208,7 +214,7 @@ export async function checkNight(
       const priceExpiry = new Date(Math.min(row.expires_at.getTime(),
         (Math.floor(Date.now() / priceWindow) + 1) * priceWindow));
       const result = await planner.evaluate(tx, scope, draft, priceExpiry);
-      if ('reason' in result) return blocked(result.reason);
+      if ('reason' in result) return blocked(result.reason, result.hotel);
       const revision = await getRevisionSaveState(tx, scope.planId);
       if (revision.pending) throw stale();
       const editKey = approvalHash([scope, draft.stateHash, before.hash]);
@@ -226,7 +232,7 @@ export async function checkNight(
         staged = await result.stage(tx, child);
       } catch (error) {
         if (!applying && (error instanceof ConflictException || error instanceof BadRequestException)) {
-          throw new NightPreviewRollback({ reason: error.message });
+          throw new NightPreviewRollback(blocked(error.message, result.hotel));
         }
         throw error;
       }
@@ -281,7 +287,7 @@ export async function checkNight(
       }
       // Prisma's prepared-statement protocol does not support MariaDB savepoints.
       // Roll back the entire preview transaction, including its temporary revision.
-      if (!applying) throw new NightPreviewRollback({ ...offer, fingerprint }, result.loadMaps);
+      if (!applying) throw new NightPreviewRollback({ ...offer, fingerprint, ...(routePlan && { routePlan }) }, result.loadMaps);
       await publishItineraryRevision(
         { $transaction: (fn) => fn(tx) },
         child.planId,

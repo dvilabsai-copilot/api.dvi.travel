@@ -400,9 +400,11 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     ledger, baseline);
   const { requested, scheduled, routeIds } = prepared;
   const readFailure = prepared.incomplete || !routeIds.length;
+  const canExtend = [...prepared.contextsByRoute.values()].some(({ bounds, context: { day } }) =>
+    bounds.earliest < day.start || bounds.latest > day.deadline);
   const result = readFailure ? { coverage: 'limited' as const, checks: { states: 0, evaluated: 0, cached: 0 }, options: [] }
     : solveElasticStay({ ...prepared, saved: scheduled, preference: draft.preference, alternatives: input.alternatives, keepAllOnly: draft.keepAll,
-      deadline, maxChecks });
+      deadline, maxChecks, compareTiming: canExtend && requested.length > 0 });
   const options = result.options.slice(0, 64).map<StoredOption>(solution => {
     const parts = solution.days.flatMap(day => day.data ? [day.data] : []);
     const timeChanges = parts.flatMap(({ context: { day }, validation, originalStart, originalCutoff }) => {
@@ -499,11 +501,13 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
   if (anchor && result.coverage === 'complete' && !prepared.withdrawn.length && requested.length) {
     const { day } = anchor.context;
     const hours = draft.hours?.find(item => item.routeId === scope.routeId);
-    const earlierStart = hours?.start ?? Math.max(anchor.bounds.earliest, day.start - 60);
     const cutoff = hours?.cutoff ?? day.deadline;
     const alreadyFitsAtSavedHours = options.some(({ option }) => !option.omitted.length &&
       option.status !== 'provisional' && !option.timeChanges.length && !option.legacyRetiming);
-    const starts = hours?.start != null ? [hours.start] : [...new Set([day.start, earlierStart])];
+    const starts = hours?.start != null ? [hours.start] : [...new Set([
+      day.start, Math.max(anchor.bounds.earliest, day.start - 60),
+      anchor.bounds.earliest, Math.max(anchor.bounds.earliest, day.start - 30),
+    ])];
     const cutoffs = hours?.cutoff != null ? [cutoff] : [...new Set([day.deadline, anchor.bounds.latest])];
     const timings = starts.flatMap(start => cutoffs.flatMap(end =>
       start >= anchor.bounds.earliest && start <= (anchor.bounds.latestStart ?? day.start) &&
@@ -652,7 +656,8 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     coverage: result.coverage, options: options.map(option => option.option), recommendedOptionId: options[0]?.option.optionId ?? null,
     expiresAt: new Date(Date.now() + duration).toISOString(), reasons, ...(blockers.length && { blockers }),
     ...(detourDays.length && { detourDays }), checks: result.checks };
-  response.comparisonCards = elasticComparisonCards(response);
+  response.comparisonCards = elasticComparisonCards(response,
+    canExtend ? undefined : 'The saved arrival, departure or driver-rest limits leave no permitted earlier start or later return.');
   const snapshot: PreviewSnapshot = { response, savedHash: row.saved_hash, contextHash: elasticContextHash(stay),
     planId: scope.planId, anchorRouteId: scope.routeId, options, ...(detours.length && { detours }) };
   const latest = await readElasticDraft(db, scope, context, draftId);

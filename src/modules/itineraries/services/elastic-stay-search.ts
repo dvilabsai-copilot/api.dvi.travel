@@ -28,6 +28,7 @@ type Input<T> = {
   maxChecks: number;
   preference: ElasticPreference;
   alternatives?: boolean;
+  compareTiming?: boolean;
   keepAllOnly?: boolean;
   /** Explore smaller requests while retaining every saved visit. */
   keepSavedOnly?: boolean;
@@ -134,6 +135,7 @@ export function solveElasticStay<T>(input: Input<T>) {
     evaluate(day, true).status === 'no_fit' && evaluate(day, false).status === 'no_fit';
 
   function search(removed: ElasticVisit[], wanted: ElasticVisit[], tier: number, recordAlternatives = false) {
+    const compareBoundaries = recordAlternatives || (tier === 1 && input.compareTiming);
     const removedVenues = new Set(removed.map(visit => visit.venueId));
     const kept = input.saved.filter(visit => !removedVenues.has(visit.venueId));
     const wantedVenues = new Set(wanted.map(visit => visit.venueId));
@@ -190,32 +192,36 @@ export function solveElasticStay<T>(input: Input<T>) {
             if (normalAndExpanded[1].length > 3) normalAndExpanded[1].pop();
           }
         }
-        if (normalOnly && !recordAlternatives) break;
+        if (normalOnly && !compareBoundaries) break;
       }
       if (normalAndExpanded[0][0]?.disruption === 0 && !recordAlternatives) break;
     }
     if (status === 'complete' && expired()) status = 'limited';
     if (status !== 'complete') updateCoverage(status);
     options.push(...normalAndExpanded.flat());
-    return { found: normalAndExpanded.some(bucket => bucket.length > 0), status };
+    return { found: normalAndExpanded.some(bucket => bucket.length > 0), normal: normalAndExpanded[0].length > 0, status };
   }
 
   const result = search([], input.requested, 0, true);
   const removed: ElasticVisit[] = [];
-  let exhausted = !input.keepAllOnly && !input.keepSavedOnly && !result.found && result.status === 'complete';
+  let fullRequestFits = result.found;
+  let exhausted = !input.keepAllOnly && !input.keepSavedOnly &&
+    (!result.found || (input.compareTiming && !result.normal)) &&
+    result.status === 'complete';
   if (exhausted) {
     const autos = input.saved.filter(visit => visit.source === 'auto')
       .sort(automaticRemovalOrder);
     for (let count = 1; count <= autos.length && exhausted; count++) {
       for (const candidates of combinations(autos, count)) {
         const next = search(candidates, input.requested, 1);
-        exhausted = !next.found && next.status === 'complete';
+        fullRequestFits ||= next.found;
+        exhausted = !(input.compareTiming ? next.normal : next.found) && next.status === 'complete';
         if (!exhausted) break;
       }
     }
-    if (exhausted) removed.push(...autos);
+    if (exhausted && !fullRequestFits) removed.push(...autos);
   }
-  if (exhausted) {
+  if (exhausted && !fullRequestFits) {
     // A previously confirmed Elastic request can also be in the saved set.
     const newest = input.requested.at(-1);
     const oldestFirst = input.requested.filter(visit => visit !== newest && visit.source === 'manual' && visit.manualSequence !== undefined)

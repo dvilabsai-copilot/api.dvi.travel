@@ -1,11 +1,37 @@
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { arrivalPolicy, dailyRoadEligibility, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
 import { END, START, venueRef, type SavedDay } from './daily-optimization.types';
-import type { ElasticPreviewDay } from './elastic-contract';
+import type { ElasticPreviewDay, NightRoutePlan } from './elastic-contract';
+import { cityKey } from './destination-intelligence.service';
 import { elasticDayVariant, type ElasticPart } from './elastic-policy';
 
 export const nightDate = (date: Date) => date.toISOString().slice(0, 10);
 export const nextNightDate = (date: Date) => new Date(date.getTime() + 86_400_000);
+
+export function extendedRoutePlan(
+  plan: Pick<dvi_itinerary_plan_details, 'trip_start_date_and_time' | 'trip_end_date_and_time' | 'no_of_nights' | 'no_of_days'>,
+  rows: Pick<dvi_itinerary_route_details, 'itinerary_route_ID' | 'itinerary_route_date' | 'no_of_days' |
+    'location_name' | 'next_visiting_location'>[],
+  routeId: number,
+): NightRoutePlan | undefined {
+  const { trip_start_date_and_time: start, trip_end_date_and_time: end } = plan;
+  const departure = rows.at(-1);
+  const city = rows.at(-2)?.next_visiting_location;
+  const selected = rows.find(row => row.itinerary_route_ID === routeId);
+  if (!start || !end || !departure || !city || !cityKey(city) || !selected ||
+      rows.length !== plan.no_of_nights + 1 || rows.length !== plan.no_of_days ||
+      !departure.itinerary_route_date || nightDate(departure.itinerary_route_date) !== nightDate(end) ||
+      cityKey(selected.next_visiting_location ?? '') !== cityKey(city) || cityKey(departure.location_name ?? '') !== cityKey(city) ||
+      rows.some((row, index) => !row.location_name || !row.next_visiting_location || !row.itinerary_route_date ||
+        row.no_of_days !== index + 1 ||
+        nightDate(row.itinerary_route_date) !== nightDate(new Date(Date.parse(nightDate(start)) + index * 86_400_000)))) return;
+  const routes: NightRoutePlan['routes'] = rows.slice(0, -1).map(row => ({
+    day: row.no_of_days, date: nightDate(row.itinerary_route_date!), from: row.location_name!, to: row.next_visiting_location!,
+  }));
+  routes.push({ day: rows.length, date: nightDate(end), from: city, to: city, added: true },
+    { day: rows.length + 1, date: nightDate(nextNightDate(end)), from: departure.location_name!, to: departure.next_visiting_location! });
+  return { routes, departureTime: end.getUTCHours() * 60 + end.getUTCMinutes() };
+}
 
 export function savedNightDay(day: SavedDay, original: RebuildRows): ElasticPreviewDay | null {
   const rows = original.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && !row.deleted)
@@ -77,3 +103,4 @@ export async function measureNightDay(day: SavedDay, ids: number[], until: numbe
   }
   return { context, validation, selected: ids, actual: ids, manual: ids, originalStart: day.start, originalCutoff: day.deadline };
 }
+import type { dvi_itinerary_plan_details, dvi_itinerary_route_details } from '@prisma/client';
