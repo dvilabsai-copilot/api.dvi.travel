@@ -6,8 +6,19 @@ import { parseNight, parseNightEdit } from '../src/modules/itineraries/services/
 import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, planSavedNightEndpoints, redistributeLastHotelVisits,
   savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
 import { HotelStayBlockValidationService, type StayBlockCandidate } from '../src/modules/itineraries/services/hotel-stay-block-validation.service';
+import { savedVisitAdmissionPending, withPendingVisitAdmission } from '../src/modules/itineraries/services/saved-visit-admission';
 
 const time = (value: number) => new Date(Date.UTC(1970, 0, 1, 0, value));
+test('a saved admission warning retains visit evidence and applies only on its saved date', () => {
+  const date = new Date('2027-01-04');
+  const evidence = withPendingVisitAdmission('{"basis":"Existing evidence"}', '2027-01-04');
+  assert.deepEqual(JSON.parse(evidence), { basis: 'Existing evidence', pendingAdmissionDate: '2027-01-04' });
+  assert.equal(savedVisitAdmissionPending(evidence, date), true);
+  assert.equal(savedVisitAdmissionPending(evidence, new Date('2027-01-05')), false);
+  for (const legacy of [null, '', 'invalid', '[]', 'true', '{"basis":"Existing evidence"}']) {
+    assert.equal(savedVisitAdmissionPending(legacy, date), false);
+  }
+});
 const day = {
   day: 1, routeId: 11, date: '2027-01-03', start: 540, deadline: 1200, sightseeingAllowed: true,
   route: { from: 'Airport', to: 'City' }, points: [

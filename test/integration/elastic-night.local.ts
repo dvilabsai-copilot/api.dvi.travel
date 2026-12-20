@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { after, test } from 'node:test';
 import { PrismaService } from '../../src/prisma.service';
 import { NightHotelRouteConflict, applyNightEdit, checkNight, undoNight, type NightPlanner } from '../../src/modules/itineraries/services/elastic-night';
+import { readSelection } from '../../src/modules/itineraries/services/hotspot-selection-evidence';
 
 const url = new URL(process.env.DATABASE_URL ?? '');
 assert.equal(url.host, '127.0.0.1:33389');
@@ -208,8 +209,12 @@ for (const withHotels of [false, true]) test(
   assert.equal(revisions[1].search_run_id, withHotels ? 'edit-rates' : null);
   assert.deepEqual(triedHotelGroups, withHotels ? [1, 2] : [null]);
   assert.equal(revisions[1].overall_cost?.toString(), '1500');
+  const admissionIds = async (quote: string) => (await readSelection(db, quote, 2))?.selected
+    .filter(stop => stop.admissionPending).map(stop => stop.id);
+  assert.deepEqual(await admissionIds(receipt.quote), withHotels ? [fixture.places[4]] : []);
   await undoNight(db, scope, receipt.operationId, receipt.child);
   const undone = await history();
   assert.equal(undone[0].superseded_at, null);
   assert.ok(undone[1].superseded_at);
+  assert.deepEqual(await admissionIds(fixture.quote), []);
 });

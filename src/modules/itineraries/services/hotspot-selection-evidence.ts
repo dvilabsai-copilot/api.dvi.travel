@@ -8,6 +8,7 @@ import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { savedRouteStops } from './learn-route-map';
 import { TripAdvisorContextService } from './trip-advisor-context';
 import { automaticVisit } from './hotspot-selection-source';
+import { savedVisitAdmissionPending } from './saved-visit-admission';
 export { automaticVisit } from './hotspot-selection-source';
 
 type Tx = Prisma.TransactionClient;
@@ -433,7 +434,11 @@ async function explainVisits(tx: Tx, selected: Selected[], rows: Row[], routeId:
     if (typeof detour === 'number' && detour >= 0) details.push('Minimum detour ' + detour + ' min');
     const retained = placeholder(visit);
     const reason = replay?.[i] ?? (retained ? '' : visit.reason);
-    return {...visit, reason, details, fit, originalReasonMissing: retained || !reason, ...(replay && {replayed:true})};
+    const admissionPending = stop && rows.some(row => row.item_type === 4 && row.hotspot_ID === visit.id &&
+      time(row.hotspot_start_time) === stop.start && time(row.hotspot_end_time) === stop.end &&
+      savedVisitAdmissionPending(row.selection_evidence, date));
+    return {...visit, reason, details, fit, originalReasonMissing: retained || !reason,
+      ...(replay && {replayed:true}), ...(admissionPending && {admissionPending:true})};
   });
 }
 

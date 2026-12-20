@@ -8,6 +8,7 @@ import { createPendingItineraryRevision, getRevisionSaveState, publishItineraryR
 import { elasticDraftId, elasticDraftView, elasticOnly } from './elastic-draft';
 import { elasticHash } from './elastic-preview';
 import { extendedRoutePlan, nightDate, nextNightDate } from './elastic-night-schedule';
+import { withPendingVisitAdmission } from './saved-visit-admission';
 import type { ElasticDraft, NightEdit, NightOffer, NightPreview, NightReceipt, NightRequest } from './elastic-contract';
 import type { Scope } from './smart-add.service';
 
@@ -112,6 +113,7 @@ async function verifySavedRoutes(tx: Tx, child: number, offer: NightOffer) {
     if (!route.itinerary_route_date || nightDate(route.itinerary_route_date) !== day.date ||
         order.join() !== day.stops.flatMap(stop => stop.id === null ? [] : [stop.id]).join()) throw stale();
   }
+  return { routes, timeline: rows.timeline };
 }
 
 type Receipt = NightReceipt & { parentHash: string; childHash: string; requestHash: string };
@@ -243,7 +245,16 @@ export async function applyNightEdit(
     return await db.$transaction(async tx => {
       await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${scope.planId} FOR UPDATE`;
       if ((await snapshot(tx, scope.planId)).hash !== staged.prepared.parentHash) throw stale();
-      await verifySavedRoutes(tx, child.planId, result.offer);
+      const { routes, timeline } = await verifySavedRoutes(tx, child.planId, result.offer);
+      for (const visit of result.offer.pendingAdmissions ?? []) {
+        const route = routes.find(row => row.itinerary_route_date && nightDate(row.itinerary_route_date) === visit.date);
+        const matches = timeline.filter(row => row.itinerary_route_ID === route?.itinerary_route_ID &&
+          row.hotspot_ID === visit.id && row.item_type === 4 && row.status === 1 && !row.deleted);
+        if (matches.length !== 1) throw stale();
+        const [row] = matches;
+        await tx.dvi_itinerary_route_hotspot_details.update({ where: { route_hotspot_ID: row.route_hotspot_ID },
+          data: { selection_evidence: withPendingVisitAdmission(row.selection_evidence, visit.date) } });
+      }
       await publishItineraryRevision({ $transaction: fn => fn(tx) }, child.planId, search.searchRunId, total);
       const receipt: Receipt = { ...staged.prepared, parentHash: (await snapshot(tx, scope.planId)).hash,
         childHash: (await snapshot(tx, child.planId)).hash };
