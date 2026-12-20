@@ -10,6 +10,8 @@ import { loadAppliedItineraryDays, matchingAppliedDay, smartAddEnabled } from '.
 import { savedRoadShapes, tripPoint, type RoutedLeg } from './trip-advisor-road';
 import type { SelectionResult } from './hotspot-selection-evidence';
 import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
+import { hotelDriveAfterWait } from '../engines/helpers/timeline-hotel-wait-display';
+import { LUNCH_LABEL } from '../engines/helpers/timeline-lunch-policy';
 
 type Row = RebuildRows['timeline'][number];
 type Stop = { kind: 'start' | 'end' | 'visit' | 'via'; name: string; point: SavedDay['points'][number]['point'];
@@ -17,7 +19,7 @@ type Stop = { kind: 'start' | 'end' | 'visit' | 'via'; name: string; point: Save
   incoming: { start: number | null; end: number | null; km: number | null } | null };
 const minutes = (value: Date | string | null) => value == null ? null : Math.floor(approvedWallClock(value));
 
-export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias' | 'route'>, timeline: Row[]): Stop[] {
+export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias' | 'route'>, timeline: Row[], alignHotelPickup = false): Stop[] {
   const rows = timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
     .sort((a, b) => (minutes(a.hotspot_start_time) ?? Infinity) - (minutes(b.hotspot_start_time) ?? Infinity)
       || (minutes(a.hotspot_end_time) ?? Infinity) - (minutes(b.hotspot_end_time) ?? Infinity)
@@ -54,7 +56,7 @@ export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias
   let drive: Row | undefined;
   const incoming = (r?: Row) => r ? { start: minutes(r.hotspot_start_time), end: minutes(r.hotspot_end_time),
     km: r.hotspot_travelling_distance == null ? null : Number(r.hotspot_travelling_distance) } : null;
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     const end = minutes(row.hotspot_end_time);
     if (row.allow_via_route && !row.allow_break_hours) {
       const via = day.vias.find(p => p.name.toLowerCase() === row.via_location_name?.trim().toLowerCase());
@@ -65,9 +67,22 @@ export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias
       drive = row;
     } else if (row.item_type === 4 && row.hotspot_ID > 0) {
       const place = points.get('h' + row.hotspot_ID);
+      const start = minutes(row.hotspot_start_time);
+      let travel = drive && (!drive.hotspot_ID || drive.hotspot_ID === row.hotspot_ID) ? incoming(drive) : null;
+      const wait = rows[index - 1];
+      // Match the itinerary's hotel wait display for an unapproved saved pickup only.
+      if (alignHotelPickup && stops.length === 1 && travel && rows[index - 2] === drive &&
+          wait?.item_type === 3 && wait.allow_break_hours === 1 && !wait.allow_via_route &&
+          wait.via_location_name !== LUNCH_LABEL && (!wait.hotspot_ID || wait.hotspot_ID === row.hotspot_ID) &&
+          (!wait.via_location_name?.trim() || wait.hotspot_ID ||
+            wait.via_location_name.trim().toLowerCase() === place?.name.trim().toLowerCase()) &&
+          rows.slice(0, index - 2).every(item => item.item_type === 1 || (item.item_type === 3 && item.allow_break_hours === 1)) &&
+          start !== null && minutes(wait.hotspot_end_time) === start) {
+        const shifted = hotelDriveAfterWait(travel.start, travel.end, minutes(wait.hotspot_start_time), start);
+        if (shifted) travel = { ...travel, ...shifted };
+      }
       stops.push({ kind: 'visit', name: place?.name || 'Hotspot #' + row.hotspot_ID, point: place?.point ?? null,
-        hotspotId: row.hotspot_ID, manual: row.hotspot_plan_own_way === 1, start: minutes(row.hotspot_start_time),
-        end, incoming: drive && (!drive.hotspot_ID || drive.hotspot_ID === row.hotspot_ID) ? incoming(drive) : null });
+        hotspotId: row.hotspot_ID, manual: row.hotspot_plan_own_way === 1, start, end, incoming: travel });
       drive = undefined;
     } else if ([5, 7].includes(row.item_type) && !row.allow_break_hours) {
       stops.push({ kind: 'end', name: points.get('end')?.name || day.route.to, point: points.get('end')?.point ?? null,
@@ -116,9 +131,8 @@ async function reviewedLegs(db: PrismaService, quote: string, reviewId: number, 
 }
 
 async function matchingReviewedRoads(db: PrismaService, quote: string, planId: number, day: SavedDay,
-  rows: Row[], stops: Stop[], beforeId?: number) {
-  const applied = (await loadAppliedItineraryDays(db, quote, planId, beforeId)).get(day.routeId);
-  const fit = matchingAppliedDay(applied, day.date, rows)?.manualFit;
+  rows: Row[], stops: Stop[], applied: ReturnType<typeof matchingAppliedDay>) {
+  const fit = applied?.manualFit;
   if (!fit) return;
   // Venue and hotel coordinates can change without changing the saved timeline.
   const { day: original, index } = await historicalDay(db, quote, planId, day.day, { kind: fit.smart ? 'smart-add' : 'manual-fit', id: fit.draftId });
@@ -193,16 +207,19 @@ async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationCo
       savedRoads = await reviewedLegs(db, quote, request.reviewId, original.index);
     } else if (revision.side === 'before' && (request?.draft?.kind === 'manual-fit' || request?.draft?.kind === 'smart-add')) {
       // Reconstruct which review was active before this edit, excluding later edits and rollbacks.
-      savedRoads = await matchingReviewedRoads(db, quote, plan.itinerary_plan_ID, day, rows, stops, revision.id);
+      const prior = (await loadAppliedItineraryDays(db, quote, plan.itinerary_plan_ID, revision.id)).get(day.routeId);
+      savedRoads = await matchingReviewedRoads(db, quote, plan.itinerary_plan_ID, day, rows, stops, matchingAppliedDay(prior, day.date, rows));
     }
   } else {
-    const { planId, day, hotelFreeImport } = await context.load(quote, number);
+    const { planId, day, hotelFreeImport, samePickupAndOvernightHotel } = await context.load(quote, number);
     const rows = await db.dvi_itinerary_route_hotspot_details.findMany({ where: { itinerary_plan_ID: planId, itinerary_route_ID: day.routeId, deleted: 0, status: 1 } });
     if (rows.length && rows.every(row => row.item_type === 3 && row.allow_break_hours && !row.allow_via_route)) {
       return { stops: [] as Stop[], legs: null, note: 'Only breaks are saved for this day. There is no scheduled drive to map.' };
     }
-    stops = savedRouteStops(day, rows);
-    savedRoads = await matchingReviewedRoads(db, quote, planId, day, rows, stops);
+    const current = (await loadAppliedItineraryDays(db, quote, planId)).get(day.routeId);
+    const approved = matchingAppliedDay(current, day.date, rows);
+    stops = savedRouteStops(day, rows, samePickupAndOvernightHotel && !approved);
+    savedRoads = await matchingReviewedRoads(db, quote, planId, day, rows, stops, approved);
     if (hotelFreeImport && !savedRoads && smartAddEnabled() && process.env.BASE_URL?.replace(/\/$/, '') === 'https://staging.dvi.travel') {
       stops = stops.map((stop,i) => {
         const point = displayLocality(stop, day.route);

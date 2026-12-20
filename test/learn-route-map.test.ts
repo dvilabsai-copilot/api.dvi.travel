@@ -26,6 +26,48 @@ test('matches drives by scheduled time even with repeated order numbers and lunc
   assert.deepEqual(savedRouteStops(day, []), []);
 });
 
+test('Learn aligns the saved hotel pickup with the timeline after refresh and Undo', async t => {
+  const prior = process.env.BASE_URL;
+  process.env.BASE_URL = 'https://staging.dvi.travel';
+  t.after(() => { if (prior === undefined) delete process.env.BASE_URL; else process.env.BASE_URL = prior; });
+  const day = { routeId: 1, date: '2026-12-21', route: { from: 'Munnar', to: 'Munnar' },
+    points: [{ ref: 'start', name: 'Clouds Valley', point: null }, { ref: 'h3', name: 'Lockhart Gap', point: null }], vias: [] };
+  const row = (item_type: number, start: string, end: string, extra = {}) => ({
+    item_type, hotspot_start_time: '1970-01-01T' + start + ':00Z', hotspot_end_time: '1970-01-01T' + end + ':00Z',
+    itinerary_route_ID: 1, status: 1, deleted: 0, hotspot_ID: 0, allow_break_hours: 0, allow_via_route: 0,
+    via_location_name: null as string | null, ...extra,
+  });
+  const wait = row(3, '08:20', '09:00', { allow_break_hours: 1, via_location_name: null });
+  const rows = [row(1, '07:00', '08:00'), row(3, '08:00', '08:20', { hotspot_ID: 3, hotspot_travelling_distance: '13.22' }),
+    wait, row(4, '09:00', '10:30', { hotspot_ID: 3 }), row(5, '10:30', '11:00')];
+  const initial = structuredClone(rows);
+  const approved = { id: 100, kind: 'apply', request: { planId: 2 }, result: {
+    days: [{ routeId: 1, date: day.date, timelineHash: approvedTimelineHash(rows as any) }],
+  } };
+  const undo = { id: 101, kind: 'apply-rollback', request: { planId: 2, applicationId: approved.id } };
+  let runs: unknown[] = [];
+  let samePickupAndOvernightHotel = true;
+  const db = { dvi_itinerary_route_hotspot_details: { findMany: async () => rows },
+    dvi_destination_planning_runs: { findMany: async () => runs } };
+  const context = { load: async () => ({ planId: 2, day, samePickupAndOvernightHotel }) };
+  const read = async () => (await readLearnRouteMap(db as any, context as any, 'QA', 2)).stops[1].incoming;
+  const shifted = { start: 520, end: 540, km: 13.22 };
+  const saved = { start: 480, end: 500, km: 13.22 };
+  assert.deepEqual(await read(), shifted);
+  assert.deepEqual(await read(), shifted);
+  runs = [approved];
+  assert.deepEqual(await read(), saved);
+  runs = [undo, approved];
+  assert.deepEqual(await read(), shifted);
+  samePickupAndOvernightHotel = false;
+  assert.deepEqual(await read(), saved);
+  samePickupAndOvernightHotel = true;
+  wait.via_location_name = 'Lunch Break';
+  assert.deepEqual(await read(), saved);
+  wait.via_location_name = null;
+  assert.deepEqual(rows, initial);
+});
+
 test('current route uses the applied manual geometry only while dates, timeline and coordinates still match', async t => {
   const prior = process.env.BASE_URL;
   process.env.BASE_URL = 'https://staging.dvi.travel';
