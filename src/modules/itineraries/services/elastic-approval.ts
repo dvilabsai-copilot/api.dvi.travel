@@ -24,6 +24,7 @@ import { venueKey } from './smart-add-remaining';
 import type { Scope } from './smart-add.service';
 import { policyHash, stayReservations, type prepareStay } from './smart-stay';
 import { proposedSmartAddRoadShapes, type RoutedLeg } from './trip-advisor-road';
+import { measuredLunchDay } from './en-route-lunch';
 import { planElasticVehiclePrices, writeElasticVehiclePrices, type ElasticVehiclePrices } from './elastic-vehicle-policy';
 import { changesPolicy } from './smart-arrangement';
 
@@ -180,8 +181,11 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     if (start < target.bounds.earliest || start > Math.max(saved.start, initial?.start ?? saved.start,
           approvedLaterStart ? target.bounds.latestStart ?? saved.start : saved.start) ||
         cutoff < Math.min(saved.deadline, initial?.deadline ?? saved.deadline) || cutoff > target.bounds.latest) throw elasticStale();
-    const day = elasticDayVariant(saved, start, cutoff);
     const roads = target.context.roads;
+    const ordinary = elasticDayVariant(saved, start, cutoff);
+    const lunchRef = old.context.day.lunchStop?.ref;
+    const day = lunchRef && ordinary.lunchStop?.ref !== lunchRef ? measuredLunchDay(ordinary, roads, lunchRef) : ordinary;
+    if (!day) throw elasticStale();
     const manual = new Set(old.manual);
     const eligible = dailyRoadEligibility(day, roads, undefined, false, true, true, manual);
     const trial = evaluateElasticPart(eligible, old.actual, old.selected, old.manual, saved, stay.policy.rules.maxKm);

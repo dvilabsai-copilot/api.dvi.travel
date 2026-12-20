@@ -1,6 +1,7 @@
 import { requiresLunch } from '../engines/helpers/timeline-lunch-policy';
 import { arrivalPolicy, dailyRoadEligibility, validateDailyDraft } from './daily-optimization-scheduler';
 import { END, MAX_DRAFT_STOPS, START, venueRef, type DraftRoadContext, type SavedDay } from './daily-optimization.types';
+import { measuredLunchDay } from './en-route-lunch';
 
 export type ElasticBounds = { earliest: number; latest: number; latestStart?: number; exactStart?: number };
 export type ElasticPart = {
@@ -91,11 +92,16 @@ export function elasticAtBounds(roadContext: DraftRoadContext, day: SavedDay, ac
     if (Date.now() >= until) return { status: 'limited' as const };
     const changed = elasticDayVariant(day, start, limit);
     const eligibility = dailyRoadEligibility(changed, refTable, undefined, false, true, true, new Set(manual));
-    const part = evaluateElasticPart(eligibility, actual, selected, manual, day, maxKm);
+    let part = evaluateElasticPart(eligibility, actual, selected, manual, day, maxKm);
+    if (!part && manual.length && !changed.lunchStop) {
+      const split = measuredLunchDay(changed, refTable);
+      if (split) part = evaluateElasticPart(dailyRoadEligibility(split, refTable, undefined, false, true, true, new Set(manual)),
+        actual, selected, manual, day, maxKm);
+    }
     if (!part) continue;
     const neededCutoff = Math.max(day.deadline, part.validation.proposed!.arrival + part.validation.policy.minutes);
     const exact = neededCutoff === limit ? part : evaluateElasticPart(dailyRoadEligibility(
-      elasticDayVariant(day, start, neededCutoff), refTable, undefined, false, true, true, new Set(manual)),
+      elasticDayVariant(part.context.day, start, neededCutoff), refTable, undefined, false, true, true, new Set(manual)),
     actual, selected, manual, day, maxKm);
     if (!exact) continue;
     const extra = Math.abs(day.start - start) + neededCutoff - day.deadline;

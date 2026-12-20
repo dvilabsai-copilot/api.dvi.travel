@@ -6,6 +6,7 @@ import { secondsToTime } from '../engines/helpers/time.helper';
 import { visitOptions } from './automatic-hotspot-preview.optimizer';
 import { END, MAX_DRAFT_STOPS, START, venueRef, type DraftRoadContext, type DraftRoads, type DraftStop, type EligibleStop, type FixedStop, type SavedDay } from './daily-optimization.types';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
+import { lunchVenueCandidates } from './en-route-lunch';
 import { stayRoadGraphs, tripAdvisorRoadTable, type RoadLeg } from './trip-advisor-road';
 
 const slots = new TimelineSlotPolicyService();
@@ -18,7 +19,8 @@ const pendingRoads = new Map<string, ReturnType<typeof tripAdvisorRoadTable>>();
 export async function loadDailyRoadContext(day: SavedDay, fresh = false,
   options?: { explainDetoursFor?: number; manualDetour?: boolean; smartAdd?: boolean; explainAll?: boolean; stayGraph?: string; deadlineMs?: number }) {
   const heldRefs = new Set(day.candidates.filter(candidate => candidate.routingHold).map(candidate => venueRef(candidate.id)));
-  const points = day.points.flatMap(item => item.point && !heldRefs.has(item.ref) ? [{ ref: item.ref, point: item.point }] : []);
+  const routePoints = options?.smartAdd ? [...day.points, ...lunchVenueCandidates(day)] : day.points;
+  const points = routePoints.flatMap(item => item.point && !heldRefs.has(item.ref) ? [{ ref: item.ref, point: item.point }] : []);
   const coordinates = points.map(item => item.point);
   const requiredRefs = options?.smartAdd ? new Set([START, END,
     ...[...day.vias, ...day.fixed, ...day.saved.stops].map(stop => stop.ref)]) : undefined;
@@ -228,10 +230,10 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
   return { day, roads, eligible, ineligible, ...(detour && { detour }) };
 }
 
-type DraftVisit = { ref: string; name: string; kind: 'visit' | 'fixed' | 'via' | 'end';
+type DraftVisit = { ref: string; name: string; kind: 'visit' | 'fixed' | 'via' | 'lunch' | 'end';
   id: number | null; departPrevious: number; arrive: number; start: number; end: number;
   roadMinutes: number; bufferedDriveMinutes: number; km: number; fallback: boolean };
-type State = { ref: string; time: number; next: number; anchor: number; via: number; fallbacks: number; visits: DraftVisit[]; additions?: number };
+type State = { ref: string; time: number; next: number; anchor: number; via: number; fallbacks: number; visits: DraftVisit[]; additions?: number; lunched?: boolean };
 
 function timedLeg(leg: RoadLeg, at: number, final: boolean, lunch: boolean) {
   const [roadMinutes, km] = leg;
@@ -301,6 +303,12 @@ function illustrateSavedInsertion(context: DraftRoadContext, path: readonly stri
     waitUntil(drive.departPrevious);
     rows.push({ kind: 'Drive', name, start: at, end: drive.arrive, km: drive.km });
     at = drive.arrive;
+    if (to === day.lunchStop?.ref) {
+      waitUntil(Math.max(at, lunchStart));
+      if (at > lunchStart) return;
+      waitUntil(lunchEnd);
+      continue;
+    }
     if (to === END || day.vias.some(v => v.ref === to)) {
       const late = at - arrivalPolicy(day).target;
       rows.push({ kind: 'Arrival', name, start: at, end: at, km: null,
@@ -453,28 +461,38 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
   reserve?: ReadonlySet<number>, preserveSavedOrder = false, pool: DraftStop[] = [], count = pool.length) {
   if (!roads || day.blockers.length || visitsRepeatVenue(chosen.map(stop => stop.id), editable)) return null;
   const keptRefs = new Set(preserveSavedOrder ? [...chosen.map(stop => venueRef(stop.id)),
-    ...[...fixed, ...day.vias].map(stop => stop.ref)] : []);
+    ...[...fixed, ...day.vias, ...(day.lunchStop ? [day.lunchStop] : [])].map(stop => stop.ref)] : []);
   const savedRefs = day.saved.stops.filter(stop => keptRefs.has(stop.ref)).map(stop => stop.ref);
   const savedSet = new Set(savedRefs);
   const candidateChoices = pool.map((stop, index) => ({ stop, index, bit: 1 << index }));
   let visitsExamined = 0;
   let frontier: State[] = [{ ref: START, time: day.start, next: 0, anchor: 0, via: 0, fallbacks: 0, visits: [] }];
-  for (let level = 0; level < chosen.length + fixed.length + day.vias.length + count; level++) {
+  for (let level = 0; level < chosen.length + fixed.length + day.vias.length + count + Number(!!day.lunchStop); level++) {
     const best = new Map<string, State>();
     const add = (state: State, visit: DraftVisit, next: number, anchor: number, via: number, mask = state.additions ?? 0) => {
       if (visit.end > cutoff) return;
+      const lunched = state.lunched || visit.kind === 'lunch';
+      if (day.lunchStop && !lunched && visit.end > lunchStart) return;
       if (savedSet.has(visit.ref)) {
         const kept = state.visits.filter(stop => savedSet.has(stop.ref)).length;
         if (savedRefs[kept] !== visit.ref) return;
       }
       const fallbacks = state.fallbacks + Number(visit.fallback);
       // For insertion search keep distinct times. Some venues prohibit waiting until opening.
-      const prefix = `${next}:${anchor}:${via}:${visit.ref}:${fallbacks}`;
+      const prefix = `${next}:${anchor}:${via}:${visit.ref}:${fallbacks}:${Number(!!lunched)}`;
       const key = pool.length ? `${prefix}:${mask}:${visit.end}` : prefix;
       if ((best.get(key)?.time ?? Infinity) <= visit.end) return;
-      best.set(key, { ref: visit.ref, time: visit.end, next, anchor, via, fallbacks, additions: mask, visits: [...state.visits, visit] });
+      best.set(key, { ref: visit.ref, time: visit.end, next, anchor, via, fallbacks, lunched, additions: mask, visits: [...state.visits, visit] });
     };
     for (const state of frontier) {
+      const lunch = day.lunchStop;
+      if (lunch && !state.lunched) {
+        const leg = arrival(state, lunch.ref);
+        if (leg && leg.arrive <= lunchStart) {
+          add(state, { ...leg, ref: lunch.ref, name: lunch.name, kind: 'lunch', id: null,
+            start: lunchStart, end: lunchEnd, fallback: false }, state.next, state.anchor, state.via);
+        }
+      }
       const via = day.vias[state.via];
       if (via) {
         const leg = arrival(state, via.ref);
@@ -489,7 +507,7 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
         }
       }
       const mask = state.additions ?? 0;
-      const stillNeeded = count - (level - state.next - state.anchor - state.via);
+      const stillNeeded = count - (level - state.next - state.anchor - state.via - Number(!!state.lunched));
       const optionsToAdd = [{ stop: chosen[state.next], index: -1, bit: 0 }];
       if (stillNeeded > 0) {
         const available = candidateChoices.filter(candidate => !(mask & candidate.bit));
@@ -522,7 +540,8 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
     if (frontier.length === 0) return null;
   }
   const final = frontier.flatMap(state => {
-    if (state.next !== chosen.length || state.anchor !== fixed.length || state.via !== day.vias.length) return [];
+    if (state.next !== chosen.length || state.anchor !== fixed.length || state.via !== day.vias.length ||
+        (day.lunchStop && !state.lunched)) return [];
     const leg = arrival(state, END);
     if (!leg || leg.arrive > cutoff) return [];
     const destination = day.points.find(point => point.ref === END);
@@ -548,11 +567,10 @@ function scheduleMetrics(day: SavedDay, visits: DraftVisit[], arrival: number, t
 function lunchComparison(context: DraftRoadContext, travel: ReturnType<typeof lookup>) {
   const { day } = context;
   const leg = travel(START, END);
-  if (!day.lunch || !leg || day.vias.length || day.fixed.length || day.start >= lunchStart) return null;
+  if (!day.lunch || day.lunchStop || !leg || day.vias.length || day.fixed.length || day.start >= lunchStart) return null;
   const direct = timedLeg(leg, day.start, true, true);
   if (direct.departPrevious !== lunchEnd) return null;
-  // Only the illustration may split the direct leg. The actual scheduler has no validated
-  // lunch waypoint or routed legs for this break and must keep DVi’s existing lunch policy.
+  // This comparison lacks a measured venue and remains illustrative.
   return { status: 'unvalidated' as const, existingDeparture: direct.departPrevious, existingArrival: direct.arrive,
     illustrativeArrival: day.start + direct.bufferedDriveMinutes + lunchEnd - lunchStart,
     reason: 'An en-route break needs a confirmed lunch venue and separately routed legs. This illustration assumes the same total buffered drive.' };

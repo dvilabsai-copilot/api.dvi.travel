@@ -92,7 +92,7 @@ export async function planApprovedHotspotRebuild(tx: Tx, plan: dvi_itinerary_pla
       }
       wait(cursor, departPrevious);
       const final = stop.kind === 'end';
-      const via = stop.kind === 'via';
+      const via = stop.kind === 'via' || stop.kind === 'lunch';
       const linked = stop.kind === 'fixed' ? existing.filter(row => row.item_type === 4 && row.hotspot_ID === id &&
         (row.hotspot_plan_own_way === 1 || requiredLinks.has(row.route_hotspot_ID)) &&
         approvedWallClock(row.hotspot_start_time) >= start && approvedWallClock(row.hotspot_end_time) <= end) : [];
@@ -103,6 +103,12 @@ export async function planApprovedHotspotRebuild(tx: Tx, plan: dvi_itinerary_pla
         hotspot_travelling_distance: km.toFixed(2),
       }));
       wait(arrive, start);
+      if (stop.kind === 'lunch') {
+        if (stop.ref !== day.lunchStop?.ref || start !== LUNCH_START_SECONDS / 60 || end !== LUNCH_END_SECONDS / 60) {
+          throw new ConflictException('The approved route is missing its full lunch break.');
+        }
+        wait(start, end);
+      }
       if (id !== null) {
         const hotspot = master.get(id);
         if (!hotspot) throw new ConflictException(`Hotspot #${id} is no longer active.`);

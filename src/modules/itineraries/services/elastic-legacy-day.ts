@@ -2,6 +2,7 @@ import { admissionUnconfirmed, dailyRoadEligibility, validateDailyDraft } from '
 import { venueRef, type DraftRoadContext } from './daily-optimization.types';
 import { elasticAtBounds, elasticDayVariant, type ElasticPart } from './elastic-policy';
 import { automaticRemovalOrder } from './elastic-stay-search';
+import { measuredLunchDay } from './en-route-lunch';
 
 type LegacyVisit = { rowId: number; id: number };
 
@@ -72,7 +73,7 @@ export function searchLegacyDay({ context, visits, manual, start, cutoff, maxKm,
           if (wanted.some(id => !variant.eligible.some(venue => venue.id === id))) continue;
           const base = validateDailyDraft(variant, [], reserve);
           if (!base.saved.road) missing = true;
-          if (base.blockers.length) continue;
+          if (base.blockers.length && !measuredLunchDay(variant.day, roads)) continue;
           for (const ordered of orders(wanted)) {
             if (exhausted()) return { checks, limited: true };
             if (!inOrder(ordered)) continue;

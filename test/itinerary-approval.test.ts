@@ -9,6 +9,8 @@ import { ManualAiFitController } from '../src/modules/itineraries/manual-ai-fit.
 import { assertApprovalEndpoints, ItineraryApprovalService, markNewManualVisits, proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
 import type { PrismaService } from '../src/prisma.service';
 import { fixedOpeningGapReason } from '../src/modules/itineraries/services/elastic-option-evidence';
+import { savedLunchVenue } from '../src/modules/itineraries/services/en-route-lunch';
+import { savedRouteStops } from '../src/modules/itineraries/services/learn-route-map';
 
 const day: SavedDay = {
   quoteId: 'PHASE4-TEST', routeId: 8, day: 1, date: '2026-12-28', savedDate: '2026-12-28', route: { from: 'Airport', to: 'City' },
@@ -128,6 +130,25 @@ test('keeps the original row id and times for an attached activity and rejects a
   const planned = await planApprovedHotspotRebuild(fakeDb([{ route_hotspot_ID: 51 }]), plan, 2, [fixed], before);
   assert.equal(planned.timeline.find(row => row.item_type === 4)?.route_hotspot_ID, 51);
   await assert.rejects(planApprovedHotspotRebuild(fakeDb([{ route_hotspot_ID: 51 }]), plan, 2, [fixed], empty), /linked visit/);
+});
+
+test('stores a routed lunch as a drive and separate protected break with a pin after refresh', async () => {
+  const lunch = savedLunchVenue('Lunch at Nala International, Kothamangalam')!;
+  const [inbound, visit, hotel] = approved.proposed.stops;
+  const itinerary = { ...approved, day: { ...day, lunchStop: lunch },
+    proposed: { ...approved.proposed, stops: [
+      { ...inbound, ...lunch, kind: 'lunch' as const, start: 780, end: 825 },
+      visit, hotel,
+    ] } };
+  const planned = await planApprovedHotspotRebuild(fakeDb(), plan, 2, [itinerary], empty);
+  const rows = planned.timeline.map((row, i) => ({ ...row, route_hotspot_ID: i + 1 })) as RebuildRows['timeline'];
+  assert.equal(rows.filter(row => row.allow_break_hours && row.via_location_name === 'Lunch Break').length, 1);
+  const stop = savedRouteStops(itinerary.day, rows).find(item => item.kind === 'lunch');
+  assert.deepEqual(stop, {
+    kind: 'lunch', name: lunch.name, start: 780, end: 825, point: lunch.point, hotspotId: null,
+    incoming: { start: 720, end: 755, km: 10 },
+  });
+  assert.equal(approvedRowsEvidence(planned).timeline.reduce((sum, row) => sum + Number(row[12] || 0), 0), 22.5);
 });
 
 test('approval display fingerprint expires on a visit-time or saved-leg change', () => {
