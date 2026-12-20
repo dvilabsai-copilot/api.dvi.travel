@@ -153,9 +153,34 @@ export async function checkNight(
 
 export type NightEditRebuild = {
   freeze: (quoteId: string) => Promise<RevisionPriceSnapshot>;
-  rebuild: (child: Pending, hotelsRequired: boolean) => Promise<{ searchRunId: string | null }>;
+  rebuild: (child: Pending, hotelsRequired: boolean) => Promise<{ searchRunId: string | null; pricedGroups?: number[] }>;
   price: (child: Pending, hotelsRequired: boolean) => Promise<string>;
 };
+
+export class NightHotelRouteConflict extends ConflictException {}
+
+async function reconcileEditHotelRoutes(
+  db: PrismaService, result: NightEvaluation, child: Pending, groups: (number | null)[],
+) {
+  let routeConflict: NightHotelRouteConflict | undefined;
+  for (const group of groups) {
+    try {
+      await db.$transaction(async tx => {
+        if (group !== null) await tx.dvi_itinerary_plan_details.update({
+          where: { itinerary_plan_ID: child.planId }, data: { selected_hotel_group_type: group },
+        });
+        await result.reconcile(tx, child);
+      }, { timeout: 45000 });
+      return;
+    } catch (error) {
+      if (!(error instanceof NightHotelRouteConflict) || groups.length === 1) throw error;
+      routeConflict ??= error;
+    }
+  }
+  throw new ConflictException(
+    `None of the ${groups.length} complete hotel options fits the saved route. ${routeConflict?.message ?? ''}`.trim(),
+  );
+}
 export async function applyNightEdit(
   db: PrismaService, planner: NightPlanner | undefined, scope: Scope, request: NightEdit, edit: NightEditRebuild,
 ): Promise<NightReceipt> {
@@ -194,11 +219,11 @@ export async function applyNightEdit(
   const { child, run, result, hotelsRequired } = staged as Exclude<typeof staged, { receipt: NightReceipt }>;
   try {
     const search = await edit.rebuild(child, hotelsRequired);
-    await db.$transaction(tx => result.reconcile(tx, child), { timeout: 45000 });
-    const total = await edit.price(child, hotelsRequired);
-    if (hotelsRequired && !search.searchRunId) {
-      throw new ConflictException('Edit did not return a verified hotel search for the revised stay.');
+    if (hotelsRequired && (!search.searchRunId || !search.pricedGroups?.length)) {
+      throw new ConflictException('Edit did not return a verified hotel search with complete rates for the revised stay.');
     }
+    await reconcileEditHotelRoutes(db, result, child, hotelsRequired ? search.pricedGroups! : [null]);
+    const total = await edit.price(child, hotelsRequired);
     if (!/^\d{1,14}\.\d\d$/.test(total) || Number(total) <= 0) {
       throw new ConflictException('Edit did not return a positive, verified quote total for the revised dates.');
     }

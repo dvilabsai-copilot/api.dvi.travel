@@ -1,9 +1,9 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { PrismaService } from '../../src/prisma.service';
-import { applyNightEdit, checkNight, undoNight, type NightPlanner } from '../../src/modules/itineraries/services/elastic-night';
+import { NightHotelRouteConflict, applyNightEdit, checkNight, undoNight, type NightPlanner } from '../../src/modules/itineraries/services/elastic-night';
 
 const url = new URL(process.env.DATABASE_URL ?? '');
 assert.equal(url.host, '127.0.0.1:33389');
@@ -13,10 +13,16 @@ const db = new PrismaService();
 const time = (minutes: number) => new Date(Date.UTC(1970, 0, 1, 0, minutes));
 const date = (day: number) => new Date(Date.UTC(2099, 1, day));
 
-test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without losing history', async () => {
+after(() => db.$disconnect());
+
+for (const withHotels of [false, true]) test(
+  `T30 T31 · route-only preview, Edit, publish once and Undo (${withHotels ? 'hotels' : 'transport only'})`, async () => {
   const fixture = await (await fetch(api + '/fixture/seed', { method: 'POST' })).json();
   await Promise.all(fixture.routes.map((routeId: number, index: number) =>
     db.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: routeId }, data: { no_of_days: index + 1 } })));
+  if (withHotels) await db.dvi_itinerary_plan_details.update({
+    where: { itinerary_plan_ID: fixture.plan }, data: { itinerary_preference: 3 },
+  });
   const scope = { actor: 321, costs: true, planId: fixture.plan, routeId: fixture.routes[0] };
   const prefix =
     api + '/api/v1/itineraries/' + fixture.plan + '/routes/' + fixture.routes[0] + '/smart-add/elastic/';
@@ -38,6 +44,7 @@ test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without
     mapFailure = false,
     mapReads = 0;
   process.env.ITINERARY_ELASTIC_EXTRA_NIGHT_ENABLED = 'true';
+  const triedHotelGroups: Array<number | null> = [];
   // Controlled full-quote adapter. Real revision services, transactions and row checks.
   const planner: NightPlanner = {
     async evaluate(_tx, _scope, _draft, expiry) {
@@ -87,7 +94,19 @@ test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without
         unchangedDays: 1,
         offer: { days, nights: 2, from: '2099-02-01', oldEnd: '2099-02-02', newEnd: '2099-02-03',
           expiresAt: expiry.toISOString() },
-        async reconcile() {},
+        async reconcile(tx, child) {
+          const saved = await tx.dvi_itinerary_plan_details.findUniqueOrThrow({ where: { itinerary_plan_ID: child.planId } });
+          const group = saved.selected_hotel_group_type;
+          triedHotelGroups.push(group);
+          if (group === 1) {
+            // The rejected group's writes must never leak into the next priced option.
+            await tx.dvi_itinerary_plan_details.update({
+              where: { itinerary_plan_ID: child.planId }, data: { no_of_nights: 99 },
+            });
+            throw new NightHotelRouteConflict('The first priced hotel would miss a fixed visit.');
+          }
+          assert.equal(saved.no_of_nights, 2);
+        },
         async loadMaps() {
           mapReads++;
           const revisions = await db.dvi_itinerary_quote_revision.count({ where: { original_plan_id: fixture.plan } });
@@ -150,12 +169,12 @@ test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without
   const apply = () => applyNightEdit(db, planner, scope, consent, {
     freeze: async () => ({ overallCost: '1000.00', costBreakdown: { vehicle: 1000 }, hotels: [] }),
     rebuild: async (_child, hotelsRequired) => {
-      assert.equal(hotelsRequired, false);
+      assert.equal(hotelsRequired, withHotels);
       rebuildCount++;
-      return { searchRunId: null };
+      return withHotels ? { searchRunId: 'edit-rates', pricedGroups: [1, 2] } : { searchRunId: null };
     },
     price: async (_child, hotelsRequired) => {
-      assert.equal(hotelsRequired, false);
+      assert.equal(hotelsRequired, withHotels);
       return '1500.00';
     },
   });
@@ -182,10 +201,11 @@ test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without
   assert.equal(revisions.length, 2);
   assert.ok(revisions[0].superseded_at);
   assert.equal(revisions[1].status, 'READY');
-  assert.equal(revisions[1].search_run_id, null);
+  assert.equal(revisions[1].search_run_id, withHotels ? 'edit-rates' : null);
+  assert.deepEqual(triedHotelGroups, withHotels ? [1, 2] : [null]);
   assert.equal(revisions[1].overall_cost?.toString(), '1500');
   await undoNight(db, scope, receipt.operationId, receipt.child);
   const undone = await history();
   assert.equal(undone[0].superseded_at, null);
   assert.ok(undone[1].superseded_at);
-}).finally(() => db.$disconnect());
+});
