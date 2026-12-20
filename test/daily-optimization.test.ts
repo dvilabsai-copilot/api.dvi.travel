@@ -10,7 +10,8 @@ import { DailyOptimizationService } from '../src/modules/itineraries/services/da
 import { adaptTemplate, resolveTemplateOrder, reusableProfileKey, SightseeingTemplatesService } from '../src/modules/itineraries/services/sightseeing-templates.service';
 import { findAutomaticSequence, invalidateAutomaticSequence, saveAutomaticSequence } from '../src/modules/itineraries/services/itinerary-automatic-reuse';
 import { appliedAdmissionIds, parseAdmissionConfirmation, withManualFitAdmission } from '../src/modules/itineraries/services/manual-fit-admission';
-import { legacyChangeDay, searchLegacyDay } from '../src/modules/itineraries/services/elastic-legacy-day';
+import { legacyChangeDay, legacyRequestSearch, searchLegacyDay } from '../src/modules/itineraries/services/elastic-legacy-day';
+import { explainLegacyGroup } from '../src/modules/itineraries/services/elastic-detour';
 import type { Candidate, DraftRoads, ReuseProfile, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 
 const candidate = (id: number, extra: Partial<Candidate> = {}): Candidate => ({
@@ -105,6 +106,59 @@ test('early preview can retime several eligible legacy visits and leave out an u
     ? { ...venue, bookedAdmission: true } : venue) } }, visits.slice(0, 2), visits.slice(2)), undefined);
   assert.equal(day.fixed.length, 3);
   assert.equal(day.saved.stops[0].kind, 'fixed');
+});
+
+test('legacy replacement tries the lowest-priority saved visit first', () => {
+  const candidates = [candidate(1), candidate(2, { priority: 9 }), candidate(3, { priority: 1 })];
+  const fixed = [3, 2].map((id, index) => ({ id, ref: 'h' + id, name: 'Attraction ' + id,
+    start: 630 + index * 75, end: 670 + index * 75 }));
+  const { day, roads } = fixture(candidates, { fixed, vias: [], lunch: false });
+  day.saved.stops = fixed.map(stop => ({ ...stop, kind: 'fixed' }));
+  const context = dailyRoadEligibility(day, roads);
+  const solution = searchLegacyDay({ context, visits: fixed.map(({ id }) => ({ id, rowId: id + 100 })),
+    manual: [1], start: day.start, cutoff: day.deadline, maxKm: 450, deadline: Date.now() + 3000,
+    maxChecks: 1500, keepAll: false, inOrder: () => true,
+    accepts: part => part.validation.proposed!.stops.filter(stop => stop.id !== null).length <= 2 });
+  assert.deepEqual(solution.best?.remove.map(visit => visit.id), [2]);
+  assert.ok(solution.best?.part.validation.proposed?.stops.some(stop => stop.id === 3));
+});
+
+test('legacy FIFO exhausts full requests at all allowed hours and declines to guess with missing evidence', () => {
+  const timings = [{ start: 540, cutoff: 1200 }, { start: 480, cutoff: 1200 }];
+  const calls: string[] = [];
+  const result = legacyRequestSearch([10, 20, 30], timings, false, (manual, timing) => {
+    calls.push(manual.join(',') + '@' + timing.start);
+    return manual.length === 2 && timing.start === 540 ? { best: manual } : {};
+  });
+  assert.deepEqual(calls, ['10,20,30@540', '10,20,30@480', '20,30@540', '20,30@480']);
+  assert.deepEqual(result.found, [[20, 30]]);
+  assert.deepEqual(result.omitted, [10]);
+  for (const mode of [{ missing: true }, { limited: true }, {}]) {
+    const stop = legacyRequestSearch([10, 20], timings, !Object.keys(mode).length, manual => {
+      assert.deepEqual(manual, [10, 20]);
+      return mode;
+    });
+    assert.deepEqual(stop.omitted, []);
+  }
+});
+
+test('a combined route can explain a missed latest start after the protected lunch break', () => {
+  const paradesi = candidate(1, { name: 'Paradesi Synagogue', duration: 60, windows: [{ start: 600, end: 1080 }] });
+  const photo = candidate(2, { name: 'Photo View Point', duration: 20, windows: [{ start: 480, end: 1020 }] });
+  const { day, roads } = fixture([paradesi, photo], { start: 600, vias: [], lunch: true });
+  day.points = day.points.map(point => point.ref === 'h1' ? { ...point, name: paradesi.name } :
+    point.ref === 'h2' ? { ...point, name: photo.name } : point);
+  day.saved.stops = [];
+  roads.matrix[roads.refs.indexOf('start')][roads.refs.indexOf('h1')] = [5, 3.6];
+  roads.matrix[roads.refs.indexOf('start')][roads.refs.indexOf('h2')] = [145, 125.7];
+  roads.matrix[roads.refs.indexOf('h1')][roads.refs.indexOf('h2')] = [150, 129.2];
+  const result = explainLegacyGroup(dailyRoadEligibility(day, roads), [1, 2], id => {
+    const venue = day.candidates.find(item => item.id === id)!;
+    return { venueId: id, slot: { entranceId: id, requestable: true, reason: '', duration: venue.duration, windows: venue.windows } };
+  });
+  assert.match(result?.details.reason ?? '', /Paradesi Synagogue at 13:45 reaches Photo View Point at 17:13.*16:40 \(33 min too late\)/);
+  assert.equal(result?.details.groupDrive?.minutes, 208);
+  assert.equal(result?.points?.length, 2);
 });
 
 test('manual fit checks only the next saved day and reviews that day when the visit fits', async t => {

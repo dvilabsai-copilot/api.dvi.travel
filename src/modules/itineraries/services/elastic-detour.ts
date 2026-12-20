@@ -1,5 +1,5 @@
 import type { ElasticDetourDetails } from './elastic-contract';
-import { dailyRoadEligibility, measureSavedInsertion, timeSavedInsertion } from './daily-optimization-scheduler';
+import { dailyRoadEligibility, directRequestConflict, measureSavedInsertion, timeSavedInsertion } from './daily-optimization-scheduler';
 import type { DraftRoadContext, SavedDay } from './daily-optimization.types';
 import { fixedOpeningGap, wallClock } from './elastic-option-evidence';
 import { elasticDayVariant, type ElasticBounds } from './elastic-policy';
@@ -10,8 +10,36 @@ export type StoredElasticDetour = {
   entranceId: number;
   graph?: string;
   pin?: TripPoint | null;
-  points?: [TripPoint, TripPoint, TripPoint];
+  points?: [TripPoint, TripPoint] | [TripPoint, TripPoint, TripPoint];
 };
+
+export function explainLegacyGroup(context: DraftRoadContext, manual: number[], slotFor: (id: number) =>
+  { venueId: number; slot: Slot } | undefined): StoredElasticDetour | undefined {
+  const { day, roads } = context;
+  if (!roads || day.vias.length || manual.length < 2) return;
+  const measured = dailyRoadEligibility({ ...day, fixed: [] }, roads, undefined, false, true, true, new Set(manual));
+  // Check the requested order and its reverse to give a concrete example, not a feasibility proof.
+  const attempts = [manual, [...manual].reverse()].flatMap(order => directRequestConflict(measured, order) ?? []);
+  const failure = attempts.sort((a, b) => b.completed - a.completed ||
+    (a.leg.arrive - a.latest) - (b.leg.arrive - b.latest))[0];
+  if (!failure) return;
+  const item = slotFor(failure.id);
+  const from = day.points.find(point => point.ref === failure.from);
+  const to = day.points.find(point => point.ref === failure.to);
+  const blocked = day.points.find(point => point.ref === 'h' + failure.id);
+  if (!item || !from?.point || !to?.point || !blocked) return;
+  const late = failure.leg.arrive - failure.latest;
+  const timing = failure.kind === 'arrival' ? `That is ${late} min after the ${wallClock(failure.latest)} arrival target.` :
+    late > 0 ? `The ${failure.duration}-minute visit must start by ${wallClock(failure.latest)} (${late} min too late).` :
+      `The full ${failure.duration}-minute visit cannot be scheduled in an allowed opening window at this point.`;
+  const reason = `No verified route for all requested stops together. In the direct check with removable saved visits left out, leaving ${from.name} at ${wallClock(failure.leg.departPrevious)} reaches ${to.name} at ${wallClock(failure.leg.arrive)}. ${timing}`;
+  return { details: {
+    venueId: item.venueId, routeId: day.routeId, day: day.day, date: day.date, name: blocked.name, reason,
+    visitMinutes: item.slot.duration, windows: item.slot.windows,
+    groupDrive: { from: from.name, to: to.name, departure: failure.leg.departPrevious,
+      arrival: failure.leg.arrive, minutes: failure.leg.bufferedDriveMinutes, km: failure.leg.km },
+  }, entranceId: failure.id, graph: roads.graph, pin: blocked.point, points: [from.point, to.point] };
+}
 
 type Slot = Pick<ElasticDetourDetails, 'windows'> & {
   entranceId: number; duration: number | null; requestable: boolean; reason: string;
