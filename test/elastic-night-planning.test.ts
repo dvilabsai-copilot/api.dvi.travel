@@ -3,7 +3,7 @@ import test from 'node:test';
 import type { RebuildRows } from '../src/modules/itineraries/engines/helpers/approved-hotspot-rebuild';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 import { parseNight, parseNightEdit } from '../src/modules/itineraries/services/elastic-night';
-import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, planSavedNightEndpoints,
+import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, planSavedNightEndpoints, redistributeLastHotelVisits,
   savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
 import { HotelStayBlockValidationService, type StayBlockCandidate } from '../src/modules/itineraries/services/hotel-stay-block-validation.service';
 
@@ -153,4 +153,31 @@ test('the preview is read-only and the existing Edit endpoint requires the appro
   assert.deepEqual(parseNightEdit(input), input);
   assert.throws(() => parseNightEdit({ ...input, price: 100 }), /extra-night edit/);
   assert.throws(() => parseNightEdit({ ...input, routePlan: undefined }), /extra-night edit/);
+});
+
+test('a tight hotel day moves the fewest saved visits, keeping every visit and marking pending admission', async () => {
+  const candidates = [17, 18, 19, 20].map(id => ({
+    id, name: 'Visit ' + id, membership: ['destination'], hours: id === 17 ? 'admission-unverified' : 'master',
+  })) as SavedDay['candidates'];
+  const source = { ...day, candidates, points: [day.points[0], ...candidates.map(visit => ({
+    ref: 'h' + visit.id, name: visit.name, point: day.points[1].point,
+  })), day.points[2]] };
+  const extra = { ...source, date: '2027-01-04' };
+  const base = { context: { day: { ...extra, routeId: 12 } }, actual: [20] } as never;
+  const attempts: number[][] = [];
+  const result = await redistributeLastHotelVisits(source, extra, base, [17, 18, 19], [17, 18],
+    Date.now() + 5000, async (scheduled, ids, _deadline, pending) => {
+      if (scheduled.date === source.date && ids.length > 1) return { reason: 'The saved day is too full.' };
+      if (scheduled.date === extra.date) {
+        attempts.push(ids);
+        assert.deepEqual([...(pending ?? [])], ids.includes(17) ? [17] : []);
+      }
+      return { actual: ids } as never;
+    });
+  assert.deepEqual(attempts, [[17, 20], [18, 20], [17, 18, 20]]);
+  assert.deepEqual(result?.prior.actual, [19]);
+  assert.deepEqual(result?.local.actual, [17, 18, 20]);
+  assert.deepEqual(result?.moved, [17, 18]);
+  assert.deepEqual(result?.pending.map(visit => visit.id), [17]);
+  assert.equal(source.candidates[0].hours, 'admission-unverified');
 });

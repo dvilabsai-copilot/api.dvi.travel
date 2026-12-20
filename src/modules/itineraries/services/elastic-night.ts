@@ -67,6 +67,7 @@ function verifyRoutes(result: NightEvaluation, draft: ElasticDraft, baseline: Aw
       offer.newEnd !== nightDate(nextNightDate(plan.trip_end_date_and_time)) || offer.nights !== plan.no_of_nights + 1 ||
       offer.days.length !== offer.nights + 1 || !(Date.parse(offer.expiresAt) > Date.now())) throw stale();
   const visits: number[] = [];
+  const plannedStopCounts = new Map<number, number>();
   for (const [index, day] of offer.days.entries()) {
     const unchanged = index < result.unchangedDays && index < offer.days.length - 2 &&
       baseline.saved.routes.some(route => route.itinerary_route_ID === day.routeId && route.status === 1 &&
@@ -79,10 +80,22 @@ function verifyRoutes(result: NightEvaluation, draft: ElasticDraft, baseline: Aw
       if (!(at <= stop.departPrevious && stop.departPrevious <= stop.arrive && stop.arrive <= stop.start &&
           stop.start <= stop.end && stop.km >= 0 && stop.roadMinutes != null && stop.roadMinutes >= 0)) throw stale();
       at = stop.end;
-      if (stop.id !== null) visits.push(stop.venueId ?? stop.id);
+      if (stop.id !== null) {
+        visits.push(stop.venueId ?? stop.id);
+        plannedStopCounts.set(stop.id, (plannedStopCounts.get(stop.id) ?? 0) + 1);
+      }
     }
   }
   if (draft.requests.some(request => visits.filter(id => id === request.venueId).length !== 1)) throw stale();
+  if (offer.movedVisits?.length) {
+    for (const visit of baseline.rows.timeline) {
+      if (visit.item_type !== 4 || visit.status !== 1 || visit.deleted) continue;
+      const count = plannedStopCounts.get(visit.hotspot_ID) ?? 0;
+      if (!count) throw stale();
+      plannedStopCounts.set(visit.hotspot_ID, count - 1);
+    }
+    if (offer.movedVisits.some(visit => plannedStopCounts.get(visit.id) !== 0)) throw stale();
+  }
 }
 
 async function verifySavedRoutes(tx: Tx, child: number, offer: NightOffer) {
@@ -200,6 +213,10 @@ export async function applyNightEdit(
     if ('reason' in prepared) throw new ConflictException(prepared.reason);
     if (prepared.fingerprint !== request.fingerprint ||
         approvalHash(prepared.offer.routePlan) !== approvalHash(request.routePlan)) throw stale();
+    if (prepared.offer.pendingAdmissions?.length) {
+      const names = prepared.offer.pendingAdmissions.map(visit => visit.name).join(', ');
+      throw new ConflictException(`Confirm admission for ${names} before applying the extra night.`);
+    }
     const revision = await getRevisionSaveState(tx, scope.planId);
     const child = await createPendingItineraryRevision(tx, scope.planId, revision, scope.actor,
       ['One additional night approved in Smart Add'], requestHash, edit.freeze);

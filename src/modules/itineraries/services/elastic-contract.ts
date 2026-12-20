@@ -177,6 +177,8 @@ export type NightRoutePlan = {
 export type NightOffer = {
   nights: number; from: string; oldEnd: string; newEnd: string; days: ElasticPreviewDay[];
   expiresAt: string;
+  movedVisits?: { id: number; name: string; fromDay: number; toDay: number }[];
+  pendingAdmissions?: { id: number; name: string; date: string }[];
   routePlan?: NightRoutePlan;
   maps?: { date: string; legs: ElasticMapLeg[] }[];
 };
