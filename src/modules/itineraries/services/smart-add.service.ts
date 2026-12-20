@@ -17,15 +17,15 @@ import { arrangementsEnabled, changesPolicy, type ArrangementRequest } from './s
 import { searchArrangements } from './smart-arrangement-search';
 import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mode';
 import { savedRouteStops } from './learn-route-map';
-import { proposedSmartAddRoadShapes } from './trip-advisor-road';
+import { proposedSmartAddRoadShapes, savedRoadShapes } from './trip-advisor-road';
 import { remainingVenues, venueKey } from './smart-add-remaining';
 import { itineraryAiModel } from './trip-advisor-luna';
 import { discoverStay, prepareStay, type StayQuery } from './smart-stay';
 import { compareStay, readOption, type Consent, type StayRequest } from './smart-stay-options';
 import type { ElasticConfirmInput, ElasticDiscardInput, ElasticEventsInput, ElasticOpenInput, ElasticPreviewInput, ElasticQuickPickInput, ElasticReviewInput } from './elastic-contract';
 import { elasticContext, elasticSmartAddEnabled, mutateElasticDraft, openElasticDraft } from './elastic-draft';
-import { createElasticPreview, quickPickElastic } from './elastic-preview';
-import { reviewElasticOption } from './elastic-approval';
+import { createElasticPreview, elasticStale, quickPickElastic } from './elastic-preview';
+import { readElasticPreview, reviewElasticOption } from './elastic-approval';
 import { recommendElastic } from './elastic-recommend';
 import { readElasticUsage } from './elastic-usage';
 
@@ -178,6 +178,30 @@ export class SmartAddService {
     return this.runStay(scope, 'elastic-review', [id, input], async () => {
       const { stay, quote, state, plan } = await this.elasticStay(scope);
       return reviewElasticOption(this.db, this.contexts, quote, scope, stay, state, plan, id, input);
+    });
+  }
+
+  elasticDetour(scope: Scope, previewId: string, routeId: number, venueId: number) {
+    return this.runStay(scope, 'elastic-detour', [previewId, routeId, venueId], async () => {
+      const { stay, quote } = await this.elasticStay(scope);
+      const stored = await readElasticPreview(this.db, quote, scope, previewId);
+      if (stored.savedHash !== elasticContext(stay).savedHash) throw elasticStale();
+      const evidence = stored.detours?.find(item => item.details.routeId === routeId && item.details.venueId === venueId);
+      const target = stay.days.find(item => item.day.routeId === routeId);
+      if (!evidence || !target) throw new NotFoundException();
+      const stops = savedRouteStops(target.day, stay.rows.timeline, true);
+      const pin = evidence.pin ?? target.day.points.find(point => point.ref === 'h' + evidence.entranceId)?.point ?? null;
+      const deadline = Date.now() + 4500;
+      const fetchRoad: typeof fetch = (url, init) => fetch(url, {
+        ...init, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+      });
+      const savedPoints = stops.map(stop => stop.point);
+      const [roads, detourRoads] = await Promise.all([
+        proposedSmartAddRoadShapes(savedPoints, fetchRoad, evidence.graph ?? target.graph ?? undefined)
+          .then(shapes => shapes ?? (Date.now() < deadline ? savedRoadShapes(savedPoints, true, fetchRoad) : null)),
+        evidence.points ? proposedSmartAddRoadShapes(evidence.points, fetchRoad, evidence.graph) : null,
+      ]);
+      return { details: evidence.details, stops, roads, pin, detourRoads };
     });
   }
 

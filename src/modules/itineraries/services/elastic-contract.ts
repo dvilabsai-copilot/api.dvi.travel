@@ -124,7 +124,19 @@ export type ElasticPreviewResponse = Omit<ElasticPreview, 'options'> & {
   comparisonCards?: ElasticComparisonCard[];
   blockers?: ElasticPlanBlocker[];
   reasons: { venueId: number; code: 'MISSING_DATA' | 'LIMITED' | 'UNAVAILABLE' | 'NO_FIT'; reason: string }[];
+  detourDays?: { venueId: number; routes: { routeId: number; day: number; date: string }[] }[];
   checks: { states: number; evaluated: number; cached: number };
+};
+export type ElasticDetourDetails = {
+  venueId: number; routeId: number; day: number; date: string; name: string; reason: string;
+  visitMinutes: number | null;
+  windows: { start: number; end: number; lastEntry?: number }[];
+  gap?: { start?: number; end?: number; minutes: number; shortfall: number };
+  insertion?: {
+    from: string; to: string; minutes: number; km: number;
+    visit?: { start: number; end: number };
+    conflicts: { name: string; start: number; end: number; reason: string }[];
+  };
 };
 export type ElasticReviewResponse = ElasticProofInput & {
   reviewId: string;

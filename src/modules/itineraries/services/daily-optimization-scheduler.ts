@@ -245,9 +245,16 @@ function timedLeg(leg: RoadLeg, at: number, final: boolean, lunch: boolean) {
 /** Illustration only. A skipped visit must never disappear from a failed detour preview.
  * Keep this separate from the validated draft used for review and persistence. */
 export function illustrateManualDetour(context: DraftRoadContext, selected: number) {
-  const { day, roads, detour } = context;
+  if (!context.detour) return;
+  const attempt = measureSavedInsertion(context, selected);
+  return attempt && illustrateSavedInsertion(context, attempt.path);
+}
+
+/** Cheapest measured insertion between adjacent saved stops, with required vias in order. */
+export function measureSavedInsertion(context: DraftRoadContext, selected: number) {
+  const { day, roads } = context;
   const candidate = context.eligible.find(item => item.id === selected);
-  if (!detour || !candidate || !roads || day.blockers.length) return;
+  if (!candidate || !roads || day.blockers.length) return;
   const travel = lookup(roads);
   const saved = day.saved.stops;
   if (saved.filter(stop => stop.kind === 'via').map(stop => stop.ref).join() !== day.vias.map(v => v.ref).join() ||
@@ -266,6 +273,12 @@ export function illustrateManualDetour(context: DraftRoadContext, selected: numb
   const position = quickestDetour(positions);
   if (!position) return;
   path.splice(position.index + 1, 0, ref);
+  return { path, ...position };
+}
+
+export function illustrateSavedInsertion(context: DraftRoadContext, path: readonly string[]) {
+  const { day, roads } = context;
+  const travel = lookup(roads);
   type Row = { kind: string; name: string; start: number; end: number; km: number | null;
     hotspotId?: number; openingWindows?: EligibleStop['windows']; conflict?: string };
   const rows: Row[] = [];

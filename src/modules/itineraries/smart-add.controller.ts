@@ -86,6 +86,16 @@ export class SmartAddController {
     return this.service.elasticSavedMap(await this.scope(req, plan, route));
   }
 
+  @Get('routes/:routeId/smart-add/elastic/previews/:previewId/detours/:dayRouteId/:venueId')
+  @Header('Cache-Control', 'private, no-store')
+  async elasticDetour(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number, @Param('routeId', ParseIntPipe) route: number,
+    @Param('previewId') previewId: string, @Param('dayRouteId', ParseIntPipe) dayRoute: number,
+    @Param('venueId', ParseIntPipe) venueId: number) {
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
+    if (!id(dayRoute) || !id(venueId)) throw new BadRequestException('Invalid day or hotspot.');
+    return this.service.elasticDetour(await this.scope(req, plan, route), previewId, dayRoute, venueId);
+  }
+
   @Post('routes/:routeId/smart-add/elastic/open')
   @Header('Cache-Control', 'private, no-store')
   async elasticOpen(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
