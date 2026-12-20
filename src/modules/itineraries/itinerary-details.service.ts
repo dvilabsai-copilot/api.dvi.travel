@@ -70,6 +70,7 @@ import {
 import { TimelineRoutePolicyService } from './engines/helpers/timeline-route-policy.service';
 import { isPlanAirportDepartureRoute } from './engines/helpers/timeline-arrival-hotel-decision.service';
 import { TimeConverter } from './engines/helpers/time-converter';
+import { hotelDriveAfterWait } from './engines/helpers/timeline-hotel-wait-display';
 
 // ---------------------------------------------------------------------------
 // DTOs for Itinerary Details response (shared shape with frontend)
@@ -3587,17 +3588,9 @@ const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId)
               const breakStartMinutes = this.parseDisplayTimeMinutesStrict(startTimeText);
               const breakEndMinutes = this.parseDisplayTimeMinutesStrict(endTimeText);
 
-              if (
-                travelStartMinutes !== null &&
-                travelEndMinutes !== null &&
-                breakStartMinutes !== null &&
-                breakEndMinutes !== null &&
-                travelEndMinutes === breakStartMinutes &&
-                breakEndMinutes > breakStartMinutes
-              ) {
-                const travelMinutes = Math.max(0, travelEndMinutes - travelStartMinutes);
-                const shiftedTravelStart = breakEndMinutes - travelMinutes;
-                const shiftedTravelRange = `${this.minutesToDisplayTime(shiftedTravelStart)} - ${this.minutesToDisplayTime(breakEndMinutes)}`;
+              const shifted = hotelDriveAfterWait(travelStartMinutes, travelEndMinutes, breakStartMinutes, breakEndMinutes);
+              if (shifted) {
+                const shiftedTravelRange = `${this.minutesToDisplayTime(shifted.start)} - ${this.minutesToDisplayTime(shifted.end)}`;
                 precedingTravel.timeRange = shiftedTravelRange;
 
                 for (let segmentIndex = precedingTravelIndex - 1; segmentIndex >= 0; segmentIndex -= 1) {
