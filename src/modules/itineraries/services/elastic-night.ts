@@ -153,8 +153,8 @@ export async function checkNight(
 
 export type NightEditRebuild = {
   freeze: (quoteId: string) => Promise<RevisionPriceSnapshot>;
-  rebuild: (child: Pending) => Promise<{ searchRunId: string }>;
-  price: (child: Pending) => Promise<string>;
+  rebuild: (child: Pending, hotelsRequired: boolean) => Promise<{ searchRunId: string | null }>;
+  price: (child: Pending, hotelsRequired: boolean) => Promise<string>;
 };
 export async function applyNightEdit(
   db: PrismaService, planner: NightPlanner | undefined, scope: Scope, request: NightEdit, edit: NightEditRebuild,
@@ -187,16 +187,20 @@ export async function applyNightEdit(
     }) : await tx.dvi_destination_planning_runs.create({ data: {
       ...key, kind: 'night-preparing', request: { fingerprint: request.fingerprint, draftId: request.draftId }, result: receipt,
     } });
-    return { child, addedRoute, run, prepared: receipt, result: prepared.result };
+    const hotelsRequired = [1, 3].includes(Number(prepared.before.saved.plan?.itinerary_preference));
+    return { child, addedRoute, run, prepared: receipt, result: prepared.result, hotelsRequired };
   }, { timeout: 45000 });
   if ('receipt' in staged && staged.receipt) return staged.receipt;
-  const { child, run, result } = staged as Exclude<typeof staged, { receipt: NightReceipt }>;
+  const { child, run, result, hotelsRequired } = staged as Exclude<typeof staged, { receipt: NightReceipt }>;
   try {
-    const search = await edit.rebuild(child);
+    const search = await edit.rebuild(child, hotelsRequired);
     await db.$transaction(tx => result.reconcile(tx, child), { timeout: 45000 });
-    const total = await edit.price(child);
-    if (!search.searchRunId || !/^\d{1,14}\.\d\d$/.test(total) || Number(total) <= 0) {
-      throw new ConflictException('The edited quote is missing verified charges.');
+    const total = await edit.price(child, hotelsRequired);
+    if (hotelsRequired && !search.searchRunId) {
+      throw new ConflictException('Edit did not return a verified hotel search for the revised stay.');
+    }
+    if (!/^\d{1,14}\.\d\d$/.test(total) || Number(total) <= 0) {
+      throw new ConflictException('Edit did not return a positive, verified quote total for the revised dates.');
     }
     return await db.$transaction(async tx => {
       await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${scope.planId} FOR UPDATE`;

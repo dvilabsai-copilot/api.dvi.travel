@@ -187,7 +187,7 @@ export async function assertRevisionEditable(db: RevisionDb, id: number | string
 export async function publishItineraryRevision(
   db: { $transaction: <T>(action: (tx: RevisionDb) => Promise<T>) => Promise<T> },
   planId: number,
-  searchRunId: string,
+  searchRunId: string | null,
   overallCost: string,
 ) {
   await db.$transaction(async (tx) => {

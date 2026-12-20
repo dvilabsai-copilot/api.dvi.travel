@@ -1667,17 +1667,24 @@ private getGuideSlotLabel(slotId: number): string {
           hotels: JSON.parse(JSON.stringify(hotels)),
         };
       },
-      rebuild: async child => {
+      rebuild: async (child, hotelsRequired) => {
+        if (!hotelsRequired) return { searchRunId: null };
         const result = await this.rebuildEditedHotels(child.quoteId, actor);
-        if (!result.response.hotelSelectionState?.some(group => group.selectionStatus === 'SELECTED')) {
-          throw new ConflictException('Edit could not select priced hotels for every revised overnight date.');
+        const groups = result.response.hotelSelectionState ?? [];
+        if (!groups.some(group => group.selectionStatus === 'SELECTED')) {
+          const missingDates = groups.map(group => group.routes
+            .filter(route => route.selectionStatus !== 'SELECTED').map(route => route.routeDate).filter(Boolean))
+            .filter(dates => dates.length).sort((a, b) => a.length - b.length)[0];
+          throw new ConflictException(missingDates
+            ? `No complete hotel rate was available for the revised stay. The closest hotel option was missing ${missingDates.join(', ')}.`
+            : 'Edit returned no priced hotel options for the revised stay.');
         }
         return { searchRunId: result.searchRunId };
       },
-      price: async child => {
+      price: async (child, hotelsRequired) => {
         const details = await this.itineraryDetails.getItineraryDetails(child.quoteId);
-        if (!(Number(details.costBreakdown.totalHotelAmount) > 0)) {
-          throw new ConflictException('Edit could not find a priced hotel for the revised stay.');
+        if (hotelsRequired && !(Number(details.costBreakdown.totalHotelAmount) > 0)) {
+          throw new ConflictException('Edit selected hotels, but the revised quote has no verified hotel charge.');
         }
         return Number(details.overallCost).toFixed(2);
       },

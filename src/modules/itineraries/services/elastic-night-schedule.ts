@@ -1,11 +1,13 @@
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { arrivalPolicy, dailyRoadEligibility, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
+import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-policy';
 import { END, START, venueRef, type SavedDay } from './daily-optimization.types';
 import type { ElasticPreviewDay, NightRoutePlan } from './elastic-contract';
 import { cityKey } from './destination-intelligence.service';
 import { elasticDayVariant, type ElasticPart } from './elastic-policy';
 import { isTerminalLocation } from './same-city-cross-day-optimizer.shared';
 import { venueKey } from './smart-add-remaining';
+import type { RoadLeg } from './trip-advisor-road';
 
 export const nightDate = (date: Date) => date.toISOString().slice(0, 10);
 export const nextNightDate = (date: Date) => new Date(date.getTime() + 86_400_000);
@@ -77,6 +79,85 @@ export function savedNightDay(day: SavedDay, original: RebuildRows): ElasticPrev
     previousMinutes: day.saved.recordedDriveMinutes, pickup: day.points[0]?.name, destination: day.points.at(-1)?.name,
     roadKm: stops.reduce((total, stop) => total + stop.km, 0),
     roadMinutes: stops.reduce((total, stop) => total + (stop.roadMinutes ?? 0), 0), stops };
+}
+
+type EndpointChanges = { start: boolean; end: boolean };
+
+export async function measureSavedNightEndpoints(day: SavedDay, changes: EndpointChanges, until: number) {
+  const first = day.saved.stops[0]?.ref ?? END;
+  const last = day.saved.stops.at(-1)?.ref ?? START;
+  const refs = new Set([START, END, ...(changes.start ? [first] : []), ...(changes.end ? [last] : [])]);
+  const { roads } = await loadDailyRoadContext({
+    ...day, points: day.points.filter(point => refs.has(point.ref)), candidates: [],
+  }, true, { stayGraph: 'auto', deadlineMs: until });
+  const leg = (from: string, to: string) =>
+    roads?.matrix[roads.refs.indexOf(from)]?.[roads.refs.indexOf(to)] ?? null;
+  return {
+    start: changes.start ? leg(START, first) : undefined,
+    end: changes.end || (changes.start && first === END) ? leg(last, END) : undefined,
+  };
+}
+
+type MeasuredEndpoints = { start?: RoadLeg | null; end?: RoadLeg | null };
+type SavedTimelineRow = RebuildRows['timeline'][number];
+const clock = (minute: number) => new Date(Date.UTC(1970, 0, 1, 0, minute));
+const displayTime = (minute: number) => clock(minute).toISOString().slice(11, 16);
+const measuredDrive = (leg: RoadLeg, minutes: number) => ({
+  hotspot_travelling_distance: leg[1].toFixed(2),
+  hotspot_traveling_time: clock(leg[0]),
+  itinerary_travel_type_buffer_time: clock(minutes - leg[0]),
+});
+
+/** An unchanged date keeps its saved commitments and interior drives. Only the drives
+ * that touch the newly selected hotel need fresh evidence. */
+export function planSavedNightEndpoints(day: SavedDay, original: RebuildRows['timeline'], measured: MeasuredEndpoints) {
+  const rows = original.filter(row => row.status === 1 && !row.deleted)
+    .sort((a, b) => approvedWallClock(a.hotspot_start_time) - approvedWallClock(b.hotspot_start_time) ||
+      approvedWallClock(a.hotspot_end_time) - approvedWallClock(b.hotspot_end_time));
+  const first = rows.find(row => [3, 5].includes(row.item_type) && !row.allow_break_hours);
+  const final = rows.find(row => row.item_type === 5);
+  const checkIn = rows.find(row => row.item_type === 6);
+  const startName = day.points.find(point => point.ref === START)?.name ?? day.route.from;
+  const endName = day.points.find(point => point.ref === END)?.name ?? day.route.to;
+  const updates: { id: number; data: Partial<SavedTimelineRow> }[] = [];
+  if (!first || !final || !checkIn || !first.hotspot_start_time || !first.hotspot_end_time ||
+      !final.hotspot_start_time || !final.hotspot_end_time || !checkIn.hotspot_start_time ||
+      approvedWallClock(final.hotspot_end_time) !== approvedWallClock(checkIn.hotspot_start_time) ||
+      rows.at(-1) !== checkIn) {
+    return { reason: 'The saved hotel drives or check-in time could not be matched.' };
+  }
+  if (measured.start !== undefined && first !== final) {
+    const stop = day.saved.stops[0];
+    const knownDestination = stop && (stop.kind === 'via' || stop.kind === 'lunch'
+      ? first.allow_via_route === 1
+      : stop.ref === venueRef(first.hotspot_ID));
+    if (!measured.start || !knownDestination) {
+      return { reason: `The drive from ${startName} to ${stop?.name ?? 'the first stop'} could not be verified.` };
+    }
+    const depart = approvedWallClock(first.hotspot_start_time);
+    const allocated = approvedWallClock(first.hotspot_end_time) - depart;
+    const required = sightseeingDriveMinutes(...measured.start);
+    if (required > allocated) {
+      return { reason: `${startName} → ${stop.name} needs ${required} minutes with buffers, but its saved drive slot has ${allocated} minutes.` };
+    }
+    // Any unused time stays in the original drive slot, preserving the visit and waiting rows.
+    updates.push({ id: first.route_hotspot_ID, data: measuredDrive(measured.start, allocated) });
+  }
+  if (measured.end !== undefined) {
+    if (!measured.end) return { reason: `The drive to ${endName} could not be verified.` };
+    const depart = approvedWallClock(final.hotspot_start_time);
+    const arrival = depart + bufferedRoadMinutes(measured.end[0], true);
+    // An existing tight day may retain its original arrival. A hotel change cannot make it tighter.
+    const target = Math.max(arrivalPolicy(day).target, approvedWallClock(final.hotspot_end_time));
+    if (arrival > Math.min(target, day.deadline)) {
+      const from = day.saved.stops.at(-1)?.name ?? startName;
+      return { reason: `${from} → ${endName} arrives at ${displayTime(arrival)}, after the latest allowed arrival of ${displayTime(Math.min(target, day.deadline))}.` };
+    }
+    updates.push({ id: final.route_hotspot_ID, data: {
+      ...measuredDrive(measured.end, arrival - depart), hotspot_end_time: clock(arrival),
+    } }, { id: checkIn.route_hotspot_ID, data: { hotspot_start_time: clock(arrival), hotspot_end_time: clock(arrival) } });
+  }
+  return { updates };
 }
 
 export function makeExtraHotelDay(source: SavedDay, routeId: number, date: string, city: string, ids: number[]): SavedDay | null {

@@ -149,8 +149,15 @@ test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without
   let rebuildCount = 0;
   const apply = () => applyNightEdit(db, planner, scope, consent, {
     freeze: async () => ({ overallCost: '1000.00', costBreakdown: { vehicle: 1000 }, hotels: [] }),
-    rebuild: async () => { rebuildCount++; return { searchRunId: 'edit-rates' }; },
-    price: async () => '1500.00',
+    rebuild: async (_child, hotelsRequired) => {
+      assert.equal(hotelsRequired, false);
+      rebuildCount++;
+      return { searchRunId: null };
+    },
+    price: async (_child, hotelsRequired) => {
+      assert.equal(hotelsRequired, false);
+      return '1500.00';
+    },
   });
   routeShift = 1;
   await assert.rejects(apply, /changed/);
@@ -175,6 +182,7 @@ test('T30 T31 · route-only preview, Edit rebuild, publish once, reverse without
   assert.equal(revisions.length, 2);
   assert.ok(revisions[0].superseded_at);
   assert.equal(revisions[1].status, 'READY');
+  assert.equal(revisions[1].search_run_id, null);
   assert.equal(revisions[1].overall_cost?.toString(), '1500');
   await undoNight(db, scope, receipt.operationId, receipt.child);
   const undone = await history();
