@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RebuildRows } from '../src/modules/itineraries/engines/helpers/approved-hotspot-rebuild';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
-import { makeExtraHotelDay, savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
+import { extendedRoutePlan, makeExtraHotelDay, savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
 import { HotelStayBlockValidationService, type StayBlockCandidate } from '../src/modules/itineraries/services/hotel-stay-block-validation.service';
 
 const time = (value: number) => new Date(Date.UTC(1970, 0, 1, 0, value));
@@ -63,4 +63,22 @@ test('extra-night inventory checks the full room quantity on every date', async 
   const available = await service.validateAxisRoomsStayBlock(candidate);
   assert.equal(available.canBookMultiNight, true);
   assert.deepEqual(available.nightlyRates.map(rate => rate.date), candidate.stayDates);
+});
+
+test('the route preview inserts a local hotel day before the shifted departure', () => {
+  const rows = [
+    { itinerary_route_ID: 11, no_of_days: 1, itinerary_route_date: new Date('2026-12-20'), location_name: 'Airport', next_visiting_location: 'Hill Town' },
+    { itinerary_route_ID: 12, no_of_days: 2, itinerary_route_date: new Date('2026-12-21'), location_name: 'Hill Town', next_visiting_location: 'Hill Town' },
+    { itinerary_route_ID: 13, no_of_days: 3, itinerary_route_date: new Date('2026-12-22'), location_name: 'Hill Town', next_visiting_location: 'Airport' },
+  ];
+  const plan = { no_of_nights: 2, no_of_days: 3, trip_start_date_and_time: new Date('2026-12-20T08:00:00Z'),
+    trip_end_date_and_time: new Date('2026-12-22T21:00:00Z') };
+  const preview = extendedRoutePlan(plan, rows, 12);
+  assert.deepEqual(preview?.routes.slice(2), [
+    { day: 3, date: '2026-12-22', from: 'Hill Town', to: 'Hill Town', added: true },
+    { day: 4, date: '2026-12-23', from: 'Hill Town', to: 'Airport' },
+  ]);
+  assert.equal(preview?.departureTime, 1260);
+  assert.equal(extendedRoutePlan(plan, rows, 13), undefined);
+  assert.equal(rows[2].next_visiting_location, 'Airport');
 });

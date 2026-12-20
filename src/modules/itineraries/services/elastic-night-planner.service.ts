@@ -8,7 +8,7 @@ import { RouteEngineService } from '../engines/route-engine.service';
 import { HotelPricingService } from '../hotels/hotel-pricing.service';
 import { ItineraryDetailsService } from '../itinerary-details.service';
 import { DailyOptimizationContextService } from './daily-optimization-context';
-import type { ElasticDraft } from './elastic-contract';
+import type { ElasticDraft, NightHotelAvailability } from './elastic-contract';
 import { extensionHotelGroup, verifyExtendedHotel } from './elastic-night-hotel';
 import { NightPlanner, type NightEvaluation } from './elastic-night';
 import { makeExtraHotelDay, measureNightDay, nextNightDate, nightDate, savedNightDay } from './elastic-night-schedule';
@@ -42,16 +42,18 @@ export class ElasticNightPlannerService extends NightPlanner {
   ) { super(); }
 
   async evaluate(tx: Tx, scope: Scope, draft: ElasticDraft, expiresAt: Date) {
+    let hotel: NightHotelAvailability | undefined;
     try {
-      return await this.price(tx, scope, draft, expiresAt);
+      return await this.price(tx, scope, draft, expiresAt, verified => { hotel = verified; });
     } catch (error) {
-      if (error instanceof ConflictException || error instanceof BadRequestException) return { reason: error.message };
+      if (error instanceof ConflictException || error instanceof BadRequestException) return { reason: error.message, hotel };
       this.log.error('Extra-night quote verification failed', error instanceof Error ? error.stack : undefined);
-      return { reason: 'The revised itinerary or its charges could not be verified. Check the quote again.' };
+      return { reason: 'The revised itinerary or its charges could not be verified. Check the quote again.', hotel };
     }
   }
 
-  private async price(tx: Tx, scope: Scope, draft: ElasticDraft, expiresAt: Date): Promise<NightEvaluation> {
+  private async price(tx: Tx, scope: Scope, draft: ElasticDraft, expiresAt: Date,
+    onHotelVerified: (hotel: NightHotelAvailability) => void): Promise<NightEvaluation> {
     const { planId, routeId, actor } = scope;
     const state = await protectedItineraryState(tx, planId);
     const plan = state.plan;
@@ -106,6 +108,8 @@ export class ElasticNightPlannerService extends NightPlanner {
     if (!group) throw blocked('Select a priced hotel for each saved night before checking the extended quote.');
     const hotel = await verifyExtendedHotel(tx, this.availability, this.hotels, plan, routes, group.rows, newEnd);
     if ('reason' in hotel) throw blocked(hotel.reason!);
+    const verifiedHotel = { name: hotel.name, rooms: hotel.quantity, night: oldEnd };
+    onHotelVerified(verifiedHotel);
 
     const advisor = new TripAdvisorContextService(tx);
     const contexts = new DailyOptimizationContextService(tx, advisor);
@@ -274,14 +278,14 @@ export class ElasticNightPlannerService extends NightPlanner {
       };
     };
     return {
-      frozen, stage, loadMaps, unchangedDays: previous.length,
+      frozen, stage, loadMaps, unchangedDays: previous.length, hotel: verifiedHotel,
       complete(priced) {
         return {
           offer: { nights: plan.no_of_nights + 1, from, oldEnd, newEnd: nightDate(newEnd), currency: 'INR',
             before: before.overallCost, after: priced.total,
             delta: new Prisma.Decimal(priced.total).sub(before.overallCost).toFixed(2), expiresAt: expiresAt.toISOString(),
             days: [...previous.map(day => day!), localDay, finalDay],
-            hotel: { name: hotel.name, rooms: hotel.quantity, night: oldEnd },
+            hotel: verifiedHotel,
             ...(priced.components && { components: { before: cost(before.costBreakdown), after: priced.components } }),
           },
           evidence: {

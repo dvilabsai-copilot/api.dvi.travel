@@ -65,6 +65,23 @@ test('keeps an explicitly verified timing variant alongside the same normal-hour
   assert.ok(result.options.every(option => !option.omitted.length && !option.removed.length));
 });
 
+test('compares an expanded day that restores an automatic visit with the current-hours replacement', () => {
+  const result = solveElasticStay({
+    ...common(), compareTiming: true, saved: [auto(101, 9), auto(102, 1)], requested: [manual(1, 1)],
+    evaluate: (sequence, normalOnly) => {
+      const ids = sequence.stops.map(stop => stop.venueId);
+      if (ids.length === 3) return normalOnly ? { status: 'no_fit' } : fit(ids, 40);
+      return fit(ids);
+    },
+  });
+  const timing = result.options.find(option => option.days[0].extraMinutes > 0);
+  const current = result.options.find(option => option.days[0].extraMinutes === 0);
+  assert.deepEqual(timing?.removed, []);
+  assert.ok(timing?.order[0].stops.some(stop => stop.venueId === 101));
+  assert.deepEqual(current?.removed.map(stop => stop.venueId), [101]);
+  assert.ok(result.options.every(option => !option.omitted.length));
+});
+
 test('Keep all rejects plans that only fit by removing a saved automatic visit', () => {
   const result = solveElasticStay({
     ...common(), saved: [auto(101, 1)], requested: [manual(1, 1)], keepAllOnly: true,

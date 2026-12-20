@@ -3,7 +3,7 @@ import type { ElasticComparisonCard, ElasticPreviewResponse } from './elastic-co
 type Preview = Pick<ElasticPreviewResponse, 'options' | 'recommendedOptionId' | 'coverage' | 'reasons' | 'blockers'>;
 
 // A card describes a decision. Only exact routes have reviewable option IDs.
-export function elasticComparisonCards(preview: Preview): ElasticComparisonCard[] {
+export function elasticComparisonCards(preview: Preview, timingLimit?: string): ElasticComparisonCard[] {
   const current = preview.options.filter(option => !option.timeChanges.length && !option.legacyRetiming);
   const timing = preview.options.filter(option => option.timeChanges.length || option.legacyRetiming);
   const reason = [...(preview.blockers ?? []), ...preview.reasons][0]?.reason;
@@ -24,7 +24,7 @@ export function elasticComparisonCards(preview: Preview): ElasticComparisonCard[
   };
   return [
     card('CURRENT_HOURS', current, reason ?? 'No verified route fits within the saved hours.'),
-    card('CHANGE_TIME', timing, reason ?? 'No permitted timing change produced a different verified route.'),
+    card('CHANGE_TIME', timing, timingLimit ?? reason ?? 'No permitted timing change produced a different verified route.'),
     { kind: 'EXTRA_NIGHT', state: 'requires_check', optionIds: [] },
   ];
 }
