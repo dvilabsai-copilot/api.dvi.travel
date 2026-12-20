@@ -3,7 +3,8 @@ import test from 'node:test';
 import type { RebuildRows } from '../src/modules/itineraries/engines/helpers/approved-hotspot-rebuild';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 import { parseNight, parseNightEdit } from '../src/modules/itineraries/services/elastic-night';
-import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
+import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, planSavedNightEndpoints,
+  savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
 import { HotelStayBlockValidationService, type StayBlockCandidate } from '../src/modules/itineraries/services/hotel-stay-block-validation.service';
 
 const time = (value: number) => new Date(Date.UTC(1970, 0, 1, 0, value));
@@ -33,6 +34,30 @@ test('saved legacy travel rows are ordered by time and an added day starts and e
   assert.deepEqual(extra?.points.map(point => point.name), ['Hotel', 'Museum', 'Hotel']);
   assert.deepEqual(extra?.saved.stops, []);
   assert.equal(makeExtraHotelDay(day, 12, '2027-01-04', 'City', [99]), null);
+});
+
+test('a new hotel remeasures the outer drives without moving fixed visits, lunch or vias', () => {
+  const row = (id: number, kind: number, start: number, end: number, hotspot = 0) => ({
+    route_hotspot_ID: id, item_type: kind, status: 1, deleted: 0, hotspot_ID: hotspot,
+    hotspot_start_time: time(start), hotspot_end_time: time(end), allow_break_hours: 0,
+  });
+  const timeline = [
+    row(2, 4, 560, 600, 17), row(1, 3, 540, 560, 17),
+    { ...row(3, 3, 780, 825), allow_break_hours: 1 },
+    { ...row(4, 3, 825, 840), allow_via_route: 1 },
+    row(5, 5, 840, 900), row(6, 6, 900, 900),
+  ] as RebuildRows['timeline'];
+  const saved = { ...day, saved: { ...day.saved, stops: [
+    { ref: 'h17', name: 'Museum', kind: 'fixed' as const, start: 560, end: 600 },
+    { ref: 'via1', name: 'Town', kind: 'via' as const, start: 840, end: 840 },
+  ] } };
+  const planned = planSavedNightEndpoints(saved, timeline, { start: [7, 3], end: [15, 8] });
+  assert.deepEqual(planned.updates?.map(edit => edit.id), [1, 5, 6]);
+  assert.equal(planned.updates?.[0].data.hotspot_end_time, undefined);
+  assert.deepEqual(planned.updates?.[1].data.hotspot_end_time, time(876));
+  assert.deepEqual(timeline[0].hotspot_start_time, time(560));
+  assert.match(planSavedNightEndpoints(saved, timeline, { start: [20, 8] }).reason ?? '', /Museum.*32 minutes.*20 minutes/);
+  assert.match(planSavedNightEndpoints(saved, timeline, { end: [270, 130] }).reason ?? '', /Town → Hotel arrives.*latest allowed arrival/);
 });
 
 test('extra-night inventory checks the full room quantity on every date', async () => {

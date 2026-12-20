@@ -8,7 +8,11 @@ import { RouteEngineService } from '../engines/route-engine.service';
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import type { ElasticDraft } from './elastic-contract';
 import { NightPlanner, type NightEvaluation } from './elastic-night';
-import { canMovePlanningDeparture, chooseNightRoutes, measureNightDay, nextNightDate, nightDate, savedNightDay } from './elastic-night-schedule';
+import {
+  canMovePlanningDeparture, chooseNightRoutes, measureNightDay, measureSavedNightEndpoints,
+  nextNightDate, nightDate, planSavedNightEndpoints, savedNightDay,
+} from './elastic-night-schedule';
+import { END, START } from './daily-optimization.types';
 import { showElasticDay } from './elastic-preview';
 import { proposedSmartAddRoadShapes } from './trip-advisor-road';
 import { cityKey } from './destination-intelligence.service';
@@ -188,30 +192,57 @@ export class ElasticNightPlannerService extends NightPlanner {
         childContexts.load(child.quoteId, i + 1, undefined, [], undefined, undefined, true, childTrip)));
       const routeIds = loaded.map(({ day }) => day.routeId);
       const rows = await readApprovedRebuildRows(db, child.planId, routeIds);
-      const endpoints = (day: (typeof expected)[number]) =>
-        [day.points[0], day.points.at(-1)].map(item => [item?.point?.lat, item?.point?.lon]);
+      const point = (day: (typeof expected)[number], ref: string) => {
+        const coordinates = day.points.find(item => item.ref === ref)?.point;
+        return coordinates ? `${coordinates.lat},${coordinates.lon}` : null;
+      };
       const changes = new Map<number, Awaited<ReturnType<typeof measureNightDay>>>();
+      const savedEndpoints = new Map<number, NonNullable<ReturnType<typeof planSavedNightEndpoints>['updates']>>();
       const until = Date.now() + 12000;
       for (const [i, { day }] of loaded.entries()) {
-        if (JSON.stringify(endpoints(day)) === JSON.stringify(endpoints(expected[i]))) continue;
+        const start = point(day, START) !== point(expected[i], START);
+        const end = point(day, END) !== point(expected[i], END);
+        if (!start && !end) continue;
+        const sourceDate = i < previous.length;
+        const measured = sourceDate ? await measureSavedNightEndpoints(day, { start, end }, until) : null;
+        const saved = measured && planSavedNightEndpoints(day, rows.timeline.filter(row => row.itinerary_route_ID === day.routeId), measured);
+        if (saved?.updates) {
+          savedEndpoints.set(i, saved.updates);
+          continue;
+        }
         const fixed = day.fixed.filter(stop => !request.includes(venueKey(stop.id)));
         const locked = new Set(fixed.map(stop => stop.id));
         const ids = rows.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.item_type === 4 &&
           row.status === 1 && !row.deleted && !locked.has(row.hotspot_ID))
           .sort((a, b) => a.hotspot_order - b.hotspot_order).map(row => row.hotspot_ID);
         const result = await measureNightDay({ ...day, fixed }, ids, until);
-        if ('reason' in result) throw blocked(`Day ${day.day} · ${result.reason}`);
+        if ('reason' in result) throw blocked(
+          `Day ${day.day} (${day.date}) · ${[saved?.reason, result.reason].filter(Boolean).join(' ')}`,
+        );
         changes.set(i, result);
       }
       const planRow = await db.dvi_itinerary_plan_details.findUniqueOrThrow({ where: { itinerary_plan_ID: child.planId } });
       let lastArrival: number | undefined;
       for (const [i, { day }] of loaded.entries()) {
         const changed = changes.get(i);
-        const verified = changed && !('reason' in changed) ? showElasticDay(changed) : savedNightDay(day, rows);
-        if (!verified || (lastArrival !== undefined && 1440 + verified.start - lastArrival < rest)) {
-          throw blocked('The rebuilt routes need verified travel times and overnight driver rest.');
+        const endpointEdits = savedEndpoints.get(i) ?? [];
+        const timeline = endpointEdits.length ? rows.timeline.map(row => {
+          const edit = endpointEdits.find(item => item.id === row.route_hotspot_ID);
+          return edit ? { ...row, ...edit.data } : row;
+        }) : rows.timeline;
+        const verified = changed && !('reason' in changed) ? showElasticDay(changed) : savedNightDay(day, { ...rows, timeline });
+        if (!verified) throw blocked(`Day ${day.day} (${day.date}) · The saved arrival and travel times could not be verified.`);
+        if (lastArrival !== undefined && 1440 + verified.start - lastArrival < rest) {
+          throw blocked(`Day ${day.day} (${day.date}) · The hotel arrival and pickup leave less than ${rest} minutes of overnight driver rest.`);
         }
         lastArrival = verified.arrival;
+        if (endpointEdits.length) {
+          for (const { id, data } of endpointEdits) {
+            await db.dvi_itinerary_route_hotspot_details.update({ where: { route_hotspot_ID: id }, data });
+          }
+          await db.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: day.routeId },
+            data: { no_of_km: verified.roadKm.toFixed(2) } });
+        }
         if (!changed || 'reason' in changed) continue;
         const schedule = [{ day: changed.context.day, proposed: changed.validation.proposed!,
           policy: changed.validation.policy, warnings: changed.validation.warnings }];
