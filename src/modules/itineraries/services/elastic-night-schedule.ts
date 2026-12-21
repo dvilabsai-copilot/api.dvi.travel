@@ -27,6 +27,16 @@ export function canMovePlanningDeparture(type: number, ...locations: (string | n
     !isTerminalLocation(location) || /\bair\s*port\b/i.test(location ?? ''));
 }
 
+export function revisedAirportPickupFloor(day: SavedDay, previousArrival: number, rest: number) {
+  const value = process.env.ELASTIC_HOTEL_EARLIEST_MINUTE;
+  const floor = value?.trim() ? Number(value) : NaN;
+  if (day.departureKind !== 'flight' || day.vehicle !== 'active' || day.fixed.length || day.vias.length || day.lunchStop ||
+    !Number.isInteger(floor) || floor < 300 || floor >= day.start || !Number.isInteger(rest) || rest < 480 ||
+    rest > 900 || !Number.isFinite(previousArrival)) return;
+  const rested = Math.max(floor, previousArrival + rest - 1440);
+  if (rested < day.start) return rested;
+}
+
 export function extendedRoutePlan(
   plan: Pick<dvi_itinerary_plan_details, 'trip_start_date_and_time' | 'trip_end_date_and_time' | 'no_of_nights' | 'no_of_days'>,
   rows: Pick<dvi_itinerary_route_details, 'itinerary_route_ID' | 'itinerary_route_date' | 'no_of_days' |
@@ -285,21 +295,26 @@ export async function redistributeLastHotelVisits(source: SavedDay, extra: Saved
 }
 
 export async function measureNightDay(day: SavedDay, ids: number[], until: number,
-  pendingAdmissionPreview: ReadonlySet<number> = pendingIds(day, ids)): Promise<ElasticPart | { reason: string }> {
+  pendingAdmissionPreview: ReadonlySet<number> = pendingIds(day, ids), earliest = day.start): Promise<ElasticPart | { reason: string }> {
   const measured = await loadDailyRoadContext(day, true, { smartAdd: true, stayGraph: 'auto', deadlineMs: until });
   if (!measured.roads) return { reason: 'Road travel estimates are unavailable.' };
   const manual = new Set(ids);
-  const context = dailyRoadEligibility(day, measured.roads, undefined, false, true, true, manual, pendingAdmissionPreview);
-  const validation = validateDailyDraft(context, ids.map(id => ({ id, preference: null })), manual, true);
-  const route = validation.proposed;
-  if (!route?.road || validation.blockers.length || validation.skipped.length || route.arrival > validation.policy.target ||
-      route.stops.filter(stop => stop.kind === 'visit').map(stop => stop.id).join() !== ids.join()) {
+  let reason: string | undefined;
+  for (let start = day.start; start >= earliest; start--) {
+    if (start !== day.start && Date.now() >= until) break;
+    const scheduled = start === day.start ? day : elasticDayVariant(day, start, day.deadline);
+    const context = dailyRoadEligibility(scheduled, measured.roads, undefined, false, true, true, manual, pendingAdmissionPreview);
+    const validation = validateDailyDraft(context, ids.map(id => ({ id, preference: null })), manual, true);
+    const route = validation.proposed;
+    if (route?.road && !validation.blockers.length && !validation.skipped.length && route.arrival <= validation.policy.target &&
+      route.stops.filter(stop => stop.kind === 'visit').map(stop => stop.id).join() === ids.join()) {
+      return { context, validation, selected: ids, actual: ids, manual: ids, originalStart: day.start, originalCutoff: day.deadline };
+    }
     const skipped = validation.skipped[0];
-    const reason = validation.blockers[0] || (skipped && [
+    reason ??= validation.blockers[0] || (skipped && [
       day.candidates.find(venue => venue.id === skipped.id)?.name, skipped.reason,
     ].filter(Boolean).join(' · ')) || 'The route cannot preserve the required arrival margin and visit order.';
-    return { reason };
   }
-  return { context, validation, selected: ids, actual: ids, manual: ids, originalStart: day.start, originalCutoff: day.deadline };
+  return { reason: reason ?? 'The route could not be verified within the available time.' };
 }
 import type { dvi_itinerary_plan_details, dvi_itinerary_route_details } from '@prisma/client';

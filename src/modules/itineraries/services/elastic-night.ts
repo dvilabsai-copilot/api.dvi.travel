@@ -250,12 +250,19 @@ export function preferRetainedNightHotels(groups: number[], original: HotelChoic
 
 async function rankedNightHotelGroups(db: PrismaService, parent: number, child: number, groups: number[], selected?: number | null) {
   if (groups.length <= 1) return groups;
-  const rows = await db.dvi_itinerary_plan_hotel_details.findMany({
-    where: { itinerary_plan_id: { in: [parent, child] }, status: 1, deleted: 0, hotel_required: 1, group_type: { gt: 0 } },
-    orderBy: [{ group_type: 'asc' }, { itinerary_plan_hotel_details_ID: 'asc' }],
-  });
-  return preferRetainedNightHotels(groups, rows.filter(row => row.itinerary_plan_id === parent),
-    rows.filter(row => row.itinerary_plan_id === child), selected);
+  const [rows, routes] = await Promise.all([
+    db.dvi_itinerary_plan_hotel_details.findMany({
+      where: { itinerary_plan_id: { in: [parent, child] }, status: 1, deleted: 0, hotel_required: 1, group_type: { gt: 0 } },
+      orderBy: [{ group_type: 'asc' }, { itinerary_plan_hotel_details_ID: 'asc' }],
+    }),
+    db.dvi_itinerary_route_details.findMany({ where: { itinerary_plan_ID: { in: [parent, child] }, status: 1, deleted: 0 },
+      select: { itinerary_route_ID: true, itinerary_route_date: true } }),
+  ]);
+  const dates = new Map(routes.map(route => [route.itinerary_route_ID, route.itinerary_route_date]));
+  const dated = rows.map(row => ({ ...row,
+    itinerary_route_date: row.itinerary_route_date ?? dates.get(row.itinerary_route_id) ?? null }));
+  return preferRetainedNightHotels(groups, dated.filter(row => row.itinerary_plan_id === parent),
+    dated.filter(row => row.itinerary_plan_id === child), selected);
 }
 
 async function reconcileEditHotelRoutes(
