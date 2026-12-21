@@ -108,6 +108,8 @@ import {
 import { createHash, randomUUID } from "crypto";
 import { assertRevisionEditable, publishItineraryRevision } from './services/itinerary-revision.service';
 import type { NightEditRebuild } from './services/elastic-night';
+import { buildNightPriceComparison } from './services/elastic-night-pricing';
+import type { HotelSelectionGroupView } from './utils/hotel-selection-view-state.util';
 import { ItineraryGuideAssignmentService } from './services/itinerary-guide-assignment.service';
 import { ItineraryGuideAssignmentWriteService, SaveGuideAssignmentPayload } from './services/itinerary-guide-assignment-write.service';
 import { ItineraryConfirmedGuideAssignmentService } from './services/itinerary-confirmed-guide-assignment.service';
@@ -1689,6 +1691,27 @@ private getGuideSlotLabel(slotId: number): string {
           throw new ConflictException('Edit selected hotels, but the revised quote has no verified hotel charge.');
         }
         return Number(details.overallCost).toFixed(2);
+      },
+      compare: async (parentId, child, routePlan, beforeGroupType) => {
+        try {
+          const [parent, revised, hotels] = await Promise.all([
+            this.prisma.dvi_itinerary_quote_revision.findUnique({ where: { plan_id: parentId },
+              select: { frozen_cost_breakdown: true, frozen_hotels: true } }),
+            this.itineraryDetails.getItineraryDetails(child.quoteId),
+            this.hotelAvailabilitySnapshotService.readPersisted(child.quoteId, { page: 1, pageSize: 0 }),
+          ]);
+          const savedHotels = parent?.frozen_hotels as { hotelSelectionState?: HotelSelectionGroupView[] } | null;
+          return buildNightPriceComparison(routePlan,
+            parent?.frozen_cost_breakdown as Parameters<typeof buildNightPriceComparison>[1],
+            revised.costBreakdown, savedHotels?.hotelSelectionState ?? [],
+            hotels.hotelSelectionState?.find(group => group.groupType === revised.selectedHotelGroupType),
+            beforeGroupType);
+        } catch (error) {
+          console.warn('[OPTION_3_PRICE_COMPARISON_UNAVAILABLE]', {
+            planId: child.planId, error: error instanceof Error ? error.name : 'ReadError',
+          });
+          return undefined;
+        }
       },
     };
   }
