@@ -7,6 +7,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -86,6 +87,9 @@ export class HotspotCreateDto {
 
   @IsOptional() @IsString()
   hotspot_description?: string | null;
+
+  @IsOptional() @IsString() @MaxLength(2000)
+  hotspot_disclaimer?: string | null;
 
   @IsOptional() @IsString()
   hotspot_video_url?: string | null;

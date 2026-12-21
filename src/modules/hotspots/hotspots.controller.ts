@@ -23,6 +23,7 @@ import type { Response } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { HotspotsService } from './hotspots.service';
 import { HotspotAiEnrichmentService } from './hotspot-ai-enrichment.service';
+import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
 import { HotspotAiPreviewDto } from './dto/hotspot-ai-preview.dto';
 import { HotspotListQueryDto } from './dto/hotspot-list.query.dto';
 import { HotspotListResponseDto } from './dto/hotspot-list.response.dto';
@@ -194,13 +195,26 @@ export class HotspotsController {
     @Body() payload: HotspotFormPatchDto,
   ) {
     await this.enrichment.requireAccess(request.user, 'edit');
+    this.requireDisclaimerAdmin(request.user, payload);
     return this.svc.patchForm(id, payload);
   }
 
  // Save form (create or update) accepts either DTO
   @Post('form')
-  saveForm(@Body() payload: HotspotCreateDto | HotspotUpdateDto, @Req() request: { user?: { userId?: unknown } }) {
+  saveForm(@Body() payload: HotspotCreateDto | HotspotUpdateDto, @Req() request: { user?: Parameters<HotspotAiEnrichmentService['preview']>[0] }) {
+    this.requireDisclaimerAdmin(request.user, payload);
     return this.svc.saveForm(payload as any, Number(request.user?.userId));
+  }
+
+  private requireDisclaimerAdmin(
+    user: Parameters<HotspotAiEnrichmentService['preview']>[0],
+    payload: { hotspot_disclaimer?: string | null },
+  ): void {
+    if (payload.hotspot_disclaimer !== undefined && (
+      getRoleId(user) !== SystemRole.ADMIN || !Number.isSafeInteger(Number(user?.userId)) || Number(user?.userId) <= 0
+    )) {
+      throw new ForbiddenException('Only an administrator can change a hotspot disclaimer.');
+    }
   }
 
  // Inline priority update

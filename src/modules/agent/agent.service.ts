@@ -445,7 +445,7 @@ private async getGeoNameMaps(opts: {
   }
 
  /** ---------- LIST FULL (detailed preview-style rows for every agent) ---------- */
-  async listFull(query: ListAgentQueryDto) {
+  async listFull(query: ListAgentQueryDto, includeWallet = false) {
     const isDT = typeof query.start === 'number' && typeof query.length === 'number';
     const take = isDT ? query.length! : query.limit!;
     const skip = isDT ? query.start! : query.page! * query.limit!;
@@ -622,7 +622,10 @@ const obj: AgentPreviewDto = {
     : null,
       };
 
-      return obj;
+      if (!includeWallet) return obj;
+      const raw = a.total_cash_wallet;
+      const balance = raw == null || String(raw).trim() === '' ? null : Number(raw);
+      return { ...obj, cash_wallet_balance: balance !== null && Number.isFinite(balance) ? balance : null };
     });
 
     if (isDT) {
