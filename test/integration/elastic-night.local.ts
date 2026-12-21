@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, test } from 'node:test';
 import { PrismaService } from '../../src/prisma.service';
-import { NightHotelRouteConflict, applyNightEdit, checkNight, undoNight, type NightPlanner } from '../../src/modules/itineraries/services/elastic-night';
+import { NightHotelRouteConflict, applyNightEdit, checkNight, readNightUndo, undoNight, type NightPlanner } from '../../src/modules/itineraries/services/elastic-night';
 import { readSelection } from '../../src/modules/itineraries/services/hotspot-selection-evidence';
 
 const url = new URL(process.env.DATABASE_URL ?? '');
@@ -42,6 +42,7 @@ for (const withHotels of [false, true]) test(
   let routeIssue = 'locked transfer',
     routeShift = 0,
     fail = false,
+    allHotelGroupsFail = false,
     mapFailure = false,
     mapReads = 0;
   process.env.ITINERARY_ELASTIC_EXTRA_NIGHT_ENABLED = 'true';
@@ -108,6 +109,7 @@ for (const withHotels of [false, true]) test(
             });
             throw new NightHotelRouteConflict('The first priced hotel would miss a fixed visit.');
           }
+          if (allHotelGroupsFail) throw new NightHotelRouteConflict('The second hotel would miss opening hours.', 2, '2099-02-02');
           assert.equal(saved.no_of_nights, 2);
         },
         async loadMaps() {
@@ -196,9 +198,28 @@ for (const withHotels of [false, true]) test(
   await assert.rejects(apply, /Controlled staging failure/);
   assert.equal((await history()).length, 0);
   fail = false;
+  if (withHotels) {
+    allHotelGroupsFail = true;
+    await assert.rejects(apply, (error: any) => {
+      const diagnostic = error.getResponse();
+      assert.equal(diagnostic.code, 'SMART_ADD_NIGHT_HOTEL_ROUTE');
+      assert.deepEqual(diagnostic.details.conflicts.map((item: any) => item.group), [1, 2]);
+      assert.equal(diagnostic.details.conflicts[1].day, 2);
+      return true;
+    });
+    const [parent, failed] = await history();
+    assert.equal(parent.superseded_at, null);
+    assert.equal(failed.status, 'FAILED');
+    const logged = await db.dvi_destination_planning_runs.findFirst({
+      where: { scope: String(fixture.plan), kind: 'night-failed' }, orderBy: { id: 'desc' },
+    });
+    assert.ok(logged?.response);
+    assert.equal(await readNightUndo(db, failed.plan_id, scope.actor), undefined);
+    allHotelGroupsFail = false;
+  }
   const receipt = await apply();
   const duplicate = await apply();
-  assert.equal(rebuildCount, 1);
+  assert.equal(rebuildCount, withHotels ? 2 : 1);
   assert.ok('child' in receipt);
   assert.deepEqual(receipt, duplicate);
   assert.equal(mapReads, 2);
@@ -207,14 +228,18 @@ for (const withHotels of [false, true]) test(
   assert.ok(revisions[0].superseded_at);
   assert.equal(revisions[1].status, 'READY');
   assert.equal(revisions[1].search_run_id, withHotels ? 'edit-rates' : null);
-  assert.deepEqual(triedHotelGroups, withHotels ? [1, 2] : [null]);
+  assert.deepEqual(triedHotelGroups, withHotels ? [1, 2, 1, 2] : [null]);
   assert.equal(revisions[1].overall_cost?.toString(), '1500');
   const admissionIds = async (quote: string) => (await readSelection(db, quote, 2))?.selected
     .filter(stop => stop.admissionPending).map(stop => stop.id);
   assert.deepEqual(await admissionIds(receipt.quote), withHotels ? [fixture.places[4]] : []);
+  assert.deepEqual(await readNightUndo(db, receipt.child, scope.actor),
+    { planId: scope.planId, routeId: scope.routeId, quote: fixture.quote, receipt });
+  assert.equal(await readNightUndo(db, receipt.child, scope.actor + 1), undefined);
   await undoNight(db, scope, receipt.operationId, receipt.child);
   const undone = await history();
   assert.equal(undone[0].superseded_at, null);
   assert.ok(undone[1].superseded_at);
+  assert.equal(await readNightUndo(db, receipt.child, scope.actor), undefined);
   assert.deepEqual(await admissionIds(fixture.quote), []);
 });

@@ -1,5 +1,5 @@
 import { Optional } from '@nestjs/common';
-import { applyNightEdit, checkNight, NightPlanner, undoNight, type NightEditRebuild } from './elastic-night';
+import { applyNightEdit, checkNight, NightPlanner, readNightUndo, undoNight, type NightEditRebuild } from './elastic-night';
 import type { NightEdit, NightRequest } from './elastic-contract';
 import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
@@ -62,6 +62,10 @@ export class SmartAddService {
 
   reverseNight(scope: Scope, operation: string, child: number) {
     return undoNight(this.db, scope, operation, child);
+  }
+
+  nightUndoReceipt(plan: number, actor: number) {
+    return readNightUndo(this.db, plan, actor);
   }
 
   private async quote(planId: number, routeId?: number) {

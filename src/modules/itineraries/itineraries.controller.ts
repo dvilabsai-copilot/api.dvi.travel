@@ -647,6 +647,15 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
         return visible ? entry : null;
       }));
       details.quoteRevision.entries = entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      const user = req?.user as (Parameters<ItineraryAccessService['assertCanEditPlan']>[1] &
+        { userId?: number; isImpersonating?: boolean }) | undefined;
+      if (smartAddEnabled() && !details.quoteRevision.historical && details.planId &&
+        !user?.isImpersonating && [1, 3, 6, 8].includes(Number(getSavedLegRole(user)))) {
+        const undo = await this.smartAddService.nightUndoReceipt(details.planId, Number(user?.userId));
+        if (undo && details.quoteRevision.entries.some(entry => entry.quoteId === undo.quote)) {
+          return { ...details, quoteRevision: { ...details.quoteRevision, extraNightUndo: undo }, automaticOptimization };
+        }
+      }
     }
     return { ...details, automaticOptimization };
   }

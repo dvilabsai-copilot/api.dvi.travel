@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RebuildRows } from '../src/modules/itineraries/engines/helpers/approved-hotspot-rebuild';
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
-import { parseNight, parseNightEdit } from '../src/modules/itineraries/services/elastic-night';
-import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, planSavedNightEndpoints, redistributeLastHotelVisits,
+import { parseNight, parseNightEdit, preferRetainedNightHotels } from '../src/modules/itineraries/services/elastic-night';
+import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, nightPendingAdmissions, planSavedNightEndpoints, redistributeLastHotelVisits,
   savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
 import { HotelStayBlockValidationService, type StayBlockCandidate } from '../src/modules/itineraries/services/hotel-stay-block-validation.service';
-import { savedVisitAdmissionPending, withPendingVisitAdmission } from '../src/modules/itineraries/services/saved-visit-admission';
+import { savedNightVisitDecision, savedVisitAdmissionPending, withNightVisitDecision, withPendingVisitAdmission } from '../src/modules/itineraries/services/saved-visit-admission';
 
 const time = (value: number) => new Date(Date.UTC(1970, 0, 1, 0, value));
 test('a saved admission warning retains visit evidence and applies only on its saved date', () => {
@@ -18,6 +18,10 @@ test('a saved admission warning retains visit evidence and applies only on its s
   for (const legacy of [null, '', 'invalid', '[]', 'true', '{"basis":"Existing evidence"}']) {
     assert.equal(savedVisitAdmissionPending(legacy, date), false);
   }
+  const decision = withNightVisitDecision(evidence, '2027-01-04', 'Moved to the added hotel day.');
+  assert.equal(savedNightVisitDecision(decision, date), 'Moved to the added hotel day.');
+  assert.equal(savedNightVisitDecision(decision, new Date('2027-01-05')), undefined);
+  assert.equal(savedVisitAdmissionPending(decision, date), true);
 });
 const day = {
   day: 1, routeId: 11, date: '2027-01-03', start: 540, deadline: 1200, sightseeingAllowed: true,
@@ -28,6 +32,39 @@ const day = {
   ],
   candidates: [{ id: 17 }], saved: { arrival: 900, stops: [{ ref: 'h17', name: 'Museum', kind: 'visit' }] },
 } as SavedDay;
+
+test('dated group selection first retains the most active hotels and then the most matching rates', () => {
+  const hotel = (group: number, date: string, code: string, rate: number) => ({
+    group_type: group, hotel_provider: 'tbo', hotel_code: code, hotel_id: null,
+    itinerary_route_date: new Date(date), selected_price_per_night: rate, total_hotel_cost: rate,
+  });
+  const before = [hotel(1, '2027-01-03', 'Other', 800), hotel(4, '2027-01-03', 'Munnar', 900),
+    hotel(4, '2027-01-04', 'Alleppey', 1200)];
+  const after = [hotel(1, '2027-01-03', 'Other', 800), hotel(2, '2027-01-03', 'Munnar', 920),
+    hotel(2, '2027-01-04', 'Alleppey', 1200), hotel(3, '2027-01-03', 'Munnar', 900),
+    hotel(3, '2027-01-04', 'Alleppey', 1200), hotel(1, '2027-01-05', 'Munnar', 900)];
+  assert.deepEqual(preferRetainedNightHotels([1, 2, 3], before, after, 4), [3, 2, 1]);
+  assert.deepEqual(preferRetainedNightHotels([2, 1], [], after), [2, 1]);
+});
+
+test('a longer hotel pickup leg can use the gap before lunch without changing the visit duration', () => {
+  const row = (id: number, kind: number, start: number, end: number, hotspot = 0) => ({
+    route_hotspot_ID: id, item_type: kind, status: 1, deleted: 0, hotspot_ID: hotspot,
+    hotspot_start_time: time(start), hotspot_end_time: time(end), allow_break_hours: 0,
+  });
+  const rows = [row(1, 3, 540, 579, 17), row(2, 4, 579, 759, 17),
+    { ...row(3, 3, 780, 825), allow_break_hours: 1 }, row(4, 5, 825, 930), row(5, 6, 930, 930)] as RebuildRows['timeline'];
+  const candidate = { ...day.candidates[0], name: 'Museum', hours: 'admission-unverified' as const,
+    windows: [{ start: 540, end: 960 }] };
+  const source = { ...day, candidates: [candidate], fixed: [] };
+  const retimed = planSavedNightEndpoints(source, rows, { start: [40, 20] });
+  assert.deepEqual(retimed.updates?.map(x => x.id), [1, 2]);
+  assert.deepEqual(retimed.updates?.[1].data, { hotspot_start_time: time(599), hotspot_end_time: time(779) });
+  assert.match(planSavedNightEndpoints(source, rows, { start: [42, 20] }).reason ?? '', /saved drive slot/);
+  assert.equal(nightPendingAdmissions(source, [17])[0]?.date, source.date);
+  assert.deepEqual(nightPendingAdmissions({ ...source, candidates: [{ ...candidate, bookedAdmission: true }] }, [17]), []);
+  assert.deepEqual(nightPendingAdmissions({ ...source, candidates: [{ ...candidate, hours: 'closed' }] }, [17]), []);
+});
 
 test('saved legacy travel rows are ordered by time and an added day starts and ends at the selected hotel', () => {
   const row = (item_type: number, from: number, until: number, order: number, km = 0) => ({
