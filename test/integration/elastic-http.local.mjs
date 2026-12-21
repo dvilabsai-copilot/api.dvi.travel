@@ -377,7 +377,7 @@ test('T01 T02 T15 T20 · canonical draft open, pagination, correct counts, concu
   const fromOtherDay = await open(fixture, fixture.routes[1], 'stay', { limit: 2 });
   const single = await open(fixture, fixture.routes[0], 'day');
   assert.equal(initial.counts.remaining, 12);
-  assert.equal(single.counts.remaining, 16);
+  assert.equal(single.counts.remaining, 12);
   assert.equal(initial.draft.id, fromOtherDay.draft.id);
   assert.equal(initial.draft.id, single.draft.id);
   assert.equal(fromOtherDay.paging.total, 12);
@@ -397,6 +397,37 @@ test('T01 T02 T15 T20 · canonical draft open, pagination, correct counts, concu
   const denied = await wire(path(fixture, fixture.routes[0], 'usage'), undefined, 'agent');
   assert.equal(denied.status, 403);
   assert.equal(accepted(await wire(path(fixture, fixture.routes[0], 'usage')), 200).family.knownNanoUsd, '0');
+});
+
+test('assigned hotspots only appear in matching searches and remain unavailable in either scope', async () => {
+  const fixture = await seed();
+  const route = fixture.routes[0];
+  const assignedId = fixture.places[4];
+  const before = await fixture.state();
+  for (const mode of ['day', 'stay']) {
+    const initial = await open(fixture, route, mode);
+    assert.equal(initial.paging.total, 12);
+    assert.ok(initial.catalogue.some(venue => venue.id === fixture.places[8] && venue.requestable));
+    assert.ok(!initial.catalogue.some(venue => venue.id === assignedId));
+
+    const matches = await open(fixture, route, mode, { search: '  stop 05  ', limit: 1 });
+    assert.equal(matches.paging.total, 1);
+    assert.deepEqual(matches.counts, initial.counts);
+    const [assigned] = matches.catalogue;
+    assert.equal(assigned?.id, assignedId);
+    assert.equal(assigned.requestable, false);
+    assert.ok(assigned.availability.length);
+    for (const slot of assigned.availability) {
+      assert.equal(slot.requestable, false);
+      assert.equal(slot.reason, 'Already reserved or scheduled on another day.');
+    }
+    assert.equal((await open(fixture, route, mode, { search: 'no matching hotspot' })).paging.total, 0);
+    const cleared = await open(fixture, route, mode, { search: '   ' });
+    assert.deepEqual(cleared.catalogue, initial.catalogue);
+    assert.deepEqual(cleared.draft, initial.draft);
+    assert.ok(!(await open(fixture, route, mode, { search: 'stop 01' })).catalogue.length);
+  }
+  assert.deepEqual((await fixture.state()).rows, before.rows);
 });
 
 test('T14 T15 T18 · stale review, exact charges, failed transaction, idempotent save and Undo with V3 disabled', async () => {
