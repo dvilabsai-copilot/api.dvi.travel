@@ -108,7 +108,8 @@ class ElasticQaModule {}
 const clock = (hours: number, minutes = 0) => new Date(Date.UTC(1970, 0, 1, hours, minutes));
 const future = (day: number, hour = 0) => new Date(Date.UTC(2099, 1, day, hour));
 const fixtures = new Map<number, Awaited<ReturnType<typeof seed>>>();
-async function seed(conditional = false, gap = false, fourSlots = false, priced = false, cross = false, legacy?: string) {
+async function seed(conditional = false, gap = false, fourSlots = false, priced = false, cross = false, legacy?: string,
+  replacement = false) {
   return db.$transaction(async tx => {
     const code = randomUUID().slice(0, 10);
     const city = 'Elastica ' + code;
@@ -139,7 +140,8 @@ async function seed(conditional = false, gap = false, fourSlots = false, priced 
     await tx.dvi_hotspot_place.createMany({ data: Array.from({ length: 20 }, (_, index) => {
       const i = index + 1;
       return { hotspot_name: 'Elastica Stop ' + String(i).padStart(2, '0'),
-        hotspot_location: city, hotspot_to_location: city, hotspot_type: 'museum', hotspot_duration: legacy === 'alternatives' && i >= 16 ? clock(4) : clock(0, 25),
+        hotspot_location: city, hotspot_to_location: city, hotspot_type: 'museum',
+        hotspot_duration: replacement && i === 9 ? clock(1, 40) : legacy === 'alternatives' && i >= 16 ? clock(4) : clock(0, 25),
         hotspot_priority: i, hotspot_latitude: String(latitude + 0.001 * i), hotspot_longitude: String(longitude + 0.001 * i),
         hotspot_adult_entry_cost: i, status: 1 };
     }) });
@@ -233,7 +235,8 @@ async function main() {
       if (req.path === '/fixture/ready') return res.json({ isolated: true });
       if (req.path === '/fixture/seed' && req.method === 'POST') {
         const fixture = await seed(req.query.conditional === 'true', req.query.gap === 'true', req.query.fifo === 'true',
-          req.query.priced === 'true', req.query.cross === 'true', typeof req.query.legacy === 'string' ? req.query.legacy : undefined);
+          req.query.priced === 'true', req.query.cross === 'true', typeof req.query.legacy === 'string' ? req.query.legacy : undefined,
+          req.query.replacement === 'true');
         fixtures.set(fixture.plan, fixture);
         return res.json(fixture);
       }

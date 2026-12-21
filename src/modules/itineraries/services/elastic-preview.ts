@@ -109,15 +109,30 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
   if (retiming && !legacy) throw elasticStale();
   const scoped = stay.days.filter(({ day, protectedBy }) =>
     !protectedBy.length && ((!legacy && input.mode === 'stay') || day.routeId === scope.routeId));
+  const wanted = new Set(draft.requests.map(item => item.venueId));
+  const links = !legacy && !draft.keepAll ? (stay.replacementHistory ?? []).flatMap(group => {
+    if (!scoped.some(({ day }) => day.routeId === group.routeId) ||
+        !group.displaced.some(stop => wanted.has(stop.venueId) && !draft.confirmed?.includes(stop.venueId))) return [];
+    return group.added.flatMap(stop => {
+      if (wanted.has(stop.venueId) && !draft.confirmed?.includes(stop.venueId)) return [];
+      const incumbent = stay.policy.controls.find(control => !control.locked && control.route === group.routeId &&
+        venueKey(control.id) === stop.venueId);
+      return incumbent ? [{ incumbent, group }] : [];
+    });
+  }) : [];
+  const linkedRows = new Set(links.map(link => link.incumbent.rowId));
   const isManaged = (control: Stay['policy']['controls'][number]) =>
     control.source === 'elastic-manual' && draft.confirmed?.includes(venueKey(control.id));
-  const movable = stay.policy.controls.filter(c => !c.locked && (c.auto || isManaged(c)) && scoped.some(({ day }) => day.routeId === c.route));
+  const movable = stay.policy.controls.filter(c => !c.locked && (c.auto || isManaged(c) || linkedRows.has(c.rowId)) &&
+    scoped.some(({ day }) => day.routeId === c.route));
   if (legacy) movable.push(legacy);
-  const wanted = new Set(draft.requests.map(item => item.venueId));
+  const linkedDisplaced = links.flatMap(({ group }) => group.displaced);
+  const linkedDisplacedIds = new Set(linkedDisplaced.map(stop => stop.venueId));
   const displaced = (ledger?.displaced ?? []).filter(item => !wanted.has(item.venueId) && !stay.policy.excluded.has(item.venueId) &&
     !stay.policy.controls.some(control => venueKey(control.id) === item.venueId) &&
     scoped.some(({ day }) => day.routeId === item.routeId));
   const preferred = [...new Set([...movable.map(item => item.id), ...displaced.map(item => item.entranceId),
+    ...linkedDisplaced.map(item => item.entranceId),
     ...stay.all.filter(item => wanted.has(item.id)).flatMap(item => item.availability.map(slot => slot.entranceId))])];
   const contextsByRoute = new Map<number, { context: DraftRoadContext; bounds: ElasticBounds }>();
   let incomplete = false;
@@ -137,7 +152,7 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
       base.candidates = base.candidates.map(item => item.id === legacy.id ? { ...item, duration } : item);
     }
     const locked = stay.policy.controls.filter(control => control.route === base.routeId && control.rowId !== legacy?.rowId &&
-      (control.locked || (!control.auto && !isManaged(control))));
+      (control.locked || (!control.auto && !isManaged(control) && !linkedRows.has(control.rowId))));
     const fixed = locked.flatMap(row => {
       const originalStop = base.saved.stops.find(stop => stop.ref === 'h' + row.id && stop.kind === 'visit');
       if (!originalStop || originalStop.start === null || originalStop.end === null) return [];
@@ -157,17 +172,20 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     const venueId = venueKey(control.id);
     const entrances = new Map<number, number>([[control.route, control.id]]);
     for (const [routeId, target] of contextsByRoute) {
+      if (linkedRows.has(control.rowId)) break;
       if (routeId === control.route || stay.policy.excluded.has(venueId)) continue;
       const candidate = target.context.day.candidates.find(visit => venueKey(visit.id) === venueId &&
         visit.membership.length && !visit.routingHold);
       if (candidate) entrances.set(routeId, candidate.id);
     }
-    return [{ venueId, routeId: control.route, rowId: control.rowId, source: control.rowId === legacy?.rowId ? 'protected' as const : control.auto ? 'auto' as const : 'manual' as const,
+    const source = control.rowId === legacy?.rowId || (linkedRows.has(control.rowId) && !isManaged(control))
+      ? 'protected' as const : control.auto ? 'auto' as const : 'manual' as const;
+    return [{ venueId, routeId: control.route, rowId: control.rowId, source,
       priority: original.candidates.find(item => item.id === control.id)?.priority ?? 0, entrances }];
   });
   const withdrawn = scheduled.filter(item => item.source === 'manual' && !wanted.has(item.venueId) && !draft.keepAll);
   const existingRequested = scheduled.filter(item => item.source === 'manual' && wanted.has(item.venueId));
-  const restore = displaced.flatMap<ElasticVisit>(item => {
+  const restore = displaced.filter(item => !linkedDisplacedIds.has(item.venueId)).flatMap<ElasticVisit>(item => {
     const target = contextsByRoute.get(item.routeId)?.context;
     if (!target?.eligible.some(venue => venue.id === item.entranceId)) return [];
     return [{ ...item, source: 'auto' as const, entrances: new Map([[item.routeId, item.entranceId]]) }];
@@ -189,6 +207,23 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     const route = draft.placements?.[visit.venueId];
     if (route) visit.entrances = new Map([...visit.entrances].filter(([id]) => id === route));
   }
+  const replacements = links.flatMap(({ incumbent, group }) => {
+    const saved = scheduled.find(stop => stop.rowId === incumbent.rowId);
+    const target = contextsByRoute.get(group.routeId)?.context;
+    if (!saved || !target || !requested.some(visit => visit.entrances.has(group.routeId) &&
+      group.displaced.some(stop => stop.venueId === visit.venueId))) return [];
+    const extras = group.displaced.flatMap(stop => {
+      const venue = stay.all.find(item => item.id === stop.venueId);
+      const slot = venue?.availability.find(item => item.routeId === group.routeId);
+      if (wanted.has(stop.venueId) || !venue || !slot) return [];
+      const eligible = slot.requestable && target.eligible.some(item => item.id === slot.entranceId);
+      return [{ venueId: stop.venueId, name: venue.name, priority: venue.priority,
+        reason: !slot.requestable ? slot.reason : target.ineligible.find(item => item.id === slot.entranceId)?.reason,
+        entrances: new Map(eligible ? [[group.routeId, slot.entranceId]] : []) }];
+    });
+    const candidates = extras.filter(item => item.entrances.size).map(item => ({ ...item, source: 'auto' as const }));
+    return [{ incumbent: saved, candidates, extras }];
+  });
   const isUnchanged = (day: SavedDay, chosen: number[]) => !legacy &&
     !draft.hours?.some(hours => hours.routeId === day.routeId) &&
     !baseline.some(initial => initial.routeId === day.routeId && (initial.start > day.start || initial.deadline < day.deadline)) &&
@@ -315,7 +350,7 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     return time + minutes(from, END) <= targetTime;
   };
   return { requested, scheduled: [...scheduled.filter(item => item.source !== 'manual'), ...existingRequested, ...restore],
-    withdrawn, routeIds, accept: (parts: (ElasticPart | null)[]) => respectsRest(parts, stay.days.map(({ day }) => day)),
+    withdrawn, replacements, routeIds, accept: (parts: (ElasticPart | null)[]) => respectsRest(parts, stay.days.map(({ day }) => day)),
     evaluate, canAllocate, incomplete, contextsByRoute, legacy };
 }
 
@@ -334,6 +369,7 @@ export const showElasticDay = ({ context: { day }, validation }: ElasticPart): E
 
 export const elasticContextHash = (stay: Stay) => approvalHash([
   stay.snapshot.baseline, stay.snapshot.evidence, stay.snapshot.prices, policyHash(stay.policy), routingHash(),
+  ...(stay.replacementHistory?.length ? [stay.replacementHistory] : []),
   process.env.ELASTIC_HOTEL_EARLIEST_MINUTE, process.env.ELASTIC_HOTEL_LATEST_CUTOFF_MINUTE,
   process.env.ELASTIC_HOTEL_MIN_REST_MINUTES,
 ]);
@@ -420,22 +456,43 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     });
     const moves = solution.order.flatMap(day => day.stops.filter(stop => stop.rowId && stop.routeId && stop.routeId !== day.routeId)
       .map(stop => ({ venueId: stop.venueId, rowId: stop.rowId!, fromRouteId: stop.routeId!, toRouteId: day.routeId })));
-    const removed = [...solution.removed, ...prepared.withdrawn].flatMap(stop => stop.rowId && stop.routeId ? [{
-      rowId: stop.rowId, venueId: stop.venueId, routeId: stop.routeId, source: stop.source === 'auto' ? 'auto' as const : 'manual' as const,
-      reason: prepared.withdrawn.includes(stop) ? 'Deselected in this draft.' :
-        stop.source === 'auto' ? 'Lowest-priority automatic visit at this replacement stage.' : 'Oldest eligible manual selection.',
-    }] : []);
+    const removed = [...solution.removed, ...prepared.withdrawn].flatMap(stop => {
+      if (!stop.rowId || !stop.routeId) return [];
+      const day = prepared.contextsByRoute.get(stop.routeId)?.context.day;
+      const visit = day?.saved.stops.find(item => item.ref === venueRef(stop.entrances.get(stop.routeId) ?? 0));
+      const linked = prepared.replacements.some(link => link.incumbent.rowId === stop.rowId);
+      const reason = linked ? 'Reverses the earlier replacement to make room for the requested visit.' :
+        prepared.withdrawn.includes(stop) ? 'Deselected in this draft.' :
+        stop.source === 'auto' ? 'Lowest-priority automatic visit at this replacement stage.' : 'Oldest eligible manual selection.';
+      return [{
+        rowId: stop.rowId, venueId: stop.venueId, routeId: stop.routeId,
+        source: stop.source === 'auto' ? 'auto' as const : 'manual' as const, reason,
+        ...(visit && { name: visit.name, oldStart: visit.start ?? undefined, oldEnd: visit.end ?? undefined }),
+      }];
+    });
     const omitted = solution.omitted;
+    const links = prepared.replacements.filter(link => removed.some(stop => stop.rowId === link.incumbent.rowId));
+    const extras = [...new Map(links.flatMap(link => link.extras).map(item => [item.venueId, item])).values()];
+    const placed = new Set(solution.order.flatMap(day => day.stops.map(visit => visit.venueId)));
+    const restored = extras.filter(item => placed.has(item.venueId)).map(item => item.venueId);
+    const days = parts.map(showElasticDay);
+    const restorationOmissions = extras.filter(item => !placed.has(item.venueId)).map(item => ({
+      venueId: item.venueId, name: item.name,
+      reason: item.reason ?? omissionReasons(stay, days, [item.venueId])[0].reason,
+    }));
     const status = result.coverage !== 'complete' && (removed.length || omitted.length) ? 'provisional' :
       timeChanges.length || moves.length || removed.length || omitted.length ? 'needs_consent' : 'verified';
     const evidenceCodes = [omitted.length ? 'PARTIAL_REQUEST' : 'KEEP_ALL_MANUAL'];
     if (timeChanges.length) evidenceCodes.push('BOUNDARY_CHANGE');
     if (moves.length) evidenceCodes.push('MOVED_VISIT');
     if (removed.length) evidenceCodes.push('REPLACED_VISIT');
+    if (links.length) evidenceCodes.push('REPLACEMENT_HISTORY');
     if (solution.tier === 2) evidenceCodes.push('FIFO');
     return { option: {
-      optionId: randomUUID(), status, included: requested.filter(item => !omitted.includes(item.venueId)).map(item => item.venueId),
-      omitted, removed, moves, timeChanges, evidenceCodes, days: parts.map(showElasticDay),
+      optionId: randomUUID(), status, included: requested.filter(item => placed.has(item.venueId)).map(item => item.venueId),
+      ...(restored.length && { restored }),
+      ...(restorationOmissions.length && { restorationOmissions }),
+      omitted, removed, moves, timeChanges, evidenceCodes, days,
     }, parts };
   }).filter(option => option.parts.length);
   const blockers: ElasticPlanBlocker[] = [];
@@ -480,7 +537,8 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     return { complete: conditional.coverage === 'complete', proposals };
   }
 
-  if (requested.length && result.coverage === 'complete' && !prepared.withdrawn.length && !includesEveryone()) {
+  if (requested.length && result.coverage === 'complete' && !prepared.withdrawn.length && !includesEveryone() &&
+    !options.some(({ option }) => option.evidenceCodes.includes('REPLACEMENT_HISTORY') && option.status !== 'provisional')) {
     // A saved legacy visit is unlocked only for the named, same-day review. Keep it in every result.
     for (const control of retimableLegacyVisits(stay, scope.routeId)) {
       const { complete, proposals } = await searchRetimed(control);
@@ -601,7 +659,8 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
   options.sort((a, b) => Number(a.option.status === 'provisional') - Number(b.option.status === 'provisional') ||
     a.option.omitted.length - b.option.omitted.length ||
     Number(legacyFifo(b.option)) - Number(legacyFifo(a.option)) ||
-    a.option.removed.length - b.option.removed.length);
+    a.option.removed.length - b.option.removed.length ||
+    (b.option.restored?.length ?? 0) - (a.option.restored?.length ?? 0));
   const reasons = requested.flatMap<PreviewResponse['reasons'][number]>(visit => {
     if (groupConflict?.details.venueId === visit.venueId) return [{
       venueId: visit.venueId, code: 'GROUP_CONFLICT', reason: groupConflict.details.reason,

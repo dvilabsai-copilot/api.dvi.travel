@@ -18,6 +18,7 @@ import { omissionReasons } from './elastic-option-evidence';
 import { elasticContextHash, elasticHash, elasticInitialDays, elasticPreviewKind, elasticStale, measuredLegacyRetiming, prepareElasticSchedule, retimableLegacyVisits, showElasticDay, type PreviewSnapshot } from './elastic-preview';
 import { legacyChangeDay } from './elastic-legacy-day';
 import { elasticDayVariant, evaluateElasticPart, type ElasticPart } from './elastic-policy';
+import { readReplacementHistory, replacementGroups } from './elastic-replacement-history';
 import { captureSelection, persistSelection } from './hotspot-selection-evidence';
 import { approvalHash, approvedTimelineHash, protectedItineraryState, quoteVenuePrices } from './itinerary-approval-state';
 import { venueKey } from './smart-add-remaining';
@@ -230,10 +231,14 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     if (removed ? final.has(id) : final.get(id)?.join() !== String(moved?.toRouteId ?? control.route)) throw elasticStale();
   }
   for (const [venueId, assigned] of final) {
+    const restored = selected.option.restored?.includes(venueId) && schedule.replacements.some(link =>
+      selected.option.removed.some(item => item.rowId === link.incumbent.rowId) &&
+      link.candidates.some(visit => visit.venueId === venueId && visit.entrances.has(assigned[0])));
     if (assigned.length !== 1 || stay.policy.excluded.has(venueId) ||
         (!selected.option.included.includes(venueId) && !stay.policy.controls.some(c => venueKey(c.id) === venueId) &&
-          !(row.state as unknown as ElasticDraftState).displaced?.some(item => item.venueId === venueId))) throw elasticStale();
+          !restored && !(row.state as unknown as ElasticDraftState).displaced?.some(item => item.venueId === venueId))) throw elasticStale();
   }
+  if (selected.option.restored?.some(id => !final.has(id))) throw elasticStale();
   const legacyRetiming = schedule.legacy && fresh.length === 1
     ? measuredLegacyRetiming(fresh[0], { routeId: schedule.legacy.route, rowId: schedule.legacy.rowId }, schedule.legacy.id)
     : undefined;
@@ -320,11 +325,13 @@ function evidence(scope: Scope, computed: Computed) {
         const retiming = option.legacyRetimings?.find(item => item.rowId === existing?.rowId) ??
           (computed.legacyRetiming && existing?.rowId === computed.legacyRetiming.rowId ? computed.legacyRetiming : undefined);
         const requested = included.has(venue);
-        const restored = (computed.row.state as unknown as ElasticDraftState).displaced?.some(item => item.venueId === venue);
+        const linkedRestore = option.restored?.includes(venue);
+        const restored = linkedRestore || (computed.row.state as unknown as ElasticDraftState).displaced?.some(item => item.venueId === venue);
         return [{ id: stop.id, source: requested ? 'elastic-manual' : existing?.auto || restored ? 'automatic' : existing?.source ?? 'retained',
           reason: retiming ? 'The saved visit time changed with explicit approval to fit the requested hotspot.' :
             move ? 'Moved to another eligible day to preserve the requested itinerary.' :
             requested ? 'The requested visit fits the measured route and verified opening window.' :
+            linkedRestore ? 'Restored from the earlier Smart Add replacement after verifying the new route.' :
             restored ? 'Restored from the original itinerary after replanning.' :
             'Kept within the measured route, verified timing bounds and saved commitments.',
           locked: existing?.locked ?? stop.kind === 'fixed',
@@ -410,6 +417,8 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
     const lockedPolicy = await changesPolicy(tx, beforeState, allBefore.timeline);
     stayReservations(beforeState, lockedPolicy, stay.trip.context.travelDays);
     if (policyHash(lockedPolicy) !== policyHash(stay.policy)) throw elasticStale();
+    if (computed.selectedOption.evidenceCodes.includes('REPLACEMENT_HISTORY') &&
+      approvalHash(await readReplacementHistory(tx, scope.planId, quote)) !== approvalHash(stay.replacementHistory)) throw elasticStale();
     const ids = stopIds(computed.fresh);
     const priceHash = approvalHash(await quoteVenuePrices(tx, ids));
     if (priceHash !== ticket.priceHash || await reviewedVenueFacts(tx, ids) !== ticket.venueHash) throw elasticStale();
@@ -472,7 +481,9 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
       request: destinationJson({ planId: scope.planId, draft: { kind: 'smart-add', actor: scope.actor, routeId: scope.routeId },
         elasticReviewId: reviewId, confirmHash: approvalHash(input) }),
       snapshot: destinationJson({ before: computed.before, after: saved, afterHash: approvalHash(allAfter),
-        protectedHash: afterState.hash, routeIds: computed.routeIds, elastic }),
+        protectedHash: afterState.hash, routeIds: computed.routeIds, elastic,
+        replacementGroups: replacementGroups(allBefore.timeline, allAfter.timeline, computed.selectedOption.removed,
+          computed.selectedOption.included) }),
       result: destinationJson({ days: computed.fresh.map(({ context: { day }, validation }) => ({
         day: day.day, routeId: day.routeId, date: day.date, policy: validation.policy, proposed: validation.proposed,
         roadKm: validation.proposed?.road?.km,

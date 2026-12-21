@@ -11,6 +11,7 @@ export type ElasticVisit = {
   entrances: ReadonlyMap<number, number>;
 };
 export type ElasticSequence = { routeId: number; stops: ElasticVisit[] };
+export type ElasticReplacement = { incumbent: ElasticVisit; candidates: ElasticVisit[] };
 export function automaticRemovalOrder(a: { priority: number; rowId?: number }, b: { priority: number; rowId?: number }) {
   return (b.priority || Infinity) - (a.priority || Infinity) || (a.rowId ?? 0) - (b.rowId ?? 0);
 }
@@ -32,6 +33,7 @@ type Input<T> = {
   keepAllOnly?: boolean;
   /** Explore smaller requests while retaining every saved visit. */
   keepSavedOnly?: boolean;
+  replacements?: ElasticReplacement[];
   accept?: (parts: T[]) => boolean;
   canAllocate?: (routeId: number, stops: readonly ElasticVisit[]) => boolean;
 };
@@ -134,14 +136,14 @@ export function solveElasticStay<T>(input: Input<T>) {
   const impossible = (day: ElasticSequence) =>
     evaluate(day, true).status === 'no_fit' && evaluate(day, false).status === 'no_fit';
 
-  function search(removed: ElasticVisit[], wanted: ElasticVisit[], tier: number, recordAlternatives = false) {
+  function search(removed: ElasticVisit[], wanted: ElasticVisit[], tier: number, recordAlternatives = false, replaced?: number) {
     const compareBoundaries = recordAlternatives || (tier === 1 && input.compareTiming);
     const removedVenues = new Set(removed.map(visit => visit.venueId));
     const kept = input.saved.filter(visit => !removedVenues.has(visit.venueId));
     const wantedVenues = new Set(wanted.map(visit => visit.venueId));
     const visits = [...kept.filter(visit => !wantedVenues.has(visit.venueId)), ...wanted];
     const present = new Set(visits.map(visit => visit.venueId));
-    const omitted = input.requested.filter(visit => !present.has(visit.venueId)).map(visit => visit.venueId);
+    const omitted = input.requested.filter(visit => visit.venueId !== replaced && !present.has(visit.venueId)).map(visit => visit.venueId);
     const fifoAlternative = input.requested.slice(0, omitted.length).every((visit, index) => visit.venueId === omitted[index]);
     const normalAndExpanded: [Solution<T>[], Solution<T>[]] = [[], []];
     let status: ElasticCoverage = 'complete';
@@ -205,8 +207,22 @@ export function solveElasticStay<T>(input: Input<T>) {
   const result = search([], input.requested, 0, true);
   const removed: ElasticVisit[] = [];
   let fullRequestFits = result.found;
+  if (!fullRequestFits && result.status === 'complete' && !input.keepAllOnly && !input.keepSavedOnly) {
+    // Check the original replacement before dropping unrelated saved visits.
+    for (const { incumbent, candidates } of input.replacements ?? []) {
+      if (expired() || fullRequestFits) break;
+      for (let count = candidates.length; count >= 0 && !fullRequestFits && !expired(); count--) {
+        for (const restored of combinations(candidates, count)) {
+          const requested = input.requested.filter(visit => visit.venueId !== incumbent.venueId);
+          const next = search([incumbent], [...requested, ...restored], 1, false, incumbent.venueId);
+          fullRequestFits ||= next.found;
+          if (expired()) break;
+        }
+      }
+    }
+  }
   let exhausted = !input.keepAllOnly && !input.keepSavedOnly &&
-    (!result.found || (input.compareTiming && !result.normal)) &&
+    (!fullRequestFits || (result.found && input.compareTiming && !result.normal)) &&
     result.status === 'complete';
   if (exhausted) {
     const autos = input.saved.filter(visit => visit.source === 'auto')

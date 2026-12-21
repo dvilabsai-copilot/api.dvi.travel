@@ -144,11 +144,11 @@ export class SmartAddService {
     return discoverStay(this.db, this.advisor, this.contexts, scope, query, quote, state, plan);
   }
 
-  private async elasticStay(scope: Scope, page: ElasticOpenInput = {}) {
+  private async elasticStay(scope: Scope, page: ElasticOpenInput = {}, includeReplacementHistory = false) {
     if (!elasticSmartAddEnabled()) throw new NotFoundException();
     const { quote, state, plan } = await this.quote(scope.planId, scope.routeId);
     const stay = await prepareStay(this.db, this.advisor, this.contexts, scope,
-      { mode: 'stay', offset: page.offset, limit: page.limit, search: page.search }, quote, state, plan, true, page.mode);
+      { mode: 'stay', offset: page.offset, limit: page.limit, search: page.search }, quote, state, plan, true, page.mode, includeReplacementHistory);
     return { stay, quote, state, plan };
   }
 
@@ -178,14 +178,14 @@ export class SmartAddService {
 
   elasticPreview(scope: Scope, id: string, input: ElasticPreviewInput) {
     return this.runStay(scope, 'elastic-preview', [id, input], async () => {
-      const { stay, quote } = await this.elasticStay(scope);
+      const { stay, quote } = await this.elasticStay(scope, {}, true);
       return createElasticPreview(this.db, this.contexts, scope, quote, stay, id, input);
     });
   }
 
   elasticReview(scope: Scope, id: string, input: ElasticReviewInput) {
     return this.runStay(scope, 'elastic-review', [id, input], async () => {
-      const { stay, quote, state, plan } = await this.elasticStay(scope);
+      const { stay, quote, state, plan } = await this.elasticStay(scope, {}, true);
       return reviewElasticOption(this.db, this.contexts, quote, scope, stay, state, plan, id, input);
     });
   }
@@ -223,7 +223,7 @@ export class SmartAddService {
 
   elasticRecommend(scope: Scope, id: string, input: Parameters<typeof recommendElastic>[7]) {
     return this.runStay(scope, 'elastic-recommend', [id, input], async () => {
-      const { stay, quote, state } = await this.elasticStay(scope);
+      const { stay, quote, state } = await this.elasticStay(scope, {}, true);
       return recommendElastic(this.db, this.contexts, scope, quote, stay, state, id, input);
     });
   }
@@ -236,7 +236,7 @@ export class SmartAddService {
 
   elasticConfirm(scope: Scope, id: string, input: ElasticConfirmInput) {
     return this.runStay(scope, 'elastic-confirm', [id, input], async () => {
-      const { stay, quote, state, plan } = await this.elasticStay(scope);
+      const { stay, quote, state, plan } = await this.elasticStay(scope, {}, true);
       return this.approvals.confirmElastic(this.contexts, quote, scope, stay, state, plan, id, input);
     });
   }
