@@ -1,6 +1,6 @@
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
-import { approvalHash, smartAddEnabled } from './itinerary-approval-state';
+import { approvalHash, approvalSmartAddEnabled } from './itinerary-approval-state';
 import { destinationJson } from './destination-intelligence.service';
 
 export const globalDefaults = { create: true, edit: true, showPreview: true, recordReasons: true,
@@ -31,7 +31,7 @@ export function parseSettings(body: unknown, id?: number) {
 
 // Versioned configuration uses the same append-only audit trail as destination reviews.
 export async function tripSettings(db: Prisma.TransactionClient, actor?: number, id?: number, body?: unknown) {
-  if (!smartAddEnabled()) throw new NotFoundException();
+  if (!approvalSmartAddEnabled()) throw new NotFoundException();
   if (id !== undefined && !integer(id,1,2147483647)) throw new BadRequestException('Invalid hotspot.');
   const scope = key(id);
   if (actor !== undefined) {

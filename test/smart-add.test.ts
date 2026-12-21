@@ -41,6 +41,24 @@ test('four or five additions retain both visits in order, with lunch, return mar
   assert.equal(JSON.stringify(context), prior);
 });
 
+test('classic Smart Add verifies all seven A/B/C selections without inserting an unfit visit', () => {
+  const { day, roads } = fixture();
+  const selections = [[3], [4], [5], [3, 4], [3, 5], [4, 5], [3, 4, 5]];
+  const available = dailyRoadEligibility(day, roads);
+  for (const ids of selections) {
+    const result = planSmart(available, ids, ids.length);
+    assert.deepEqual([...result.selected].sort((a, b) => a - b), ids);
+    assert.ok(exactAdditions(day, result.validation, ids));
+  }
+  day.candidates[4].hours = 'closed';
+  const closed = dailyRoadEligibility(day, roads);
+  for (const ids of selections) {
+    const result = planSmart(closed, ids, ids.length);
+    assert.equal(result.selected.length === ids.length, !ids.includes(5));
+    assert.equal(result.selected.includes(5), false);
+  }
+});
+
 test('missing roads, closures, split windows, last entry, unconfirmed admission, physical aliases and holds', () => {
   const { day, roads } = fixture();
   day.candidates[2].hours = 'closed';
@@ -235,12 +253,13 @@ test('AI cannot add an unknown ID, lose, duplicate, reorder or move a visit to a
   assert.equal(decodeRanking({ ...valid, day: 3 }, day, [3,4]), null);
 });
 
-test('staging only, direct authorized actor, strict IDs, no client override, agent costs hidden', async t => {
+test('trusted rollout origin, direct authorized actor, strict IDs, no client override, agent costs hidden', async t => {
   const env = { ...process.env };
   t.after(() => { process.env = env; });
-  process.env = { ...env, BASE_URL: 'https://dvi.travel', NODE_ENV: 'production', ITINERARY_SMART_ADD_ENABLED: 'true' };
+  process.env = { ...env, BASE_URL: 'https://dvi.travel.example.com', NODE_ENV: 'production', ITINERARY_SMART_ADD_ENABLED: 'true' };
   assert.equal(smartAddEnabled(), false);
-  process.env.BASE_URL = 'https://staging.dvi.travel';
+  process.env.BASE_URL = 'https://dvi.travel';
+  assert.equal(smartAddEnabled(), true);
   const controller = new SmartAddController({ preview: (scope: any) => scope } as any, { assertCanEditPlan: async () => {} } as any);
   const req = { user: { userId: 4, roleID: 4 } };
   const body = { sessionId: 1, selectedHotspotIds: [3], requestVersion: 1 };

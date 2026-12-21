@@ -35,8 +35,17 @@ export function itineraryApprovalEnabled() {
   return localDevelopment || runtimeOrigin() === 'https://staging.dvi.travel';
 }
 
+export function liveItineraryOrigin() {
+  const baseUrl = process.env.BASE_URL?.trim() ?? '';
+  return /^https:\/\/dvi\.travel(?::443)?(?:\/|$)/i.test(baseUrl) && runtimeOrigin() === 'https://dvi.travel';
+}
+
 export function smartAddEnabled() {
-  return itineraryApprovalEnabled() && process.env.ITINERARY_SMART_ADD_ENABLED === 'true';
+  return process.env.ITINERARY_SMART_ADD_ENABLED === 'true' && (itineraryApprovalEnabled() || liveItineraryOrigin());
+}
+
+export function approvalSmartAddEnabled() {
+  return itineraryApprovalEnabled() && smartAddEnabled();
 }
 
 export function staySmartAddEnabled() {
@@ -86,9 +95,11 @@ export function matchingAppliedDay(applied: AppliedDayView | undefined, date: st
   return applied && date === applied.date && approvedTimelineHash(timeline) === applied.timelineHash ? applied : null;
 }
 
-export async function loadAppliedItineraryDays(db: Db, quote: string, planId: number, beforeId?: number) {
+export async function loadAppliedItineraryDays(db: Db, quote: string, planId: number, beforeId?: number,
+  includeLiveSmartAdd = false) {
   const days = new Map<number, AppliedDayView>();
   const manualOnly = !itineraryApprovalEnabled() && !itineraryAutomaticOptimizationEnabled();
+  const includeSmartRows = includeLiveSmartAdd && smartAddEnabled();
   if (manualOnly && !manualAiFitEnabled()) return days;
   const rows = await db.dvi_destination_planning_runs.findMany({
     where: { scope: quote, kind: { in: ['apply', 'apply-rollback'] }, ...(beforeId !== undefined && { id: { lt: beforeId } }) },
@@ -99,8 +110,8 @@ export async function loadAppliedItineraryDays(db: Db, quote: string, planId: nu
     if (request?.planId !== planId) continue;
     if (row.kind === 'apply-rollback' && request.applicationId) restored.add(request.applicationId);
     if (row.kind !== 'apply' || restored.has(row.id)) continue;
-    if (manualOnly && request.draft?.kind !== 'manual-fit') continue;
     const smart = request.draft?.kind === 'smart-add';
+    if (manualOnly && request.draft?.kind !== 'manual-fit' && !(includeSmartRows && smart)) continue;
     const manualFit = (request.draft?.kind === 'manual-fit' || smart) && request.draft?.id && request.reviewId
       ? { ...(smart && { smart }), draftId: request.draft.id, reviewId: request.reviewId } : undefined;
     for (const day of (row.result as { days?: AppliedDayView[] } | null)?.days ?? []) {

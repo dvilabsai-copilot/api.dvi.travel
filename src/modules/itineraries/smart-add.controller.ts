@@ -5,7 +5,7 @@ import { WholeTripService } from './services/whole-trip.service';
 import { tripSettings } from './services/whole-trip-settings';
 import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
 import { ItineraryAccessService, type ItineraryViewer } from './services/itinerary-access.service';
-import { smartAddEnabled, staySmartAddEnabled } from './services/itinerary-approval-state';
+import { approvalSmartAddEnabled, smartAddEnabled, staySmartAddEnabled } from './services/itinerary-approval-state';
 import type { StayQuery } from './services/smart-stay';
 import { parseStayRequest, type Consent, type StayRequest } from './services/smart-stay-options';
 import type { ArrangementRequest } from './services/smart-arrangement';
@@ -202,6 +202,7 @@ export class SmartAddController {
   @Header('Cache-Control', 'private, no-store')
   async wholeTrip(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
     @Body() body: { requestedId?: number; flexible?: boolean }) {
+    if (!approvalSmartAddEnabled()) throw new NotFoundException();
     const scope = await this.scope(req, plan);
     if (!this.trips || !await this.trips.enabled()) throw new NotFoundException();
     if (!only(body, ['requestedId', 'flexible']) || (body.requestedId !== undefined && !id(body.requestedId)) ||
@@ -285,7 +286,7 @@ export class WholeTripSettingsController {
   constructor(private readonly db: PrismaService) {}
 
   private admin(req: Request) {
-    if (!smartAddEnabled()) throw new NotFoundException();
+    if (!approvalSmartAddEnabled()) throw new NotFoundException();
     const actor = Number(req.user?.userId);
     if (!id(actor) || req.user?.isImpersonating || getRoleId(req.user) !== SystemRole.ADMIN) throw new ForbiddenException();
     return actor;

@@ -6,7 +6,7 @@ import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mo
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import { arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import { DestinationIntelligenceService } from './destination-intelligence.service';
-import { approvalHash, protectedItineraryState, itineraryApprovalBaseline, smartAddEnabled, staySmartAddEnabled } from './itinerary-approval-state';
+import { approvalHash, approvalSmartAddEnabled, protectedItineraryState, itineraryApprovalBaseline, staySmartAddEnabled } from './itinerary-approval-state';
 import { assertApprovalEndpoints, assertEditable, previewRows } from './itinerary-approval.service';
 import { savedRouteStops } from './learn-route-map';
 import { validateMappedFit } from './mapped-sightseeing-fit';
@@ -153,7 +153,7 @@ export class WholeTripService {
   constructor(private readonly db: PrismaService) {}
 
   async enabled() {
-    return smartAddEnabled() && (await loadSettings(this.db)).settings.showPreview;
+    return approvalSmartAddEnabled() && (await loadSettings(this.db)).settings.showPreview;
   }
 
   async preview(planId: number, opts: Options) {

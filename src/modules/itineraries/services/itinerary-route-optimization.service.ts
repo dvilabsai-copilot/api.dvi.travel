@@ -13,7 +13,7 @@ import {
   parseDurationToMinutes,
   DistanceHelper,
 } from '../engines/helpers/distance.helper';
-import { approvalHash, itineraryAutomaticOptimizationEnabled } from './itinerary-approval-state';
+import { approvalHash, itineraryAutomaticOptimizationEnabled, liveItineraryOrigin } from './itinerary-approval-state';
 import { destinationJson } from './destination-intelligence.service';
 
 // The road catalogue uses Trichy for the city and separate labels for its terminals.
@@ -434,7 +434,8 @@ async optimizeRouteOrder(routes: any[], plan?: any): Promise<any[]> {
   ): Promise<RouteOptimizationPreview> {
     // Explicit opt-in permits a safe deployment and a one-setting rollback.
     // An enabled road request NEVER falls back to estimated master distance.
-    if (process.env.DVI_ROUTE_OPT_ROAD_MATRIX_ENABLED === 'true') {
+    if (process.env.DVI_ROUTE_OPT_ROAD_MATRIX_ENABLED === 'true' &&
+        (!liveItineraryOrigin() || sharedMandatoryRoadEnabled())) {
       return this.roadMatrixScope.run({}, () => this.previewRouteOptionsInternal(routes, plan, manualPreview));
     }
     return this.previewRouteOptionsInternal(routes, plan);
