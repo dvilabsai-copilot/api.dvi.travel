@@ -309,6 +309,29 @@ test('the explicit detour allowance cannot override hard kilometres or flight ho
     { earliest: day.start, latest: day.deadline });
 });
 
+test('live hotel timing uses a 07:00 floor and verified 660-minute rest without inventing a cutoff', t => {
+  const keys = ['ELASTIC_HOTEL_EARLIEST_MINUTE', 'ELASTIC_HOTEL_MIN_REST_MINUTES', 'ELASTIC_HOTEL_LATEST_CUTOFF_MINUTE'];
+  const previous = keys.map(key => [key, process.env[key]] as const);
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.ELASTIC_HOTEL_EARLIEST_MINUTE = '420';
+  process.env.ELASTIC_HOTEL_MIN_REST_MINUTES = '660';
+  delete process.env.ELASTIC_HOTEL_LATEST_CUTOFF_MINUTE;
+  const { day } = dayAndRoads();
+  const hotelDay = { ...day, day: 2, start: 600, arrival: null, departureKind: null, blockers: [] };
+  const restedEarly = permittedElasticBounds(hotelDay, true, true, 1140, 540);
+  const restedLater = permittedElasticBounds(hotelDay, true, true, 1320, 540);
+  assert.equal(restedEarly.earliest, 420);
+  assert.equal(restedLater.earliest, 540);
+  assert.equal(restedLater.latest, hotelDay.deadline);
+  assert.deepEqual(permittedElasticBounds(hotelDay, true, true, null, 540),
+    { earliest: hotelDay.start, latest: hotelDay.deadline });
+});
+
 test('T11 · conditional full coverage outranks a normal-hours partial option', () => {
   const requested = [manual(40, 1), manual(30, 2), manual(20, 3)];
   const result = solveElasticStay({ ...common(), saved: [], requested, alternatives: true,

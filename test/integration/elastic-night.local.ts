@@ -7,7 +7,8 @@ import { NightHotelRouteConflict, applyNightEdit, checkNight, readNightUndo, und
 import { readSelection } from '../../src/modules/itineraries/services/hotspot-selection-evidence';
 
 const url = new URL(process.env.DATABASE_URL ?? '');
-assert.equal(url.host, '127.0.0.1:33389');
+assert.equal(url.hostname, '127.0.0.1');
+assert.equal(url.port, process.env.ELASTIC_QA_DB_PORT || '33389');
 assert.equal(url.pathname, '/elastic_v3_qa');
 const api = 'http://127.0.0.1:4185';
 const db = new PrismaService();
