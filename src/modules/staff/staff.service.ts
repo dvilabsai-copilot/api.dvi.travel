@@ -1,11 +1,13 @@
 // FILE: src/modules/staff/staff.service.ts
 
-import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import { Injectable, BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma.service';
 import * as bcrypt from 'bcrypt';
+import { SystemRole } from '../auth/constants/system-role.constants';
 
 type Tx = Prisma.TransactionClient;
+const operationRoleOption = { id: SystemRole.OPERATION, label: 'Operation' };
 
 /** --------- Strong output types --------- */
 export interface StaffLogin {
@@ -66,19 +68,20 @@ export class StaffService {
         }
       : null;
 
+    const roleId = Number(row.roleID ?? row.roleId ?? 0);
     return {
       staffId: Number(row.staff_id ?? row.staffId ?? 0),
       agentId: Number(row.agent_id ?? row.agentId ?? 0),
       staffName: row.staff_name ?? row.staffName ?? '',
       staffMobile: row.staff_mobile ?? row.staffMobile ?? '',
       staffEmail: row.staff_email ?? row.staffEmail ?? '',
-      roleId: Number(row.roleID ?? row.roleId ?? 0),
+      roleId,
       status: Number(row.status ?? 0),
       deleted: Number(row.deleted ?? 0),
       createdOn: row.createdon ?? row.createdOn ?? null,
       updatedOn: row.updatedon ?? row.updatedOn ?? null,
       login,
-      roleName: row.roleName ?? row.role_name ?? undefined,
+      roleName: roleId === SystemRole.OPERATION ? operationRoleOption.label : row.roleName ?? row.role_name ?? undefined,
       agentName: row.agentName ?? row.agent_name ?? undefined,
     };
   }
@@ -365,6 +368,10 @@ export class StaffService {
     createdBy = 1,
   } = input;
 
+  if (roleId === SystemRole.OPERATION && (agentId !== 0 || !loginEmail || !password)) {
+    throw new BadRequestException('Operation staff must have an internal staff login');
+  }
+
   await this.assertUniqueEmailMobile(agentId, staffEmail, staffMobile);
 
   if (loginEmail || password) {
@@ -424,6 +431,7 @@ export class StaffService {
 
   async update(
     staffId: number,
+    actorRole: number,
     input: {
       agentId?: number;
       staffName?: string;
@@ -450,6 +458,13 @@ export class StaffService {
       const staffName = input.staffName ?? existing.staff_name;
       const roleId = input.roleId ?? existing.roleID;
       const status = typeof input.status === 'number' ? input.status : existing.status;
+      const operationAccount = roleId === SystemRole.OPERATION || existing.roleID === SystemRole.OPERATION;
+      if (operationAccount && actorRole !== SystemRole.ADMIN) {
+        throw new ForbiddenException('Only Super Admin can manage Operation staff');
+      }
+      if (roleId === SystemRole.OPERATION && agentId !== 0) {
+        throw new BadRequestException('Operation staff must have an internal staff login');
+      }
       await this.assertUniqueEmailMobile(agentId, staffEmail, staffMobile, staffId, tx);
 
       const linked = await tx.dvi_users.findMany({
@@ -484,6 +499,9 @@ export class StaffService {
       }
 
       const wantsLogin = Boolean(input.loginEmail || input.password);
+      if (roleId === SystemRole.OPERATION && !login && !wantsLogin) {
+        throw new BadRequestException('Operation staff must have an internal staff login');
+      }
       const emailChanged = Boolean(login && input.loginEmail !== undefined &&
         normalizeEmail(input.loginEmail) !== normalizeEmail(login.useremail));
       if (!login && wantsLogin) {
@@ -509,7 +527,10 @@ export class StaffService {
           where: { userID: login.userID },
           data: { agent_id: agentId, roleID: staff.roleID, status: staff.status,
             ...(emailChanged ? { useremail: input.loginEmail!.trim() } : {}),
-            ...(hash ? { password: hash } : {}), updatedon: now },
+            ...(hash ? { password: hash } : {}),
+            ...(operationAccount && (roleId !== existing.roleID || status !== existing.status || Boolean(hash))
+              ? { login_session_version: { increment: 1 } } : {}),
+            updatedon: now },
           select: loginSelect,
         });
       } else if (wantsLogin) {
@@ -529,11 +550,14 @@ export class StaffService {
     return this.mapStaff({ ...updated, login: loginOut, roleName, agentName });
   }
 
-  async softDelete(staffId: number): Promise<{ success: true }> {
+  async softDelete(staffId: number, actorRole: number): Promise<{ success: true }> {
     const existing = await this.prisma.dvi_staff_details.findFirst({
       where: { staff_id: staffId, deleted: 0 },
     });
     if (!existing) throw new NotFoundException('Staff not found');
+    if (existing.roleID === SystemRole.OPERATION && actorRole !== SystemRole.ADMIN) {
+      throw new ForbiddenException('Only Super Admin can manage Operation staff');
+    }
 
     const now = new Date() as any;
 
@@ -558,6 +582,9 @@ export class StaffService {
       select: { role_ID: true, role_name: true },
       orderBy: { role_name: 'asc' },
     });
-    return rows.map((r) => ({ id: Number(r.role_ID), label: String(r.role_name) }));
+    return [
+      ...rows.map((r) => ({ id: Number(r.role_ID), label: String(r.role_name) })),
+      operationRoleOption,
+    ].sort((left, right) => left.label.localeCompare(right.label));
   }
 }

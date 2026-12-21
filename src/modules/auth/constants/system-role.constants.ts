@@ -15,6 +15,8 @@ export const SystemRole = {
   TRAVEL_EXPERT: 8,
   VEHICLE_AGENT: 9,
   HOTEL_ADMIN: 10,
+  // Built-in Staff option, outside the auto-incremented legacy role catalog.
+  OPERATION: -11,
 } as const;
 
 /** Legacy dvi_rolemenu role used for Travel Expert permissions. */

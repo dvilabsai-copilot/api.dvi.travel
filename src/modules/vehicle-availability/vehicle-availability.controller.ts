@@ -33,7 +33,8 @@ class TransportAvailabilityAdminGuard implements CanActivate {
       .switchToHttp()
       .getRequest<{ user?: unknown }>();
 
-    return getRoleId(request.user) === SystemRole.ADMIN;
+    const role = getRoleId(request.user);
+    return role === SystemRole.ADMIN || role === SystemRole.OPERATION;
   }
 }
 
