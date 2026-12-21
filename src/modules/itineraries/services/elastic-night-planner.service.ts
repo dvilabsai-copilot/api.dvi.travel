@@ -9,7 +9,7 @@ import { DailyOptimizationContextService } from './daily-optimization-context';
 import type { ElasticDraft } from './elastic-contract';
 import { NightHotelRouteConflict, NightPlanner, type NightEvaluation } from './elastic-night';
 import {
-  canMovePlanningDeparture, chooseNightRoutes, measureNightDay, measureSavedNightEndpoints,
+  canMovePlanningDeparture, chooseNightRoutes, measureNightDay, measureSavedNightEndpoints, nightRouteCandidate,
   nextNightDate, nightDate, nightPendingAdmissions, planSavedNightEndpoints, redistributeLastHotelVisits,
   revisedAirportPickupFloor, savedNightDay,
 } from './elastic-night-schedule';
@@ -135,8 +135,12 @@ export class ElasticNightPlannerService extends NightPlanner {
     const sourceCommitments = { itinerary_plan_ID: planId, itinerary_route_ID: source.routeId, ...active };
     const movable = canRedistribute && !(await tx.dvi_itinerary_route_activity_details.count({ where: sourceCommitments })) &&
       !(await tx.dvi_itinerary_route_guide_details.count({ where: sourceCommitments })) ? sourceOrder : [];
-    const extra = await load(routes.length - 1, oldEnd, [...new Set([...request, ...departureOrder, ...movable])], departureOrder);
-    const measured = await chooseNightRoutes(extra.day, last.day, departureOrder, request, city, Date.now() + 9000);
+    const dayTripIds = new Set(request.flatMap(id => nightRouteCandidate(last.day, id)?.id ?? []));
+    const extra = await contexts.load(quote, routes.length - 1, oldEnd,
+      [...new Set([...request, ...dayTripIds, ...departureOrder, ...movable])], undefined, undefined, true,
+      trip, departureOrder, undefined, undefined, dayTripIds);
+    const measured = await chooseNightRoutes(extra.day, last.day, departureOrder, request, city,
+      Date.now() + 9000, undefined, { dayTripIds, restMinutes: rest });
     if ('reason' in measured) throw blocked(measured.reason);
     const proposal = movable.length
       ? await redistributeLastHotelVisits(source, extra.day, measured.local, sourceOrder, movable, Date.now() + 9000)
