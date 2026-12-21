@@ -91,7 +91,8 @@ export class DailyOptimizationContextService {
     days: ReadonlySet<number>; explainShortlist?: boolean; explicitVisits?: ReadonlySet<number>; trip: Awaited<ReturnType<TripAdvisorContextService['load']>>; restrictions?: VenueRestrictions;
   }, explicitManualHotspotId?: number, preserveSavedVisits = false,
     sharedTrip?: Awaited<ReturnType<TripAdvisorContextService['load']>>, moving: readonly number[] = [],
-    discovery?: Discovery, corridor?: boolean | readonly number[]): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile; inventory?: Candidate[]; corridorGraph?:string; roadDiscovery?:RoadDiscovery; hotelFreeImport?: boolean; samePickupAndOvernightHotel?: boolean }> {
+    discovery?: Discovery, corridor?: boolean | readonly number[],
+    dayTripIds?: ReadonlySet<number>): Promise<{ planId: number; day: SavedDay; profile: ReuseProfile; inventory?: Candidate[]; corridorGraph?:string; roadDiscovery?:RoadDiscovery; hotelFreeImport?: boolean; samePickupAndOvernightHotel?: boolean }> {
     const { planId, context, endpointSources } = stay?.trip ?? sharedTrip ?? await this.advisor.load(quoteId);
     const facts = context.travelDays[number - 1];
     const evidence = endpointSources[number - 1];
@@ -290,7 +291,7 @@ export class DailyOptimizationContextService {
           corridorMatches.add(candidate.hotspotId);
         }
         const matched = candidate.membership.length > 0 || corridorMatches.has(candidate.hotspotId);
-        if (!savedIds.has(candidate.hotspotId) && !matched && offset > 7) return [];
+        if (!savedIds.has(candidate.hotspotId) && !matched && offset > 7 && !dayTripIds?.has(candidate.hotspotId)) return [];
         return [{ candidate, offset, matched }];
       })
       .sort((a, b) => Number(preferred.has(b.candidate.hotspotId)) - Number(preferred.has(a.candidate.hotspotId)) ||

@@ -245,3 +245,76 @@ test('a tight hotel day moves the fewest saved visits, keeping every visit and m
   assert.deepEqual(result?.pending.map(visit => visit.id), [17]);
   assert.equal(source.candidates[0].hours, 'admission-unverified');
 });
+
+test('Option 3 tests a requested departure-area stop as a hotel round trip', async () => {
+  const marina = { ...day.candidates[0], id: 18, name: 'Marina Beach', hours: 'master' as const, membership: ['destination'] };
+  const beachPin = { ref: 'h18', name: 'Marina Beach', point: { lat: 13.05, lon: 80.27 } };
+  const local = { ...day, date: '2026-12-24', vehicle: 'active', candidates: [{ ...marina, membership: [] }],
+    points: [...day.points, beachPin] } as SavedDay;
+  const transfer = { ...day, routeId: 12, date: '2026-12-25', deadline: 720, departure: 840,
+    departureKind: 'flight', candidates: [marina] } as SavedDay;
+  const inputs: { ids: number[]; points: string[] }[] = [];
+  const result = await chooseNightRoutes(local, transfer, [17], [18], 'Mahabalipuram', Date.now() + 3000,
+    async (candidate, ids) => {
+      inputs.push({ ids, points: candidate.points.map(point => point.ref) });
+      if (!candidate.departureKind) {
+        assert.deepEqual(candidate.points[0].point, candidate.points.at(-1)!.point);
+        assert.equal(candidate.date, '2026-12-24');
+      }
+      return { actual: ids } as never;
+    }, { dayTripIds: new Set([18]) });
+
+  assert.ok('local' in result);
+  assert.deepEqual(inputs, [
+    { ids: [18], points: ['start', 'h18', 'end'] },
+    { ids: [17], points: ['start', 'h17', 'end'] },
+  ]);
+});
+
+test('falls back to the departure route when a requested day trip fails the road check', async () => {
+  const beach = { ...day.candidates[0], id: 18, hours: 'master' as const, membership: ['destination'] };
+  const local = { ...day, date: '2026-12-24', vehicle: 'active', candidates: [{ ...beach, membership: [] }],
+    points: [...day.points, { ref: 'h18', name: 'Beach', point: { lat: 13, lon: 80 } }] } as SavedDay;
+  const transfer = { ...day, routeId: 12, date: '2026-12-25', departureKind: 'flight', candidates: [beach] } as SavedDay;
+  const result = await chooseNightRoutes(local, transfer, [17], [18], 'City', Date.now() + 3000,
+    async (candidate, ids) => !candidate.departureKind && ids.length
+      ? { reason: 'The return drive does not fit.' } : { actual: ids } as never,
+    { dayTripIds: new Set([18]) });
+
+  assert.ok('local' in result);
+  assert.deepEqual(result.local.actual, []);
+  assert.deepEqual(result.final.actual, [17, 18]);
+});
+
+test('uses the added date opening status and keeps a closed venue on the departure date', async () => {
+  const beach = { ...day.candidates[0], id: 18, hours: 'master' as const, membership: ['destination'] };
+  const local = { ...day, date: '2026-12-24', vehicle: 'active',
+    candidates: [{ ...beach, hours: 'closed', membership: [] }] } as SavedDay;
+  const transfer = { ...day, routeId: 12, date: '2026-12-25', departureKind: 'flight', candidates: [beach] } as SavedDay;
+  const seen: number[][] = [];
+  const result = await chooseNightRoutes(local, transfer, [17], [18], 'City', Date.now() + 3000,
+    async (_candidate, ids) => {
+      seen.push(ids);
+      return { actual: ids } as never;
+    }, { dayTripIds: new Set([18]) });
+
+  assert.ok('local' in result);
+  assert.deepEqual(seen, [[], [17, 18]]);
+});
+
+test('checks split assignments for multiple requested day trips without dropping saved stops', async () => {
+  const venues = [18, 19].map(id => ({ ...day.candidates[0], id, hours: 'master' as const, membership: ['destination'] }));
+  const local = { ...day, date: '2026-12-24', vehicle: 'active',
+    candidates: venues.map(venue => ({ ...venue, membership: [] })),
+    points: [...day.points, ...venues.map(venue => ({ ref: `h${venue.id}`, name: 'Visit', point: { lat: 13, lon: 80 } }))] } as SavedDay;
+  const transfer = { ...day, routeId: 12, date: '2026-12-25', departureKind: 'flight', candidates: venues } as SavedDay;
+  const result = await chooseNightRoutes(local, transfer, [17], [18, 19], 'City', Date.now() + 3000,
+    async (candidate, ids) => {
+      const fits = candidate.departureKind ? !ids.includes(18) : !ids.includes(19);
+      return fits ? { actual: ids } as never : { reason: 'The requested order does not fit.' };
+    }, { dayTripIds: new Set([18, 19]) });
+
+  assert.ok('local' in result);
+  assert.deepEqual(result.local.actual, [18]);
+  assert.deepEqual(result.final.actual, [17, 19]);
+});

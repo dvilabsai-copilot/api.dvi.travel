@@ -221,43 +221,77 @@ export function makeExtraHotelDay(source: SavedDay, routeId: number, date: strin
   }, 480, 1200);
 }
 
+export function nightRouteCandidate(day: SavedDay, venue: number) {
+  return day.candidates.find(candidate => venueKey(candidate.id) === venue &&
+    candidate.membership.some(member => !member.includes('corridor')) && !candidate.routingHold && !candidate.bookedAdmission);
+}
+
 export async function chooseNightRoutes(
   extra: SavedDay, departure: SavedDay, departureOrder: number[], requests: number[], city: string, until: number,
   measure = measureNightDay,
+  options: { dayTripIds?: ReadonlySet<number>; restMinutes?: number } = {},
 ): Promise<{ local: ElasticPart; final: ElasticPart } | { reason: string }> {
-  const onDay = (day: SavedDay, venue: number) => day.candidates.find(candidate => venueKey(candidate.id) === venue &&
-    candidate.membership.some(member => !member.includes('corridor')) && !candidate.routingHold && !candidate.bookedAdmission);
-  const localRequests: number[] = [];
-  const finalRequests: number[] = [];
+  const requested: { local?: number; final?: number; dayTrip?: number }[] = [];
+  let alternatives = 0;
   for (const venue of requests) {
-    const local = onDay(extra, venue);
-    const final = onDay(departure, venue);
-    if (local) localRequests.push(local.id);
-    else if (final) finalRequests.push(final.id);
-    else {
+    const local = nightRouteCandidate(extra, venue);
+    const final = nightRouteCandidate(departure, venue);
+    if (local) {
+      requested.push({ local: local.id });
+    } else if (final) {
+      const dayTrip = extra.candidates.find(candidate => venueKey(candidate.id) === venue &&
+        options.dayTripIds?.has(candidate.id) && !candidate.routingHold && !candidate.bookedAdmission &&
+        candidate.hours !== 'closed' && candidate.hours !== 'unknown');
+      requested.push(dayTrip ? { local: dayTrip.id, final: final.id, dayTrip: 2 ** alternatives++ } : { final: final.id });
+    } else {
       const name = extra.candidates.find(place => venueKey(place.id) === venue)?.name ??
         departure.candidates.find(place => venueKey(place.id) === venue)?.name;
       return { reason: `${name || 'A requested place'} needs verified location or admission details on the added hotel day or revised departure.` };
     }
   }
-  const moveable = departureOrder.filter(id => onDay(extra, venueKey(id))?.id === id);
+  const moveable = departureOrder.filter(id => nightRouteCandidate(extra, venueKey(id))?.id === id);
+  const checks = new Map<string, ReturnType<typeof measure>>();
+  function measured(day: SavedDay, order: number[]) {
+    const key = `${day.date}:${order.join(',')}`;
+    let check = checks.get(key);
+    if (!check) {
+      check = measure(day, order, until, pendingIds(day, order));
+      checks.set(key, check);
+    }
+    return check;
+  }
   let reason = 'The two revised days could not be measured in time. Check the quote again.';
+  // Check requested day trips first. Keep every requested and saved visit
+  // while trying other assignments, with as few saved visits moved as possible.
   for (let count = 0; count <= moveable.length && Date.now() < until; count++) {
     const moved = new Set(moveable.slice(0, count));
-    const localOrder = [...moved, ...localRequests];
-    const finalOrder = [...departureOrder.filter(id => !moved.has(id)), ...finalRequests];
-    const added = makeExtraHotelDay(extra, departure.routeId, extra.date, city, localOrder);
-    if (!added) return { reason: 'The selected hotel or a place on the added day needs a verified map pin.' };
-    if (added.vehicle !== 'active' && added.vehicle !== 'own') {
-      return { reason: 'A vehicle or confirmed own transport must be available on the added day.' };
+    for (let mask = 2 ** alternatives - 1; mask >= 0 && Date.now() < until; mask--) {
+      const localOrder = [...moved];
+      const finalOrder = departureOrder.filter(id => !moved.has(id));
+      for (const place of requested) {
+        if (place.local !== undefined && (place.dayTrip === undefined || (mask & place.dayTrip))) {
+          localOrder.push(place.local);
+        } else if (place.final !== undefined) finalOrder.push(place.final);
+      }
+      const added = makeExtraHotelDay(extra, departure.routeId, extra.date, city, localOrder);
+      if (!added) {
+        reason = 'The selected hotel or a place on the added day needs a verified map pin.';
+        continue;
+      }
+      if (added.vehicle !== 'active' && added.vehicle !== 'own') {
+        return { reason: 'A vehicle or confirmed own transport must be available on the added day.' };
+      }
+      const [local, final] = await Promise.all([
+        measured(added, localOrder),
+        measured({ ...departure, day: departure.day + 1 }, finalOrder),
+      ]);
+      if ('reason' in local) reason = `Added hotel day ${extra.date} · ${local.reason}`;
+      else if ('reason' in final) reason = `Revised departure ${departure.date} · ${final.reason}`;
+      else if (options.restMinutes !== undefined &&
+          1440 + final.context.day.start - local.validation.proposed!.arrival < options.restMinutes) {
+        reason = 'The revised dates do not leave the required rest before pickup or departure.';
+      } else return { local, final };
     }
-    const [local, final] = await Promise.all([
-      measure(added, localOrder, until, pendingIds(added, localOrder)),
-      measure({ ...departure, day: departure.day + 1 }, finalOrder, until, pendingIds(departure, finalOrder)),
-    ]);
-    if ('reason' in local) reason = `Added hotel day ${extra.date} · ${local.reason}`;
-    else if ('reason' in final) reason = `Revised departure ${departure.date} · ${final.reason}`;
-    else return { local, final };
   }
   return { reason };
 }
