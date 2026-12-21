@@ -4,7 +4,7 @@ import type { RebuildRows } from '../src/modules/itineraries/engines/helpers/app
 import type { SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 import { parseNight, parseNightEdit, preferRetainedNightHotels } from '../src/modules/itineraries/services/elastic-night';
 import { canMovePlanningDeparture, chooseNightRoutes, extendedRoutePlan, makeExtraHotelDay, nightPendingAdmissions, planSavedNightEndpoints, redistributeLastHotelVisits,
-  savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
+  revisedAirportPickupFloor, savedNightDay } from '../src/modules/itineraries/services/elastic-night-schedule';
 import { HotelStayBlockValidationService, type StayBlockCandidate } from '../src/modules/itineraries/services/hotel-stay-block-validation.service';
 import { savedNightVisitDecision, savedVisitAdmissionPending, withNightVisitDecision, withPendingVisitAdmission } from '../src/modules/itineraries/services/saved-visit-admission';
 
@@ -163,6 +163,22 @@ test('a planned airport endpoint can shift while a rail terminal stays protected
   assert.equal(canMovePlanningDeparture(2, 'Cochin Railway Station'), false);
   assert.equal(canMovePlanningDeparture(3, 'Railway Station'), false);
   assert.equal(canMovePlanningDeparture(3, 'City'), true);
+});
+
+test('shifted airport pickup can start earlier with rest while protected departures stay fixed', t => {
+  const key = 'ELASTIC_HOTEL_EARLIEST_MINUTE';
+  const prior = process.env[key];
+  process.env[key] = '420';
+  t.after(() => {
+    if (prior === undefined) delete process.env[key];
+    else process.env[key] = prior;
+  });
+  const departure = { ...day, departureKind: 'flight' as const, vehicle: 'active' as const, fixed: [], vias: [] };
+  assert.equal(revisedAirportPickupFloor(departure, 600, 540), 420);
+  assert.equal(revisedAirportPickupFloor(departure, 1340, 540), 440);
+  assert.equal(revisedAirportPickupFloor(departure, 1400, 600), undefined);
+  assert.equal(revisedAirportPickupFloor({ ...departure, departureKind: 'train' }, 600, 540), undefined);
+  assert.equal(revisedAirportPickupFloor({ ...departure, vias: [day.points[1]] }, 600, 540), undefined);
 });
 
 test('the extra day can take saved local visits so a requested destination stop fits before the airport cutoff', async () => {
