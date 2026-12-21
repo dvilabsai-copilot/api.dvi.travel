@@ -185,6 +185,10 @@ export type NightOffer = {
 };
 export type NightPreview = { reason: string; routePlan?: NightRoutePlan } |
   (NightOffer & { fingerprint: string });
+export type NightPriceComparison = {
+  hotel?: { before?: number; after: number; addedNight: { date: string; name: string; amount: number } };
+  vehicle?: { before: number; after: number };
+};
 export type NightReceipt = { child: number; quote: string; operationId: string; addedRoute: number;
-  overallCost?: string; pendingAdmissions?: NightOffer['pendingAdmissions'] };
+  overallCost?: string; priceComparison?: NightPriceComparison; pendingAdmissions?: NightOffer['pendingAdmissions'] };
 export type NightUndoReceipt = { planId: number; routeId: number; quote: string; receipt: NightReceipt };

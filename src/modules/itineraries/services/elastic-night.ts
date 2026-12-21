@@ -9,7 +9,7 @@ import { elasticDraftId, elasticDraftView, elasticOnly } from './elastic-draft';
 import { elasticHash } from './elastic-preview';
 import { extendedRoutePlan, nightDate, nextNightDate } from './elastic-night-schedule';
 import { withNightVisitDecision, withPendingVisitAdmission } from './saved-visit-admission';
-import type { ElasticDraft, NightEdit, NightOffer, NightPreview, NightReceipt, NightRequest, NightUndoReceipt } from './elastic-contract';
+import type { ElasticDraft, NightEdit, NightOffer, NightPreview, NightPriceComparison, NightReceipt, NightRequest, NightRoutePlan, NightUndoReceipt } from './elastic-contract';
 import type { Scope } from './smart-add.service';
 
 type Tx = Prisma.TransactionClient;
@@ -158,8 +158,9 @@ async function saveNightVisitDecisions(tx: Tx, before: Awaited<ReturnType<typeof
 
 type Receipt = NightReceipt & { parentHash: string; childHash: string; requestHash: string; routeId?: number };
 type Preparing = Omit<Receipt, 'childHash'>;
-const asReceipt = ({ child, quote, operationId, addedRoute, overallCost, pendingAdmissions }: Preparing): NightReceipt =>
-  ({ child, quote, operationId, addedRoute, ...(overallCost && { overallCost }), ...(pendingAdmissions && { pendingAdmissions }) });
+const asReceipt = ({ child, quote, operationId, addedRoute, overallCost, priceComparison, pendingAdmissions }: Preparing): NightReceipt =>
+  ({ child, quote, operationId, addedRoute, ...(overallCost && { overallCost }),
+    ...(priceComparison && { priceComparison }), ...(pendingAdmissions && { pendingAdmissions }) });
 const lookup = (scope: Scope, operationId: string) => ({
   actor_id: scope.actor, scope: String(scope.planId), context_hash: approvalHash([scope, operationId]),
 });
@@ -211,6 +212,8 @@ export type NightEditRebuild = {
   freeze: (quoteId: string) => Promise<RevisionPriceSnapshot>;
   rebuild: (child: Pending, hotelsRequired: boolean) => Promise<{ searchRunId: string | null; pricedGroups?: number[] }>;
   price: (child: Pending, hotelsRequired: boolean) => Promise<string>;
+  compare?: (parentId: number, child: Pending, routePlan: NightRoutePlan, beforeGroupType?: number | null) =>
+    Promise<NightPriceComparison | undefined>;
 };
 
 export class NightHotelRouteConflict extends ConflictException {
@@ -339,6 +342,8 @@ export async function applyNightEdit(
     if (!/^\d{1,14}\.\d\d$/.test(total) || Number(total) <= 0) {
       throw new ConflictException('Edit did not return a positive, verified quote total for the revised dates.');
     }
+    const priceComparison = await edit.compare?.(scope.planId, child, request.routePlan,
+      staged.before.saved.plan?.selected_hotel_group_type);
     return await db.$transaction(async tx => {
       await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${scope.planId} FOR UPDATE`;
       if ((await snapshot(tx, scope.planId)).hash !== staged.prepared.parentHash) throw stale();
@@ -349,6 +354,7 @@ export async function applyNightEdit(
       await saveNightVisitDecisions(tx, staged.before, routes, timeline, pending);
       await publishItineraryRevision({ $transaction: fn => fn(tx) }, child.planId, search.searchRunId, total);
       const receipt: Receipt = { ...staged.prepared, overallCost: total, pendingAdmissions,
+        ...(priceComparison && { priceComparison }),
         parentHash: (await snapshot(tx, scope.planId)).hash,
         childHash: (await snapshot(tx, child.planId)).hash };
       await tx.dvi_destination_planning_runs.update({ where: { id: run.id }, data: { kind: 'night-applied', result: receipt } });
