@@ -371,6 +371,41 @@ const consent = ticket => ({
 const confirm = (fixture, ticket, body, route = fixture.routes[0]) =>
   wire(path(fixture, route, 'reviews/' + ticket.reviewId + '/confirm'), body);
 
+test('reverses a saved multi-stop Smart Add replacement after reopening, with an exact review and Undo', async () => {
+  const fixture = await seed('?fifo=true&replacement=true');
+  const route = fixture.routes[0];
+  const incumbent = fixture.places[8];
+  const original = await fixture.state();
+  let draft = accepted(await edit(fixture, (await open(fixture, route, 'day')).draft, [{ type: 'add', venueId: incumbent }]));
+  let offered = accepted(await preview(fixture, draft, { deeper: true }));
+  const first = offered.options.find(item => item.status !== 'provisional' && item.included.includes(incumbent) && item.removed.length >= 2);
+  assert.ok(first, JSON.stringify(offered));
+  let ticket = accepted(await review(fixture, draft, offered, route, first));
+  const applied = accepted(await confirm(fixture, ticket, consent(ticket)));
+  const replaced = await fixture.state();
+  const latest = (await open(fixture, route, 'day')).draft;
+  const [requested, ...siblings] = first.removed.map(stop => stop.venueId);
+  accepted(await wire(path(fixture, route, 'drafts/' + latest.id + '/discard'),
+    { expectedVersion: latest.version, mutationId: randomUUID() }));
+  draft = accepted(await edit(fixture, (await open(fixture, route, 'day')).draft, [{ type: 'add', venueId: requested }]));
+  offered = accepted(await preview(fixture, draft, { deeper: true }));
+  const reversal = offered.options.find(item => item.status !== 'provisional' && item.evidenceCodes.includes('REPLACEMENT_HISTORY'));
+  assert.ok(reversal, JSON.stringify(offered));
+  assert.deepEqual(reversal.removed.map(stop => stop.venueId), [incumbent]);
+  assert.deepEqual(reversal.included, [requested]);
+  assert.deepEqual([...reversal.restored].sort((a, b) => a - b), siblings.sort((a, b) => a - b));
+  assert.deepEqual((await fixture.state()).rows, replaced.rows);
+  ticket = accepted(await review(fixture, draft, offered, route, reversal));
+  assert.ok(ticket.maps[0].legs.length);
+  const restored = accepted(await confirm(fixture, ticket, consent(ticket)));
+  assert.equal(accepted(await wire(fixture.path(route) + 'applications/' + restored.id + '/undo', { confirmed: true })).state, 'rolled-back');
+  const ids = state => state.rows.timeline.filter(row => row.item_type === 4 && row.itinerary_route_ID === route)
+    .map(row => row.hotspot_ID).sort((a, b) => a - b);
+  assert.deepEqual(ids(await fixture.state()), ids(replaced));
+  assert.notDeepEqual(ids(replaced), ids(original));
+  assert.ok(applied.id);
+});
+
 test('T01 T02 T15 T20 · canonical draft open, pagination, correct counts, concurrent version and authorization', async () => {
   const fixture = await seed();
   const initial = await open(fixture);

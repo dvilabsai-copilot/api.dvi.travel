@@ -70,6 +70,8 @@ export type ElasticOption = {
   included: number[];
   omitted: number[];
   omissionReasons?: ElasticOmissionReason[];
+  restored?: number[];
+  restorationOmissions?: ElasticOmissionReason[];
   removed: ElasticRemoval[];
   moves: ElasticMove[];
   legacyRetiming?: ElasticRetiming;

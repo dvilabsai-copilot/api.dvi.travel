@@ -104,6 +104,26 @@ test('priority removal is proven before FIFO, with selection sequence independen
   }
 });
 
+test('reverses a recorded replacement and restores sibling visits before dropping unrelated automatic stops', () => {
+  const incumbent = { ...manual(100, 1), routeId: 22, rowId: 200 };
+  const retained = auto(101, 9);
+  const requested = manual(1, 2);
+  const sibling = { ...auto(2, 1), rowId: undefined, routeId: undefined };
+  for (const bothFit of [true, false]) {
+    const input = { ...common(), saved: [incumbent, retained], requested: [incumbent, requested],
+      replacements: [{ incumbent, candidates: [sibling] }], evaluate: (sequence: ElasticSequence) => {
+        const ids = sequence.stops.map(stop => stop.venueId);
+        return ids.includes(100) && ids.includes(1) || !bothFit && ids.includes(2)
+          ? { status: 'no_fit' as const } : fit(ids);
+      } };
+    const result = solveElasticStay(input);
+    assert.deepEqual(result.options[0].removed.map(stop => stop.venueId), [100]);
+    assert.deepEqual(result.options[0].omitted, []);
+    assert.deepEqual([...result.options[0].days[0].data].sort((a,b) => a-b), bothFit ? [1, 2, 101] : [1, 101]);
+    assert.equal(solveElasticStay({ ...input, keepAllOnly: true }).options.length, 0);
+  }
+});
+
 test('replacement leaves a lower-priority stop on an unrelated day in the saved plan', () => {
   const unrelated = auto(101, 9, 23, [23]);
   const nearby = auto(102, 3);

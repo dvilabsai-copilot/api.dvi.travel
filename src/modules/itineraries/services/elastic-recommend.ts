@@ -132,7 +132,8 @@ export async function recommendElastic(db: PrismaService, contexts: DailyOptimiz
   const stored = await readElasticPreview(db, quote, scope, input.previewId);
   const mode = elasticAiMode();
   if (mode === 'off' || stored.response.source !== 'rules' ||
-      stored.options.some(item => item.option.legacyRetiming) || !process.env.OPENAI_API_KEY?.trim()) return stored.response;
+      stored.options.some(item => item.option.legacyRetiming || item.option.evidenceCodes.includes('REPLACEMENT_HISTORY')) ||
+      !process.env.OPENAI_API_KEY?.trim()) return stored.response;
   const context = elasticContext(stay);
   const row = await readElasticDraft(db, scope, context, draftId);
   const draft = elasticDraftView(row);

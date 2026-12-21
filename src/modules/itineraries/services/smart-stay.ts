@@ -7,6 +7,7 @@ import { admissionUnconfirmed, arrivalPolicy, loadDailyRoadContext } from './dai
 import type { Candidate, SavedDay } from './daily-optimization.types';
 import { cityKey, destinationJson, stagingPinHolds } from './destination-intelligence.service';
 import { destinationStayIndexes } from './destination-stay.service';
+import { readReplacementHistory } from './elastic-replacement-history';
 import { approvalHash, type protectedItineraryState, quoteVenuePrices, staySmartAddEnabled } from './itinerary-approval-state';
 import { assertApprovalEndpoints, previewRows } from './itinerary-approval.service';
 import { isTerminalLocation } from './same-city-cross-day-optimizer.shared';
@@ -186,7 +187,7 @@ export function stayReservations(state: State, policy: Policy,
 
 export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdvisorContextService,
   contexts: DailyOptimizationContextService, scope: Scope, query: StayQuery, quote: string,
-  state: State, plan: NonNullable<State['plan']>, elastic = false, elasticView?: 'day' | 'stay') {
+  state: State, plan: NonNullable<State['plan']>, elastic = false, elasticView?: 'day' | 'stay', includeReplacementHistory = false) {
   if (!staySmartAddEnabled()) throw new NotFoundException();
   const { planId, routeId, actor } = scope;
   const { mode = 'stay', offset = 0, limit = 25, sessionId } = query;
@@ -202,7 +203,10 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
   const indexes = stayIndexes(facts, trip.endpointSources.findIndex(e => e.routeId === routeId), mode);
   const rows = await readApprovedRebuildRows(db, planId, state.routes.map(r => r.itinerary_route_ID));
   const baseline = approvalHash([state.hash, rows]);
-  const [policy, catalogue] = await Promise.all([changesPolicy(db, state, rows.timeline), readSightseeingCatalogue(db)]);
+  const [policy, catalogue, replacementHistory] = await Promise.all([
+    changesPolicy(db, state, rows.timeline), readSightseeingCatalogue(db),
+    includeReplacementHistory ? readReplacementHistory(db, planId, quote) : [],
+  ]);
   const {occupied,viaRoutes} = stayReservations(state,policy,facts);
   const days: InventoryDay[] = [];
   const canSwap = arrangementsEnabled();
@@ -286,7 +290,7 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
       .flatMap(p => p.hotspot_gallery_name ? [p.hotspot_gallery_name] : []).slice(0, 10) })),
     selectionLimit: 5, recommendedIds: hints.recommendedIds, recommendedFitCount: hints.recommendedFitCount,
     source: 'rules', actions: { compare: canSwap, confirm: false } };
-  return { response, snapshot, policy, trip, rows, all, visibleCatalogue, days };
+  return { response, snapshot, policy, trip, rows, all, visibleCatalogue, days, replacementHistory };
 }
 
 export async function discoverStay(...args: Parameters<typeof prepareStay>) {
