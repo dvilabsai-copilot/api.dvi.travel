@@ -21,9 +21,11 @@ import { protectedItineraryState } from '../../src/modules/itineraries/services/
 
 const url = new URL(process.env.DATABASE_URL ?? '');
 assert.equal(url.hostname, '127.0.0.1');
-assert.equal(url.port, '33389');
+assert.equal(url.port, process.env.ELASTIC_QA_DB_PORT || '33389');
 assert.equal(url.pathname, '/elastic_v3_qa');
-Object.assign(process.env, { BASE_URL: 'http://127.0.0.1:4185', LISTEN_HOST: '127.0.0.1', NODE_ENV: 'development',
+const productionOriginFixture = process.env.ELASTIC_QA_LIVE_ORIGIN === 'true';
+Object.assign(process.env, { BASE_URL: productionOriginFixture ? 'https://dvi.travel' : 'http://127.0.0.1:4185',
+  LISTEN_HOST: '127.0.0.1', NODE_ENV: productionOriginFixture ? 'production' : 'development',
   ITINERARY_SMART_ADD_ENABLED: 'true', ITINERARY_SMART_STAY_V2_ENABLED: 'true', ITINERARY_SMART_SWAPS_ENABLED: 'true',
   ITINERARY_ELASTIC_SMART_ADD_ENABLED: 'true', ITINERARY_ELASTIC_AI_MODE: 'off', OPENAI_API_KEY: '',
   ELASTIC_HOTEL_EARLIEST_MINUTE: '420', ELASTIC_HOTEL_LATEST_CUTOFF_MINUTE: '1200', ELASTIC_HOTEL_MIN_REST_MINUTES: '540',

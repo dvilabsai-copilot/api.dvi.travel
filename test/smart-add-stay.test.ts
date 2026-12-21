@@ -221,9 +221,9 @@ test('V2 requires both flags, direct access and current scope. Never accepts cli
   assert.equal((await controller.capability(req, 44)).enabled, true);
   await assert.rejects(read(), NotFoundException);
   process.env.ITINERARY_SMART_STAY_V2_ENABLED = 'true';
-  process.env.BASE_URL = 'https://dvi.travel';
+  process.env.BASE_URL = 'https://dvi.travel.example.com';
   await assert.rejects(read(), NotFoundException);
-  process.env.BASE_URL = 'https://staging.dvi.travel';
+  process.env.BASE_URL = 'https://dvi.travel';
   process.env.ITINERARY_SMART_ADD_ENABLED = 'false';
   await assert.rejects(read(), NotFoundException);
   process.env.ITINERARY_SMART_ADD_ENABLED = 'true';

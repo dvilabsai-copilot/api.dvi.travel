@@ -34,6 +34,71 @@ const review = async (fixture, draft, preview, route = fixture.routes[0], option
     { draftId: draft.id, previewId: preview.previewId, version: draft.version, stateHash: draft.stateHash });
 };
 
+test('Classic Smart Add reviews all A/B/C selections, saves once and restores the exact prior rows', async () => {
+  const fixture = await seed();
+  const route = fixture.routes[0];
+  const base = fixture.path(route);
+  const before = (await fixture.state()).rows;
+  const suggestions = accepted(await wire(base + 'suggestions', { targetCount: 4, maxCandidates: 8 }));
+  const [a,b,c] = suggestions.candidates.map(candidate => candidate.id);
+  assert.ok(a && b && c);
+  let version = 0;
+  let review;
+  let chosen;
+  for (const ids of [[a],[b],[c],[a,b],[a,c],[b,c],[a,b,c]]) {
+    const result = accepted(await wire(base + 'preview', {
+      sessionId: suggestions.sessionId, selectedHotspotIds: ids, requestVersion: ++version,
+    }));
+    if (result.feasible) {
+      assert.ok(result.reviewId);
+      review = result;
+      chosen = ids;
+    } else {
+      assert.ok(result.conflicts.length > 0);
+      assert.equal(result.reviewId, undefined);
+    }
+  }
+  assert.ok(review);
+  assert.deepEqual((await fixture.state()).rows, before);
+  const endpoint = base + 'reviews/' + review.reviewId + '/confirm';
+  const applied = accepted(await wire(endpoint, { confirmed: true }));
+  const saved = (await fixture.state()).rows;
+  assert.ok(chosen.every(id => saved.timeline.some(row =>
+    row.itinerary_route_ID === route && row.item_type === 4 && row.hotspot_ID === id)));
+  const again = accepted(await wire(endpoint, { confirmed: true }));
+  assert.equal(again.id, applied.id);
+  assert.equal(again.duplicate, true);
+  accepted(await wire(base + 'applications/' + applied.id + '/undo', { confirmed: true }));
+  assert.deepEqual((await fixture.state()).rows, before);
+});
+
+test('Smart Stay V2 compares a multi-day stay, requires exact consent and restores the prior rows', async () => {
+  const fixture = await seed();
+  const route = fixture.routes[0];
+  const base = fixture.path(route);
+  const before = (await fixture.state()).rows;
+  const stay = accepted(await wire(base + 'stay/suggestions', { mode: 'stay', limit: 50 }));
+  assert.ok(stay.beforeDays.length > 1);
+  const wanted = stay.candidates.filter(c => c.requestable).slice(0, 2).map(c => c.id);
+  assert.equal(wanted.length, 2);
+  const input = { mode: 'stay', sessionId: stay.sessionId, requestVersion: 1,
+    requestedIds: wanted, allowMoves: false, release: [], earlier: false };
+  const options = accepted(await wire(base + 'stay/options', input));
+  const choice = options.options.find(option => option.status === 'trial' && option.included.length === wanted.length);
+  assert.ok(choice);
+  const ticket = accepted(await wire(base + 'stay/options/' + choice.optionId + '/review', {
+    sessionId: stay.sessionId, requestVersion: input.requestVersion,
+  }));
+  assert.ok(ticket.consent);
+  assert.deepEqual((await fixture.state()).rows, before);
+  const confirm = base + 'reviews/' + ticket.reviewId + '/confirm';
+  assert.equal((await wire(confirm, { confirmed: true })).status, 409);
+  const applied = accepted(await wire(confirm, { confirmed: true, consent: ticket.consent }));
+  assert.notDeepEqual((await fixture.state()).rows, before);
+  accepted(await wire(base + 'applications/' + applied.id + '/undo', { confirmed: true }));
+  assert.deepEqual((await fixture.state()).rows, before);
+});
+
 test('quick pick checks the full catalogue without writing the itinerary or changing the draft', async () => {
   const fixture = await seed();
   const route = fixture.routes[0];

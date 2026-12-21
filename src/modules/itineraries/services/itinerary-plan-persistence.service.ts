@@ -4,7 +4,7 @@ import { PrismaService } from '../../../prisma.service';
 import { approvedWallClock, persistApprovedHotspotRebuild } from '../engines/helpers/approved-hotspot-rebuild';
 import { arrivalMarginMinutes } from './arrival-time-policy';
 import { captureSelection, persistSelection, type SelectionSnapshot } from './hotspot-selection-evidence';
-import { approvalHash, smartAddEnabled } from './itinerary-approval-state';
+import { approvalHash, approvalSmartAddEnabled } from './itinerary-approval-state';
 import { loadSettings } from './whole-trip-settings';
 import { WholeTripService } from './whole-trip.service';
 import { stayIndexes } from './smart-stay';
@@ -1318,7 +1318,7 @@ const previousEndTime =
       }
       // Capture the genuine previous version before the revision helper can copy or remap rows.
       // The optimized-route request changes the city order independently of hotspot selection.
-      const sharedGeneration = isFullBasicInfoRebuildType && smartAddEnabled() &&
+      const sharedGeneration = isFullBasicInfoRebuildType && approvalSmartAddEnabled() &&
         dto.plan.transport_trip_type !== 'transfer' &&
         [2,3].includes(Number(dto.plan.itinerary_preference));
       let generationStrategy = sharedGeneration ? 'base' : undefined;

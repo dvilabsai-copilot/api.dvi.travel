@@ -4,7 +4,8 @@ import { recheckStay, type Consent } from './smart-stay-options';
 import { tripDay } from './whole-trip-policy';
 import { captureSelection, persistSelection } from './hotspot-selection-evidence';
 import { commitmentConflict, exactAdditions, type SmartSnapshot } from './smart-add-planner';
-import { smartAddEnabled } from './itinerary-approval-state';
+import { smartAddEnabled, staySmartAddEnabled } from './itinerary-approval-state';
+import { elasticSmartAddEnabled } from './elastic-draft';
 import type { ManualFitSnapshot } from './manual-ai-fit.service';
 import { withManualFitAdmission } from './manual-fit-admission';
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
@@ -42,11 +43,27 @@ type ApplyOutcome = { state: 'applied' | 'blocked' | 'no-change'; id: number; du
   baseline?: string; source?: AutomaticApplyEvidence['source']; reason?: string; templateIds?: number[] };
 export type ApprovalDraft = { kind: 'smart-add'; id: number; day: number; routeId: number; actor: number } | { kind: 'manual-fit'; id: number; day: number } | { kind: 'daily'; id: number; day: number } | { kind: 'stay'; id: number };
 type ReviewTicket = { staySessionId?: number; removals?: number[]; consent?: Consent; draft: ApprovalDraft; planId: number; fingerprint: string };
+type SmartApprovalScope = { planId: number; routeId: number };
+type SmartConfirmation = SmartApprovalScope & { approvedRemovals?: number[]; consent?: Consent };
 type ApplicationSnapshot = { before: RebuildRows; after: RebuildRows; afterHash: string; protectedHash: string;
   routeIds: number[]; parkingPrices?: ParkingPriceSnapshot; elastic?: ElasticUndoSnapshot };
 const REVIEW_MINUTES = 15;
 const operation = { review: 'apply-review', applied: 'apply', rolledBack: 'apply-rollback' };
 const stale = (message: string) => new ConflictException(message);
+
+function assertSmartApprovalScope(draft: ApprovalDraft | undefined, planId: number, actor: number, scope?: SmartApprovalScope) {
+  if (!scope && draft?.kind !== 'smart-add') return;
+  if (!smartAddEnabled() || !scope || draft?.kind !== 'smart-add' || draft.actor !== actor ||
+      planId !== scope.planId || draft.routeId !== scope.routeId) throw new NotFoundException();
+}
+
+function assertReviewConsent(ticket: ReviewTicket, confirmation?: SmartConfirmation) {
+  if (ticket.staySessionId && !staySmartAddEnabled()) throw new NotFoundException();
+  if (approvalHash(ticket.consent ?? null) !== approvalHash(confirmation?.consent ?? null) ||
+      (ticket.removals ?? []).join() !== (confirmation?.approvedRemovals ?? []).join()) {
+    throw stale('Approve the exact displayed removals and moves before confirming.');
+  }
+}
 // V2 sessions can have several exact option previews with an identical plan
 // baseline. Recheck the active ticket under the same lock as the rebuild.
 export async function assertCurrentStayReview(db: Tx, quote: string, actor: number, sessionId: number, reviewId: number) {
@@ -169,12 +186,14 @@ export class ItineraryApprovalService {
     private readonly intelligence: DestinationIntelligenceService, private readonly restrictions: RouteVehicleRestrictionService,
     private readonly templates: SightseeingTemplatesService) {}
 
-  private guard(manualFit = false) {
-    if (!(manualFit ? manualAiFitEnabled() : itineraryApprovalEnabled())) throw new NotFoundException();
+  private guard(kind?: ApprovalDraft['kind']) {
+    const enabled = kind === 'smart-add' ? smartAddEnabled()
+      : kind === 'manual-fit' ? manualAiFitEnabled() : itineraryApprovalEnabled();
+    if (!enabled) throw new NotFoundException();
   }
 
   confirmElastic(...args: Parameters<typeof confirmElasticReview> extends [unknown, unknown, ...infer Rest] ? Rest : never) {
-    this.guard();
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
     return confirmElasticReview(this.db, this.engine, ...args);
   }
 
@@ -422,8 +441,8 @@ export class ItineraryApprovalService {
   }
 
   async review(quote: string, draft: ApprovalDraft, actor: number) {
-    this.guard(draft.kind === 'manual-fit');
-    if (draft.kind === 'smart-add' && (actor !== draft.actor || !smartAddEnabled())) throw new NotFoundException();
+    this.guard(draft.kind);
+    if (draft.kind === 'smart-add' && actor !== draft.actor) throw new NotFoundException();
     const prior = await this.applied(this.db, quote, draft);
     if (prior) return { state: 'applied', id: prior.id, apiRequests: 0 };
     const loaded = await this.load(this.db, quote, draft);
@@ -443,8 +462,8 @@ export class ItineraryApprovalService {
       after: previewRows(planned, days, names, { includeMap: !!loaded.manualIds }), apiRequests: 0 };
   }
 
-  async apply(quote: string, reviewId: number, actor: number, manualFitConfirmed = false, smart?: { planId: number; routeId: number; approvedRemovals?: number[]; consent?: Consent }) {
-    this.guard(manualFitConfirmed);
+  async apply(quote: string, reviewId: number, actor: number, manualFitConfirmed = false, smart?: SmartConfirmation) {
+    this.guard(smart ? 'smart-add' : manualFitConfirmed ? 'manual-fit' : undefined);
     const review = await this.db.dvi_destination_planning_runs.findFirst({ where: {
       id: reviewId, scope: quote, actor_id: actor, kind: operation.review,
     } });
@@ -452,14 +471,8 @@ export class ItineraryApprovalService {
     const ticket = review.request as unknown as ReviewTicket;
     if (manualFitConfirmed && ticket.draft?.kind !== 'manual-fit') throw new NotFoundException('Manual fit review not found.');
     if (ticket.draft.kind === 'manual-fit' && !manualFitConfirmed) throw stale('Confirm from the manual fit review.');
-    if (ticket.draft.kind === 'smart-add' || smart) {
-      if (!smartAddEnabled() || !smart || ticket.draft.kind !== 'smart-add' || ticket.draft.actor !== actor ||
-        ticket.planId !== smart.planId || ticket.draft.routeId !== smart.routeId) throw new NotFoundException();
-    }
-    if (approvalHash(ticket.consent ?? null) !== approvalHash(smart?.consent ?? null) ||
-        (ticket.removals??[]).join() !== (smart?.approvedRemovals??[]).join()) {
-      throw stale('Approve the exact displayed removals and moves before confirming.');
-    }
+    assertSmartApprovalScope(ticket.draft, ticket.planId, actor, smart);
+    assertReviewConsent(ticket, smart);
     const previous = await this.applied(this.db, quote, ticket.draft);
     if (previous && smart && await this.db.dvi_destination_planning_runs.count({ where: {
       kind: operation.rolledBack, scope: quote, context_hash: approvalHash(previous.id),
@@ -471,7 +484,7 @@ export class ItineraryApprovalService {
       await assertCurrentStayReview(this.db,quote,actor,ticket.staySessionId,reviewId);
     }
     const mapped = (review.snapshot as unknown as { mappedLegs?: RoutedLeg[] } | null)?.mappedLegs;
-    return this.applyDraft(quote, ticket.draft, ticket.planId, actor, { id: reviewId, fingerprint: ticket.fingerprint,
+    return this.applyDraft(quote, ticket.draft, ticket.planId, actor, { id: reviewId, fingerprint: ticket.fingerprint, smart,
       ...(mapped && { roadHash: approvalHash(mapped) }) });
   }
 
@@ -481,7 +494,7 @@ export class ItineraryApprovalService {
   }
 
   private async applyDraft(quote: string, draft: ApprovalDraft, planId: number, actor: number,
-    review?: { id: number; fingerprint: string; roadHash?: string }, automatic?: AutomaticApplyEvidence): Promise<ApplyOutcome> {
+    review?: { id: number; fingerprint: string; roadHash?: string; smart?: SmartConfirmation }, automatic?: AutomaticApplyEvidence): Promise<ApplyOutcome> {
     const observed = await this.load(this.db, quote, draft, planId, Boolean(automatic)).catch(async error => {
       if (await this.applied(this.db, quote, draft)) return null;
       throw error;
@@ -500,6 +513,24 @@ export class ItineraryApprovalService {
     const days = decision?.days ?? verifiedDays!;
     return withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
       await lockItineraryForRebuild(tx, planId);
+      let smartReviewCreatedAt: Date | undefined;
+      if (draft.kind === 'smart-add') {
+        if (!review?.smart) throw new NotFoundException();
+        assertSmartApprovalScope(draft, planId, actor, review.smart);
+        const lockedReview = await tx.dvi_destination_planning_runs.findFirst({
+          where: { id: review.id, scope: quote, actor_id: actor, kind: operation.review },
+        });
+        const ticket = lockedReview?.request as unknown as ReviewTicket | undefined;
+        if (!ticket || !lockedReview) throw new NotFoundException('Approval review not found.');
+        assertSmartApprovalScope(ticket.draft, ticket.planId, actor, review.smart);
+        assertReviewConsent(ticket, review.smart);
+        const lockedRoads = (lockedReview.snapshot as unknown as { mappedLegs?: RoutedLeg[] } | null)?.mappedLegs;
+        if (ticket.fingerprint !== review.fingerprint || approvalHash(ticket.draft) !== approvalHash(draft) ||
+            (lockedRoads ? approvalHash(lockedRoads) : undefined) !== review.roadHash) {
+          throw stale('The approval review changed. Review the draft again.');
+        }
+        smartReviewCreatedAt = lockedReview.created_at;
+      }
       if (automatic && automatic.trigger !== 'improve' && !await itineraryAutomaticHotspotAiEnabled(tx)) {
         throw stale(automaticHotspotAiDisabled);
       }
@@ -512,6 +543,9 @@ export class ItineraryApprovalService {
       }
       const prior = await this.applied(tx, quote, draft);
       if (prior) return { state: 'applied', id: prior.id, duplicate: true, apiRequests: 0, baseline: undefined };
+      if (smartReviewCreatedAt && Date.now() - smartReviewCreatedAt.getTime() >= REVIEW_MINUTES * 60000) {
+        throw stale('The approval review expired. Review the draft again.');
+      }
       const loaded = await this.load(tx, quote, draft, planId, Boolean(automatic));
       if (loaded.fingerprint !== observed.fingerprint) throw stale('The quotation changed during fresh routing.');
       if (loaded.smart?.stay) {
@@ -600,21 +634,25 @@ export class ItineraryApprovalService {
     return rows;
   }
 
-  async rollback(quote: string, id: number, actor: number, smart?: { planId: number; routeId: number }) {
-    this.guard();
+  async rollback(quote: string, id: number, actor: number, smart?: SmartApprovalScope) {
+    this.guard(smart ? 'smart-add' : undefined);
     const row = await this.db.dvi_destination_planning_runs.findFirst({ where: { id, scope: quote, kind: operation.applied } });
     if (!row?.snapshot || !row.request) throw new NotFoundException('Applied revision not found.');
     const { planId, automatic, draft } = row.request as unknown as ReviewTicket & { automatic?: AutomaticApplyEvidence };
-    if (draft?.kind === 'smart-add' || smart) {
-      if (!smartAddEnabled() || !smart || draft?.kind !== 'smart-add' || row.actor_id !== actor ||
-        planId !== smart.planId || draft.routeId !== smart.routeId) throw new NotFoundException();
-    }
+    assertSmartApprovalScope(draft, planId, actor, smart);
+    if (smart && row.actor_id !== actor) throw new NotFoundException();
     return withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
       await lockItineraryForRebuild(tx, planId);
+      assertSmartApprovalScope(draft, planId, actor, smart);
       const latest = await tx.dvi_destination_planning_runs.findFirst({ where: { scope: quote,
         kind: { in: [operation.applied, operation.rolledBack] } }, orderBy: { id: 'desc' } });
       if (latest?.kind === operation.rolledBack && latest.context_hash === approvalHash(id)) return { state: 'rolled-back', id: latest.id, apiRequests: 0 };
       if (latest?.id !== id) throw stale('Only the most recent apply can be rolled back.');
+      if (smart) {
+        const saved = latest.request as unknown as Pick<ReviewTicket, 'draft' | 'planId'> | null;
+        assertSmartApprovalScope(saved?.draft, saved?.planId ?? 0, actor, smart);
+        if (latest.actor_id !== actor) throw new NotFoundException();
+      }
       const state = await protectedItineraryState(tx, planId);
       const plan = assertEditable(state);
       if (plan.itinerary_quote_ID !== quote) throw stale('The current quotation revision changed.');

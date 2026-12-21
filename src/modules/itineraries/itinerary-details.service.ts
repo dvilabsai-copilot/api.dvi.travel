@@ -2515,7 +2515,7 @@ const siblingRouteOptions = await this.buildSiblingRouteOptions(
 });
 
 const vehicleKmByRouteId = await this.vehicleKmService.load(this.prisma, planId);
-    const appliedDays = await loadAppliedItineraryDays(this.prisma, quoteId, planId);
+    const appliedDays = await loadAppliedItineraryDays(this.prisma, quoteId, planId, undefined, true);
     const manualRouteKm = new Map<number, { date: string; roadKm: number }>();
     stepStartedAt = this.logItineraryApiTiming({
       api: 'itinerary_details',

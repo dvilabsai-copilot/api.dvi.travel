@@ -13,7 +13,7 @@ import type { DailyOptimizationContextService } from './daily-optimization-conte
 import { dailyRoadEligibility } from './daily-optimization-scheduler';
 import { destinationJson } from './destination-intelligence.service';
 import type { ElasticApproval, ElasticConfirmInput, ElasticReviewInput, ElasticReviewResponse } from './elastic-contract';
-import { elasticContext, elasticDraftId, elasticDraftView, elasticId, elasticOnly, readElasticDraft, type ElasticDraftState } from './elastic-draft';
+import { elasticContext, elasticDraftId, elasticDraftView, elasticId, elasticOnly, elasticSmartAddEnabled, readElasticDraft, type ElasticDraftState } from './elastic-draft';
 import { omissionReasons } from './elastic-option-evidence';
 import { elasticContextHash, elasticHash, elasticInitialDays, elasticPreviewKind, elasticStale, measuredLegacyRetiming, prepareElasticSchedule, retimableLegacyVisits, showElasticDay, type PreviewSnapshot } from './elastic-preview';
 import { legacyChangeDay } from './elastic-legacy-day';
@@ -401,6 +401,7 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
 
   return withRebuildTransactionRetry(() => db.$transaction(async tx => {
     await lockItineraryForRebuild(tx, scope.planId);
+    if (!elasticSmartAddEnabled()) throw new NotFoundException();
     await tx.$queryRaw`SELECT id FROM dvi_elastic_draft WHERE id = ${ticket.draftId} FOR UPDATE`;
     const repeated = await already(tx);
     if (repeated) return repeated;

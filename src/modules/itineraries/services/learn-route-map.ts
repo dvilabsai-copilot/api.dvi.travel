@@ -6,7 +6,7 @@ import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved
 import type { DailyOptimizationContextService } from './daily-optimization-context';
 import type { DraftRoadContext, SavedDay } from './daily-optimization.types';
 import type { ApprovalDraft } from './itinerary-approval.service';
-import { loadAppliedItineraryDays, matchingAppliedDay, smartAddEnabled } from './itinerary-approval-state';
+import { approvalSmartAddEnabled, loadAppliedItineraryDays, matchingAppliedDay } from './itinerary-approval-state';
 import { savedRoadShapes, tripPoint, type RoutedLeg } from './trip-advisor-road';
 import type { SelectionResult } from './hotspot-selection-evidence';
 import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
@@ -224,7 +224,7 @@ async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationCo
     const approved = matchingAppliedDay(current, day.date, rows);
     stops = savedRouteStops(day, rows, samePickupAndOvernightHotel && !approved);
     savedRoads = await matchingReviewedRoads(db, quote, planId, day, rows, stops, approved);
-    if (hotelFreeImport && !savedRoads && smartAddEnabled() && process.env.BASE_URL?.replace(/\/$/, '') === 'https://staging.dvi.travel') {
+    if (hotelFreeImport && !savedRoads && approvalSmartAddEnabled() && process.env.BASE_URL?.replace(/\/$/, '') === 'https://staging.dvi.travel') {
       stops = stops.map((stop,i) => {
         const point = displayLocality(stop, day.route);
         if (!point) return stop;
@@ -235,7 +235,7 @@ async function loadLearnRouteMap(db: PrismaService, context: DailyOptimizationCo
   }
   // Older quotes can store leg totals without polylines. Use only the saved
   // pins, and identify current directions that differ from the saved totals.
-  const current = !revision && smartAddEnabled();
+  const current = !revision && approvalSmartAddEnabled();
   const points = stops.map(stop => stop.point);
   const unreachable = new Set<string>();
   const legs = savedRoads?.length === stops.length - 1 ? savedRoads :
