@@ -12,6 +12,7 @@ import {
 import { ApiBody, ApiOperation, ApiProperty, ApiTags } from '@nestjs/swagger';
 import { AuthService } from './auth.service';
 import { Public } from '../../auth/public.decorator';
+import { AllowOperation } from '../../auth/roles.decorator';
 import { LoginDto } from './dto/login.dto';
 import { SendEmailLoginOtpDto } from './dto/send-email-login-otp.dto';
 import { VerifyEmailLoginOtpDto } from './dto/verify-email-login-otp.dto';
@@ -29,6 +30,7 @@ export class AuthController {
   constructor(private auth: AuthService) {}
 
   // Protected by the existing global JwtAuthGuard. Never mark this @Public.
+  @AllowOperation()
   @Get('session-status')
   @Header('Cache-Control', 'no-store')
   sessionStatus() {

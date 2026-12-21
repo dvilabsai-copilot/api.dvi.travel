@@ -2064,6 +2064,23 @@ private async buildLoginResponse(user: any) {
       ? await this.resolveStaffLoginContext(user)
       : null;
 
+  const operationStaff = roleID === SystemRole.OPERATION
+    ? await this.prisma.dvi_staff_details.findFirst({
+        where: {
+          staff_id: Number(user.staff_id || 0),
+          agent_id: 0,
+          roleID: SystemRole.OPERATION,
+          status: 1,
+          deleted: 0,
+        },
+        select: { staff_name: true },
+      })
+    : null;
+
+  if (roleID === SystemRole.OPERATION && (!operationStaff || Number(user.agent_id) !== 0)) {
+    throw new UnauthorizedException('This Operation login is not linked to an active staff record.');
+  }
+
   const agentId = Number(user.agent_id || 0);
   const vendorId = Number(user.vendor_id || 0);
 
@@ -2079,6 +2096,7 @@ private async buildLoginResponse(user: any) {
   const guideId = Number(user.guide_id || 0);
 
   const fullName =
+    operationStaff?.staff_name ||
     staffContext?.staffName ||
     agentContext?.agentName ||
     user.username ||
@@ -2087,6 +2105,7 @@ private async buildLoginResponse(user: any) {
   const payload = {
     sub: userId,
     ...(isAgentLogin ? { agentLoginVersion: user.login_session_version } : {}),
+    ...(staffId > 0 ? { staffLoginVersion: user.login_session_version } : {}),
     email,
     role: roleID,
     roleID,
