@@ -262,8 +262,9 @@ export class ElasticNightPlannerService extends NightPlanner {
           .sort((a, b) => a.hotspot_order - b.hotspot_order).map(row => row.hotspot_ID);
         // The approved planning preview already disclosed these saved visits and dates.
         // Hotel changes still require a fresh fit, including opening hours and road evidence.
-        const previous = changes.get(i - 1);
-        const priorArrival = previous && !('reason' in previous) ? previous.validation.proposed!.arrival : expected[i - 1]?.arrival;
+        const earlierDay = changes.get(i - 1);
+        const priorArrival = earlierDay && !('reason' in earlierDay)
+          ? earlierDay.validation.proposed!.arrival : expected[i - 1]?.arrival;
         const earliest = i === loaded.length - 1 && departurePickupFloor !== undefined && priorArrival !== undefined
           ? Math.max(departurePickupFloor, priorArrival + rest - 1440) : day.start;
         const result = await measureNightDay({ ...day, fixed }, ids, until, undefined, Math.min(day.start, earliest));
