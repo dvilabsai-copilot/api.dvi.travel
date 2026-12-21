@@ -45,6 +45,7 @@ import {
 import { HotelAvailabilitySnapshotService } from './services/hotel-availability-snapshot.service';
 import { GlobalSettingsService } from '../settings/global-settings/global-settings.service';
 import { hotelStayTotal } from './utils/hotel-stay-pricing.util';
+import { normalizeAxisRoomsChildSupplement } from './utils/hotel-selection-pricing.util';
 import {
   normalizeHotelDisplayName,
   parseHotelSelectionSnapshot,
@@ -7597,12 +7598,16 @@ if (isRepeatedNight) {
           const selectedNightlyRates = Array.isArray(selectedSnapshot.nightlyRates)
             ? selectedSnapshot.nightlyRates
             : [];
-          const selectedNightlyRate = selectedSnapshot.earlyCheckInPaymentStatus === 'RATE_VERIFIED'
+          const selectedProvider = String(selected.provider || persistedRoute?.hotel_provider || '').trim().toLowerCase();
+          const savedNightlyRate = selectedSnapshot.earlyCheckInPaymentStatus === 'RATE_VERIFIED'
             ? null
             : selectedNightlyRates.find((rate: any) =>
                 String(rate?.date || rate?.itineraryRouteDate || '').slice(0, 10) ===
                 String(selected.routeDate || selected.date || '').slice(0, 10),
               ) || (selectedNightlyRates.length === 1 ? selectedNightlyRates[0] : null);
+          const selectedNightlyRate = savedNightlyRate
+            ? normalizeAxisRoomsChildSupplement(savedNightlyRate, selectedProvider)
+            : null;
           const firstPositiveAmount = (...values: unknown[]): number => {
             for (const value of values) {
               const amount = readAmount(value);
@@ -7647,7 +7652,6 @@ if (isRepeatedNight) {
           const storedMargin = readAmount(
             selected.hotelMarginAmount ?? selected.hotelMarginTotalAmount ?? selected.hotelMarginStayAmount,
           );
-          const selectedProvider = String(selected.provider || persistedRoute?.hotel_provider || '').trim().toLowerCase();
           const selectedMealPlanCost = ['tbo', 'vsr'].includes(selectedProvider)
             ? 0
             : resolveOrdinaryMealPlanCostForNight({
