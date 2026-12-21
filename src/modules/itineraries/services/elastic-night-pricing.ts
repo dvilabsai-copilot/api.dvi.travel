@@ -10,17 +10,19 @@ function cents(value: unknown) {
 
 function pricedPackage(group: HotelSelectionGroupView | undefined): HotelPackage | undefined {
   if (group?.selectionStatus !== 'SELECTED' || !group.routes.length) return;
+  // The selection view reconciles the authoritative stay total separately
+  // from its route cards. A repeated display rate must not replace that total.
+  const amount = cents(group.totalAmount);
+  if (!amount) return;
   const nights = new Map<string, HotelSelectionSelectedView>();
-  let amount = 0;
   for (const route of group.routes) {
     const rate = route.selected;
     const payable = cents(rate?.pricePerNight);
     const date = route.routeDate.slice(0, 10);
     if (route.selectionStatus !== 'SELECTED' || !rate || !payable || !/^\d{4}-\d{2}-\d{2}$/.test(date) || nights.has(date)) return;
     nights.set(date, rate);
-    amount += payable;
   }
-  if (cents(group.totalAmount) === amount) return { amount, nights };
+  return { amount, nights };
 }
 
 function sameHotelRate(previous: HotelSelectionSelectedView, revised: HotelSelectionSelectedView) {

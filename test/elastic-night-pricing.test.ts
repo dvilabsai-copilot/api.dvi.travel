@@ -51,3 +51,15 @@ test('withholds hotel costs that do not reconcile to the saved quote', () => {
   const result = buildNightPriceComparison(plan, before, { ...after, totalHotelAmount: 10000 }, [], revised);
   assert.deepEqual(result, { vehicle: { before: 16214.5, after: 18767.05 } });
 });
+
+test('uses the verified stay total when a nightly route card repeats a previous rate', () => {
+  const matching = group(1, [[1, 4000, 'Munnar hotel'], [2, 4400, 'Alleppey hotel']]);
+  matching.totalAmount = 8399.98;
+  const displayed = group(1, [[1, 4000, 'Munnar hotel'], [2, 4100, 'Munnar hotel'], [3, 4400, 'Alleppey hotel']]);
+  displayed.routes[2].selected!.pricePerNight = 4500;
+  const result = buildNightPriceComparison(plan, before, after, [matching], displayed, 1);
+
+  assert.equal(result?.hotel?.before, 8399.98);
+  assert.equal(result?.hotel?.after, 12500);
+  assert.equal(result?.hotel?.addedNight.amount, 4100);
+});
