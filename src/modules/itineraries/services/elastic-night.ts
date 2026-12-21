@@ -1,15 +1,15 @@
-import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import type { PrismaService } from '../../../prisma.service';
-import { readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
+import { approvedWallClock, readApprovedRebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { approvalHash, protectedItineraryState } from './itinerary-approval-state';
 import { createPendingItineraryRevision, getRevisionSaveState, publishItineraryRevision,
   type RevisionPriceSnapshot } from './itinerary-revision.service';
 import { elasticDraftId, elasticDraftView, elasticOnly } from './elastic-draft';
 import { elasticHash } from './elastic-preview';
 import { extendedRoutePlan, nightDate, nextNightDate } from './elastic-night-schedule';
-import { withPendingVisitAdmission } from './saved-visit-admission';
-import type { ElasticDraft, NightEdit, NightOffer, NightPreview, NightReceipt, NightRequest } from './elastic-contract';
+import { withNightVisitDecision, withPendingVisitAdmission } from './saved-visit-admission';
+import type { ElasticDraft, NightEdit, NightOffer, NightPreview, NightReceipt, NightRequest, NightUndoReceipt } from './elastic-contract';
 import type { Scope } from './smart-add.service';
 
 type Tx = Prisma.TransactionClient;
@@ -18,7 +18,7 @@ export type NightEvaluation = {
   offer: NightOffer;
   unchangedDays: number;
   stage: (tx: Tx, child: Pending) => Promise<number>;
-  reconcile: (tx: Tx, child: Pending) => Promise<void>;
+  reconcile: (tx: Tx, child: Pending) => Promise<void | NonNullable<NightOffer['pendingAdmissions']>>;
   loadMaps?: () => Promise<NonNullable<NightOffer['maps']>>;
 };
 export abstract class NightPlanner {
@@ -116,9 +116,50 @@ async function verifySavedRoutes(tx: Tx, child: number, offer: NightOffer) {
   return { routes, timeline: rows.timeline };
 }
 
-type Receipt = NightReceipt & { parentHash: string; childHash: string; requestHash: string };
+async function saveNightVisitDecisions(tx: Tx, before: Awaited<ReturnType<typeof snapshot>>,
+  routes: Awaited<ReturnType<typeof verifySavedRoutes>>['routes'],
+  timeline: Awaited<ReturnType<typeof verifySavedRoutes>>['timeline'],
+  pending: Map<string, NonNullable<NightOffer['pendingAdmissions']>[number]>) {
+  const oldRoutes = new Map(before.saved.routes.map(route => [route.itinerary_route_ID, route]));
+  const oldVisits = before.rows.timeline.filter(row => row.item_type === 4 && row.status === 1 && !row.deleted);
+  const addedDay = routes.length - 1;
+  for (const route of routes) {
+    const date = nightDate(route.itinerary_route_date!);
+    const visits = timeline.filter(row => row.itinerary_route_ID === route.itinerary_route_ID &&
+      row.item_type === 4 && row.status === 1 && !row.deleted);
+    for (const visit of visits) {
+      const matches = oldVisits.filter(row => row.hotspot_ID === visit.hotspot_ID);
+      const original = matches.length === 1 ? matches[0] : matches.find(row =>
+        oldRoutes.get(row.itinerary_route_ID)?.itinerary_route_date?.getTime() === route.itinerary_route_date!.getTime());
+      const prior = original && oldRoutes.get(original.itinerary_route_ID);
+      let reason: string | undefined;
+      if (!matches.length) reason = 'Included as a requested visit after checking opening hours, driving time and the arrival margin.';
+      else if (prior && prior.no_of_days !== route.no_of_days) {
+        reason = route.no_of_days === addedDay
+          ? `Moved from Day ${prior.no_of_days} to the added hotel day to retain the visit in the revised itinerary.`
+          : `Moved from Day ${prior.no_of_days} with the revised departure schedule after checking the new date.`;
+      } else if (original && original.hotspot_start_time && visit.hotspot_start_time &&
+        approvedWallClock(original.hotspot_start_time) !== approvedWallClock(visit.hotspot_start_time)) {
+        reason = 'Retimed on the same day to fit the revised driving schedule while retaining the visit.';
+      }
+      const pendingHere = pending.delete(`${date}/${visit.hotspot_ID}`);
+      if (pendingHere && visits.filter(row => row.hotspot_ID === visit.hotspot_ID).length !== 1) throw stale();
+      if (!reason && !pendingHere) continue;
+      let evidence = visit.selection_evidence;
+      if (pendingHere) evidence = withPendingVisitAdmission(evidence, date);
+      if (reason) evidence = withNightVisitDecision(evidence, date, reason);
+      await tx.dvi_itinerary_route_hotspot_details.update({
+        where: { route_hotspot_ID: visit.route_hotspot_ID }, data: { selection_evidence: evidence },
+      });
+    }
+  }
+  if (pending.size) throw stale();
+}
+
+type Receipt = NightReceipt & { parentHash: string; childHash: string; requestHash: string; routeId?: number };
 type Preparing = Omit<Receipt, 'childHash'>;
-const asReceipt = ({ child, quote, operationId, addedRoute }: Preparing): NightReceipt => ({ child, quote, operationId, addedRoute });
+const asReceipt = ({ child, quote, operationId, addedRoute, overallCost, pendingAdmissions }: Preparing): NightReceipt =>
+  ({ child, quote, operationId, addedRoute, ...(overallCost && { overallCost }), ...(pendingAdmissions && { pendingAdmissions }) });
 const lookup = (scope: Scope, operationId: string) => ({
   actor_id: scope.actor, scope: String(scope.planId), context_hash: approvalHash([scope, operationId]),
 });
@@ -172,29 +213,75 @@ export type NightEditRebuild = {
   price: (child: Pending, hotelsRequired: boolean) => Promise<string>;
 };
 
-export class NightHotelRouteConflict extends ConflictException {}
+export class NightHotelRouteConflict extends ConflictException {
+  constructor(message: string, readonly day?: number, readonly date?: string) { super(message); }
+}
+
+type HotelChoice = {
+  group_type: number; itinerary_route_date: Date | null; hotel_provider: string | null;
+  hotel_code: string | null; hotel_id: number | null; selected_price_per_night: number | null;
+  total_hotel_cost: number;
+};
+
+export function preferRetainedNightHotels(groups: number[], original: HotelChoice[], revised: HotelChoice[],
+  selectedGroup?: number | null) {
+  const stay = (row: HotelChoice) => row.itinerary_route_date && nightDate(row.itinerary_route_date);
+  const property = (row: HotelChoice) => row.hotel_code
+    ? `${row.hotel_provider?.toLowerCase() ?? ''}:${row.hotel_code.trim()}` : row.hotel_id ? `master:${row.hotel_id}` : '';
+  const rate = (row: HotelChoice) => Math.round((row.selected_price_per_night ?? row.total_hotel_cost) * 100);
+  const baselineGroup = original.some(row => row.group_type === selectedGroup) ? selectedGroup : original[0]?.group_type;
+  const before = new Map(original.filter(row => row.group_type === baselineGroup && stay(row) && property(row))
+    .map(row => [stay(row), row]));
+  const scored = groups.map(group => {
+    const current = new Map(revised.filter(row => row.group_type === group && stay(row) && property(row))
+      .map(row => [stay(row), row]));
+    let sameHotel = 0, sameRate = 0;
+    for (const [date, saved] of before) {
+      const matching = current.get(date);
+      if (matching && property(saved) === property(matching)) {
+        sameHotel++;
+        if (rate(saved) === rate(matching)) sameRate++;
+      }
+    }
+    return { group, sameHotel, sameRate };
+  });
+  return scored.sort((a, b) => b.sameHotel - a.sameHotel || b.sameRate - a.sameRate).map(row => row.group);
+}
+
+async function rankedNightHotelGroups(db: PrismaService, parent: number, child: number, groups: number[], selected?: number | null) {
+  if (groups.length <= 1) return groups;
+  const rows = await db.dvi_itinerary_plan_hotel_details.findMany({
+    where: { itinerary_plan_id: { in: [parent, child] }, status: 1, deleted: 0, hotel_required: 1, group_type: { gt: 0 } },
+    orderBy: [{ group_type: 'asc' }, { itinerary_plan_hotel_details_ID: 'asc' }],
+  });
+  return preferRetainedNightHotels(groups, rows.filter(row => row.itinerary_plan_id === parent),
+    rows.filter(row => row.itinerary_plan_id === child), selected);
+}
 
 async function reconcileEditHotelRoutes(
   db: PrismaService, result: NightEvaluation, child: Pending, groups: (number | null)[],
 ) {
-  let routeConflict: NightHotelRouteConflict | undefined;
+  const conflicts: { group: number | null; day?: number; date?: string; message: string }[] = [];
   for (const group of groups) {
     try {
-      await db.$transaction(async tx => {
+      return await db.$transaction(async tx => {
         if (group !== null) await tx.dvi_itinerary_plan_details.update({
           where: { itinerary_plan_ID: child.planId }, data: { selected_hotel_group_type: group },
         });
-        await result.reconcile(tx, child);
+        return result.reconcile(tx, child);
       }, { timeout: 45000 });
-      return;
     } catch (error) {
-      if (!(error instanceof NightHotelRouteConflict) || groups.length === 1) throw error;
-      routeConflict ??= error;
+      if (!(error instanceof NightHotelRouteConflict)) throw error;
+      const { day, date, message } = error;
+      conflicts.push({ group, ...(day != null && { day }), ...(date && { date }), message });
     }
   }
-  throw new ConflictException(
-    `None of the ${groups.length} complete hotel options fits the saved route. ${routeConflict?.message ?? ''}`.trim(),
-  );
+  const first = conflicts[0];
+  throw new ConflictException({
+    code: 'SMART_ADD_NIGHT_HOTEL_ROUTE',
+    message: first?.group == null ? first?.message : `None of the ${groups.length} complete hotel options fits the revised route.`,
+    details: { conflicts },
+  });
 }
 export async function applyNightEdit(
   db: PrismaService, planner: NightPlanner | undefined, scope: Scope, request: NightEdit, edit: NightEditRebuild,
@@ -205,10 +292,10 @@ export async function applyNightEdit(
   const staged = await db.$transaction(async tx => {
     await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${scope.planId} FOR UPDATE`;
     const prior = await tx.dvi_destination_planning_runs.findFirst({
-      where: { ...key, kind: { in: ['night-preparing', 'night-applied'] } },
+      where: { ...key, kind: { in: ['night-preparing', 'night-applied', 'night-failed'] } },
     });
     const previous = prior?.result as Preparing | undefined;
-    if (previous && (previous.requestHash !== requestHash || prior?.response)) throw stale();
+    if (previous && (previous.requestHash !== requestHash || (prior?.kind === 'night-applied' && prior.response))) throw stale();
     if (previous && prior?.kind === 'night-applied') return { receipt: asReceipt(previous) };
     await tx.$queryRaw`SELECT id FROM dvi_elastic_draft WHERE id = ${request.draftId} FOR UPDATE`;
     const prepared = await prepare(tx, planner, scope, request, previous);
@@ -221,14 +308,14 @@ export async function applyNightEdit(
     const addedRoute = child.retry ? previous?.addedRoute : await prepared.result.stage(tx, child);
     if (!addedRoute) throw stale();
     const receipt: Preparing = { child: child.planId, quote: child.quoteId, operationId: request.operationId,
-      addedRoute, requestHash, parentHash: (await snapshot(tx, scope.planId)).hash };
+      addedRoute, routeId: scope.routeId, requestHash, parentHash: (await snapshot(tx, scope.planId)).hash };
     const run = prior ? await tx.dvi_destination_planning_runs.update({
-      where: { id: prior.id }, data: { result: receipt },
+      where: { id: prior.id }, data: { kind: 'night-preparing', result: receipt, response: Prisma.DbNull },
     }) : await tx.dvi_destination_planning_runs.create({ data: {
       ...key, kind: 'night-preparing', request: { fingerprint: request.fingerprint, draftId: request.draftId }, result: receipt,
     } });
     const hotelsRequired = [1, 3].includes(Number(prepared.before.saved.plan?.itinerary_preference));
-    return { child, addedRoute, run, prepared: receipt, result: prepared.result, hotelsRequired };
+    return { child, addedRoute, run, prepared: receipt, result: prepared.result, hotelsRequired, before: prepared.before };
   }, { timeout: 45000 });
   if ('receipt' in staged && staged.receipt) return staged.receipt;
   const { child, run, result, hotelsRequired } = staged as Exclude<typeof staged, { receipt: NightReceipt }>;
@@ -237,7 +324,10 @@ export async function applyNightEdit(
     if (hotelsRequired && (!search.searchRunId || !search.pricedGroups?.length)) {
       throw new ConflictException('Edit did not return a verified hotel search with complete rates for the revised stay.');
     }
-    await reconcileEditHotelRoutes(db, result, child, hotelsRequired ? search.pricedGroups! : [null]);
+    const groups = hotelsRequired
+      ? await rankedNightHotelGroups(db, scope.planId, child.planId, search.pricedGroups!, staged.before.saved.plan?.selected_hotel_group_type)
+      : [null];
+    const rechecked = await reconcileEditHotelRoutes(db, result, child, groups);
     const total = await edit.price(child, hotelsRequired);
     if (!/^\d{1,14}\.\d\d$/.test(total) || Number(total) <= 0) {
       throw new ConflictException('Edit did not return a positive, verified quote total for the revised dates.');
@@ -246,27 +336,54 @@ export async function applyNightEdit(
       await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${scope.planId} FOR UPDATE`;
       if ((await snapshot(tx, scope.planId)).hash !== staged.prepared.parentHash) throw stale();
       const { routes, timeline } = await verifySavedRoutes(tx, child.planId, result.offer);
-      for (const visit of result.offer.pendingAdmissions ?? []) {
-        const route = routes.find(row => row.itinerary_route_date && nightDate(row.itinerary_route_date) === visit.date);
-        const matches = timeline.filter(row => row.itinerary_route_ID === route?.itinerary_route_ID &&
-          row.hotspot_ID === visit.id && row.item_type === 4 && row.status === 1 && !row.deleted);
-        if (matches.length !== 1) throw stale();
-        const [row] = matches;
-        await tx.dvi_itinerary_route_hotspot_details.update({ where: { route_hotspot_ID: row.route_hotspot_ID },
-          data: { selection_evidence: withPendingVisitAdmission(row.selection_evidence, visit.date) } });
-      }
+      const pending = new Map([...(result.offer.pendingAdmissions ?? []), ...(Array.isArray(rechecked) ? rechecked : [])]
+        .map(visit => [`${visit.date}/${visit.id}`, visit]));
+      const pendingAdmissions = [...pending.values()];
+      await saveNightVisitDecisions(tx, staged.before, routes, timeline, pending);
       await publishItineraryRevision({ $transaction: fn => fn(tx) }, child.planId, search.searchRunId, total);
-      const receipt: Receipt = { ...staged.prepared, parentHash: (await snapshot(tx, scope.planId)).hash,
+      const receipt: Receipt = { ...staged.prepared, overallCost: total, pendingAdmissions,
+        parentHash: (await snapshot(tx, scope.planId)).hash,
         childHash: (await snapshot(tx, child.planId)).hash };
       await tx.dvi_destination_planning_runs.update({ where: { id: run.id }, data: { kind: 'night-applied', result: receipt } });
       return asReceipt(receipt);
     }, { timeout: 30000 });
   } catch (error) {
-    await db.dvi_itinerary_quote_revision.updateMany({
-      where: { plan_id: child.planId, status: 'PENDING' }, data: { status: 'FAILED' },
+    const response = error instanceof HttpException ? error.getResponse() : 'The revised itinerary could not be saved.';
+    await db.$transaction(async tx => {
+      const failed = await tx.dvi_itinerary_quote_revision.updateMany({
+        where: { plan_id: child.planId, status: 'PENDING' }, data: { status: 'FAILED' },
+      });
+      if (failed.count) await tx.dvi_destination_planning_runs.updateMany({
+        where: { id: run.id, kind: 'night-preparing' },
+        data: { kind: 'night-failed', response: { failed: true, reason: response as Prisma.InputJsonValue } },
+      });
     });
     throw error;
   }
+}
+
+export async function readNightUndo(db: Tx, child: number, actor: number): Promise<NightUndoReceipt | undefined> {
+  if (!positiveId(child) || !positiveId(actor)) return;
+  const revision = await db.dvi_itinerary_quote_revision.findUnique({
+    where: { plan_id: child }, select: { parent_plan_id: true, status: true, superseded_at: true },
+  });
+  if (!revision?.parent_plan_id || revision.status !== 'READY' || revision.superseded_at) return;
+  const planId = revision.parent_plan_id;
+  const run = await db.dvi_destination_planning_runs.findFirst({
+    where: { kind: 'night-applied', scope: String(planId), actor_id: actor, response: { equals: Prisma.DbNull },
+      result: { path: '$.child', equals: child } },
+    orderBy: { id: 'desc' }, select: { result: true, context_hash: true },
+  });
+  const receipt = run?.result as unknown as Receipt | undefined;
+  if (!run || !receipt || receipt.child !== child || !elasticDraftId(receipt.operationId)) return;
+  const candidateRoutes = receipt.routeId ? [receipt.routeId] : (await db.dvi_itinerary_route_details.findMany({
+    where: { itinerary_plan_ID: planId, status: 1, deleted: 0 }, select: { itinerary_route_ID: true },
+  })).map(row => row.itinerary_route_ID);
+  const routeId = candidateRoutes.find(candidate =>
+    lookup({ planId, routeId: candidate, actor, costs: true }, receipt.operationId).context_hash === run.context_hash);
+  if (!routeId) return;
+  const parent = await db.dvi_itinerary_quote_revision.findUnique({ where: { plan_id: planId }, select: { quote_id: true } });
+  if (parent) return { planId, routeId, quote: parent.quote_id, receipt: asReceipt(receipt) };
 }
 
 export async function undoNight(db: PrismaService, scope: Scope, operationId: string, child: number) {

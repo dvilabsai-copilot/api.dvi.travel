@@ -12,6 +12,16 @@ import type { RoadLeg } from './trip-advisor-road';
 export const nightDate = (date: Date) => date.toISOString().slice(0, 10);
 export const nextNightDate = (date: Date) => new Date(date.getTime() + 86_400_000);
 
+export function nightPendingAdmissions(day: SavedDay, ids: readonly number[]) {
+  return day.candidates.filter(place => ids.includes(place.id) && place.hours !== 'closed' &&
+    !place.routingHold && admissionUnconfirmed(place))
+    .map(place => ({ id: place.id, name: place.name, date: day.date }));
+}
+
+function pendingIds(day: SavedDay, ids: readonly number[]) {
+  return new Set(nightPendingAdmissions(day, ids).map(place => place.id));
+}
+
 export function canMovePlanningDeparture(type: number, ...locations: (string | null)[]) {
   return type !== 2 && locations.every(location =>
     !isTerminalLocation(location) || /\bair\s*port\b/i.test(location ?? ''));
@@ -108,8 +118,27 @@ const measuredDrive = (leg: RoadLeg, minutes: number) => ({
   itinerary_travel_type_buffer_time: clock(minutes - leg[0]),
 });
 
+function retimeFirstNightVisit(day: SavedDay, rows: SavedTimelineRow[], first: SavedTimelineRow, arrival: number) {
+  const stop = day.saved.stops[0];
+  const index = rows.indexOf(first);
+  const visit = rows[index + 1];
+  const next = rows[index + 2];
+  if (stop?.kind !== 'visit' || !visit?.hotspot_start_time || !visit.hotspot_end_time || !next?.hotspot_start_time ||
+    visit.item_type !== 4 || visit.hotspot_ID !== first.hotspot_ID || visit.hotspot_plan_own_way === 1 ||
+    day.fixed.some(value => value.id === visit.hotspot_ID) || !day.sightseeingAllowed) return;
+  const place = day.candidates.find(candidate => candidate.id === visit.hotspot_ID);
+  if (!place || place.bookedAdmission || place.routingHold || place.hours === 'closed' || place.hours === 'unknown') return;
+  const start = approvedWallClock(visit.hotspot_start_time);
+  const duration = approvedWallClock(visit.hotspot_end_time) - start;
+  const finish = arrival + duration;
+  if (duration <= 0 || arrival < start || finish > approvedWallClock(next.hotspot_start_time) ||
+    !place.windows.some(window => arrival >= window.start && arrival <= (window.lastEntry ?? window.end) && finish <= window.end)) return;
+  return { id: visit.route_hotspot_ID, data: { hotspot_start_time: clock(arrival), hotspot_end_time: clock(finish) } };
+}
+
 /** An unchanged date keeps its saved commitments and interior drives. Only the drives
- * that touch the newly selected hotel need fresh evidence. */
+ * that touch the newly selected hotel need fresh evidence. A movable first visit
+ * can use an existing gap before the next saved commitment. */
 export function planSavedNightEndpoints(day: SavedDay, original: RebuildRows['timeline'], measured: MeasuredEndpoints) {
   const rows = original.filter(row => row.status === 1 && !row.deleted)
     .sort((a, b) => approvedWallClock(a.hotspot_start_time) - approvedWallClock(b.hotspot_start_time) ||
@@ -138,10 +167,17 @@ export function planSavedNightEndpoints(day: SavedDay, original: RebuildRows['ti
     const allocated = approvedWallClock(first.hotspot_end_time) - depart;
     const required = sightseeingDriveMinutes(...measured.start);
     if (required > allocated) {
-      return { reason: `${startName} → ${stop.name} needs ${required} minutes with buffers, but its saved drive slot has ${allocated} minutes.` };
+      const shifted = retimeFirstNightVisit(day, rows, first, depart + required);
+      if (!shifted) {
+        return { reason: `${startName} → ${stop.name} needs ${required} minutes with buffers, but its saved drive slot has ${allocated} minutes.` };
+      }
+      updates.push({ id: first.route_hotspot_ID, data: {
+        ...measuredDrive(measured.start, required), hotspot_end_time: clock(depart + required),
+      } }, shifted);
+    } else {
+      // Any unused time stays in the original drive slot, preserving the visit and waiting rows.
+      updates.push({ id: first.route_hotspot_ID, data: measuredDrive(measured.start, allocated) });
     }
-    // Any unused time stays in the original drive slot, preserving the visit and waiting rows.
-    updates.push({ id: first.route_hotspot_ID, data: measuredDrive(measured.start, allocated) });
   }
   if (measured.end !== undefined) {
     if (!measured.end) return { reason: `The drive to ${endName} could not be verified.` };
@@ -206,7 +242,8 @@ export async function chooseNightRoutes(
       return { reason: 'A vehicle or confirmed own transport must be available on the added day.' };
     }
     const [local, final] = await Promise.all([
-      measure(added, localOrder, until), measure({ ...departure, day: departure.day + 1 }, finalOrder, until),
+      measure(added, localOrder, until, pendingIds(added, localOrder)),
+      measure({ ...departure, day: departure.day + 1 }, finalOrder, until, pendingIds(departure, finalOrder)),
     ]);
     if ('reason' in local) reason = `Added hotel day ${extra.date} · ${local.reason}`;
     else if ('reason' in final) reason = `Revised departure ${departure.date} · ${final.reason}`;
@@ -239,7 +276,8 @@ export async function redistributeLastHotelVisits(source: SavedDay, extra: Saved
       const reduced = { ...source, points: source.points.filter(point => refs.has(point.ref)),
         candidates: source.candidates.filter(place => remaining.includes(place.id)) };
       const [prior, next] = await Promise.all([
-        measure(reduced, remaining, until), measure(added, order, until, new Set(pending.map(place => place.id))),
+        measure(reduced, remaining, until, pendingIds(reduced, remaining)),
+        measure(added, order, until, pendingIds(added, order)),
       ]);
       if (!('reason' in prior) && !('reason' in next)) return { prior, local: next, moved, pending };
     }
@@ -247,7 +285,7 @@ export async function redistributeLastHotelVisits(source: SavedDay, extra: Saved
 }
 
 export async function measureNightDay(day: SavedDay, ids: number[], until: number,
-  pendingAdmissionPreview?: ReadonlySet<number>): Promise<ElasticPart | { reason: string }> {
+  pendingAdmissionPreview: ReadonlySet<number> = pendingIds(day, ids)): Promise<ElasticPart | { reason: string }> {
   const measured = await loadDailyRoadContext(day, true, { smartAdd: true, stayGraph: 'auto', deadlineMs: until });
   if (!measured.roads) return { reason: 'Road travel estimates are unavailable.' };
   const manual = new Set(ids);

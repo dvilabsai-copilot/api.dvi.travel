@@ -8,7 +8,7 @@ import { reviewedSightseeingVenue } from './sightseeing-venue-identity';
 import { savedRouteStops } from './learn-route-map';
 import { TripAdvisorContextService } from './trip-advisor-context';
 import { automaticVisit } from './hotspot-selection-source';
-import { savedVisitAdmissionPending } from './saved-visit-admission';
+import { savedNightVisitDecision, savedVisitAdmissionPending } from './saved-visit-admission';
 export { automaticVisit } from './hotspot-selection-source';
 
 type Tx = Prisma.TransactionClient;
@@ -434,11 +434,13 @@ async function explainVisits(tx: Tx, selected: Selected[], rows: Row[], routeId:
     if (typeof detour === 'number' && detour >= 0) details.push('Minimum detour ' + detour + ' min');
     const retained = placeholder(visit);
     const reason = replay?.[i] ?? (retained ? '' : visit.reason);
-    const admissionPending = stop && rows.some(row => row.item_type === 4 && row.hotspot_ID === visit.id &&
-      time(row.hotspot_start_time) === stop.start && time(row.hotspot_end_time) === stop.end &&
-      savedVisitAdmissionPending(row.selection_evidence, date));
+    const row = stop && rows.find(item => item.item_type === 4 && item.hotspot_ID === visit.id &&
+      time(item.hotspot_start_time) === stop.start && time(item.hotspot_end_time) === stop.end);
+    const admissionPending = savedVisitAdmissionPending(row?.selection_evidence, date);
+    const nightDecision = row && savedNightVisitDecision(row.selection_evidence, date);
     return {...visit, reason, details, fit, originalReasonMissing: retained || !reason,
-      ...(replay && {replayed:true}), ...(admissionPending && {admissionPending:true})};
+      ...(replay && {replayed:true}), ...(admissionPending && {admissionPending:true}),
+      ...(nightDecision && {nightDecision})};
   });
 }
 
@@ -509,5 +511,14 @@ export async function readSelection(tx: Tx, quoteId: string, day: number) {
     select: { hotspot_ID: true, hotspot_name: true } });
   const selected = visits.map(row => selectionFor(row,
     names.find(n => n.hotspot_ID === row.hotspot_ID)?.hotspot_name || 'Hotspot #' + row.hotspot_ID));
-  return { runId: null, source: 'saved', version: null, selected: await explainVisits(tx,selected,rows,route.itinerary_route_ID,route.itinerary_route_date), rejected: [], metrics, history: [] };
+  const revision = await tx.dvi_itinerary_quote_revision.findUnique({ where: { plan_id: planId },
+    select: { parent_plan_id: true, status: true } });
+  const addedNight = revision?.status === 'READY' && revision.parent_plan_id && await tx.dvi_destination_planning_runs.findFirst({
+    where: { kind: 'night-applied', scope: String(revision.parent_plan_id),
+      AND: [{ result: { path: '$.child', equals: planId } }, { result: { path: '$.addedRoute', equals: route.itinerary_route_ID } }] },
+    select: { id: true },
+  });
+  return { runId: null, source: 'saved', version: null,
+    selected: await explainVisits(tx,selected,rows,route.itinerary_route_ID,route.itinerary_route_date), rejected: [], metrics, history: [],
+    ...(addedNight && { nightRouteDecision: 'Added a day in the final overnight city before the revised departure.' }) };
 }
