@@ -3823,6 +3823,7 @@ model dvi_hotspot_place {
   hotspot_type                      String?   @db.VarChar(250)
   hotspot_name                      String?   @db.Text
   hotspot_description               String?   @db.Text
+  hotspot_disclaimer                String?   @db.Text
   hotspot_address                   String?   @db.Text
   hotspot_landmark                  String?   @db.TinyText
   hotspot_location                  String?   @db.Text

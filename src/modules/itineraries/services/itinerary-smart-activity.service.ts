@@ -883,6 +883,7 @@ export class ItinerarySmartActivityService {
             hotspot_ID: true,
             hotspot_name: true,
             hotspot_description: true,
+            hotspot_disclaimer: true,
             hotspot_duration: true,
             hotspot_video_url: true,
             hotspot_priority: true,
@@ -1020,6 +1021,7 @@ export class ItinerarySmartActivityService {
           type: 'attraction',
           name: master.hotspot_name,
           description: master.hotspot_description || '',
+          disclaimer: master.hotspot_disclaimer ?? null,
           visitTime:
             attractionStart && attractionEnd
               ? `${this.formatTime(attractionStart as any)} - ${this.formatTime(attractionEnd as any)}`
