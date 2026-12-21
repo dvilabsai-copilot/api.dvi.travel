@@ -1105,3 +1105,29 @@ test('keeps a verified early-arrival stay at its saved exact total', () => {
   assert.equal(state[0].routes[0].selected?.totalPrice, 8143.75);
   assert.equal(state[0].routes[0].selected?.selectedPriceSnapshot?.totalStayPrice, 8143.75);
 });
+
+test('saved AxisRooms stay prices both nights with the generic child supplement', () => {
+  const rate = {
+    extraBedAmount: 700, childWithBedCount: 1, childWithBedAmount: 0,
+    childWithoutBedAmount: 0, extraChildCount: 1, extraChildAmount: 1000,
+  };
+  const selected = selectedRow(10145, {
+    selectedPriceSnapshot: {
+      provider: 'axisrooms', hotelMarginPercentage: 6, childWithBedCount: 1,
+      authoritativeRouteIds: [10145, 10146],
+      nightlyRates: [
+        { ...rate, date: routes[0].routeDate, routeId: 10145, baseAmount: 16560 },
+        { ...rate, date: routes[1].routeDate, routeId: 10146, baseAmount: 14800 },
+      ],
+    },
+  });
+  const [group] = buildHotelSelectionState({
+    tabs: [{ groupType: 1, label: 'Recommended', totalAmount: 0 }],
+    rows: [selected],
+    requiredRoutes: routes,
+  });
+
+  assert.deepEqual(group.routes.map(route => route.selected?.selectedPriceSnapshot?.childWithBedAmount), [1000, 1000]);
+  assert.deepEqual(group.routes.map(route => route.selected?.pricePerNight), [19355.60, 17490]);
+  assert.equal(group.totalAmount, 36845.60);
+});
