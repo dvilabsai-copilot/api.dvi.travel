@@ -234,13 +234,19 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
   }
   const pins = new Set(catalogue.filter(c => tripPoint(c.hotspot_latitude, c.hotspot_longitude)).map(c => c.hotspot_ID));
   const all = stayCatalogue(days, occupied, policy.excluded, pins, elastic);
-  const visibleCatalogue = elasticView === 'day' ? stayCatalogue(days.filter(({ day }) => day.routeId === routeId),
+  const anchorDays = days.filter(({ day }) => day.routeId === routeId);
+  const catalogueDays = elasticView === 'day' ? anchorDays : days;
+  const visibleCatalogue = elasticView === 'day'
+    ? stayCatalogue(anchorDays, occupied, policy.excluded, pins, elastic)
+    : all;
+  const search = query.search?.trim().toLowerCase() ?? '';
+  const searchCatalogue = search && elasticView ? stayCatalogue(catalogueDays,
     new Set(policy.controls.filter(control => control.route === routeId).map(control => venueKey(control.id))),
     policy.excluded, pins, elastic, true).map(venue => occupied.has(venue.id) ? {
       ...venue, requestable: false, availability: venue.availability.map(slot => ({
         ...slot, requestable: false, reason: 'Already reserved or scheduled on another day.',
       })),
-    } : venue) : all;
+    } : venue) : visibleCatalogue;
   const ids = new Set(days.flatMap(d => d.day.candidates.map(c => c.id)));
   const prices = await quoteVenuePrices(db, [...ids]);
   const snapshot = { version: 2, planId, routeId, mode, baseline, prices, canSwap,
@@ -260,8 +266,7 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
   const run = prior ?? (elastic ? { id: 0, created_at: new Date() } : await runs.create({ data: { ...key, context_hash, snapshot: destinationJson(snapshot),
     request: destinationJson(hints) }, select: { id: true, created_at: true } }));
   const order = new Map(hints.recommendedIds.map((id,i) => [id,i]));
-  const search = query.search?.trim().toLowerCase() ?? '';
-  const filtered = visibleCatalogue.filter(c => c.name.toLowerCase().includes(search))
+  const filtered = searchCatalogue.filter(c => c.name.toLowerCase().includes(search))
     .sort((a,b) => (order.get(a.id) ?? 5) - (order.get(b.id) ?? 5));
   const page = filtered.slice(offset, offset + limit);
   const galleryIds = (v: typeof all[number]) => [...new Set([v.id, ...v.availability.map(a => a.entranceId)])];
