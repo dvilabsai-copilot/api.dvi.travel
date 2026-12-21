@@ -31,6 +31,7 @@ import {
 } from "./parking-charge.builder";
 import { timeToSeconds, addSeconds, secondsToTime, wrapToDay, normalizeTimeRange } from "./time.helper";
 import { DistanceHelper } from "./distance.helper";
+import { resolveEmptySameCityViaRoad } from "./empty-same-city-via-road.helper";
 import { MandatoryRoadTransferResolver, sharedMandatoryRoadEnabled } from "./mandatory-road-transfer.helper";
 import { TimeConverter } from "./time-converter";
 import { queueDeferredMustVisitHotspot } from "./deferred-retry.helper";
@@ -51,6 +52,9 @@ import { ArrivalPolicyDecisionState, TimelineDataAccessService } from './timelin
 import { TimelineTravelDataService } from './timeline-travel-data.service';
 import { matchingHotelPoint } from '../../services/matching-hotel-point';
 import { loadSightseeingLegs, shouldSwapForClosingTime, visitDuringOpeningWait } from './automatic-sightseeing-roads';
+import { fillAutomaticSightseeingGaps } from './automatic-sightseeing-gap';
+import { dailyKmLimit } from './strict-daily-km.helper';
+import type { dvi_itinerary_plan_details } from '@prisma/client';
 import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasibility.service';
 import { TimelineCandidatePolicyService } from './timeline-candidate-policy.service';
 import { TimelineDay1SourceFallbackService } from './timeline-day1-source-fallback.service';
@@ -116,6 +120,8 @@ interface PlanHeader {
 
 interface RouteRow {
   itinerary_route_ID: number;
+  no_of_days: number;
+  vehicle_usage?: string;
   itinerary_plan_ID: number;
   itinerary_route_date: Date;
   route_start_time: string;
@@ -410,14 +416,18 @@ export class TimelineBuilder {
   sameCityAllocationPlan?: SameCityAllocationPlan | null;
   osrmRouteCache?: TimelineOsrmRouteCache;
 
+  /** Request-local record of accepted candidates. Only final visits are persisted. */
+  acceptedVisits?: Map<string, string>;
   /** When set, only process/rebuild this route instead of the entire plan. */
   scopeToRouteId?: number;
+  allowScopedSameCityFallback?: boolean;
   prepareAirportSightseeingWindow?: boolean;
   allowAirportPickupWarnings?: boolean;
   /** Internal bounded retry; never change saved Via checkbox selections. */
   suppressOptionalSightseeingRouteIds?: readonly number[];
   /** Internal retry exclusions; never change persisted checkbox selections. */
-  omitOptionalViaHotspotsByRoute?: ReadonlyMap<number, ReadonlySet<number>>;
+  omitOptionalHotspotsByRoute?: ReadonlyMap<number, ReadonlySet<number>>;
+  skipSameCityFallbackRouteIds?: ReadonlySet<number>;
 
   /**
    * Existing active sightseeing hotspots that must survive a route-scoped
@@ -437,20 +447,22 @@ export class TimelineBuilder {
     parkingRows: ParkingChargeRow[];
     routeRejectionSummaryByRoute: Record<number, RouteRejectionSummary>;
     sameCityPriorityDecisions: Map<number, SameCityPriorityDecision | null>;
+    fallbackHotspotByRoute: Map<number, number>;
     verifiedAirportRouteId?: number;
   }> {
     this.rejectionPolicyService.clear();
     const sameCityPriorityDecisions = new Map<number, SameCityPriorityDecision | null>();
+    const fallbackHotspotByRoute = new Map<number, number>();
 
     const buildStart = Date.now();
     this.logTimeline('[TIMELINE] buildTimelineForPlan started for planId:', planId, existingHotspots ? `with ${existingHotspots.length} pre-loaded hotspots` : '');
 
     let opStart = Date.now();
-    const plan = (await this.dataAccessService.loadPlan(tx, planId)) as PlanHeader | null;
+    const plan = (await this.dataAccessService.loadPlan(tx, planId)) as (PlanHeader & dvi_itinerary_plan_details) | null;
     this.logTimeline('[TIMELINE] Fetch plan:', Date.now() - opStart, 'ms');
 
     if (!plan) {
-      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions };
+      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions, fallbackHotspotByRoute };
     }
 
     this.currentQuoteId = String(
@@ -469,10 +481,11 @@ export class TimelineBuilder {
     this.logTimeline('[TIMELINE] Fetch routes:', Date.now() - opStart, 'ms, count:', routes.length);
 
     if (!routes.length) {
-      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions };
+      return { hotspotRows: [], parkingRows: [], routeRejectionSummaryByRoute: {}, sameCityPriorityDecisions, fallbackHotspotByRoute };
     }
 
  // When scoped to a single route (preview mode), skip all other routes.
+    options?.acceptedVisits?.clear();
     const scopedRoutes = options?.scopeToRouteId
       ? routes.filter((r) => r.itinerary_route_ID === options!.scopeToRouteId)
       : routes;
@@ -491,6 +504,7 @@ export class TimelineBuilder {
     parkingRows: [],
     routeRejectionSummaryByRoute: {},
     sameCityPriorityDecisions,
+    fallbackHotspotByRoute,
   };
 }
 
@@ -566,6 +580,7 @@ const reservedSameCityHotspotIdsByRoute =
         itinerary_travel_by_road_buffer_time: true,
         itinerary_common_buffer_time: true,
         same_city_hotspot_rank_enabled: true,
+        itinerary_distance_limit: true,
         same_city_hotspot_max_rank: true,
         same_city_hotspot_base_increment: true,
         same_city_hotspot_distribution_mode: true,
@@ -653,6 +668,7 @@ const reservedSameCityHotspotIdsByRoute =
     const parkingRows: ParkingChargeRow[] = [];
     const viaSelectedPreflightFailures = new Map<number, string[]>();
     const lunchRouteIds = new Set<number>();
+    const trailingSightseeingWindows = new Map<number, number>();
     // Keep a single occupied travel interval during optimisation. Materialise
     // the two physical driving rows only after candidate removal/reordering.
     const lunchSplitSightseeingRows = new Map<HotspotDetailRow, NonNullable<ReturnType<typeof splitLunchFinalTransfer>>>();
@@ -665,8 +681,10 @@ const reservedSameCityHotspotIdsByRoute =
     const addedHotspotIds = new Set<number>();
     const reservedHotspotIds = new Set([...reservedExplicitViaIdToRoute.keys(), ...protectedScopedHotspotIds]);
     const preservedHotspotIds = new Set<number>();
+    const savedHotspotIds = new Set<number>();
     for (const row of existingHotspots ?? []) {
       if (Number(row.item_type) !== 4 || Number(row.deleted) !== 0 || Number(row.status) !== 1) continue;
+      savedHotspotIds.add(Number(row.hotspot_ID));
       if (isManualRouteHotspot(row)) reservedHotspotIds.add(Number(row.hotspot_ID));
       if (options?.scopeToRouteId && options.preserveExistingHotspots !== false &&
           Number(row.itinerary_route_ID) === Number(options.scopeToRouteId)) {
@@ -787,6 +805,7 @@ for (const route of scopedRoutes) {
     sameCityRoutePolicyContexts.get(Number(route.itinerary_route_ID || 0));
   let sameCityStrictPriorityLimit = 3;
   let sameCityDailySoftTarget: number | null = null;
+  const sameCityFallback = new Map<number, SelectedHotspot>();
   const unavailableSameCityHotspotIds = new Set([
     ...addedHotspotIds,
     ...(reservedSameCityHotspotIdsByRoute.get(route.itinerary_route_ID) || []),
@@ -937,6 +956,9 @@ for (const route of scopedRoutes) {
         : null;
 
     if (sameCityHotspotPolicyConfig.enabled && sameCityRoutePolicyContext?.eligible) {
+      for (const candidate of result.fallback as SelectedHotspot[]) {
+        sameCityFallback.set(Number(candidate.hotspot_ID), candidate);
+      }
       priorityLimitsByRoute.set(route.itinerary_route_ID, result.limit);
       this.logBookingRule({
         rule: 'SAME_CITY_PRIORITY_POOL',
@@ -2201,7 +2223,7 @@ if (viaSelectedIds.length > 0) {
   if (unavailable.length > 0) {
     throw new BadRequestException(`Day ${(route as any).no_of_days || routeIndex + 1}: selected hotspot master records are unavailable.`);
   }
-  const kmOmittedViaIds = options?.omitOptionalViaHotspotsByRoute?.get(Number(route.itinerary_route_ID));
+  const kmOmittedViaIds = options?.omitOptionalHotspotsByRoute?.get(Number(route.itinerary_route_ID));
   selectedHotspots = viaSelectedIds.filter(id => !kmOmittedViaIds?.has(id)).map((id, index) => {
     const master = hotspotMap.get(id) as any;
     return {
@@ -3010,6 +3032,11 @@ if (skipOptionalSightseeingForTransfer) {
           });
 
           hotspotRows.push(hotspotRow);
+          options?.acceptedVisits?.set(route.itinerary_route_ID + '/' + sh.hotspot_ID,
+            viaSelectedIds.includes(Number(sh.hotspot_ID)) ? 'You selected this visit on the via route.' :
+            destinationFallback ? 'No initial stop fit. This destination visit fit a later opening window or time slot.' :
+            'DVi scheduled this ' + (isSourceBucket ? 'departure-area' : isRouteMovementBucket ? 'en route' : 'destination') +
+            ' visit in priority order, allowing for travel and opening hours.');
           if (returnDecision.detour) {
             returnDetourKm += returnDecision.detour.extraKm;
             returnDetourSeconds += returnDecision.detour.extraSeconds;
@@ -3230,6 +3257,8 @@ for (const sh of skippedHotspots) {
                   });
 
                   hotspotRows.push(hotspotRow);
+                  options?.acceptedVisits?.set(route.itinerary_route_ID + '/' + sh.hotspot_ID,
+                    'This visit filled an available slot on the arrival day.');
                   markHotspotAsPlanned(sh.hotspot_ID);
  lastAddedHotspotId = sh.hotspot_ID; // Update for next hotspot-to-hotspot travel segment
 
@@ -3756,11 +3785,16 @@ const strictHotspots = (
         // Explicit selections and saved placements keep their own timing and order contracts.
         const automaticHotels = !isLastRoute && !isHouseboatDay && Number(plan.itinerary_preference) === 3 &&
           (isFirstRoute ? !didHotelFirstCheckin : this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity));
-        const automaticDay = (!options?.scopeToRouteId || (automaticHotels && options.preserveExistingHotspots === false)) &&
-          !hasExplicitViaRouteOnCurrentRoute &&
+        const automaticSelections = !hasExplicitViaRouteOnCurrentRoute &&
           !viaSelectedIds.length && !routeDesiredMovableSet.size &&
           !selectedHotspots.some(h => h.isManualSelection || h.isManual || isScopedProtectedHotspot(h.hotspot_ID));
-        if (automaticDay && automaticHotels && selectedHotspots.length) {
+        const freshScopedRebuild = options?.allowScopedSameCityFallback === true && options.preserveExistingHotspots === false;
+        const automaticDay = automaticSelections && (!options?.scopeToRouteId || (automaticHotels && options.preserveExistingHotspots === false));
+        const canTrySameCityFallback = automaticSelections && sameCityFallback.size > 0 &&
+          (!options?.scopeToRouteId || freshScopedRebuild) &&
+          !options?.sameCityAllocationPlan && !options?.protectedHotspotIds?.length &&
+          !options?.skipSameCityFallbackRouteIds?.has(route.itinerary_route_ID) && !forceNoSightseeingOnThisRoute;
+        if (automaticDay && automaticHotels && (selectedHotspots.length || canTrySameCityFallback)) {
           const previous = previousRouteByRouteId.get(Number(route.itinerary_route_ID));
           const hasMoved = hotspotRows.some(row => row.itinerary_route_ID === route.itinerary_route_ID &&
             ([4, 5, 7].includes(row.item_type) || row.item_type === 3 && !row.allow_break_hours));
@@ -6064,6 +6098,20 @@ if (!sharedFeasibility.feasible) {
           });
 
           hotspotRows.push(hotspotRow);
+          if (options?.acceptedVisits) {
+            const area = normalizedBucket === 'destination' ? 'at the destination' :
+              normalizedBucket === 'source' ? 'in the departure area' : 'along the route';
+            const why = isExplicitUserViaHotspot ? 'You selected this stop on the via route.' :
+              preserveScopedHotspot ? 'The edit kept this previously scheduled visit.' :
+              pass === PASS_STRICT ? 'DVi placed this priority stop ' + area + ' before looking for extra visits.' :
+              (pass === PASS_FILLER_PRIMARY || pass === PASS_FILLER_SECONDARY) ?
+                'This stop ' + area + ' fit the time left after priority visits.' :
+              (pass === PASS_DEFERRED_PRIMARY || pass === PASS_DEFERRED_SECONDARY) ?
+                'DVi reconsidered this stop ' + area + ' after scheduling the earlier visits.' :
+                'This stop ' + area + ' fit on a later scheduling pass.';
+            options.acceptedVisits.set(route.itinerary_route_ID + '/' + hotspotId, why +
+              (sharedFeasibility.usedWaitUntilOpen ? ' The schedule allows time for the venue to open.' : ''));
+          }
           if (returnDecision.detour) {
             returnDetourKm += returnDecision.detour.extraKm;
             returnDetourSeconds += returnDecision.detour.extraSeconds;
@@ -6373,6 +6421,8 @@ if (!sharedFeasibility.feasible) {
             });
           }
 
+          options?.acceptedVisits?.set(route.itinerary_route_ID + '/' + slot.hotspotId,
+            'DVi reserved this time for a priority visit before filling the remaining gaps.');
           this.logBookingRule({
             rule: 'PROTECTED_STRICT_SLOT_INSERTED',
             quoteId: (plan as any).quote_id ?? (plan as any).quoteId ?? (plan as any).quote_ID ?? null,
@@ -6428,23 +6478,46 @@ if (!sharedFeasibility.feasible) {
             .filter((id: number) => id > 0),
         );
 
-        const routePlannedHotspotIds = new Set<number>(persistedRouteHotspotIds.values());
+        const generatedRouteHotspotIds = new Set<number>();
         for (const row of hotspotRows as Array<any>) {
           if (Number(row?.itinerary_route_ID || 0) !== Number(route.itinerary_route_ID || 0)) continue;
           if (Number(row?.item_type || 0) !== 4) continue;
           const id = Number(row?.hotspot_ID || 0);
           if (id > 0) {
-            routePlannedHotspotIds.add(id);
+            generatedRouteHotspotIds.add(id);
           }
         }
 
+        const routePlannedHotspotIds = new Set([...persistedRouteHotspotIds, ...generatedRouteHotspotIds]);
+        const fallbackRouteHotspotIds = freshScopedRebuild ? generatedRouteHotspotIds : routePlannedHotspotIds;
         const cycle4PrefilterRejects: Array<{ hotspotId: number; reason: string }> = [];
 
-        const cycle4Candidates = (selectedHotspots as Array<SelectedHotspot>)
+        const normalCandidateIds = new Set(selectedHotspots.map(({ hotspot_ID }) => Number(hotspot_ID)));
+        // The priority band can be empty when its first choice is already assigned to another day.
+        const fallbackCandidates = canTrySameCityFallback && !fallbackRouteHotspotIds.size
+          ? [...sameCityFallback.values()].filter(({ hotspot_ID }) => {
+            const id = Number(hotspot_ID);
+            return !normalCandidateIds.has(id) && !savedHotspotIds.has(id) && !reservedHotspotIds.has(id) &&
+              !unavailableSameCityHotspotIds.has(id) && !findReviewedSightseeingAlias(id, savedHotspotIds) &&
+              !options?.omitOptionalHotspotsByRoute?.get(route.itinerary_route_ID)?.has(id);
+          }).sort((a, b) => Number(a.hotspot_priority) - Number(b.hotspot_priority) || a.hotspot_ID - b.hotspot_ID)
+          : [];
+        const fallbackSet = new Set(fallbackCandidates);
+        const primaryGapFillCandidates = [...selectedHotspots].sort((a, b) => {
+          const ap = Number(a.hotspot_priority ?? 0);
+          const bp = Number(b.hotspot_priority ?? 0);
+          if (ap !== bp) return bp - ap;
+          const ad = Number((a as any).hotspot_distance ?? Number.POSITIVE_INFINITY);
+          const bd = Number((b as any).hotspot_distance ?? Number.POSITIVE_INFINITY);
+          if (ad !== bd) return ad - bd;
+          return a.hotspot_ID - b.hotspot_ID;
+        });
+        const cycle4Candidates = [...primaryGapFillCandidates, ...fallbackCandidates]
           .filter((h) => {
             const hotspotId = Number((h as any).hotspot_ID || 0);
             if (hotspotId <= 0) return false;
-            if (routePlannedHotspotIds.has(hotspotId)) {
+            const planned = fallbackSet.has(h) ? fallbackRouteHotspotIds : routePlannedHotspotIds;
+            if (planned.has(hotspotId)) {
               cycle4PrefilterRejects.push({ hotspotId, reason: 'already_persisted_or_planned_on_route' });
               return false;
             }
@@ -6465,15 +6538,6 @@ if (!sharedFeasibility.feasible) {
               return false;
             }
             return true;
-          })
-          .sort((a, b) => {
-            const ap = Number((a as any).hotspot_priority ?? 0);
-            const bp = Number((b as any).hotspot_priority ?? 0);
-            if (ap !== bp) return bp - ap;
-            const ad = Number((a as any).hotspot_distance ?? Number.POSITIVE_INFINITY);
-            const bd = Number((b as any).hotspot_distance ?? Number.POSITIVE_INFINITY);
-            if (ad !== bd) return ad - bd;
-            return Number((a as any).hotspot_ID || 0) - Number((b as any).hotspot_ID || 0);
           });
 
         this.logBookingRule({
@@ -6489,7 +6553,10 @@ if (!sharedFeasibility.feasible) {
           candidateCount: cycle4Candidates.length,
         });
 
+        let fallbackRoads: typeof roadLeg;
         for (const sh of cycle4Candidates) {
+          const isFallback = fallbackSet.has(sh);
+          if (isFallback && fallbackRouteHotspotIds.size) break;
           if (automaticVenueConflict(Number(sh.hotspot_ID), sh) !== undefined) continue;
           let cycle4CurrentSeconds = timeToSeconds(currentTime);
           if (cycle4CurrentSeconds < routeStartSeconds) {
@@ -6602,7 +6669,12 @@ if (!sharedFeasibility.feasible) {
                 )
               : currentTime;
 
- const cycle4RoadLeg = roadLeg?.(currentCoords, destCoords);
+          if (isFallback && !fallbackRoads) {
+            fallbackRoads = await loadSightseeingLegs([currentCoords, ...fallbackCandidates.map(directionCoords),
+              automaticHotelPoint ?? destCityCoords]);
+          }
+ const cycle4RoadLeg = (isFallback ? fallbackRoads : roadLeg)?.(currentCoords, destCoords);
+          if (isFallback && (!cycle4RoadLeg || !fallbackRoads?.(destCoords, automaticHotelPoint ?? destCityCoords))) continue;
  const sharedCycle4Feasibility =
   await this.evaluateCandidateInsertion({
     scheduledTravelTime: cycle4RoadLeg?.travelTime,
@@ -6886,6 +6958,7 @@ if (!sharedCycle4Feasibility.feasible) {
 
           hotspotRows.push(hotspotRow);
           routePlannedHotspotIds.add(Number((sh as any).hotspot_ID || 0));
+          generatedRouteHotspotIds.add(Number((sh as any).hotspot_ID || 0));
           markHotspotAsPlanned((sh as any).hotspot_ID);
           if (carryForwardHotspots.some((h) => Number((h as any).hotspot_ID || 0) === Number((sh as any).hotspot_ID || 0))) {
             carryForwardHotspots = carryForwardHotspots.filter(
@@ -6916,6 +6989,9 @@ if (!sharedCycle4Feasibility.feasible) {
             parkingRows.push(...parkingRowsForHotspot);
           }
 
+          options?.acceptedVisits?.set(route.itinerary_route_ID + '/' + sh.hotspot_ID, isFallback ?
+            'The higher-priority options could not fill this gap. This alternative fit the remaining time.' :
+            'This extra visit fit the time left after the main sightseeing stops.');
           this.logBookingRule({
             rule: 'ANCHOR_APPEND_GATE_ACCEPTED',
             quoteId: (plan as any).quote_id ?? (plan as any).quoteId ?? (plan as any).quote_ID ?? null,
@@ -6934,6 +7010,13 @@ if (!sharedCycle4Feasibility.feasible) {
             hotspotId: Number((sh as any).hotspot_ID || 0),
             visitTime: `${timeAfterTravel} - ${timeAfterSightseeing}`,
           });
+          if (isFallback) {
+            fallbackHotspotByRoute.set(route.itinerary_route_ID, Number(sh.hotspot_ID));
+            roadLeg = fallbackRoads;
+            this.logBookingRule({ rule: 'SAME_CITY_PRIORITY_FIT_FALLBACK', planId,
+              routeId: route.itinerary_route_ID, hotspotId: sh.hotspot_ID, priority: sh.hotspot_priority });
+            break;
+          }
         }
       } else if (optimizationCycle === MAX_SCHEDULER_OPTIMIZATION_CYCLES) {
         this.logBookingRule({
@@ -7593,7 +7676,7 @@ const canAddTrailingLeisure =
   !forceNoSightseeingOnThisRoute &&
   !isVehicleHotelRestEarlyArrival &&
   (!didHotelFirstCheckin || shouldHotelLastByDistance) &&
-  (hasScheduledVisitOnRoute || selectedHotspots.length > 0);
+  (hasScheduledVisitOnRoute || (selectedHotspots.length > 0 && !(hasExplicitViaRouteOnCurrentRoute && viaSelectedIds.length === 0)));
 
 
 const trailingLeisureShoppingWindow =
@@ -7635,6 +7718,12 @@ if (
 
   leisureRow.via_location_name = 'Leisure / Shopping Time';
   hotspotRows.push(leisureRow);
+  if (Number(plan.itinerary_preference) === 2 && automaticSelections && sameCityRoutePolicyContext?.eligible &&
+      sameCityHotspotPolicyConfig.enabled && sameCityHotspotPolicyConfig.distributionMode === 'BALANCED' &&
+      (!options?.scopeToRouteId || freshScopedRebuild) && !options?.sameCityAllocationPlan && !options?.protectedHotspotIds?.length &&
+      !enforceTransportDay1LocalSightseeingCutoff && !didHotelFirstCheckin) {
+    trailingSightseeingWindows.set(route.itinerary_route_ID, routeIndex);
+  }
   currentTime = leisureEndTime;
 
   this.logBookingRule({
@@ -7790,7 +7879,53 @@ const finalHotelCoords = automaticHotelPoint ?? (hasValidHotelCoords
   : this.hasUsableCoords(overnightDestinationCoords) ? overnightDestinationCoords
   : hasValidDestinationCityCoords ? {lat:Number(destCityCoords!.lat),lon:Number(destCityCoords!.lon)} : undefined);
 const finalOriginCoords = hasValidCurrentCoords ? {lat:Number(currentCoords!.lat),lon:Number(currentCoords!.lon)} : undefined;
-const preferStoredRouteDistance = preferTransportRoute || (
+// Use a same-city master journey only before any actual movement/visit and
+// only for the original city endpoints of a transport-only route.
+const isSameCityMasterJourney =
+  sourceCity.trim().toLowerCase() === finalTravelDestinationName.trim().toLowerCase();
+const atUnmovedCityEndpoints =
+  !isHouseboatDay && !didHotelFirstCheckin &&
+  !automaticHotelPoint && !hasValidHotelCoords &&
+  viaSelectedIds.length === 0 &&
+  !!routeSourceCity && !!routeDestinationCity &&
+  sourceCity.trim().toLowerCase() === routeSourceCity.trim().toLowerCase() &&
+  finalTravelDestinationName.trim().toLowerCase() === routeDestinationCity.trim().toLowerCase() &&
+  !hotspotRows.some(row =>
+    Number(row.itinerary_route_ID) === Number(route.itinerary_route_ID) &&
+    ([4, 5, 6, 7].includes(Number(row.item_type)) ||
+      (Number(row.item_type) === 3 &&
+        (Number(row.allow_break_hours) !== 1 || Number(row.allow_via_route) === 1)))
+  ) &&
+  !!routeStartCoords && !!finalOriginCoords && !!finalHotelCoords &&
+  routeStartCoords.lat === finalOriginCoords.lat &&
+  routeStartCoords.lon === finalOriginCoords.lon &&
+  finalOriginCoords.lat === finalHotelCoords.lat &&
+  finalOriginCoords.lon === finalHotelCoords.lon;
+const canUseSameCityMaster = atUnmovedCityEndpoints && !hasExplicitViaRouteOnCurrentRoute;
+// A via location is a route waypoint even when no sightseeing visit is selected.
+// Only this proven empty, city-anchor loop may use the complete stored via journey.
+const needsEmptyViaRoad = (Number(plan.itinerary_preference) === 2 || Number(plan.itinerary_preference) === 3) &&
+  isSameCityMasterJourney && atUnmovedCityEndpoints && hasExplicitViaRouteOnCurrentRoute &&
+  !hotelInfo && !transportOvernightDestination &&
+  Number((plan as any).selected_hotel_group_type ?? 0) === 0;
+const emptyViaRoad = needsEmptyViaRoad ? await resolveEmptySameCityViaRoad(tx, {
+  locationId: route.location_id, city: routeSourceCity, origin: finalOriginCoords!, destination: finalHotelCoords!,
+  vias: currentRouteViaRows, bufferTime: await this.distanceHelper.getBufferTime(tx, 2),
+}) : null;
+if (needsEmptyViaRoad && !emptyViaRoad) {
+  throw new BadRequestException(`Day ${routeIndex}: Cannot verify the full Via Route journey. Check the selected via location and both road distances.`);
+}
+const preferUnselectedHotelSameCityMaster =
+  Number(plan.itinerary_preference) === 3 &&
+  Number((plan as any).selected_hotel_group_type ?? 0) === 0 &&
+  !hotelInfo &&
+  !transportOvernightDestination &&
+  isSameCityMasterJourney &&
+  canUseSameCityMaster;
+
+const preferStoredRouteDistance =
+  preferUnselectedHotelSameCityMaster ||
+  (preferTransportRoute && (!isSameCityMasterJourney || canUseSameCityMaster)) || (
   Number(plan.itinerary_preference) === 3 && !isHouseboatDay && !didHotelFirstCheckin &&
   isDirectCityTransfer({
     routeSource: routeSourceCity,
@@ -7841,7 +7976,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
 
     // Prefer actual selected-hotel coordinates, then a resolvable guest
     // overnight location. City coordinates are the legacy fallback.
-    scheduledRoadLeg: mandatoryFinalRoad ?? (automaticHotelPoint ? roadLeg?.(currentCoords, automaticHotelPoint, hotelRoadBuffer) : undefined),
+    scheduledRoadLeg: emptyViaRoad ?? mandatoryFinalRoad ?? (automaticHotelPoint ? roadLeg?.(currentCoords, automaticHotelPoint, hotelRoadBuffer) : undefined),
     destCoords: finalHotelCoords,
     preferStoredRouteDistance,
   });
@@ -7871,7 +8006,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
           const absoluteStart = this.toAbsoluteSecondsForRoute(hotelStartTime, routeStartSeconds);
           const absoluteEnd = absoluteStart + (hotelArrivalAbsoluteSeconds - hotelStartTimeSeconds);
           const deadline = lunchHotelDeadline;
-          if (overlapsLunch(absoluteStart, absoluteEnd) || (reserveInteriorHotelTravel && absoluteEnd > deadline)) {
+          if (overlapsLunch(absoluteStart, absoluteEnd) || ((reserveInteriorHotelTravel || emptyViaRoad) && absoluteEnd > deadline)) {
             const travelSeconds = timeToSeconds(TimeConverter.toTimeString(adjustedHotelRow.hotspot_traveling_time));
             const bufferSeconds = adjustedHotelRow.itinerary_travel_type_buffer_time == null ? 0 :
               timeToSeconds(TimeConverter.toTimeString(adjustedHotelRow.itinerary_travel_type_buffer_time));
@@ -7966,7 +8101,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
         const hotelCutoffSeconds = routeEndSeconds;
 
  // Use the actual arrival time, but respect the route cutoff
-        if (reserveInteriorHotelTravel && hotelArrivalAbsoluteSeconds > hotelCutoffSeconds) {
+        if ((reserveInteriorHotelTravel || emptyViaRoad) && hotelArrivalAbsoluteSeconds > hotelCutoffSeconds) {
           throw new BadRequestException(`Day ${routeIndex}: full measured final transfer exceeds the route deadline. Adjust mandatory travel timing.`);
         }
         const finalHotelEndSeconds = Math.min(hotelArrivalAbsoluteSeconds, hotelCutoffSeconds);
@@ -8183,11 +8318,9 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
                 currentLocationName,
             );
 
-            const hotspotDuration =
-              String(
-                hotspotData.hotspot_duration ||
-                '01:00:00',
-              );
+            // Prisma TIME values must reach timeToSeconds as UTC Dates. A
+            // locale date string loses the hour when checking the last visit.
+            const hotspotDuration = hotspotData.hotspot_duration || '01:00:00';
 
             const hotspotType = String(
               hotspotData.hotspot_type ||
@@ -8598,6 +8731,8 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
               });
 
             hotspotRows.push(hotspotRow);
+            options?.acceptedVisits?.set(currentRouteId + '/' + hotspotId,
+              'The departure day had no sightseeing. This visit fit before the transfer.');
 
             markHotspotAsPlanned(hotspotId);
             lastAddedHotspotId = hotspotId;
@@ -9012,6 +9147,13 @@ if (
       }
     }
 
+    const verifiedGapHotspotsByRoute = await fillAutomaticSightseeingGaps(tx, plan, routes, trailingSightseeingWindows,
+      hotspotRows, parkingRows, dailyKmLimit(globalSettingsForBuilder?.itinerary_distance_limit)).catch(error => {
+      console.warn('[AutomaticSightseeing] Gap context unavailable', { planId,
+        message: error instanceof Error ? error.message : String(error) });
+      return undefined;
+    });
+
  // FINAL VALIDATION: Enforce route_end_time constraints before returning
  // Check each row to ensure it doesn't exceed its route's end time
     const routeEndTimesMap = new Map<number, number>();
@@ -9130,6 +9272,8 @@ if (
         protectedHotspotIds: protectedScopedHotspotIds,
         routeOnlyHotspotIdsByRoute,
         priorityLimitsByRoute,
+        fallbackHotspotByRoute,
+        verifiedGapHotspotsByRoute,
         hotspotLocationMatchesCity: (location: string, cityKey: string) =>
           this.hotspotLocationMatchesCity(location, cityKey),
       });
@@ -9167,7 +9311,7 @@ if (
         });
       }
     }
-    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions, verifiedAirportRouteId };
+    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions, fallbackHotspotByRoute, verifiedAirportRouteId };
   }
 
  /**

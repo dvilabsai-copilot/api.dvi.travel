@@ -87,10 +87,12 @@ import { SameCityCrossDayOptimizerService } from './services/same-city-cross-day
 import { SupplierVoucherService } from './services/supplier-voucher.service';
 import { ItineraryAccessService } from './services/itinerary-access.service';
 import { ItineraryAutomaticOptimizationService } from './services/itinerary-automatic-optimization.service';
-import { itineraryAutomaticOptimizationEnabled } from './services/itinerary-approval-state';
+import { itineraryAutomaticOptimizationEnabled, smartAddEnabled } from './services/itinerary-approval-state';
 import { SystemRole as SavedLegRole, getRoleId as getSavedLegRole, isLegacyTravelExpertUser as isSavedLegLegacyTE } from '../auth/constants/system-role.constants';
 import { isAgentRole } from './utils/itinerary-cost-visibility.util';
 import { HotelBlockingService } from './services/hotel-blocking.service';
+import { parseNightEdit } from './services/elastic-night';
+import { SmartAddService } from './services/smart-add.service';
 
 @ApiTags('Itineraries')
 @ApiBearerAuth()
@@ -140,6 +142,7 @@ private readonly itineraryAccessService: ItineraryAccessService,
     private readonly supplierVoucherService: SupplierVoucherService,
 private readonly hotelBlockingService: HotelBlockingService,
 private readonly automaticOptimization: ItineraryAutomaticOptimizationService,
+private readonly smartAddService: SmartAddService,
   ) {}
 
   private parseClipboardGroupTypes(query: Record<string, any>): number[] {
@@ -451,6 +454,19 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
     @Query('type') type?: string,
     @Req() req?: Request,
   ) {
+    if (dto.smartAddExtraNight !== undefined) {
+      if (!smartAddEnabled()) throw new NotFoundException();
+      const input = parseNightEdit(dto.smartAddExtraNight);
+      const user = req?.user as (Parameters<ItineraryAccessService['assertCanEditPlan']>[1] &
+        { userId?: number; isImpersonating?: boolean }) | undefined;
+      const actor = Number(user?.userId);
+      const costs = [1, 3, 6, 8].includes(Number(getSavedLegRole(user)));
+      if (!Number.isSafeInteger(actor) || actor < 1 || user?.isImpersonating || !costs) throw new ForbiddenException();
+      await this.itineraryAccessService.assertCanEditPlan(input.planId, user);
+      this.itineraryAccessService.assertVehicleAgentHotelMutation(user);
+      return this.smartAddService.editExtraNight({ planId: input.planId, routeId: input.routeId, actor, costs },
+        input, this.svc.extraNightEditRebuild(actor));
+    }
     const startedAt = Date.now();
     // Check if route optimization is requested
     const shouldOptimizeRoute = type === 'itineary_basic_info_with_optimized_route';
@@ -513,7 +529,9 @@ const result = await this.svc.createPlan(
   shouldOptimizeRoute,
   type,
 );
-  await this.automaticOptimization.afterSave(Number(result?.planId), editor, 'save');
+  if (!result?.generationStrategy) {
+    await this.automaticOptimization.afterSave(Number(result?.planId), editor, 'save');
+  }
 
   this.logger.log(`[ITINERARY_CREATE_TIMING] response ${JSON.stringify({
         planId: (result as any)?.planId || null,
@@ -629,6 +647,15 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
         return visible ? entry : null;
       }));
       details.quoteRevision.entries = entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      const user = req?.user as (Parameters<ItineraryAccessService['assertCanEditPlan']>[1] &
+        { userId?: number; isImpersonating?: boolean }) | undefined;
+      if (smartAddEnabled() && !details.quoteRevision.historical && details.planId &&
+        !user?.isImpersonating && [1, 3, 6, 8].includes(Number(getSavedLegRole(user)))) {
+        const undo = await this.smartAddService.nightUndoReceipt(details.planId, Number(user?.userId));
+        if (undo && details.quoteRevision.entries.some(entry => entry.quoteId === undo.quote)) {
+          return { ...details, quoteRevision: { ...details.quoteRevision, extraNightUndo: undo }, automaticOptimization };
+        }
+      }
     }
     return { ...details, automaticOptimization };
   }

@@ -91,6 +91,34 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       });
       if (!user) throw new UnauthorizedException('Your Agent login has been disabled.');
       this.assertAgentSession(payload, user);
+    } else if (role === SystemRole.OPERATION || Number(payload.staffId) > 0) {
+      const userId = String(payload.sub ?? '');
+      if (!/^[1-9]\d*$/.test(userId)) {
+        throw new UnauthorizedException('Invalid staff login session.');
+      }
+      const user = await this.prisma.dvi_users.findUnique({
+        where: { userID: BigInt(userId) },
+        select: {
+          staff_id: true,
+          agent_id: true,
+          roleID: true,
+          status: true,
+          userbanned: true,
+          deleted: true,
+          login_session_version: true,
+        },
+      });
+      if (role === SystemRole.OPERATION) {
+        if (!user || user.roleID !== role || user.staff_id <= 0 ||
+          user.staff_id !== Number(payload.staffId) || user.agent_id !== 0 ||
+          user.status !== 1 || user.userbanned !== 0 || user.deleted !== 0 ||
+          user.login_session_version !== (payload.staffLoginVersion ?? 0)) {
+          throw new UnauthorizedException('Your Operation login session is no longer active.');
+        }
+      } else if (user && (user.roleID === SystemRole.OPERATION ||
+        user.login_session_version !== (payload.staffLoginVersion ?? 0))) {
+        throw new UnauthorizedException('Your staff login session has changed. Please sign in again.');
+      }
     }
  // attach to req.user
     return {

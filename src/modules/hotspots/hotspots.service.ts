@@ -284,6 +284,11 @@ export type HotspotGalleryItemDto = { id?: number | bigint; name: string; delete
 export type HotspotFormSaveDto = HotspotCreateDto | HotspotUpdateDto;
 
 function hotspotMasterData(input: Partial<HotspotCreateDto>) {
+  const disclaimer = input.hotspot_disclaimer;
+  if (disclaimer !== undefined && disclaimer !== null &&
+      (typeof disclaimer !== 'string' || Array.from(disclaimer).length > 2000)) {
+    throw new BadRequestException('Hotspot disclaimer must be text of at most 2000 characters');
+  }
   return {
     hotspot_name: input.hotspot_name?.trim() ?? null,
     hotspot_type: input.hotspot_type ?? null,
@@ -294,6 +299,7 @@ function hotspotMasterData(input: Partial<HotspotCreateDto>) {
     hotspot_address: input.hotspot_address ?? null,
     hotspot_landmark: input.hotspot_landmark ?? null,
     hotspot_description: input.hotspot_description ?? null,
+    ...(disclaimer !== undefined ? { hotspot_disclaimer: disclaimer?.trim() || null } : {}),
     hotspot_video_url: input.hotspot_video_url ?? null,
     hotspot_duration: hhmmToUTCDate(input.hotspot_duration),
     hotspot_location: normalizeLocationArrayToPipe(input.hotspot_location_list),
@@ -856,6 +862,7 @@ const locations = Array.from(locMap.values()).sort(
       hotspot_address: (hotspot as any).hotspot_address ?? null,
       hotspot_landmark: (hotspot as any).hotspot_landmark ?? null,
       hotspot_description: (hotspot as any).hotspot_description ?? null,
+      hotspot_disclaimer: hotspot.hotspot_disclaimer ?? null,
       hotspot_video_url: (hotspot as any).hotspot_video_url ?? null,
       hotspot_duration: timeToHHmmUTC((hotspot as any).hotspot_duration) || null,
       status: hotspot.status ?? 1,

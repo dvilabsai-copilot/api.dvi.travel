@@ -202,6 +202,11 @@ if (
   return true;
 }
 
+// Operation staff need confirmed booking details to allocate vehicles and drivers.
+if (role === SystemRole.OPERATION && Number(plan.quotation_status) === 1) {
+  return true;
+}
+
 // Allow Travel Experts to open shared unconfirmed itineraries for editing.
 if (
   staffId > 0 &&

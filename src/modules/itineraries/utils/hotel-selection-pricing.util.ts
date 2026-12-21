@@ -107,6 +107,37 @@ export function resolveHotelSupplementPricing(
 }
 
 /**
+ * AxisRooms can provide a single extra-child supplement in place of its
+ * bed-specific amounts. Attribute the covered children to their requested
+ * occupancy before recalculating the selected rate.
+ */
+export function normalizeAxisRoomsChildSupplement<T extends Record<string, any>>(
+  rate: T,
+  provider: string,
+): T {
+  if (provider !== 'axisrooms') return rate;
+  const extraChildAmount = nonNegative(rate.extraChildAmount ?? rate.extra_child_amount);
+  const extraChildCount = Math.trunc(nonNegative(rate.extraChildCount ?? rate.extra_child_count));
+  const childWithBedCount = Math.trunc(nonNegative(rate.childWithBedCount ?? rate.child_with_bed_count));
+  const childWithBedAmount = [
+    rate.childWithBedAmount, rate.child_with_bed_amount, rate.childWithBedCost,
+    rate.total_childwith_bed_cost,
+  ].some(value => nonNegative(value) > 0);
+  if (!extraChildAmount || !extraChildCount || !childWithBedCount || childWithBedAmount) return rate;
+
+  const coveredChildren = Math.min(childWithBedCount, extraChildCount);
+  const withBedAmount = money(extraChildAmount * coveredChildren / extraChildCount);
+  const remainder = money(extraChildAmount - withBedAmount);
+  return {
+    ...rate,
+    childWithBedAmount: withBedAmount,
+    childWithBedRate: money(withBedAmount / coveredChildren),
+    extraChildAmount: remainder,
+    extraChildCount: extraChildCount - coveredChildren,
+  };
+}
+
+/**
  * Single source of truth for occupancy pricing. Callers provide the already
  * resolved database rate row; this function performs the same calculation
  * for reset, auto-selection, preview, and explicit selection.

@@ -52,6 +52,13 @@ export async function refreshAirportPickupAfterHotelEdit(
   return routeId;
 }
 
+// A successful retry legitimately changes the deferred optimizer's timeline.
+// Capture the new key under the same lock and advance it only after commit.
+export type AirportGenerationGuard = {
+  assertCurrent: (tx: Prisma.TransactionClient) => Promise<void>;
+  capture: (tx: Prisma.TransactionClient) => Promise<() => void>;
+};
+
 // The first timeline uses provisional hotels. Retry a standalone departure only
 // after supplier selection, rolling back to the original estimate on failure.
 export async function retryAirportPickupAfterHotelSelection(
@@ -59,9 +66,10 @@ export async function retryAirportPickupAfterHotelSelection(
   engine: Pick<HotspotEngineService, 'rebuildRouteHotspots'>,
   planId: number,
   warning: string,
+  guard?: AirportGenerationGuard,
 ): Promise<number | null> {
   try {
-    return await db.$transaction(async tx => {
+    const result = await db.$transaction(async tx => {
       await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${planId} FOR UPDATE`;
       const route = await tx.dvi_itinerary_route_details.findFirst({
         where: { itinerary_plan_ID: planId, status: 1, deleted: 0 },
@@ -81,6 +89,7 @@ export async function retryAirportPickupAfterHotelSelection(
           warning !== `Day ${route.no_of_days}. ${transfer.conflict_reason}`) return null;
       if (await tx.dvi_itinerary_via_route_details.count({ where })) return null;
 
+      await guard?.assertCurrent(tx);
       await engine.rebuildRouteHotspots(tx, planId, undefined, {
         scopeToRouteId: routeId, preserveExistingHotspots: false, requireVerifiedAirportPickup: true,
       });
@@ -89,8 +98,10 @@ export async function retryAirportPickupAfterHotelSelection(
         select: { hotspot_travelling_distance: true },
       });
       if (!(Number(verified?.hotspot_travelling_distance) > 0)) throw new Error('Missing verified airport leg');
-      return routeId;
+      return { routeId, advance: await guard?.capture(tx) };
     }, { timeout: 30000 });
+    result?.advance?.();
+    return result?.routeId ?? null;
   } catch (error) {
     console.warn('[AirportPickup] Keeping the original pickup warning', { planId, reason: (error as Error)?.message });
     return null;

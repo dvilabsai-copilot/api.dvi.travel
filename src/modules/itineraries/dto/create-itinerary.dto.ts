@@ -155,6 +155,18 @@ agent_id!: number;
   @IsIn([...TRANSPORT_TRIP_TYPES])
   transport_trip_type?: TransportTripType;
 
+  @ApiPropertyOptional({ enum: [4, 8, 12], description: 'Explicit Local rental package hours.' })
+  @IsOptional()
+  @IsInt()
+  @IsIn([4, 8, 12])
+  transport_local_package_hours?: number;
+
+  @ApiPropertyOptional({ enum: [40, 80, 120], description: 'Explicit Local rental package kilometres.' })
+  @IsOptional()
+  @IsInt()
+  @IsIn([40, 80, 120])
+  transport_local_package_km?: number;
+
   @ApiProperty({ enum: TransportEarlyArrivalOption, required: false })
   @IsOptional()
   @IsEnum(TransportEarlyArrivalOption)
@@ -390,24 +402,33 @@ export class CreateTravellerDto {
 }
 
 export class CreateItineraryDto {
+  @ApiPropertyOptional({ description: 'The verified Smart Add extra-night edit.' })
+  @IsOptional()
+  @IsObject()
+  smartAddExtraNight?: Record<string, unknown>;
+
   @ApiProperty({ type: () => CreatePlanDto })
+  @ValidateIf((dto: CreateItineraryDto) => dto.smartAddExtraNight === undefined)
   @ValidateNested()
   @Type(() => CreatePlanDto)
   plan!: CreatePlanDto;
 
   @ApiProperty({ type: () => [CreateRouteDto] })
+  @ValidateIf((dto: CreateItineraryDto) => dto.smartAddExtraNight === undefined)
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => CreateRouteDto)
   routes!: CreateRouteDto[];
 
   @ApiProperty({ type: () => [CreateVehicleDto] })
+  @ValidateIf((dto: CreateItineraryDto) => dto.smartAddExtraNight === undefined)
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => CreateVehicleDto)
   vehicles!: CreateVehicleDto[];
 
   @ApiProperty({ type: () => [CreateTravellerDto] })
+  @ValidateIf((dto: CreateItineraryDto) => dto.smartAddExtraNight === undefined)
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => CreateTravellerDto)

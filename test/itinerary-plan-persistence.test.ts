@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { HotspotEngineService } from '../src/modules/itineraries/engines/hotspot-engine.service';
 import type { Prisma } from '@prisma/client';
 import { MissingOvernightHotels, RouteValidationService } from '../src/modules/itineraries/validation/route-validation.service';
 import {
   finalizeRebuiltHotspotVisits,
   unchangedManualDayMap,
   getHotelAvailabilityResetReason,
-  getExploreDestinationEdit,
+  getExploreDestinationEdits,
   hasItineraryHotelCategoryChanged,
   hasItineraryMealPlanChanged,
   hasItineraryOccupancyChanged,
@@ -164,9 +165,19 @@ test('a Day 3 Explore Destination edit preserves the stay and targets the saved 
     via_routes: [],
   }));
   const check = (routes: typeof requested, nextPlan = plan) =>
-    getExploreDestinationEdit(saved, routes, plan, nextPlan as any);
+    getExploreDestinationEdits(saved, routes, plan, nextPlan as any);
 
-  assert.deepEqual(check(requested), { routeId: 42, directVisit: 0 });
+  assert.deepEqual(check(requested), [{ routeId: 42, directVisit: 0 }]);
+  const multiple = requested.map((r,i) => i === 1 ? {...r,direct_to_next_visiting_place:1} : r);
+  const edits = [{routeId:41,directVisit:1},{routeId:42,directVisit:0}];
+  assert.deepEqual(check(multiple),edits);
+  const clocks = { ...plan, trip_start_date:'2026-08-02T09:00:00+05:30',trip_end_date:'2026-08-05T12:00:00+05:30' };
+  const retimed = multiple.map((r,i) => i === 0 ? {...r,route_start_time:'09:00:00'} :
+    i === 3 ? {...r,route_end_time:'10:00:00'} : r) as typeof requested;
+  assert.deepEqual(check(retimed,clocks),edits);
+  assert.equal(check(retimed),undefined);
+  assert.equal(check(multiple.map((r,i) => i === 3 ? {...r,via_route:'Chengalpattu'} : r),clocks),undefined);
+  assert.equal(check(multiple.map((r,i) => i === 0 ? {...r,route_start_time:'12:00:00'} as typeof r : r),clocks),undefined);
   assert.equal(check(requested.map((route, index) =>
     index === 2 ? { ...route, direct_to_next_visiting_place: 1 } : route)), undefined);
   assert.equal(check([]), undefined);
@@ -174,7 +185,7 @@ test('a Day 3 Explore Destination edit preserves the stay and targets the saved 
   for (const change of [
     { next_visiting_location: 'Cuddalore' }, { no_of_days: 5 },
     { route_start_time: '09:00:00' }, { prefer_houseboats: true }, { vehicle_usage: 'STANDBY' },
-    { direct_to_next_visiting_place: 1 }, { via_route: 'Kalpakkam' },
+    { direct_to_next_visiting_place: 7 }, { via_route: 'Kalpakkam' },
   ]) {
     assert.equal(check(requested.map((route, index) =>
       index === 1 ? { ...route, ...change } as typeof route : route)), undefined);
@@ -497,4 +508,63 @@ test('switching to No Vehicle clears only service fields without resetting the h
   assert.equal(hasItineraryRouteChanged(previous, [{ ...next[0], vehicle_usage: 'ACTIVE' }]), true);
   assert.equal(hasItineraryRouteChanged(previous, [{ ...next[0], via_routes: previous[0].via_routes }]), true);
   assert.equal(shouldRebuildHotelData({ routeChanged: changed, roomCountChanged: true }), true);
+});
+
+
+test('scoped parking deletes and regenerates only the requested routes, with full rebuild still supported',async () => {
+  for (const ids of [[41,42], undefined]) {
+    const calls: unknown[] = [];
+    const tx = {
+      $queryRaw: async () => [],
+      dvi_itinerary_route_hotspot_parking_charge: {
+        findMany: async ({where}:any) => { calls.push(where); return [{itinerary_hotspot_parking_charge_ID:721}]; },
+        deleteMany: async ({where}:any) => { calls.push(where); return {count:1}; },
+      },
+      dvi_itinerary_route_hotspot_details: {findMany:async ({where}:any) => { calls.push(where); return []; }},
+      dvi_itinerary_route_details: {findMany:async () => []},
+    };
+    const engine = new HotspotEngineService({$transaction:(fn:any) => fn(tx)} as any);
+    await engine.rebuildParkingCharges(123,1,ids);
+    const scope = {itinerary_plan_ID:123,...(ids ? {itinerary_route_ID:{in:ids}} : {})};
+    assert.deepEqual(calls,[scope,{itinerary_hotspot_parking_charge_ID:{in:[721]}},
+      {...scope,item_type:4,deleted:0,status:1}]);
+  }
+});
+
+test('parking recomputes vehicle counts and rates for every save on the same service', async () => {
+  let qty = 0, rate = 50, vehicle = 1;
+  const charged: number[][] = [];
+  let loads = 0;
+  const tx = {
+    $queryRaw:async () => [],
+    dvi_itinerary_route_hotspot_parking_charge: {
+      findMany:async () => [],
+      createMany:async ({data}:any) => charged.push(...data.map((r:any) =>
+        [r.itinerary_plan_ID,r.vehicle_type,r.vehicle_qty,r.parking_charges_amt])),
+    },
+    dvi_itinerary_route_hotspot_details:{findMany:async () => [
+      {itinerary_route_ID:41,hotspot_ID:51},{itinerary_route_ID:41,hotspot_ID:52},
+    ]},
+    dvi_itinerary_route_details:{findMany:async () => []},
+    dvi_itinerary_plan_vehicle_details:{groupBy:async () => {
+      loads++;
+      return qty ? [{vehicle_type_id:vehicle,_sum:{vehicle_count:qty}}] : [];
+    }},
+    dvi_hotspot_vehicle_parking_charges:{findFirst:async () => ({parking_charge:rate})},
+  };
+  const engine = new HotspotEngineService({$transaction:(fn:any)=>fn(tx)} as any);
+  await engine.rebuildParkingCharges(10,1); // Initial save, before the vehicles exist.
+  assert.deepEqual(charged,[]);
+  qty = 2;
+  await engine.rebuildParkingCharges(10,1,[41]);
+  qty = 1;
+  rate = 75;
+  await engine.rebuildParkingCharges(10,1,[41]);
+  vehicle = 7;
+  rate = 40;
+  await engine.rebuildParkingCharges(11,1);
+  assert.deepEqual(charged,[
+    [10,1,2,100],[10,1,2,100],[10,1,1,75],[10,1,1,75],[11,7,1,40],[11,7,1,40],
+  ]);
+  assert.equal(loads,4); // Keep one vehicle query per rebuild.
 });

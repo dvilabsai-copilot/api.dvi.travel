@@ -15,16 +15,18 @@ export class TimelineEnricher {
         hotspot_name: true,
         hotspot_priority: true,
         hotspot_description: true,
+        hotspot_disclaimer: true,
         hotspot_video_url: true,
       },
     });
 
  // FIX: Store both name AND priority for each hotspot
-    const hotspotMap = new Map<number, { name: string; priority: number; description: string | null; videoUrl: string | null }>(
+    const hotspotMap = new Map<number, { name: string; priority: number; description: string | null; disclaimer: string | null; videoUrl: string | null }>(
       hotspotMasters.map((h: any) => [Number(h.hotspot_ID), {
         name: h.hotspot_name,
         priority: Number(h.hotspot_priority || 0),
         description: h.hotspot_description || null,
+        disclaimer: h.hotspot_disclaimer ?? null,
         videoUrl: h.hotspot_video_url || null,
       }])
     );
@@ -146,6 +148,7 @@ export class TimelineEnricher {
         text,
         timeRange,
         type,
+        ...(row.item_type === 4 ? { disclaimer: hotspotMap.get(Number(row.hotspot_ID))?.disclaimer ?? null } : {}),
         priority,
         isManual,
         priorityLabel,

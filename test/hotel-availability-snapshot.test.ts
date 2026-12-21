@@ -4934,3 +4934,53 @@ test('Reset preserves actual nightly rates for native TBO stays', async () => {
     4473.52
   );
 });
+
+test('AxisRooms auto selection persists the child supplement from the selected night', async () => {
+  const selected: any[] = [];
+  const tx = {
+    dvi_itinerary_plan_details: {
+      findUnique: async () => ({ preferred_room_count: 2, total_adult: 4, total_child_with_bed: 1, total_extra_bed: 1 }),
+    },
+    dvi_hotel: { findUnique: async () => ({ hotel_margin: 6 }) },
+    dvi_hotel_occupancy_rate: {
+      findMany: async () => [{ occupancy_rates: JSON.stringify({ DOUBLE: 8280 }) }],
+    },
+    dvi_itinerary_plan_hotel_details: {
+      findMany: async () => [],
+      create: async ({ data }: any) => {
+        selected.push(data);
+        return { ...data, itinerary_plan_hotel_details_ID: 1 };
+      },
+    },
+    dvi_itinerary_plan_hotel_room_details: {
+      findMany: async () => [],
+      create: async ({ data }: any) => data,
+      updateMany: async () => ({}),
+    },
+  };
+  const service = new HotelAvailabilitySnapshotService({} as any, {} as any, {} as any, unusedPersistedHotelDetails);
+  const date = '2027-01-03';
+  const rate = {
+    provider: 'axisrooms', canonicalHotelId: 234, providerHotelCode: 'AX_DVI_HOTEL_234',
+    rateOptionId: 'axisrooms:234:616:CP_PLAN:2027-01-03', mealPlan: 'CP',
+  };
+  await (service as any).ensureAutoSelections(tx, 44, [{
+    ...rate, hotelId: 234, hotelCode: '234', hotelName: 'The Patio', roomType: 'Deluxe AC',
+    roomId: '616', ratePlanId: 'CP_PLAN', date, itineraryRouteId: 101, groupType: 1,
+    authoritativeRecommendation: true, autoSelectionCandidate: true, autoSelectionIdentity: rate,
+    isBookable: true, isSelectable: true, totalHotelCost: 18260, pricePerNight: 18260,
+    authoritativeStayKey: '101|2027-01-03|2027-01-05', authoritativeParentRouteId: 101,
+    authoritativeRouteIds: [101, 102], authoritativeCheckInDate: date,
+    authoritativeCheckOutDate: '2027-01-05',
+    nightlyRates: [date, '2027-01-04'].map(night => ({
+      date: night, baseAmount: 16560, sellAmount: 18260, extraBedAmount: 700,
+      childWithBedCount: 1, childWithBedAmount: 0, childWithoutBedAmount: 0,
+      extraChildCount: 1, extraChildAmount: 1000,
+    })),
+  }], 'axisrooms-child-supplement', 7);
+
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].total_childwith_bed_cost, 1000);
+  assert.equal(selected[0].total_childwithout_bed_cost, 0);
+  assert.equal(selected[0].selected_price_per_night, 19355.60);
+});

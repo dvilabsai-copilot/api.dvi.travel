@@ -7,6 +7,7 @@ import { normaliseViaSelectedHotspotIds, assertSelectedOnlyVisits } from "../uti
 import { BadRequestException } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
 import { TimelineBuilder, OptionalDirectTransferRetry } from "./helpers/timeline.builder";
+import { ParkingChargeBuilder } from "./helpers/parking-charge.builder";
 import { rebuildWithOptionalDirectTransferRetry } from "./helpers/optional-direct-transfer-retry.helper";
 import { dailyKmLimit, dailyViolations, dailyLimitMessage, matchingMasterDistance, chooseOptionalKmRemoval, type DailyViolation } from './helpers/strict-daily-km.helper';
 import type { TimelineOsrmRouteCache } from "./helpers/timeline-osrm-route-cache";
@@ -36,7 +37,6 @@ export class HotspotEngineService {
   private readonly logger = new Logger(HotspotEngineService.name);
 
  // We don't use Nest DI for helpers so you don't have to touch the module.
-  private readonly timelineBuilder = new TimelineBuilder();
   private readonly operatingHoursChecker = new OperatingHoursChecker();
 
   constructor(private readonly prisma: PrismaService) {}
@@ -57,6 +57,7 @@ export class HotspotEngineService {
     options?: {
       protectedRouteHotspotIds?: number[];
       protectedHotspotIds?: number[];
+      acceptedVisits?: Map<string, string>;
       /** Preserve the current selected sightseeing set during a scoped rebuild. */
       preserveExistingHotspots?: boolean;
       anchorOrderByRoute?: Record<number, number>;
@@ -70,6 +71,7 @@ export class HotspotEngineService {
       osrmRouteCache?: TimelineOsrmRouteCache;
  /** Scope delete + rebuild to a single route. Used by preview simulations to avoid rebuilding every day. */
       scopeToRouteId?: number;
+      allowScopedSameCityFallback?: boolean;
       prepareAirportSightseeingWindow?: boolean;
       allowAirportPickupWarnings?: boolean;
       /** A generic return leg is not proof of a verified hotel pickup. */
@@ -332,6 +334,7 @@ const manualHotspots = existingHotspots.filter((h: any) => {
 
     // Rebuild rather than deleting rows: every accepted result has freshly calculated travel and parking.
     const omittedKmVisits = new Map<number, Set<number>>();
+    const skipSameCityFallbackRouteIds = new Set<number>();
     const fixedKmRows = options?.scopeToRouteId ? await tx.dvi_itinerary_route_hotspot_details.findMany({
       where: { itinerary_plan_ID: planId, itinerary_route_ID: { in: kmCheckedRoutes.filter(r=>Number(r.itinerary_route_ID)!==Number(options.scopeToRouteId)).map(r=>r.itinerary_route_ID) }, status: 1, deleted: 0 },
       select: { itinerary_route_ID:true,item_type:true,hotspot_ID:true,allow_break_hours:true,allow_via_route:true,hotspot_travelling_distance:true,hotspot_traveling_time:true },
@@ -342,12 +345,16 @@ const manualHotspots = existingHotspots.filter((h: any) => {
         sameCityAllocationPlan: options?.sameCityAllocationPlan || null,
         osrmRouteCache: options?.osrmRouteCache,
         scopeToRouteId: options?.scopeToRouteId,
+        acceptedVisits: options?.acceptedVisits,
+        allowScopedSameCityFallback: options?.allowScopedSameCityFallback === true &&
+          !options.skipParking && !options.protectedRouteHotspotIds?.length,
         prepareAirportSightseeingWindow: options?.prepareAirportSightseeingWindow,
         allowAirportPickupWarnings: options?.allowAirportPickupWarnings,
         preserveExistingHotspots: options?.preserveExistingHotspots !== false,
         protectedHotspotIds: options?.protectedHotspotIds || [],
         suppressOptionalSightseeingRouteIds,
-        omitOptionalViaHotspotsByRoute: omittedKmVisits,
+          omitOptionalHotspotsByRoute: omittedKmVisits,
+          skipSameCityFallbackRouteIds,
       }),
       retryRouteId: error => error instanceof OptionalDirectTransferRetry ? error.routeId : null,
       canSuppress: async routeId => {
@@ -371,8 +378,23 @@ const manualHotspots = existingHotspots.filter((h: any) => {
       const violations=checkDailyKm([...built.result.hotspotRows,...fixedKmRows]);
       if (!violations.length) break;
       // Never drop manually inserted or protected visits, or change another day in a scoped rebuild.
-      if (options?.scopeToRouteId || options?.protectedHotspotIds?.length || options?.protectedRouteHotspotIds?.length || options?.sameCityAllocationPlan || options?.skipParking || attempt>=9) throw new BadRequestException(dailyLimitMessage(violations));
+      if (options?.protectedHotspotIds?.length || options?.protectedRouteHotspotIds?.length || options?.sameCityAllocationPlan || options?.skipParking || attempt>=9) throw new BadRequestException(dailyLimitMessage(violations));
       const badIds=new Set(violations.flatMap(v=>v.routeIds));
+      const fallbacks = [...built.result.fallbackHotspotByRoute].filter(([routeId, id]) => badIds.has(routeId) &&
+        built.result.hotspotRows.some(row => Number(row.item_type) === 4 &&
+          Number(row.itinerary_route_ID) === routeId && Number(row.hotspot_ID) === id));
+      if (fallbacks.length) {
+        for (const [routeId, id] of fallbacks) {
+          if (attempt === 8) skipSameCityFallbackRouteIds.add(routeId);
+          const omitted = omittedKmVisits.get(routeId) ?? new Set<number>();
+          omitted.add(id);
+          omittedKmVisits.set(routeId, omitted);
+        }
+        console.warn('[DailyKm] SAME_CITY_FALLBACK_VISITS_SKIPPED', { planId, fallbacks, violations });
+        built = await buildWithinTiming();
+        continue;
+      }
+      if (options?.scopeToRouteId) throw new BadRequestException(dailyLimitMessage(violations));
       const eligibleDays=(strictDays as {itinerary_route_ID:number;via_selected_hotspot_ids:unknown}[]).filter(d=>badIds.has(Number(d.itinerary_route_ID)) && normaliseViaSelectedHotspotIds(d.via_selected_hotspot_ids).length &&
         !(existingHotspots ?? []).some((h:any)=>Number(h.itinerary_route_ID)===Number(d.itinerary_route_ID)&&Number(h.hotspot_plan_own_way||0)===1&&Number(h.deleted||0)===0));
       const allowed=new Map<number,Set<number>>(eligibleDays.map(d=>[Number(d.itinerary_route_ID),new Set(normaliseViaSelectedHotspotIds(d.via_selected_hotspot_ids))] as const));
@@ -2685,18 +2707,18 @@ if (missingTravelLegRows.length > 0) {
    * Rebuild ONLY parking charges for a plan (called after vendor vehicles are created).
    * This is needed because parking charge builder requires vendor vehicle details.
  */
-  async rebuildParkingCharges(planId: number, userId: number): Promise<void> {
+  async rebuildParkingCharges(planId: number, userId: number, routeIds?: readonly number[]): Promise<void> {
+    const scope = routeIds ? { itinerary_route_ID: { in: [...routeIds] } } : {};
     await withRebuildTransactionRetry(() => this.prisma.$transaction(async (tx: Tx) => {
       await lockItineraryForRebuild(tx, planId);
  // Delete existing parking charges
       await deleteExistingRebuildRows(
-        tx.dvi_itinerary_route_hotspot_parking_charge, { itinerary_plan_ID: planId }, 'itinerary_hotspot_parking_charge_ID',
+        tx.dvi_itinerary_route_hotspot_parking_charge, { itinerary_plan_ID: planId, ...scope }, 'itinerary_hotspot_parking_charge_ID',
       );
 
- // Get all route hotspot details for this plan
       const hotspotDetails = await (tx as any).dvi_itinerary_route_hotspot_details.findMany({
         where: {
-          itinerary_plan_ID: planId,
+          itinerary_plan_ID: planId, ...scope,
  item_type: 4, // Only actual hotspot visits (not travel segments)
           deleted: 0,
           status: 1,
@@ -2706,10 +2728,13 @@ if (missingTravelLegRows.length > 0) {
 
       const noVehicleRoutes = await tx.dvi_itinerary_route_details.findMany({ where: { itinerary_plan_ID: planId, vehicle_usage: 'STANDBY', deleted: 0 }, select: { itinerary_route_ID: true } });
       const noVehicleIds = new Set(noVehicleRoutes.map(route => Number(route.itinerary_route_ID)));
+      // Vehicle selections and current rates belong to this transaction only.
+      // Create can run before vehicle setup, and the service also handles other quotes.
+      const parkingBuilder = new ParkingChargeBuilder();
       const parkingRows = [];
       for (const detail of hotspotDetails) {
         if (noVehicleIds.has(Number(detail.itinerary_route_ID))) continue;
-        const parkingRowsForHotspot = await this.timelineBuilder.parkingBuilder.buildForHotspot(tx, {
+        const parkingRowsForHotspot = await parkingBuilder.buildForHotspot(tx, {
           planId,
           routeId: detail.itinerary_route_ID,
           hotspotId: detail.hotspot_ID,

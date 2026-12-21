@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  normalizeAxisRoomsChildSupplement,
   resolveHotelOccupancyPricing,
   resolveHotelSupplementPricing,
   resolveOfflineHotelPayablePricing,
@@ -91,4 +92,34 @@ test('adds offline MAP to the subtotal without applying hotel margin to food', (
   assert.equal(result.subtotal, 13050.6);
   assert.equal(result.marginAmount, 457.5);
   assert.equal(result.totalPrice, 13508.1);
+});
+
+test('attributes the AxisRooms extra-child rate to the child who requires a bed', () => {
+  const night = {
+    childWithBedCount: 1, childWithBedAmount: 0,
+    extraChildCount: 1, extraChildAmount: 1000,
+  };
+  const priced = normalizeAxisRoomsChildSupplement(night, 'axisrooms');
+
+  assert.equal(priced.childWithBedAmount, 1000);
+  assert.equal(priced.extraChildAmount, 0);
+  assert.equal(normalizeAxisRoomsChildSupplement(priced, 'axisrooms'), priced);
+  assert.equal(normalizeAxisRoomsChildSupplement(night, 'staah'), night);
+  const specificPrice = { ...night, childWithBedAmount: 800 };
+  assert.equal(normalizeAxisRoomsChildSupplement(specificPrice, 'axisrooms'), specificPrice);
+  const freeChild = { ...night, extraChildAmount: 0 };
+  assert.equal(normalizeAxisRoomsChildSupplement(freeChild, 'axisrooms'), freeChild);
+});
+
+test('keeps the portion of a shared AxisRooms child supplement for the other children', () => {
+  const night = {
+    childWithBedCount: 1, childWithBedAmount: 0,
+    childWithoutBedCount: 2, childWithoutBedAmount: 0,
+    extraChildCount: 3, extraChildAmount: 2500,
+  };
+  const priced = normalizeAxisRoomsChildSupplement(night, 'axisrooms');
+
+  assert.equal(priced.childWithBedAmount, 833.33);
+  assert.equal(priced.extraChildCount, 2);
+  assert.equal(priced.extraChildAmount, 1666.67);
 });

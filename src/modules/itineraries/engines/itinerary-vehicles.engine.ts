@@ -1,7 +1,16 @@
+import { readTransportTripType } from '../transport-trip-type';
 // REPLACE-WHOLE-FILE
 // FILE: src/modules/itineraries/engines/itinerary-vehicles.engine.ts
 
-import { vehicleAmounts } from './helpers/approved-route-parking';
+import {
+  allocateTransportServiceDays,
+  vehicleAmountsWithDviMargin,
+} from './helpers/approved-route-parking';
+
+import {
+  DEFAULT_SERVICE_MARGIN_CONFIG,
+  validateServiceMarginConfig,
+} from '../../settings/global-settings/service-margin-config';
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
 import {
@@ -9,6 +18,7 @@ import {
   VehicleCalcRunCache,
   RouteData,
   calculateRouteVehicleDetails,
+  ExplicitTransportPricingError,
   getVehicleLocationDetails,
   getLocationIdFromSourceDest,
   getStoredLocationCity,
@@ -991,14 +1001,49 @@ const tAny: any = tx;
       select: {
         itinerary_plan_ID: true,
         itinerary_type: true,
+        transport_trip_type: true,
+        transport_local_package_hours: true,
+        transport_local_package_km: true,
         pick_up_date_and_time: true,
         trip_start_date_and_time: true,
         trip_end_date_and_time: true,
         no_of_days: true,
       },
     });
+if (!plan) return { planId, inserted: 0, reason: "Plan not found" };
 
-    if (!plan) return { planId, inserted: 0, reason: "Plan not found" };
+const confirmedPlan =
+  await tx.dvi_confirmed_itinerary_plan_details.findFirst({
+    where: {
+      itinerary_plan_ID: planId,
+      deleted: 0,
+      status: 1,
+    },
+    select: {
+      itinerary_plan_ID: true,
+    },
+  });
+
+if (confirmedPlan) {
+  return {
+    planId,
+    inserted: 0,
+    reason: "Confirmed itinerary pricing is protected",
+  };
+}
+
+const marginSettings = await tx.dvi_global_settings.findFirst({
+  where: { deleted: 0 },
+  orderBy: { global_settings_ID: "asc" },
+  select: { dvi_service_margin_config: true },
+});
+
+const marginConfig =
+  marginSettings?.dvi_service_margin_config == null
+    ? DEFAULT_SERVICE_MARGIN_CONFIG
+    : validateServiceMarginConfig(
+        marginSettings.dvi_service_margin_config
+      );
 
  // ---------------------------------------------------------------------
  // 1) Routes summary
@@ -1806,7 +1851,7 @@ const vehicleWhere: any = {
             kmsLimitCache.set(kmsKey, kms);
           }
 
-          const allowedKmPerDayNum = kms.allowedKmPerDayNum;
+          const allowedKmPerDayNum = plan.transport_trip_type === "local" || plan.transport_trip_type === "transfer" ? 0 : kms.allowedKmPerDayNum;
 
  // PHP parity: Count only OUTSTATION days (travel_type = 2) for allowed KMs calculation
  // This happens AFTER vehicle_details records are created, so we need to count them
@@ -1924,7 +1969,7 @@ const existingDetailsWhere = {
             priceBookCache.set(pbKey, rentalPerDayNum);
           }
 
-          const totalRentalNum = rentalPerDayNum * noOfDays;
+          const totalRentalNum = plan.transport_trip_type === "local" || plan.transport_trip_type === "transfer" ? 0 : rentalPerDayNum * noOfDays;
 
  // Aggregate parking charges from hotspot parking charge table
           const parkingAgg = await (tx as any).dvi_itinerary_route_hotspot_parking_charge.aggregate({
@@ -2336,7 +2381,7 @@ const updRes =
       });
       const originVendorById = new Map(originVendors.map((vendor) => [vendor.vendor_id, vendor]));
 
-      for (const e of eligibles) {
+      explicitCandidate: for (const e of eligibles) {
         const eligibleId = Number(e.itinerary_plan_vendor_eligible_ID ?? 0);
         if (!eligibleId) continue;
 
@@ -2494,6 +2539,9 @@ const updRes =
           extra_hour_charge: toNum(vehicle.extra_hour_charge),
           selected_time_limit_id: selectedTimeLimitId || undefined,
           force_local_trip: forceLocalTrip,
+          transport_trip_type: readTransportTripType(plan.transport_trip_type),
+          transport_local_package_hours: plan.transport_local_package_hours,
+          transport_local_package_km: plan.transport_local_package_km,
           buildCache,
  get_kms_limit: 250, // Default outstation KM limit
           driver_batta: toNum(vendorVehicleType.driver_batta),
@@ -2615,15 +2663,27 @@ const updRes =
 
  // Calculate all route details using PHP-parity logic
           calculateRouteVehicleDetailsCallCount += 1;
-          const result = await calculateRouteVehicleDetails(
-            calcCtx,
-            routeData,
-            route_count,
-            total_routes,
-            previous_destination_city,
-            isLastRouteOfDay,
-            isFirstRouteOfDay
-          );
+          let result: Awaited<ReturnType<typeof calculateRouteVehicleDetails>>;
+          try {
+            result = await calculateRouteVehicleDetails(
+              calcCtx,
+              routeData,
+              route_count,
+              total_routes,
+              previous_destination_city,
+              isLastRouteOfDay,
+              isFirstRouteOfDay
+            );
+          } catch (error) {
+            if (!(error instanceof ExplicitTransportPricingError)) throw error;
+            // Remove all partial days for this candidate; no partial or zero-rate quotation.
+            for (let i = pendingVehicleDetailCreates.length - 1; i >= 0; i--) {
+              if (Number(pendingVehicleDetailCreates[i].itinerary_plan_vendor_eligible_ID) === eligibleId) pendingVehicleDetailCreates.splice(i,1);
+            }
+            await tx.dvi_itinerary_plan_vendor_eligible_list.update({where:{itinerary_plan_vendor_eligible_ID:eligibleId},data:{status:0,itineary_plan_assigned_status:0,vehicle_grand_total:0,vehicle_total_amount:0,total_rental_charges:0}});
+            console.warn('[EXPLICIT_TRANSPORT_RATE_UNAVAILABLE]',{planId,eligibleId,message:error.message});
+            continue explicitCandidate;
+          }
           permitLookupCount += 1;
           if (debugVehicleTrace) {
  console.log('[VEHICLE_CALC_RETURN]', {
@@ -2716,7 +2776,7 @@ const hasRealTravelForDisplay = Number(result.TOTAL_KM || 0) > 0;
             routeLocationName === routeNextLocationName;
 
           const shouldPreserveZeroCostRoute =
-            isEdgeLocalTransferRoute || isOutstationRowWithoutRate || isLocalHotelStayRoute;
+            plan.transport_trip_type === "local" || isEdgeLocalTransferRoute || isOutstationRowWithoutRate || isLocalHotelStayRoute;
 
  // Preserve visible travel rows even when rate setup is missing.
  // We want the UI to show "Rates not available", not silently remove the day.
@@ -3040,15 +3100,16 @@ const hasRealTravelForDisplay = Number(result.TOTAL_KM || 0) > 0;
     const { rows: eligibleRecords } = await filterActiveVendorCandidateRows<any>(tx, rawEligibleRecords);
     this.writeLog(`[vehiclesEngine] Found ${eligibleRecords.length} eligible records to update`);
 
-    const allVehicleDetailsRows = await tx.dvi_itinerary_plan_vendor_vehicle_details.findMany({
-      where: {
-        itinerary_plan_id: planId,
-        status: 1,
-        deleted: 0,
-      },
-      select: {
-        itinerary_plan_vendor_eligible_ID: true,
-        time_limit_id: true,
+const allVehicleDetailsRows = await tx.dvi_itinerary_plan_vendor_vehicle_details.findMany({
+  where: {
+    itinerary_plan_id: planId,
+    status: 1,
+    deleted: 0,
+  },
+  select: {
+    itinerary_plan_vendor_eligible_ID: true,
+    itinerary_route_date: true,
+    time_limit_id: true,
         kms_limit_id: true,
         total_pickup_km: true,
         total_running_km: true,
@@ -3149,7 +3210,7 @@ const hasRealTravelForDisplay = Number(result.TOTAL_KM || 0) > 0;
       const persistedAllowedKmPerDay = Number(eligible.outstation_allowed_km_per_day || 0);
       const defaultOutstationAllowedKmPerDay =
         outstationKmsLimitId > 0 && outstationRecords.length > 0 ? 250 : 0;
-      const allowedKmPerDay =
+      const allowedKmPerDay = plan.transport_trip_type === "transfer" ? 0 :
         allowedKmPerDayFromKmsLimit > 0
           ? allowedKmPerDayFromKmsLimit
           : persistedAllowedKmPerDay > 0
@@ -3176,7 +3237,13 @@ const hasRealTravelForDisplay = Number(result.TOTAL_KM || 0) > 0;
           : 0;
       this.writeLog(`[vehiclesEngine] Allowed KM per day: ${allowedKmPerDay}, Total allowed KMs: ${totalAllowedKms}`);
 
+      const localAllowanceDays = new Set<string>();
       const totalAllowedLocalKms = localRecords.reduce((sum: number, r: any) => {
+        if (plan.transport_trip_type === "local") {
+          const day = new Date(r.itinerary_route_date).toISOString().slice(0, 10);
+          if (localAllowanceDays.has(day)) return sum;
+          localAllowanceDays.add(day);
+        }
         return sum + Number(localKmByTimeLimit.get(Number(r.time_limit_id || 0)) || 0);
       }, 0);
       const totalExtraLocalKms = localRecords.reduce((sum: number, record: any) => {
@@ -3264,9 +3331,31 @@ const hasRealTravelForDisplay = Number(result.TOTAL_KM || 0) > 0;
                                totalBefore6amDriver + totalBefore6amVehicle +
                                totalAfter8pmDriver + totalAfter8pmVehicle;
 
-      const { vehicle_total_amount: vehicleTotalAmount, vehicle_gst_amount: vehicleGstAmount,
-        vendor_margin_amount: vendorMarginAmount, vendor_margin_gst_amount: vendorMarginGstAmount,
-        vehicle_grand_total: vehicleGrandTotalNum } = vehicleAmounts(vehicleBaseTotal, eligible);
+
+const serviceDays = allocateTransportServiceDays(
+  vehicleBaseTotal, eligible, vehicleDetailsRecords,
+  totalExtraOutstationKmsCharge, allowedKmPerDay,
+);
+
+// Apply the saved Global Settings date-wise DVI margin.
+const {
+  vehicle_total_amount: vehicleTotalAmount,
+  vehicle_gst_amount: vehicleGstAmount,
+  vendor_margin_amount: vendorMarginAmount,
+  vendor_margin_gst_amount: vendorMarginGstAmount,
+
+  // DVI date-wise margin breakdown
+  dviMarginAmount,
+  dviMarginGstAmount,
+  dailyBreakdown,
+
+  vehicle_grand_total: vehicleGrandTotalNum,
+} = vehicleAmountsWithDviMargin(
+  vehicleBaseTotal,
+  eligible,
+  marginConfig,
+  serviceDays,
+);
 
  // Update eligible_list record with correct toll/permit charges and recalculated totals
 

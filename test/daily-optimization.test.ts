@@ -1,7 +1,7 @@
 import { evaluateManualFits, ManualAiFitService } from '../src/modules/itineraries/services/manual-ai-fit.service';
 import { validateMappedFit, type ItineraryApprovalService } from '../src/modules/itineraries/services/itinerary-approval.service';
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import type { PrismaService } from '../src/prisma.service';
 import type { DailyOptimizationContextService } from '../src/modules/itineraries/services/daily-optimization-context';
 import { dailyOptimizationAdvice, dailyOptimizationRequest } from '../src/modules/itineraries/services/daily-optimization-luna';
@@ -10,6 +10,8 @@ import { DailyOptimizationService } from '../src/modules/itineraries/services/da
 import { adaptTemplate, resolveTemplateOrder, reusableProfileKey, SightseeingTemplatesService } from '../src/modules/itineraries/services/sightseeing-templates.service';
 import { findAutomaticSequence, invalidateAutomaticSequence, saveAutomaticSequence } from '../src/modules/itineraries/services/itinerary-automatic-reuse';
 import { appliedAdmissionIds, parseAdmissionConfirmation, withManualFitAdmission } from '../src/modules/itineraries/services/manual-fit-admission';
+import { legacyChangeDay, legacyRequestSearch, searchLegacyDay } from '../src/modules/itineraries/services/elastic-legacy-day';
+import { explainLegacyGroup } from '../src/modules/itineraries/services/elastic-detour';
 import type { Candidate, DraftRoads, ReuseProfile, SavedDay } from '../src/modules/itineraries/services/daily-optimization.types';
 
 const candidate = (id: number, extra: Partial<Candidate> = {}): Candidate => ({
@@ -81,6 +83,83 @@ function fixture(candidates: Candidate[] = [candidate(1), candidate(2)], extra: 
     matrix: points.map((_, i) => points.map((__, j) => i === j ? [0, 0] : [12 + j, 5 + j])) };
   return { day, roads };
 }
+
+test('early preview can retime several eligible legacy visits and leave out an unconfirmed admission', () => {
+  const candidates = [1, 2, 3, 4].map(id => candidate(id, { duration: 30,
+    hours: id === 4 ? 'admission-unverified' : 'master', windows: [{ start: 420, end: 1180 }] }));
+  const fixed = [2, 3, 4].map((id, index) => ({ id, ref: 'h' + id, name: 'Attraction ' + id,
+    start: 440 + index * 30, end: 470 + index * 30 }));
+  const { day, roads } = fixture(candidates, { fixed, vias: [], lunch: false });
+  day.saved.stops = fixed.map(stop => ({ ...stop, kind: 'fixed' }));
+  roads.matrix[0] = roads.refs.map((ref, index) => !index ? [0, 0] : ref === 'h2' || ref === 'h3' ? [80, 5] : [10, 5]);
+  const visits = [2, 3, 4].map(id => ({ id, rowId: 100 + id }));
+  const context = dailyRoadEligibility(day, roads);
+  const args = { context, visits, manual: [1], start: 420, cutoff: 1200, maxKm: 200,
+    deadline: Date.now() + 4000, maxChecks: 1000, keepAll: false, accepts: () => true, inOrder: () => true };
+  const result = searchLegacyDay(args);
+  assert.deepEqual(result.best?.retime.map(row => row.id), [2, 3]);
+  assert.deepEqual(result.best?.remove.map(row => row.id), [4]);
+  assert.ok(result.best?.part.validation.proposed?.stops.some(stop => stop.id === 1));
+  assert.equal(searchLegacyDay({ ...args, keepAll: true }).best, undefined);
+  assert.equal(searchLegacyDay({ ...args, visits: visits.slice(1) }).best, undefined, 'an ineligible saved visit remains fixed');
+  assert.equal(legacyChangeDay({ ...context, day: { ...day, candidates: candidates.map(venue => venue.id === 4
+    ? { ...venue, bookedAdmission: true } : venue) } }, visits.slice(0, 2), visits.slice(2)), undefined);
+  assert.equal(day.fixed.length, 3);
+  assert.equal(day.saved.stops[0].kind, 'fixed');
+});
+
+test('legacy replacement tries the lowest-priority saved visit first', () => {
+  const candidates = [candidate(1), candidate(2, { priority: 9 }), candidate(3, { priority: 1 })];
+  const fixed = [3, 2].map((id, index) => ({ id, ref: 'h' + id, name: 'Attraction ' + id,
+    start: 630 + index * 75, end: 670 + index * 75 }));
+  const { day, roads } = fixture(candidates, { fixed, vias: [], lunch: false });
+  day.saved.stops = fixed.map(stop => ({ ...stop, kind: 'fixed' }));
+  const context = dailyRoadEligibility(day, roads);
+  const solution = searchLegacyDay({ context, visits: fixed.map(({ id }) => ({ id, rowId: id + 100 })),
+    manual: [1], start: day.start, cutoff: day.deadline, maxKm: 450, deadline: Date.now() + 3000,
+    maxChecks: 1500, keepAll: false, inOrder: () => true,
+    accepts: part => part.validation.proposed!.stops.filter(stop => stop.id !== null).length <= 2 });
+  assert.deepEqual(solution.best?.remove.map(visit => visit.id), [2]);
+  assert.ok(solution.best?.part.validation.proposed?.stops.some(stop => stop.id === 3));
+});
+
+test('legacy FIFO exhausts full requests at all allowed hours and declines to guess with missing evidence', () => {
+  const timings = [{ start: 540, cutoff: 1200 }, { start: 480, cutoff: 1200 }];
+  const calls: string[] = [];
+  const result = legacyRequestSearch([10, 20, 30], timings, false, (manual, timing) => {
+    calls.push(manual.join(',') + '@' + timing.start);
+    return manual.length === 2 && timing.start === 540 ? { best: manual } : {};
+  });
+  assert.deepEqual(calls, ['10,20,30@540', '10,20,30@480', '20,30@540', '20,30@480']);
+  assert.deepEqual(result.found, [[20, 30]]);
+  assert.deepEqual(result.omitted, [10]);
+  for (const mode of [{ missing: true }, { limited: true }, {}]) {
+    const stop = legacyRequestSearch([10, 20], timings, !Object.keys(mode).length, manual => {
+      assert.deepEqual(manual, [10, 20]);
+      return mode;
+    });
+    assert.deepEqual(stop.omitted, []);
+  }
+});
+
+test('a combined route can explain a missed latest start after the protected lunch break', () => {
+  const paradesi = candidate(1, { name: 'Paradesi Synagogue', duration: 60, windows: [{ start: 600, end: 1080 }] });
+  const photo = candidate(2, { name: 'Photo View Point', duration: 20, windows: [{ start: 480, end: 1020 }] });
+  const { day, roads } = fixture([paradesi, photo], { start: 600, vias: [], lunch: true });
+  day.points = day.points.map(point => point.ref === 'h1' ? { ...point, name: paradesi.name } :
+    point.ref === 'h2' ? { ...point, name: photo.name } : point);
+  day.saved.stops = [];
+  roads.matrix[roads.refs.indexOf('start')][roads.refs.indexOf('h1')] = [5, 3.6];
+  roads.matrix[roads.refs.indexOf('start')][roads.refs.indexOf('h2')] = [145, 125.7];
+  roads.matrix[roads.refs.indexOf('h1')][roads.refs.indexOf('h2')] = [150, 129.2];
+  const result = explainLegacyGroup(dailyRoadEligibility(day, roads), [1, 2], id => {
+    const venue = day.candidates.find(item => item.id === id)!;
+    return { venueId: id, slot: { entranceId: id, requestable: true, reason: '', duration: venue.duration, windows: venue.windows } };
+  });
+  assert.match(result?.details.reason ?? '', /Paradesi Synagogue at 13:45 reaches Photo View Point at 17:13.*16:40 \(33 min too late\)/);
+  assert.equal(result?.details.groupDrive?.minutes, 208);
+  assert.equal(result?.points?.length, 2);
+});
 
 test('manual fit checks only the next saved day and reviews that day when the visit fits', async t => {
   const park = candidate(218, { name: 'Eravikulam National Park', hours: 'admission-unverified', duration: 180 });
@@ -514,4 +593,132 @@ test('manual AI fit rejects invented, duplicate, missing and unapproved removed 
   assert.equal(plans[1].fits, true);
   const blocked = evaluateManualFits(dailyRoadEligibility(day, null), [2], 1, [], []);
   assert.ok(blocked.every(plan => !plan.fits && plan.validation.blockers.length));
+});
+
+function manualPreview(t: TestContext, reply: () => Response, savedPriority = 1) {
+  const { day } = fixture([candidate(1), candidate(2, { priority: savedPriority })], { day: 1, vias: [], lunch: false });
+  day.saved.stops = day.saved.stops.filter(stop => stop.kind === 'visit');
+  const previous = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'secret-for-test';
+  t.after(() => {
+    if (previous === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previous;
+  });
+  const provider = t.mock.fn(reply);
+  t.mock.method(globalThis, 'fetch', async input => {
+    if (String(input).includes('api.openai.com')) return provider();
+    const size = new URL(String(input)).pathname.split('/').at(-1)!.split(';').length;
+    const matrix = (n: number) => Array.from({ length: size }, (_, i) =>
+      Array.from({ length: size }, (_, j) => i === j ? 0 : n));
+    return Response.json({ code: 'Ok', durations: matrix(300), distances: matrix(2000) });
+  });
+  const runs = [];
+  const empty = { findMany: async () => [], findUnique: async () => null };
+  const db = new Proxy({
+    dvi_itinerary_plan_details: { findUnique: async () => ({ itinerary_quote_ID: day.quoteId, quotation_status: 0 }) },
+    dvi_itinerary_route_details: { findMany: async () => [{ itinerary_route_ID: day.routeId }] },
+    dvi_confirmed_itinerary_plan_details: { count: async () => 0 },
+    dvi_destination_planning_runs: {
+      findFirst: async ({ where }) => runs.find(row => row.context_hash === where.context_hash),
+      create: async ({ data }) => ({ id: runs.push({ ...data, id: runs.length + 1 }) }),
+      findUniqueOrThrow: async ({ where }) => runs[where.id - 1],
+    },
+  }, { get: (tables, key) => Reflect.get(tables, key) ?? empty }) as unknown as PrismaService;
+  const review = t.mock.fn(async () => ({ id: 42 }));
+  const service = new ManualAiFitService(db, { load: async () => ({ day, planId: 23 }) } as unknown as DailyOptimizationContextService,
+    { review } as unknown as ItineraryApprovalService);
+  const logs: string[] = [];
+  t.mock.method(service['logger'], 'warn', message => logs.push(message));
+  return { preview: () => service.preview(23, 15, 1, 7), day, runs, provider, logs, review };
+}
+
+const healthyRoutes = () => Response.json({ status: 'completed', output: [{ type: 'message', content: [{
+  type: 'output_text', text: JSON.stringify({ routes: [{ order: [2, 1], reason: 'Keep both visits.' }] }),
+}] }] });
+
+test('one shared retry recovers a 503, records the actual attempts and reuses the verified draft', async t => {
+  let failed = false;
+  const run = manualPreview(t, () => {
+    if (failed) return healthyRoutes();
+    failed = true;
+    return new Response('private provider response', { status: 503, headers: { 'x-request-id': 'req_123' } });
+  });
+  const previews = await Promise.all([run.preview(), run.preview()]);
+  assert.deepEqual(previews.map(r => r.apiRequests).sort(), [0, 2]);
+  assert.equal(run.runs.length, 1);
+  assert.equal(run.runs[0].snapshot.apiRequests, 2);
+  assert.equal(run.runs[0].snapshot.aiProposed, true);
+  assert.equal((await run.preview()).apiRequests, 0);
+  assert.equal(run.provider.mock.callCount(), 2);
+  assert.equal(JSON.parse(run.logs[0]).requestId, 'req_123');
+  assert.match(run.logs[0], /"httpStatus":503.*"action":"retry"/);
+  assert.doesNotMatch(run.logs.join(), /secret-for-test|private provider|Attraction/);
+});
+
+test('timeout then malformed output uses a verified local insertion, and recovery is not cached out', async t => {
+  let count = 0;
+  const run = manualPreview(t, () => {
+    if (++count === 1) throw new DOMException('secret-for-test', 'TimeoutError');
+    if (count === 2) return Response.json({ status: 'completed', output: [] });
+    return healthyRoutes();
+  });
+  const result = await run.preview();
+  assert.equal(result.fits, true);
+  assert.equal(result.apiRequests, 2);
+  assert.deepEqual(run.logs.map(line => JSON.parse(line).failure), ['timeout', 'invalid_routes']);
+  assert.doesNotMatch(run.logs.join(), /secret-for-test/);
+  assert.deepEqual(run.runs[0].snapshot.removed, []);
+  assert.equal(run.runs[0].snapshot.aiProposed, false);
+  assert.ok(run.runs[0].snapshot.validation.placed.some(stop => stop.id === 1));
+  assert.equal(run.review.mock.callCount(), 1);
+  assert.equal((await run.preview()).apiRequests, 1);
+  assert.equal(run.runs[1].snapshot.aiProposed, true);
+});
+
+test('a non-retryable provider error allows one lower priority replacement for review only', async t => {
+  const run = manualPreview(t, () => new Response(null, { status: 401 }), 4);
+  run.day.deadline = 640;
+  const result = await run.preview();
+  assert.equal(result.apiRequests, 1);
+  assert.equal(result.fits, true);
+  assert.deepEqual(run.runs[0].snapshot.removed, [2]);
+  assert.deepEqual(run.runs[0].result.removed, ['Attraction 2']);
+  assert.equal(run.review.mock.callCount(), 1);
+});
+
+test('without a key, fallback never drops an equal priority visit or reviews an unsafe schedule', async t => {
+  const run = manualPreview(t, healthyRoutes);
+  delete process.env.OPENAI_API_KEY;
+  run.day.deadline = 640;
+  const result = await run.preview();
+  assert.equal(result.fits, false);
+  assert.equal(result.apiRequests, 0);
+  assert.equal(result.status, 'does_not_fit');
+  assert.ok(result.reasons.length);
+  assert.equal(run.provider.mock.callCount(), 0);
+  assert.equal(run.review.mock.callCount(), 0);
+});
+
+test('a long rate-limit delay goes straight to local reordering before replacing visits', async t => {
+  const run = manualPreview(t, () => new Response(null, { status: 429, headers: { 'retry-after': '120' } }), 4);
+  run.day.candidates[1].windows = [{ start: 720, end: 1080 }];
+  run.day.candidates.push(candidate(3, { windows: [{ start: 540, end: 650 }] }));
+  run.day.points.push(routePoint('h3', 4));
+  run.day.saved.stops.push({ ref: 'h3', name: 'Attraction 3', kind: 'visit', start: 590, end: 630 });
+  const result = await run.preview();
+  assert.equal(result.fits, true);
+  assert.equal(run.provider.mock.callCount(), 1);
+  const { removed, order } = run.runs[0].result;
+  assert.deepEqual(removed, []);
+  assert.deepEqual(order.filter(stop => stop.id !== 1).map(stop => stop.id), [3, 2]);
+});
+
+test('two incomplete responses end in a local preview and log the output limit', async t => {
+  const run = manualPreview(t, () => Response.json({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }));
+  const result = await run.preview();
+  assert.equal(result.fits, true);
+  assert.equal(run.provider.mock.callCount(), 2);
+  assert.deepEqual(run.logs.map(line => JSON.parse(line).action), ['retry', 'local_schedule']);
+  assert.equal(JSON.parse(run.logs[1]).failure, 'output_limit');
+  assert.equal(run.runs[0].snapshot.aiProposed, false);
 });

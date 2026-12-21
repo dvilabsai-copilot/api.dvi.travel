@@ -6,8 +6,11 @@ import type { SavedDay } from '../src/modules/itineraries/services/daily-optimiz
 import { approvalHash, approvedTimelineHash, itineraryApprovalEnabled, loadAppliedItineraryDays, manualAiFitEnabled } from '../src/modules/itineraries/services/itinerary-approval-state';
 import { ItineraryApprovalController } from '../src/modules/itineraries/itinerary-approval.controller';
 import { ManualAiFitController } from '../src/modules/itineraries/manual-ai-fit.controller';
-import { assertApprovalEndpoints, ItineraryApprovalService, proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
+import { assertApprovalEndpoints, ItineraryApprovalService, markNewManualVisits, proposedMapStops } from '../src/modules/itineraries/services/itinerary-approval.service';
 import type { PrismaService } from '../src/prisma.service';
+import { fixedOpeningGapReason } from '../src/modules/itineraries/services/elastic-option-evidence';
+import { savedLunchVenue } from '../src/modules/itineraries/services/en-route-lunch';
+import { savedRouteStops } from '../src/modules/itineraries/services/learn-route-map';
 
 const day: SavedDay = {
   quoteId: 'PHASE4-TEST', routeId: 8, day: 1, date: '2026-12-28', savedDate: '2026-12-28', route: { from: 'Airport', to: 'City' },
@@ -62,6 +65,32 @@ test('hotel and terminal rules remain in force for manual fit reviews', () => {
   assert.equal(assertApprovalEndpoints({ ...route, day: 2 }, { pickupHotel: 'Hotel', selectedHotel: null, departureDay: true }, 3, 'manual-fit'), false);
 });
 
+test('Elastic Smart Add uses verified saved coordinates without changing other hotel policies', () => {
+  const route = { ...day, day: 2, points: [
+    { ref: 'start', name: 'Saved pickup', point: { lat: 8.48, lon: 76.92 } },
+    { ref: 'end', name: 'Saved destination', point: { lat: 8.74, lon: 76.7 } },
+  ] };
+  const facts = { pickupHotel: null, selectedHotel: null, departureDay: false };
+  assert.equal(assertApprovalEndpoints(route, facts, 3, 'smart-add', true), true);
+  assert.throws(() => assertApprovalEndpoints(route, facts, 3, 'smart-add'), /hotels.*before applying/);
+  assert.throws(() => assertApprovalEndpoints({ ...route, points: [] }, facts, 3, 'smart-add', true), /verified start and end/);
+  assert.equal(assertApprovalEndpoints(route, facts, 2, 'smart-add'), true);
+});
+
+test('a four-hour visit reports the measured schedule gap between fixed stops', () => {
+  const fixed = [
+    { ref: 'h1', id: 1, name: 'Garden', start: 582, end: 672 },
+    { ref: 'h2', id: 2, name: 'Museum', start: 687, end: 747 },
+    { ref: 'h3', id: 3, name: 'Elephant Junction', start: 957, end: 1017 },
+    { ref: 'h4', id: 4, name: 'Performance', start: 1032, end: 1092 },
+  ];
+  const hours = { earliest: 540, latest: 1200 };
+  const park = { duration: 240, windows: [{ start: 360, end: 1020 }] };
+  const route = { ...day, day: 3, start: 540, arrival: null, fixed };
+  assert.match(fixedOpeningGapReason(route, hours, park) ?? '', /needs 240 minutes.*longest open gap is 210 minutes before driving or lunch/);
+  assert.equal(fixedOpeningGapReason(route, hours, { ...park, duration: 210 }), undefined);
+});
+
 test('manual fit map follows validated refs including via and destination, preserving wait and road data', () => {
   const point = { lat: 9, lon: 77 };
   const stops = proposedMapStops({ ...day, points: [{ ref: 'h66', name: 'Temple', point }] }, approved.proposed, 700);
@@ -101,6 +130,25 @@ test('keeps the original row id and times for an attached activity and rejects a
   const planned = await planApprovedHotspotRebuild(fakeDb([{ route_hotspot_ID: 51 }]), plan, 2, [fixed], before);
   assert.equal(planned.timeline.find(row => row.item_type === 4)?.route_hotspot_ID, 51);
   await assert.rejects(planApprovedHotspotRebuild(fakeDb([{ route_hotspot_ID: 51 }]), plan, 2, [fixed], empty), /linked visit/);
+});
+
+test('stores a routed lunch as a drive and separate protected break with a pin after refresh', async () => {
+  const lunch = savedLunchVenue('Lunch at Nala International, Kothamangalam')!;
+  const [inbound, visit, hotel] = approved.proposed.stops;
+  const itinerary = { ...approved, day: { ...day, lunchStop: lunch },
+    proposed: { ...approved.proposed, stops: [
+      { ...inbound, ...lunch, kind: 'lunch' as const, start: 780, end: 825 },
+      visit, hotel,
+    ] } };
+  const planned = await planApprovedHotspotRebuild(fakeDb(), plan, 2, [itinerary], empty);
+  const rows = planned.timeline.map((row, i) => ({ ...row, route_hotspot_ID: i + 1 })) as RebuildRows['timeline'];
+  assert.equal(rows.filter(row => row.allow_break_hours && row.via_location_name === 'Lunch Break').length, 1);
+  const stop = savedRouteStops(itinerary.day, rows).find(item => item.kind === 'lunch');
+  assert.deepEqual(stop, {
+    kind: 'lunch', name: lunch.name, start: 780, end: 825, point: lunch.point, hotspotId: null,
+    incoming: { start: 720, end: 755, km: 10 },
+  });
+  assert.equal(approvedRowsEvidence(planned).timeline.reduce((sum, row) => sum + Number(row[12] || 0), 0), 22.5);
 });
 
 test('approval display fingerprint expires on a visit-time or saved-leg change', () => {
@@ -198,4 +246,55 @@ test('production permits manual fits only, including repeat confirmation and rel
   await assert.rejects(fit.confirm(actor, 17, 42, {}), /Confirm/);
   await assert.rejects(fit.preview({}, 17, 8, {}), /Forbidden/);
   await assert.rejects(fit.preview({ user: { ...actor.user, isImpersonating: true } }, 17, 8, {}), /Forbidden/);
+});
+
+test('restoring a deleted visit preserves history and review evidence', async () => {
+  const original = (await planApprovedHotspotRebuild(fakeDb(), plan, 2, [approved], empty)).timeline.find(row => row.item_type === 4)!;
+  const historical = { ...original, route_hotspot_ID: 51, status: 0, deleted: 1, hotspot_plan_own_way: 0 };
+  const before = { ...empty, timeline: [historical] } as unknown as RebuildRows;
+  const review = await planApprovedHotspotRebuild(fakeDb(), plan, 2, [approved], before);
+  const apply = await planApprovedHotspotRebuild(fakeDb(), plan, 2, [approved], before);
+  markNewManualVisits(review, before, [66]);
+  markNewManualVisits(apply, before, [66]);
+  assert.equal(review.timeline.find(row => row.route_hotspot_ID === 51)?.hotspot_plan_own_way, 0);
+  assert.equal(review.timeline.find(row => row.item_type === 4 && row.deleted === 0 && row.hotspot_ID === 66)?.hotspot_plan_own_way, 1);
+  assert.equal(historical.hotspot_plan_own_way, 0);
+  assert.deepEqual(approvedRowsEvidence(review), approvedRowsEvidence(apply));
+});
+
+test('marking manual visits leaves existing active and unrelated historical visits unchanged', async () => {
+  const planned = await planApprovedHotspotRebuild(fakeDb(), plan, 2, [approved], empty);
+  const visit = planned.timeline.find(row => row.item_type === 4)!;
+  visit.hotspot_plan_own_way = 0;
+  const before = { ...empty, timeline: [{ ...visit, route_hotspot_ID: 52 }] } as unknown as RebuildRows;
+  const historical = { ...visit, hotspot_ID: 77, status: 0, deleted: 1, hotspot_plan_own_way: 0 };
+  planned.timeline.push(historical);
+  markNewManualVisits(planned, before, [66, 77]);
+  assert.equal(visit.hotspot_plan_own_way, 0);
+  assert.equal(historical.hotspot_plan_own_way, 0);
+});
+
+test('only the latest exact approval in this actor, quote and stay session is current', async () => {
+  const {assertCurrentStayReview} = await import('../src/modules/itineraries/services/itinerary-approval.service');
+  const now = new Date();
+  const reviews = [
+    {id:17, session:1, actor:42, scope:'QA', created_at:now},
+    {id:18, session:1, actor:42, scope:'QA', created_at:now},
+    {id:19, session:2, actor:42, scope:'QA', created_at:now},
+    {id:20, session:1, actor:43, scope:'QA', created_at:now},
+    {id:21, session:1, actor:42, scope:'Other', created_at:now},
+    {id:22, session:3, actor:42, scope:'QA', created_at:new Date(+now-15*60000)},
+  ];
+  const db = {dvi_destination_planning_runs:{findFirst: async ({where,orderBy}: {where:{kind:string;scope:string;actor_id:number;request:{path:string;equals:number}};orderBy:{id:string}})=>{
+    assert.deepEqual(orderBy,{id:'desc'});
+    assert.equal(where.kind,'apply-review');
+    assert.equal(where.request.path,'$.staySessionId');
+    return reviews.slice().reverse().find(r=>r.session===where.request.equals &&
+      r.actor===where.actor_id && r.scope===where.scope);
+  }}} as unknown as Prisma.TransactionClient;
+  await assertCurrentStayReview(db,'QA',42,1,18);
+  await assertCurrentStayReview(db,'QA',42,2,19);
+  for(const [session,id] of [[1,17],[3,22],[4,23],[1,21],[1,20]]) {
+    await assert.rejects(assertCurrentStayReview(db,'QA',42,session,id),/replaced or expired/);
+  }
 });

@@ -35,15 +35,31 @@ export function itineraryApprovalEnabled() {
   return localDevelopment || runtimeOrigin() === 'https://staging.dvi.travel';
 }
 
+export function smartAddEnabled() {
+  return itineraryApprovalEnabled() && process.env.ITINERARY_SMART_ADD_ENABLED === 'true';
+}
+
+export function staySmartAddEnabled() {
+  return smartAddEnabled() && process.env.ITINERARY_SMART_STAY_V2_ENABLED === 'true';
+}
+
 export function manualAiFitEnabled() {
   return itineraryApprovalEnabled() || runtimeOrigin() === 'https://dvi.travel';
 }
+
+// Older approval and undo snapshots predate these nullable visit columns. On returned
+// timeline rows, NULL carries the same meaning as an absent pre-migration field.
+const optionalSelectionFields = new Set(['selection_reason', 'selection_source', 'selection_evidence',
+  'selection_run_id', 'optimizer_version', 'selection_score', 'selection_locked']);
 
 export function approvalHash(value: unknown): string {
   const serialized = JSON.stringify(value, (_key, item: unknown) => {
     if (typeof item === 'bigint') return item.toString();
     if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-    return Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)));
+    const entries = Object.entries(item);
+    const fields = 'route_hotspot_ID' in item && 'item_type' in item
+      ? entries.filter(([key, v]) => v !== null || !optionalSelectionFields.has(key)) : entries;
+    return Object.fromEntries(fields.sort(([a], [b]) => a.localeCompare(b)));
   });
   return createHash('sha256').update(serialized).digest('hex');
 }
@@ -63,18 +79,19 @@ export function approvedTimelineHash(rows: TimelineRow[]) {
 }
 
 type AppliedDayView = { routeId: number; date: string; timelineHash: string; roadKm: number;
-  manualFit?: { draftId: number; reviewId: number };
+  manualFit?: { smart?: boolean; draftId: number; reviewId: number };
   opening: { id: number; windows: { start: number; end: number; lastEntry?: number }[] }[] };
 
 export function matchingAppliedDay(applied: AppliedDayView | undefined, date: string | undefined, timeline: TimelineRow[]) {
   return applied && date === applied.date && approvedTimelineHash(timeline) === applied.timelineHash ? applied : null;
 }
 
-export async function loadAppliedItineraryDays(db: Db, quote: string, planId: number) {
+export async function loadAppliedItineraryDays(db: Db, quote: string, planId: number, beforeId?: number) {
   const days = new Map<number, AppliedDayView>();
   const manualOnly = !itineraryApprovalEnabled() && !itineraryAutomaticOptimizationEnabled();
   if (manualOnly && !manualAiFitEnabled()) return days;
-  const rows = await db.dvi_destination_planning_runs.findMany({ where: { scope: quote, kind: { in: ['apply', 'apply-rollback'] } },
+  const rows = await db.dvi_destination_planning_runs.findMany({
+    where: { scope: quote, kind: { in: ['apply', 'apply-rollback'] }, ...(beforeId !== undefined && { id: { lt: beforeId } }) },
     orderBy: { id: 'desc' }, take: 40, select: { id: true, kind: true, result: true, request: true } });
   const restored = new Set<number>();
   for (const row of rows) {
@@ -83,8 +100,9 @@ export async function loadAppliedItineraryDays(db: Db, quote: string, planId: nu
     if (row.kind === 'apply-rollback' && request.applicationId) restored.add(request.applicationId);
     if (row.kind !== 'apply' || restored.has(row.id)) continue;
     if (manualOnly && request.draft?.kind !== 'manual-fit') continue;
-    const manualFit = request.draft?.kind === 'manual-fit' && request.draft.id && request.reviewId
-      ? { draftId: request.draft.id, reviewId: request.reviewId } : undefined;
+    const smart = request.draft?.kind === 'smart-add';
+    const manualFit = (request.draft?.kind === 'manual-fit' || smart) && request.draft?.id && request.reviewId
+      ? { ...(smart && { smart }), draftId: request.draft.id, reviewId: request.reviewId } : undefined;
     for (const day of (row.result as { days?: AppliedDayView[] } | null)?.days ?? []) {
       if (day.timelineHash && !days.has(day.routeId)) days.set(day.routeId, { ...day, manualFit });
     }

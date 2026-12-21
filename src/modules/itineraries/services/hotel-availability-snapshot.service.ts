@@ -75,6 +75,7 @@ import { buildHotelCardQuote } from '../utils/hotel-card-quote.util';
 import { assertTboMultiBatchStay, describeTboBatchRoomPrices, getTboBatchSearchTotal, isFreshTboMultiBatchStay, priceTboMultiBatchStay } from '../../hotels/utils/tbo-multi-batch-stay.util';
 import { allocateTboRouteNightPricing } from '../../hotels/utils/tbo-room-night-pricing';
 import {
+  normalizeAxisRoomsChildSupplement,
   resolveHotelSupplementPricing,
   resolveOfflineHotelPayablePricing,
 } from '../utils/hotel-selection-pricing.util';
@@ -1116,9 +1117,13 @@ export class HotelAvailabilitySnapshotService {
           const route = routeById.get(routeId);
           const routeDate = normalizeAnchorRouteDate(route?.itinerary_route_date) ||
             normalizeAnchorRouteDate(nightlyRates[index]?.date);
-          const nightlyRate = nightlyRates.find((night: any) =>
-            Number(night?.routeId || night?.itineraryRouteId || night?.itinerary_route_id || 0) === routeId,
-          ) || nightlyRates[index] || {};
+          const provider = String(row?.provider || row?.hotel_provider || snapshot?.provider || '').trim().toLowerCase();
+          const nightlyRate = normalizeAxisRoomsChildSupplement(
+            nightlyRates.find((night: any) =>
+              Number(night?.routeId || night?.itineraryRouteId || night?.itinerary_route_id || 0) === routeId,
+            ) || nightlyRates[index] || {},
+            provider,
+          );
           const dayNumber = routeDayById.get(routeId) || index + 1;
           // For mixed-room selections, the persisted parent contains the
           // authoritative aggregate room cost. A nightly supplier rate can
@@ -1158,7 +1163,6 @@ export class HotelAvailabilitySnapshotService {
           const { count: extraBedCount, rate: extraBedRate, amount: extraBedAmount } = extraBed;
           const { count: childWithBedCount, rate: childWithBedRate, amount: childWithBedAmount } = childWithBed;
           const { count: childWithoutBedCount, rate: childWithoutBedRate, amount: childWithoutBedAmount } = childWithoutBed;
-          const provider = String(row?.provider || row?.hotel_provider || snapshot?.provider || '').trim().toLowerCase();
           const tboMapFallbackApplied = (provider === 'tbo' || provider === 'vsr') && (
             row?.tboMapFallbackApplied === true ||
             snapshot?.tboMapFallbackApplied === true ||
@@ -7266,6 +7270,7 @@ export class HotelAvailabilitySnapshotService {
       }
 
       const provider = String(option.provider || 'external').trim().toLowerCase();
+      option = normalizeAxisRoomsChildSupplement(option, provider);
       const roomCount = Math.max(Number(option.roomCount || option.totalNoOfRooms || plan?.preferred_room_count || 1), 1);
       const tboAmountIncludesRooms = provider === 'tbo' && option.amountIncludesRoomCount === true;
       const persistedOptionHotelId = this.persistedHotelId(option);
@@ -7567,8 +7572,11 @@ const vsrPricing =
           // (for example 1,500). Resolve each route's supplement from its
           // matching nightly rate before writing the selection snapshot.
           const routeDate = String(option.date || option.checkInDate || '').slice(0, 10);
-          const matchingNightlyRate = authoritativeNightlyRates.find((night: any) =>
-            String(night?.date || night?.itineraryRouteDate || '').slice(0, 10) === routeDate,
+          const matchingNightlyRate = normalizeAxisRoomsChildSupplement(
+            authoritativeNightlyRates.find((night: any) =>
+              String(night?.date || night?.itineraryRouteDate || '').slice(0, 10) === routeDate,
+            ) || {},
+            provider,
           );
           const readNightlyAmount = (rate: any, ...keys: string[]): number | null => {
             if (!rate || !keys.some((key) => Object.prototype.hasOwnProperty.call(rate, key))) return null;
@@ -7589,7 +7597,10 @@ const vsrPricing =
           );
           if (nightlyExtraBedAmount !== null) extraBedAmount = nightlyExtraBedAmount;
           if (nightlyChildWithBedAmount !== null) childWithBedAmount = nightlyChildWithBedAmount;
-          if (nightlyChildWithoutBedAmount !== null) childWithoutBedAmount = nightlyChildWithoutBedAmount;
+          if (nightlyChildWithoutBedAmount !== null) {
+            childWithoutBedAmount = nightlyChildWithoutBedAmount ||
+              Number(matchingNightlyRate.extraChildAmount || 0);
+          }
           extraBed = resolveHotelSupplementPricing({
             count: extraBed.count,
             rate: extraBed.rate,
@@ -8223,6 +8234,7 @@ const vsrPricing =
     const mixedPricing = this.getMixedRoomPricing(selection, option);
     if (mixedPricing) return mixedPricing;
     const provider = String(option?.provider || option?.hotel_provider || '').trim().toLowerCase();
+    option = normalizeAxisRoomsChildSupplement(option, provider);
     const roomCount = Math.max(Number(option?.roomCount || option?.totalNoOfRooms || selection?.total_no_of_rooms || 1), 1);
     if (provider === 'tbo' || provider === 'vsr') {
       const vsrPricing = await this.priceVsrAvailabilityOption(selection, option, roomCount);
@@ -8343,9 +8355,16 @@ const vsrPricing =
     // VSR allInAmount is the supplier fare before DVI markup, even when the
     // option's scalar total has already been projected. Always price from
     // those room-night lines and apportion the rounded margin across nights.
-    const prices = allocateTboRouteNightPricing(dates.map((date, index) => ({
-      routeId: index + 1, routeDate: date, breakdown, marginPercentage, mealPlanAmount,
-    })));
+    const dateRates = await this.hotelPricingService.resolveHotelMarginRatesByDate(option, dates);
+    const rateFor = (date: string) => {
+      const resolved = dateRates.get(date);
+      return resolved?.configured ? resolved.rate : undefined;
+    };
+    const prices = allocateTboRouteNightPricing(dates.map((date, index) => {
+      const rate = rateFor(date);
+      return { routeId: index + 1, routeDate: date, breakdown, mealPlanAmount,
+        marginPercentage: rate ? rate.percentage * (rate.gstIncluded ? 1 : 1 + rate.gstPercentage / 100) : marginPercentage };
+    }));
     if (!prices) return undefined;
 
     const nightlyRates = [...prices.values()].filter((price) => coveredDates.includes(price.routeDate)).map((price) => ({
@@ -8367,9 +8386,9 @@ const vsrPricing =
         hotelMealPlanCost: mealPlanAmount,
         totalHotelMealPlanCost: mealPlanAmount,
       } : {}),
-      marginPercentage,
+      marginPercentage: rateFor(price.routeDate)?.percentage ?? marginPercentage,
       marginAmount: price.hotelMarginAmount,
-      hotelMarginPercentage: marginPercentage,
+      hotelMarginPercentage: rateFor(price.routeDate)?.percentage ?? marginPercentage,
       hotelMarginAmount: price.hotelMarginAmount,
       sellAmount: price.totalPrice,
       pricingIncludesHotelMargin: true,
@@ -8402,7 +8421,7 @@ const vsrPricing =
         hotelMealPlanCost: mealPlanTotal,
         totalHotelMealPlanCost: mealPlanTotal,
       } : {}),
-      hotelMarginPercentage: marginPercentage,
+      hotelMarginPercentage: firstNight.marginPercentage,
       hotelMarginBaseAmount: this.money(baseTotalPrice + mealPlanTotal),
       hotelMarginAmount,
       hotelMarginTotalAmount: hotelMarginAmount,

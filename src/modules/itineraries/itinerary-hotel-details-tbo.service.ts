@@ -1966,11 +1966,15 @@ matchedHotels: selectedHotelRows.map((hotel: any) => ({
   private async loadHotelMarginContext(
     hotelsByRoute: Map<number, HotelSearchResult[] | null>,
   ): Promise<HotelMarginContext> {
-    const globalSettings = await this.prisma.dvi_global_settings.findFirst({
-      where: { deleted: 0, status: 1 },
-      orderBy: { global_settings_ID: 'asc' },
-      select: { hotel_margin: true },
-    });
+   const globalSettings =
+  await this.prisma.dvi_global_settings.findFirst({
+    where: { deleted: 0, status: 1 },
+    orderBy: { global_settings_ID: 'asc' },
+    select: {
+      hotel_margin: true,
+      dvi_service_margin_config: true,
+    },
+  });
     // The database setting may intentionally be zero while local/staging uses
     // HOTEL_MARGIN as the configured fallback. Resolve it once per recommendation
     // run so every downstream pricing path receives the same margin.

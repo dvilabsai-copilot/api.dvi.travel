@@ -93,12 +93,14 @@ test('ResAvenue continuous search retains its existing guest criteria', async ()
 test('VSR selection adds breakfast to a room-only offer before applying EP visibility', async () => {
   const { service } = setup([]);
   const config = { enabled: true, showEpHotels: false, breakfastRate: 400 };
+  const now = Date.now();
+  const futureDate = (days: number) => new Date(now + days * 86400000).toISOString().slice(0, 10);
   const request = {
     ...stay,
     hotelCode: '6795394',
     routeIds: [20],
-    checkInDate: '2026-12-16',
-    checkOutDate: '2026-12-17',
+    checkInDate: futureDate(2),
+    checkOutDate: futureDate(3),
     requestedMealPlanCode: 'CP',
   };
   const rate = {

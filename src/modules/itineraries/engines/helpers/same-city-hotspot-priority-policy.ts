@@ -40,6 +40,7 @@ export type SameCityPriorityDecision = {
 export type SameCityCandidatePolicyResult<T> = {
   candidates: T[];
   removed: T[];
+  fallback: T[];
   limit: number;
   diagnostics: SameCityPoolDiagnostics;
   capacity: SameCityCapacityAllocation;
@@ -374,6 +375,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
     return {
       candidates,
       removed: [],
+      fallback: [],
       limit: 0,
       capacity: { estimatedCapacity: 0, softTarget: 0, reserveForFutureDays: 0 },
       diagnostics: {
@@ -482,6 +484,7 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
   });
 
   const removed: T[] = [];
+  const fallbackPriorityLimit = toFinitePositiveInt(config.maxPriority, 30);
   const priorityEligible = (candidates || []).filter((candidate) => {
     if (isManual(candidate) || !isLocalCandidate(candidate)) return true;
     const priority = candidatePriority(candidate);
@@ -497,6 +500,10 @@ export function filterSameCityAutomaticCandidates<T extends CandidateLike>({
     // trimming here caused valid lower-priority candidates to disappear.
     candidates: priorityEligible,
     removed,
+    fallback: localAutomaticCandidates.filter(candidate => {
+      const priority = candidatePriority(candidate);
+      return Number.isInteger(priority) && priority > limit && priority <= fallbackPriorityLimit;
+    }),
     limit,
     diagnostics,
     capacity,
@@ -513,6 +520,8 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
   protectedHotspotIds = new Set<number>(),
   routeOnlyHotspotIdsByRoute,
   priorityLimitsByRoute,
+  fallbackHotspotByRoute,
+  verifiedGapHotspotsByRoute,
 }: {
   rows: T[];
   allHotspots: HotspotLike[];
@@ -522,6 +531,8 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
   protectedHotspotIds?: Set<number>;
   routeOnlyHotspotIdsByRoute?: ReadonlyMap<number, ReadonlySet<number>>;
   priorityLimitsByRoute?: ReadonlyMap<number, number>;
+  fallbackHotspotByRoute?: ReadonlyMap<number, number>;
+  verifiedGapHotspotsByRoute?: ReadonlyMap<number, ReadonlySet<number>>;
 }): SameCityPolicyViolation[] {
   if (!config.enabled || config.distributionMode !== "BALANCED") return [];
 
@@ -538,6 +549,7 @@ export function findSameCityPolicyViolations<T extends CandidateLike>({
     const hotspotId = Number(row.hotspot_ID || 0);
     const routeId = Number((row as any).itinerary_route_ID || 0);
     if (!hotspotId || protectedHotspotIds.has(hotspotId)) continue;
+    if (fallbackHotspotByRoute?.get(routeId) === hotspotId || verifiedGapHotspotsByRoute?.get(routeId)?.has(hotspotId)) continue;
     if (Number((row as any).hotspot_plan_own_way || 0) === 1 || Boolean((row as any).isManual)) continue;
 
     const context = contexts.get(routeId);

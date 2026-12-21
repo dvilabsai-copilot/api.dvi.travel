@@ -32,6 +32,7 @@ isDefaultRatePlan?: boolean;
 mealPlan: string;
 nightlyBase: number[];
   nightlyMargin: number[];
+  nightlyMarginPercentage: number[];
   nightlySell: number[];
   nightlyRoomCost: number[];
   nightlyExtraBedCost: number[];
@@ -937,7 +938,7 @@ const bestOffer = (
       extraBedAmount: offer.nightlyExtraBedCost[index],
       childWithBedAmount: offer.nightlyChildWithBedCost[index],
       childWithoutBedAmount: offer.nightlyChildWithoutBedCost[index],
-      marginPercentage: offer.hotelMarginPercentage,
+      marginPercentage: offer.nightlyMarginPercentage[index],
       marginAmount: offer.nightlyMargin[index],
       sellAmount: offer.nightlySell[index],
       mealPlanBreakdown: offer.nightlyMealPlanBreakdown[index],
@@ -1241,7 +1242,7 @@ const bestOffer = (
     adultCount: number,
     childCount: number,
     catalogRows: OfflineCatalogRows,
-    marginPercentage: number,
+    marginRates: Awaited<ReturnType<HotelPricingService['resolveHotelMarginRatesByDate']>>,
     requestedMealPlanCode = '',
     supplementCounts: Partial<SupplementCounts> = {},
   ): OfflineRoomOffer[] {
@@ -1385,7 +1386,10 @@ mealPlanCode: planMealCode,
         const baseAmount = this.hotelPricingService.money(
           nightlyPrice * roomsNeeded + extraBedAmount + childWithBedAmount + childWithoutBedAmount,
         );
-        const breakdown = this.hotelPricingService.marginBreakdown(baseAmount, marginPercentage);
+        const margin = marginRates.get(date)!;
+        const breakdown = margin.configured
+          ? this.hotelPricingService.dateWiseHotelMarginBreakdown(baseAmount, margin.rate)
+          : this.hotelPricingService.marginBreakdown(baseAmount, margin.rate.percentage);
         nightlyBase.push(breakdown.baseAmount);
         nightlyMargin.push(breakdown.marginAmount);
         nightlySell.push(breakdown.sellAmount);
@@ -1419,7 +1423,8 @@ mealPlan: planMealCode,
 nightlyBase,
         nightlyMargin,
         nightlySell,
-        hotelMarginPercentage: marginPercentage,
+        nightlyMarginPercentage: dateList.map(date => marginRates.get(date)!.rate.percentage),
+        hotelMarginPercentage: marginRates.get(dateList[0])?.rate.percentage ?? 0,
         baseTotalPrice: this.hotelPricingService.money(nightlyBase.reduce((sum, amount) => sum + amount, 0)),
         hotelMarginTotalAmount: this.hotelPricingService.money(nightlyMargin.reduce((sum, amount) => sum + amount, 0)),
         totalStayPrice: this.hotelPricingService.money(nightlySell.reduce((sum, amount) => sum + amount, 0)),
@@ -1454,7 +1459,7 @@ nightlyBase,
     adultCount: number,
     childCount: number,
     catalogRows: OfflineCatalogRows,
-    marginPercentage: number,
+    marginRates: Awaited<ReturnType<HotelPricingService['resolveHotelMarginRatesByDate']>>,
     requestedMealPlanCode = '',
     supplementCounts: Partial<SupplementCounts> = {},
   ): OfflineRoomOffer[] {
@@ -1564,7 +1569,10 @@ nightlyBase,
         const childWithoutBedAmount = this.hotelPricingService.money(childWithoutBedRate * counts.childWithoutBedCount);
         const roomCost = this.hotelPricingService.money(baseRate * roomsNeeded);
         const baseAmount = this.hotelPricingService.money(roomCost + extraBedAmount + childWithBedAmount + childWithoutBedAmount);
-        const breakdown = this.hotelPricingService.marginBreakdown(baseAmount, marginPercentage);
+        const margin = marginRates.get(date)!;
+        const breakdown = margin.configured
+          ? this.hotelPricingService.dateWiseHotelMarginBreakdown(baseAmount, margin.rate)
+          : this.hotelPricingService.marginBreakdown(baseAmount, margin.rate.percentage);
         nightlyBase.push(breakdown.baseAmount);
         nightlyMargin.push(breakdown.marginAmount);
         nightlySell.push(breakdown.sellAmount);
@@ -1603,7 +1611,8 @@ nightlyBase,
         nightlyExtraBedCost: nightlyExtraBed,
         nightlyChildWithBedCost: nightlyChildWithBed,
         nightlyChildWithoutBedCost: nightlyChildWithoutBed,
-        hotelMarginPercentage: marginPercentage,
+        nightlyMarginPercentage: dateList.map(date => marginRates.get(date)!.rate.percentage),
+        hotelMarginPercentage: marginRates.get(dateList[0])?.rate.percentage ?? 0,
         baseTotalPrice: this.hotelPricingService.money(nightlyBase.reduce((sum, amount) => sum + amount, 0)),
         hotelMarginTotalAmount: this.hotelPricingService.money(nightlyMargin.reduce((sum, amount) => sum + amount, 0)),
         totalStayPrice: this.hotelPricingService.money(nightlySell.reduce((sum, amount) => sum + amount, 0)),
@@ -1636,7 +1645,7 @@ nightlyBase,
     requestedMealPlanCode = '',
     supplementCounts: Partial<SupplementCounts> = {},
   ): Promise<OfflineRoomOffer[]> {
-    const marginPercentage = await this.hotelPricingService.resolveEffectiveHotelMarginPercentage(hotel);
+    const marginRates = await this.hotelPricingService.resolveHotelMarginRatesByDate(hotel, dateList);
     const rows = catalogRows || await this.loadCatalogRows([hotel], dateList);
 
     // PHP-style offline hotels are priced from the monthly room price book and
@@ -1644,13 +1653,13 @@ nightlyBase,
     // have occupancy rows continue through the canonical fallback below.
     const legacyOffers = this.buildRoomOffersFromLegacyPricebook(
       hotel, dateList, roomCount, adultCount, childCount, rows,
-      marginPercentage, requestedMealPlanCode, supplementCounts,
+      marginRates, requestedMealPlanCode, supplementCounts,
     );
     if (legacyOffers.length > 0) return legacyOffers;
 
     return this.buildRoomOffersFromCatalogRows(
       hotel, dateList, roomCount, adultCount, childCount, rows,
-      marginPercentage, requestedMealPlanCode, supplementCounts,
+      marginRates, requestedMealPlanCode, supplementCounts,
     );
   }
 
@@ -1809,7 +1818,7 @@ if (
 
     const routeNight = selectOfflineRouteNightlyRate(offer, dateList, resolvedRouteDateOnly);
     const routeBaseAmount = routeNight.baseAmount || oneNightRoomBase(offer);
-    const routeMarginAmount = routeNight.marginAmount || Number(offer.nightlyMargin[0] || 0);
+    const routeMarginAmount = routeNight.marginAmount;
     const routeSellAmount = routeNight.sellAmount || Number(offer.nightlySell[0] || 0);
 
     return {
@@ -1842,7 +1851,7 @@ if (
       baseTotalPrice: offer.baseTotalPrice,
       totalRoomCost: routeNight.roomCost,
       hotelMarginBaseAmount: offer.baseTotalPrice,
-      hotelMarginPercentage: offer.hotelMarginPercentage,
+      hotelMarginPercentage: offer.nightlyMarginPercentage[routeNight.index],
       hotelMarginAmount: routeMarginAmount,
       hotelMarginTotalAmount: offer.hotelMarginTotalAmount,
       totalStayPrice: offer.totalStayPrice,

@@ -203,6 +203,15 @@ updateOwnProfile(
     return this.service.listNames();
   }
  /** Full list with all fields (existing) */
+  @UseGuards(JwtAuthGuard)
+  @Get('full/wallet')
+  fullWalletList(@Query() query: ListAgentQueryDto, @Req() req: any) {
+    if (Number(req.user?.roleID ?? req.user?.role ?? 0) !== SystemRole.ADMIN || req.user?.isImpersonating) {
+      throw new ForbiddenException('Only Super Admin can view Agent List wallet balances.');
+    }
+    return this.service.listFull(query, true);
+  }
+
   @Get('full')
   fullList(@Query() query: ListAgentQueryDto) {
     return this.service.listFull(query);

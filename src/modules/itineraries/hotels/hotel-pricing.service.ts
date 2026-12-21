@@ -1,6 +1,14 @@
 // FILE: src/modules/itineraries/services/hotel-pricing.service.ts
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
+import {
+  DEFAULT_SERVICE_MARGIN_CONFIG,
+  validateServiceMarginConfig,
+  resolveServiceMargin,
+  serviceMarginAmounts,
+  serviceDate,
+  type MarginRate,
+} from "../../settings/global-settings/service-margin-config";
 
 type DayCol =
   | "day_1" | "day_2" | "day_3" | "day_4" | "day_5" | "day_6" | "day_7" | "day_8" | "day_9" | "day_10"
@@ -112,6 +120,63 @@ export class HotelPricingService {
 
     const fallbackMargin = Number(process.env.HOTEL_MARGIN ?? 0);
     return Number.isFinite(fallbackMargin) && fallbackMargin > 0 ? fallbackMargin : 0;
+  }
+
+  /** Resolve configured rules once per stay; preserve legacy pricing outside rules. */
+  async resolveHotelMarginRatesByDate(
+    hotel: any,
+    dates: readonly string[],
+    legacyFallback?: MarginRate,
+  ) {
+    const settings = await this.prisma.dvi_global_settings.findFirst({
+      where: { deleted: 0, status: 1 },
+      orderBy: { global_settings_ID: 'asc' },
+      select: { hotel_margin: true, dvi_service_margin_config: true },
+    });
+    const raw = settings?.dvi_service_margin_config;
+    const config = raw == null || raw === ""
+      ? DEFAULT_SERVICE_MARGIN_CONFIG
+      : validateServiceMarginConfig(typeof raw === "string" ? JSON.parse(raw) : raw);
+    const local = Number(hotel?.hotel_margin ?? hotel?.hotelMargin ?? hotel?.marginPercentage ?? 0);
+    const global = Number(settings?.hotel_margin ?? 0);
+    const percentage = Number.isFinite(local) && local > 0 ? local
+      : Number.isFinite(global) && global > 0 ? global
+      : this.getHotelMarginPercentage(hotel);
+    const fallback: MarginRate = legacyFallback ?? { percentage, gstIncluded: false, gstPercentage: 0 };
+    return new Map([...new Set(dates)].map(date => [date, {
+      rate: resolveServiceMargin(config, 'hotel', serviceDate(date), fallback),
+      configured: config.hotelRules.some(rule => rule.fromDate <= serviceDate(date) && serviceDate(date) <= rule.toDate),
+    }] as const));
+  }
+
+  /** Price one billable night from its original supplier base, never a selling price. */
+  async calculateHotelNightPrice(
+    hotel: any,
+    date: string,
+    baseAmount: number,
+    legacyFallback?: MarginRate,
+  ) {
+    const rates = await this.resolveHotelMarginRatesByDate(hotel, [date], legacyFallback);
+    const resolved = rates.get(date);
+    if (!resolved) throw new Error('Missing hotel service-date margin');
+    return {
+      ...this.dateWiseHotelMarginBreakdown(baseAmount, resolved.rate),
+      configured: resolved.configured,
+      gstIncluded: resolved.rate.gstIncluded,
+      gstPercentage: resolved.rate.gstPercentage,
+    };
+  }
+
+  dateWiseHotelMarginBreakdown(baseAmount: number, margin: MarginRate) {
+    const amounts = serviceMarginAmounts(baseAmount, margin);
+    return {
+      baseAmount: amounts.base,
+      marginPercentage: margin.percentage,
+      marginBaseAmount: amounts.marginAmount,
+      marginGstAmount: amounts.marginGstAmount,
+      marginAmount: this.money(amounts.marginAmount + amounts.marginGstAmount),
+      sellAmount: amounts.sellingPrice,
+    };
   }
 
   marginBreakdown(baseAmount: number, marginPercentage: number) {

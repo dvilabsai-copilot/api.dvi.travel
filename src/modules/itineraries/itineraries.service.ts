@@ -10,6 +10,7 @@ import { describeSplitVsrFareUpdates, persistApprovedSplitVsrFares, type SplitVs
 import { TBO_SEARCH_SESSION_VALIDITY_MS } from '../hotels/utils/tbo-search-session';
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../../prisma.service";
+import { HotelPricingService } from "./hotels/hotel-pricing.service";
 import { findDuplicateHotelRecommendationPackage } from "./utils/tbo-recommendation-package-identity.util";
 import { Optional } from "@nestjs/common";
 import { AccountsComponentSyncService } from "../accounts-manager/accounts-component-sync.service";
@@ -106,6 +107,9 @@ import {
 } from "./helpers/manual-fit-here-preview.helper";
 import { createHash, randomUUID } from "crypto";
 import { assertRevisionEditable, publishItineraryRevision } from './services/itinerary-revision.service';
+import type { NightEditRebuild } from './services/elastic-night';
+import { buildNightPriceComparison } from './services/elastic-night-pricing';
+import type { HotelSelectionGroupView } from './utils/hotel-selection-view-state.util';
 import { ItineraryGuideAssignmentService } from './services/itinerary-guide-assignment.service';
 import { ItineraryGuideAssignmentWriteService, SaveGuideAssignmentPayload } from './services/itinerary-guide-assignment-write.service';
 import { ItineraryConfirmedGuideAssignmentService } from './services/itinerary-confirmed-guide-assignment.service';
@@ -141,6 +145,7 @@ import { ItineraryVehicleBuildService } from './services/itinerary-vehicle-build
 import { VehicleUpgradePricingService } from '../itinerary-dropdowns/vehicle-upgrade-pricing.service';
 import {
   getHotelAvailabilityResetReason,
+  type HotelGeneration,
   ItineraryPlanPersistenceService,
 } from './services/itinerary-plan-persistence.service';
 import { TransportEarlyArrivalValidationService } from './validation/transport-early-arrival-validation.service';
@@ -1648,6 +1653,69 @@ private getGuideSlotLabel(slotId: number): string {
       );
   }
 
+  private rebuildEditedHotels(quoteId: string, actor: number) {
+    return this.hotelAvailabilitySnapshotService.resetAndPersist(quoteId, actor);
+  }
+
+  extraNightEditRebuild(actor: number): NightEditRebuild {
+    return {
+      freeze: async quoteId => {
+        const [details, hotels] = await Promise.all([
+          this.itineraryDetails.getItineraryDetails(quoteId),
+          this.hotelAvailabilitySnapshotService.readPersisted(quoteId, { page: 1, pageSize: 0 }),
+        ]);
+        return {
+          overallCost: details.overallCost, costBreakdown: JSON.parse(JSON.stringify(details.costBreakdown)),
+          hotels: JSON.parse(JSON.stringify(hotels)),
+        };
+      },
+      rebuild: async (child, hotelsRequired) => {
+        if (!hotelsRequired) return { searchRunId: null };
+        const result = await this.rebuildEditedHotels(child.quoteId, actor);
+        const groups = result.response.hotelSelectionState ?? [];
+        const pricedGroups = groups.filter(group => group.selectionStatus === 'SELECTED' && Number(group.totalAmount) > 0)
+          .map(group => group.groupType);
+        if (!pricedGroups.length) {
+          const missingDates = groups.map(group => group.routes
+            .filter(route => route.selectionStatus !== 'SELECTED').map(route => route.routeDate).filter(Boolean))
+            .filter(dates => dates.length).sort((a, b) => a.length - b.length)[0];
+          throw new ConflictException(missingDates
+            ? `No complete hotel rate was available for the revised stay. The closest hotel option was missing ${missingDates.join(', ')}.`
+            : 'Edit returned no priced hotel options for the revised stay.');
+        }
+        return { searchRunId: result.searchRunId, pricedGroups };
+      },
+      price: async (child, hotelsRequired) => {
+        const details = await this.itineraryDetails.getItineraryDetails(child.quoteId);
+        if (hotelsRequired && !(Number(details.costBreakdown.totalHotelAmount) > 0)) {
+          throw new ConflictException('Edit selected hotels, but the revised quote has no verified hotel charge.');
+        }
+        return Number(details.overallCost).toFixed(2);
+      },
+      compare: async (parentId, child, routePlan, beforeGroupType) => {
+        try {
+          const [parent, revised, hotels] = await Promise.all([
+            this.prisma.dvi_itinerary_quote_revision.findUnique({ where: { plan_id: parentId },
+              select: { frozen_cost_breakdown: true, frozen_hotels: true } }),
+            this.itineraryDetails.getItineraryDetails(child.quoteId),
+            this.hotelAvailabilitySnapshotService.readPersisted(child.quoteId, { page: 1, pageSize: 0 }),
+          ]);
+          const savedHotels = parent?.frozen_hotels as { hotelSelectionState?: HotelSelectionGroupView[] } | null;
+          return buildNightPriceComparison(routePlan,
+            parent?.frozen_cost_breakdown as Parameters<typeof buildNightPriceComparison>[1],
+            revised.costBreakdown, savedHotels?.hotelSelectionState ?? [],
+            hotels.hotelSelectionState?.find(group => group.groupType === revised.selectedHotelGroupType),
+            beforeGroupType);
+        } catch (error) {
+          console.warn('[OPTION_3_PRICE_COMPARISON_UNAVAILABLE]', {
+            planId: child.planId, error: error instanceof Error ? error.name : 'ReadError',
+          });
+          return undefined;
+        }
+      },
+    };
+  }
+
   async createPlan(
     dto: CreateItineraryDto,
     req: any,
@@ -1708,6 +1776,7 @@ if (isNewPlan && continueFromPlanId > 0) {
   }
 }
 
+const hotelGeneration: HotelGeneration = {};
 const result =
   await this.planPersistenceService.createPlan(
     dto,
@@ -1731,7 +1800,36 @@ const result =
         hotels: JSON.parse(JSON.stringify(hotels)),
       };
     },
+    hotelGeneration,
   );
+
+  let finalizing = false;
+  const finishGeneration = async () => {
+    if (!hotelGeneration.finish) return;
+    finalizing = true;
+    try {
+      const { strategy, changed, fallback } = await hotelGeneration.finish();
+      result.generationStrategy = strategy;
+      if (fallback) {
+        Object.assign(result, { generationFallback: fallback });
+        result.itineraryReviewWarnings.push(fallback.message);
+      }
+      if (changed) await this.forceRebuildVehiclePricingAfterHotspotChange(result.planId);
+    } catch (error) {
+      if (error instanceof ConflictException) throw error;
+      console.error('Itinerary finalization failed', { planId: result.planId, message: (error as Error)?.message });
+      throw new UnprocessableEntityException({
+        message: 'The draft was saved. Review the itinerary and vehicle pricing before confirming.',
+        planId: result.planId, quoteId: result.quoteId, creationStatus: 'PARTIAL', code: 'ITINERARY_FINALIZATION_FAILED',
+      });
+    }
+    try {
+      if (!hotelGeneration.skipTemplate) await this.planPersistenceService.saveReusableTemplate({ planId: result.planId }, Number(req.user.userId));
+    } catch {
+      console.warn('Could not save the optimized itinerary template', { planId: result.planId });
+    }
+    finalizing = false;
+  };
 
 if (
   isNewPlan &&
@@ -1801,6 +1899,7 @@ timingStepStartedAt =
         });
       }
 
+      await finishGeneration();
       this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'create-plan-complete-no-hotel-stay',
@@ -1826,11 +1925,12 @@ timingStepStartedAt =
               String(result.quoteId), 'CREATE', Number(req?.user?.userId || 0),
               false, false, new Set(houseboatPreferenceRouteIds),
             )
-          : await this.hotelAvailabilitySnapshotService.resetAndPersist(
+          : await this.rebuildEditedHotels(
               String(result.quoteId), Number(req?.user?.userId || 0),
             );
         await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
-        await this.reconcileAirportPickupAfterSave(result);
+        await this.reconcileAirportPickupAfterSave(result, hotelGeneration.pickupGuard);
+        await finishGeneration();
         if (result.revisionCreated) {
           const details = await this.itineraryDetails.getItineraryDetails(String(result.quoteId));
           await publishItineraryRevision(this.prisma, result.planId, hotelSearch.searchRunId, String(details.overallCost));
@@ -1864,7 +1964,7 @@ timingStepStartedAt =
             code: 'ITINERARY_REVISION_HOTEL_SEARCH_FAILED',
           });
         }
-        if (error instanceof AirportPricingFailure) throw error;
+        if (error instanceof AirportPricingFailure || finalizing) throw error;
         // The itinerary transaction is already committed. Return the same
         // recoverable partial-save contract used by initial itinerary create,
         // so the UI opens the saved itinerary and can explicitly retry hotel
@@ -1910,6 +2010,7 @@ timingStepStartedAt =
 
     if (!isNewPlan || !hotelsRequired || !hasHotelNights || !result?.quoteId) {
       await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
+      await finishGeneration();
       this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'create-plan-complete-no-hotel-search',
@@ -1930,7 +2031,8 @@ timingStepStartedAt =
         Number(req?.user?.userId || 0),
       );
       await this.reconcileHouseboatTimelineAfterSave(Number(result.planId), houseboatPreferenceRouteIds, Number(req?.user?.userId || 1));
-      await this.reconcileAirportPickupAfterSave(result);
+      await this.reconcileAirportPickupAfterSave(result, hotelGeneration.pickupGuard);
+      await finishGeneration();
       timingStepStartedAt = this.logItineraryApiTiming({
         api: 'save_basic_info',
         step: 'hotel-availability-reset',
@@ -1964,7 +2066,7 @@ timingStepStartedAt =
         },
       };
     } catch (error) {
-      if (error instanceof AirportPricingFailure) throw error;
+      if (error instanceof AirportPricingFailure || finalizing) throw error;
       throw new UnprocessableEntityException({
         message: 'Itinerary saved, but the initial hotel availability search failed. Open the saved itinerary to retry automatically.',
         planId: result.planId,
@@ -1981,10 +2083,10 @@ timingStepStartedAt =
 
   private async reconcileAirportPickupAfterSave(result: {
     planId: number; quoteId?: string; airportPickupWarnings?: string[]; itineraryReviewWarnings?: string[];
-  }) {
+  }, guard?: HotelGeneration['pickupGuard']) {
     if (result.airportPickupWarnings?.length !== 1) return;
     const routeId = await retryAirportPickupAfterHotelSelection(
-      this.prisma, this.hotspotEngine, result.planId, result.airportPickupWarnings[0],
+      this.prisma, this.hotspotEngine, result.planId, result.airportPickupWarnings[0], guard,
     );
     if (!routeId) return;
     result.airportPickupWarnings = undefined;
@@ -3621,6 +3723,21 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       selectedByRoute.push({ ...pricedSelected, itineraryRouteId: routeId, routeId, date: routeDate });
     }
 
+    // Resolve the active date rule before preview and persistence of VSR nights.
+    const dateWiseVsrRates = provider === 'tbo'
+      ? await new HotelPricingService(this.prisma).resolveHotelMarginRatesByDate(
+          {}, selectedByRoute.map(row => String(row.date).slice(0, 10)),
+        )
+      : undefined;
+    const vsrRule = (row: any) => {
+      const resolved = dateWiseVsrRates?.get(String(row.date).slice(0, 10));
+      return resolved?.configured ? resolved.rate : undefined;
+    };
+    const vsrAllocationPercentage = (row: any, fallback: number) => {
+      const rate = vsrRule(row);
+      return rate ? rate.percentage * (rate.gstIncluded ? 1 : 1 + rate.gstPercentage / 100) : fallback;
+    };
+
     if (stay.nights > 1 && provider !== 'offline' && !resetTboCandidates) {
       // HOTEL intent has no explicit rate-option anchor. Use the freshly
       // selected supplier option for continuity validation; otherwise the
@@ -3700,10 +3817,8 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
             routeDate: String(selection.date || '').slice(0, 10),
             breakdown: selection.tboRoomNightBreakdown,
             mealPlanAmount: selection.tboMapFallbackApplied ? Number(selection.tboMapFallbackDinnerPerNight || 0) : 0,
-            marginPercentage: Math.max(
-              Number(selection.hotelMarginPercentage ?? selection.marginPercentage ?? previewMarginPercentage),
-              0,
-            ),
+            marginPercentage: vsrAllocationPercentage(selection, Math.max(
+              Number(selection.hotelMarginPercentage ?? selection.marginPercentage ?? previewMarginPercentage), 0)),
           })))
         : undefined;
       return {
@@ -3726,11 +3841,11 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
           const isBaseRate =
             selection.amountIncludesHotelMargin !== true &&
             selection.pricingIncludesHotelMargin !== true;
-          const selectionMarginPercentage = Number(
+          const selectionMarginPercentage = vsrRule(selection)?.percentage ?? (Number(
             selection.hotelMarginPercentage ?? selection.marginPercentage ?? 0,
           ) > 0
             ? Number(selection.hotelMarginPercentage ?? selection.marginPercentage)
-            : previewMarginPercentage;
+            : previewMarginPercentage);
           const payablePricePerNight = routeTboPricing?.totalPrice ?? (isBaseRate && rawPricePerNight > 0
             ? Number((rawPricePerNight * (1 + selectionMarginPercentage / 100)).toFixed(2))
             : rawPricePerNight);
@@ -3839,8 +3954,8 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
           routeDate: String(selection.date || '').slice(0, 10),
           breakdown: selection.tboRoomNightBreakdown,
           mealPlanAmount: selection.tboMapFallbackApplied ? Number(selection.tboMapFallbackDinnerPerNight || 0) : 0,
-          marginPercentage: Math.max(Number(selection.hotelMarginPercentage ||
-            (allocateTboStayMargin ? configuredHotelMargin : 0)), 0),
+          marginPercentage: vsrAllocationPercentage(selection, Math.max(Number(selection.hotelMarginPercentage ||
+            (allocateTboStayMargin ? configuredHotelMargin : 0)), 0)),
         })))
       : undefined;
 
@@ -3854,7 +3969,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       const routeTboPricing = selectedProvider === 'tbo'
         ? tboNightPricingByRoute?.get(Number(selected.routeId))
         : undefined;
-      const preserveAllocatedTboNightPricing = Boolean(routeTboPricing && allocateTboStayMargin);
+      const preserveAllocatedTboNightPricing = Boolean(routeTboPricing && (allocateTboStayMargin || vsrRule(selected)));
       const requestedBasePricePerNight = Number(data.basePricePerNight ?? data.base_price_per_night ?? 0);
       const requestedPayablePricePerNight = Number(data.pricePerNight ?? data.price_per_night ?? 0);
       const routeNight = Array.isArray(selected.nightlyRates)
@@ -3878,7 +3993,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
           ? requestedBasePricePerNight
           : selected.baseTotalPrice ?? 0),
       );
-      const hotelMarginPercentage = Number(
+      const hotelMarginPercentage = vsrRule(selected)?.percentage ?? Number(
         routeScopedOffline?.marginPercentage ??
         (preserveAllocatedTboNightPricing
           ? selected.hotelMarginPercentage || configuredHotelMargin
@@ -3931,7 +4046,7 @@ const anchorRoom = String(anchorOption?.roomType || anchorOption?.roomTypeName |
       // margin percentage/amount. Normalize the payload before persistence so
       // the database and read-after-write response satisfy base + margin =
       // payable for every route night.
-      if (selectedProvider === 'tbo' && hotelMarginPercentage > 0 && totalPrice > 0 &&
+      if (selectedProvider === 'tbo' && !preserveAllocatedTboNightPricing && hotelMarginPercentage > 0 && totalPrice > 0 &&
         Math.abs((baseTotalPrice + hotelMarginAmount) - totalPrice) > 0.01) {
         baseTotalPrice = Number((totalPrice / (1 + hotelMarginPercentage / 100)).toFixed(2));
         basePricePerNight = Number((baseTotalPrice / Math.max(Number(data.roomCount || selected.roomCount || 1), 1)).toFixed(2));

@@ -1,4 +1,5 @@
 import { Injectable, Logger, BadRequestException } from "@nestjs/common";
+import { SameCityOptimizerMoveRejectedError } from "./same-city-optimizer-move-rejected.error";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../../../prisma.service";
 import { HotspotEngineService } from "../engines/hotspot-engine.service";
@@ -853,10 +854,11 @@ export class SameCityCrossDayOptimizerService {
 
       for (const move of proposedMoves) {
         const targetRows = rowsByRouteAfterRebuild.get(move.toRouteId) || [];
-        const alreadyPresent = targetRows.some((row) => Number(row.hotspot_ID || 0) === Number(move.hotspotId || 0));
+        const alreadyPresent = targetRows.some((row) => Number(row.item_type || 0) === 4 && Number(row.hotspot_ID || 0) === Number(move.hotspotId || 0));
         if (alreadyPresent) continue;
 
         const sourceSeedRow = (refreshedSourceRows as RouteHotspotRecord[]).find((row) =>
+          Number(row.item_type || 0) === 4 &&
           Number(row.itinerary_route_ID || 0) === Number(move.fromRouteId || 0) &&
           Number(row.hotspot_ID || 0) === Number(move.hotspotId || 0),
         );
@@ -866,7 +868,8 @@ export class SameCityCrossDayOptimizerService {
           );
         }
 
-        throw new Error(
+        // Reject the optional move inside the transaction so the entire optimizer rebuild rolls back.
+        throw new SameCityOptimizerMoveRejectedError(
           `[SameCityCrossDayOptimizer] rebuilt target route ${move.toRouteId} did not materialize hotspot ${move.hotspotId} after moving from route ${move.fromRouteId}`,
         );
       }

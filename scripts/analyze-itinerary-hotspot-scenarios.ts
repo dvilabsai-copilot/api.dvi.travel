@@ -147,7 +147,7 @@ function canonicalCityKey(name: string): string {
   return normalizeCityName(raw);
 }
 
-function hotspotLocationMatchesCity(
+export function hotspotLocationMatchesCity(
   hotspotLocation: string | null | undefined,
   targetCity: string | null | undefined,
 ): boolean {
@@ -708,6 +708,7 @@ export function buildCandidateMap(
   allHotspots: HotspotMaster[],
   storedLocation: any | null,
   previouslySelectedAutoIds: Set<number> = new Set<number>(),
+  explicitManualHotspotId?: number,
 ): {
   candidateMap: Map<number, CandidateRecord>;
   mergedCandidates: CandidateRecord[];
@@ -772,7 +773,8 @@ export function buildCandidateMap(
     if (hotspotId <= 0) continue;
 
     const isManual = manualIds.has(hotspotId);
-    if (excludedIds.has(hotspotId) && !isManual) continue;
+    // A manual fit may reconsider only the explicitly requested deleted hotspot.
+    if (excludedIds.has(hotspotId) && !isManual && hotspotId !== explicitManualHotspotId) continue;
 
     const candidate = ensureCandidate(hotspot);
     const sourceMatch =

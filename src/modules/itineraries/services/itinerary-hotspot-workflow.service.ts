@@ -1,3 +1,4 @@
+import { reviewedSightseeingVenue, learnVenueNames } from './sightseeing-venue-identity';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
 import { HotspotEngineService } from '../engines/hotspot-engine.service';
@@ -201,6 +202,7 @@ const isTransportOnly =
       hotspot_name: true,
       hotspot_adult_entry_cost: true,
       hotspot_description: true,
+      hotspot_disclaimer: true,
       hotspot_duration: true,
       hotspot_location: true,
       hotspot_to_location: true,
@@ -503,6 +505,7 @@ const cityContext = isViaCityHotspot
           priority: normPriority(h.hotspot_priority),
           amount: h.hotspot_adult_entry_cost || 0,
           description: h.hotspot_description || "",
+          disclaimer: h.hotspot_disclaimer ?? null,
           timeSpend: h.hotspot_duration ? new Date(h.hotspot_duration).getUTCHours() : 0,
           durationMinutes: hotspotDurationToMinutes(h.hotspot_duration),
           locationMap: h.hotspot_location || null,
@@ -550,7 +553,16 @@ const cityContext = isViaCityHotspot
     };
  console.log('[AVAILABLE_HOTSPOTS_DEBUG]', JSON.stringify(debugPayload));
 
-    return response;
+    // A reviewed entrance may already be on the timeline under a different ID.
+    const names = await learnVenueNames(this.prisma, response.map((r:any)=>r.id));
+    const chosen = new Map<number, typeof response[number]>();
+    for (const row of response) {
+      const key = reviewedSightseeingVenue(row.id) ?? row.id;
+      const previous = chosen.get(key);
+      const priority = (r:typeof row) => r.routeHotspotId ? 3 : r.alreadyAdded ? 2 : r.id===key ? 1 : 0;
+      if (!previous || priority(row)>priority(previous)) chosen.set(key,{...row,name:names(row.id,row.name)});
+    }
+    return [...chosen.values()];
   }
 
  // Backward-compatible wrapper: anchor payload is accepted for older callers.

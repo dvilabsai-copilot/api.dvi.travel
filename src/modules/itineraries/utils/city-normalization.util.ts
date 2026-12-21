@@ -123,6 +123,14 @@ function normalizeAliasKey(value: string): string {
   return value.replace(/\s+/g, '').trim();
 }
 
+/** Canonical name for an already identified city label, without stripping facility names. */
+export function normalizeCityAlias(value?: string | null): string {
+  const label = String(value ?? '').normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ');
+  const aliasKey = normalizeAliasKey(label);
+  if (Object.prototype.hasOwnProperty.call(LOCATION_ALIAS_MAP, aliasKey) || aliasKey.endsWith('airport')) return '';
+  return Object.prototype.hasOwnProperty.call(CITY_ALIAS_MAP, aliasKey) ? CITY_ALIAS_MAP[aliasKey] : label;
+}
+
 export function normalizeCityName(value?: string | null): string {
   if (!value) return '';
 

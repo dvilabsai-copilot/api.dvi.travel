@@ -1,0 +1,68 @@
+{
+  "version": 3,
+  "catalogue": {
+    "physicalVenueCount": 20,
+    "scheduled": [
+      4,
+      8,
+      12
+    ],
+    "remaining": [
+      16,
+      12,
+      8
+    ]
+  },
+  "orderedDraft": {
+    "id": "fixture-draft",
+    "version": 2,
+    "stateHash": "fixture-hash",
+    "requests": [
+      {
+        "venueId": 71,
+        "sequence": 1
+      },
+      {
+        "venueId": 16,
+        "sequence": 2
+      }
+    ],
+    "preference": "neutral",
+    "declined": []
+  },
+  "options": {
+    "full": [
+      71,
+      16
+    ],
+    "partial": [
+      16
+    ],
+    "fifoRemoved": [
+      71
+    ],
+    "earlyStart": {
+      "routeId": 22,
+      "oldStart": 540,
+      "newStart": 450,
+      "oldArrival": 1080,
+      "newArrival": 1125,
+      "required": [
+        "EARLY_START",
+        "LATE_RETURN"
+      ]
+    }
+  },
+  "statuses": {
+    "invalidInput": 400,
+    "unauthorized": 403,
+    "staleVersion": 409,
+    "throttled": 429,
+    "disabled": 404
+  },
+  "coverage": [
+    "complete",
+    "limited",
+    "missing_data"
+  ]
+}

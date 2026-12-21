@@ -2,6 +2,10 @@
 // Helper functions to match PHP vehicle calculation logic
 
 import { PrismaClient } from '@prisma/client';
+import { allocateExplicitLocalFare, calculateExplicitOneWayFare, isLocalPackage, resolveExplicitLocalRate, resolveExplicitOneWayRate } from '../transport-booking-pricing';
+
+/** A candidate without an explicit configured rate must not become a payable quote. */
+export class ExplicitTransportPricingError extends Error {}
 import {
   buildCityLookupCandidates,
   normalizeCityName,
@@ -309,6 +313,10 @@ export interface VehicleCalculationContext {
   early_morning_charges: number;
   evening_charges: number;
   force_local_trip?: boolean;
+  transport_trip_type?: import('../transport-trip-type').TransportTripType;
+  transport_local_package_hours?: number | null;
+  transport_local_package_km?: number | null;
+  explicitLocalDailyUsage?: Map<string, { hours: number; km: number }>;
   draftQuote?: boolean;
   buildCache?: VehicleCalcRunCache;
 }
@@ -2451,6 +2459,38 @@ export function calculateDropDistance(
  * Main function to calculate complete route vehicle details
  * Mirrors PHP logic from ajax_latest_itineary_manage_vehicle_details.php lines 400-1700
  */
+async function calculateExplicitTransferRoute(ctx: VehicleCalculationContext, route: RouteData, routeCount: number, totalRoutes: number): Promise<RouteCalculationResult> {
+  const { prisma, vendor_id, vendor_branch_id, vendor_vehicle_type_ID, vehicle_type_id, itinerary_plan_ID, buildCache } = ctx;
+  if (routeCount !== 1 || totalRoutes !== 1 || route.vehicle_usage === 'STANDBY') throw new ExplicitTransportPricingError('One Way requires a single active pickup-to-drop route.');
+  const via = await prisma.dvi_itinerary_via_route_details.findMany({where:{itinerary_plan_ID, itinerary_route_ID:route.itinerary_route_ID, status:1, deleted:0},select:{itinerary_via_location_name:true}});
+  if (via.length) throw new ExplicitTransportPricingError('One Way requires a direct route without via stops.');
+  const from = await getStoredLocationCity(prisma, route.location_name, buildCache);
+  const to = await getStoredLocationCity(prisma, route.next_visiting_location, buildCache);
+  const pickup = await resolveCityRecordByName(prisma, from);
+  const drop = await resolveCityRecordByName(prisma, to);
+  const master = await prisma.dvi_stored_locations.findFirst({where:{source_location:route.location_name,destination_location:route.next_visiting_location,status:1,deleted:0},orderBy:{location_ID:'desc'},select:{distance:true,duration:true}});
+  const distance = Number(master?.distance);
+  const duration = parseStoredDurationToHms(master?.duration);
+  if (!pickup || !drop || pickup.id === drop.id || !Number.isFinite(distance) || distance <= 0 || parseHmsToSeconds(duration) <= 0) throw new ExplicitTransportPricingError('One Way requires verified different cities and a positive direct route distance and duration.');
+  const serviceDate = new Date(route.itinerary_route_date).toISOString().slice(0,10);
+  let fare: ReturnType<typeof calculateExplicitOneWayFare>;
+  try {
+    const rate = await resolveExplicitOneWayRate(prisma,{vendorId:vendor_id,branchId:vendor_branch_id,vendorVehicleTypeId:vendor_vehicle_type_ID,date:serviceDate},pickup.id,drop.id);
+    fare = calculateExplicitOneWayFare(rate.fixedFare,distance);
+  } catch(error) { throw new ExplicitTransportPricingError(error instanceof Error ? error.message : 'One Way rate unavailable.'); }
+  const toll = await calculateRouteTollCharges(prisma,vehicle_type_id,route.location_name,route.next_visiting_location,[]);
+  const permit = ctx.draftQuote ? 0 : await calculatePermitCharges(prisma,itinerary_plan_ID,route.itinerary_route_ID,vendor_id,vendor_vehicle_type_ID,vendor_branch_id,buildCache);
+  // Fixed rental includes vendor operating/repositioning costs. Existing toll, permit, GST and margin remain separate.
+  return { travel_type:2,time_limit_id:0,kms_limit_id:0,
+    TOTAL_RUNNING_KM:fare.passengerKm.toFixed(2),TOTAL_TRAVELLING_TIME:duration,
+    SIGHT_SEEING_TRAVELLING_KM:'0.00',SIGHT_SEEING_TRAVELLING_TIME:'00:00:00',
+    TOTAL_PICKUP_KM:'0.00',TOTAL_PICKUP_DURATION:'00:00:00',TOTAL_DROP_KM:'0.00',TOTAL_DROP_DURATION:'00:00:00',
+    TOTAL_KM:fare.passengerKm.toFixed(2),TOTAL_TIME:duration,vehicle_cost_for_the_day:fare.rentalFare,
+    VEHICLE_TOLL_CHARGE:toll.total,VEHICLE_PARKING_CHARGE:0,TOTAL_DRIVER_CHARGES:0,permit_charges:permit,
+    morning_extra_time:0,evening_extra_time:0,DRIVER_MORINING_CHARGES:0,VENDOR_VEHICLE_MORNING_CHARGES:0,DRIVER_EVEINING_CHARGES:0,VENDOR_VEHICLE_EVENING_CHARGES:0,
+    TOTAL_VEHICLE_AMOUNT:fare.rentalFare+toll.total+permit,TOTAL_LOCAL_EXTRA_KM:0,TOTAL_LOCAL_EXTRA_KM_CHARGES:0,TOTAL_ALLOWED_LOCAL_KM:0,TOTAL_ALLOWED_OUTSTATION_KM:0,TOTAL_LOCAL_EXTRA_HOURS:0,TOTAL_LOCAL_EXTRA_HOUR_CHARGES:0,TOLL_BREAKUP:toll.breakup };
+}
+
 export async function calculateRouteVehicleDetails(
   ctx: VehicleCalculationContext,
   route: RouteData,
@@ -2460,6 +2500,7 @@ export async function calculateRouteVehicleDetails(
   isLastRouteOfDay: boolean = false,
   isFirstRouteOfDay: boolean = false
 ): Promise<RouteCalculationResult> {
+  if (ctx.transport_trip_type === 'transfer') return calculateExplicitTransferRoute(ctx, route, route_count, total_routes);
   const { prisma, itinerary_plan_ID, vehicle_type_id, vendor_id, vendor_vehicle_type_ID, vendor_branch_id } = ctx;
   const cache = ctx.buildCache;
   const noVehicle = route.vehicle_usage === 'STANDBY';
@@ -2503,7 +2544,15 @@ export async function calculateRouteVehicleDetails(
   );
 
  // Determine travel type (LOCAL=1 or OUTSTATION=2)
-  const travel_type = determineTravelType(
+  const explicitLocal = ctx.transport_trip_type === 'local';
+  if (explicitLocal) {
+    const city = normalizeCityToken(sourceCity);
+    if (noVehicle || !city || city !== normalizeCityToken(destCity) || city !== normalizeCityToken(ctx.vehicle_origin_city)) throw new ExplicitTransportPricingError('Local requires same-city routes and a vehicle based in that city.');
+    for (const viaName of viaRouteNames) {
+      if (normalizeCityToken(await getStoredLocationCity(prisma, viaName, cache)) !== city) throw new ExplicitTransportPricingError('Local via stop is outside the booking city or cannot be verified.');
+    }
+  }
+  const travel_type = explicitLocal ? 1 : determineTravelType(
     route_count,
     total_routes,
     sourceCity,
@@ -2537,22 +2586,6 @@ export async function calculateRouteVehicleDetails(
   let TOTAL_PICKUP_DURATION: string | null = null;
   let TOTAL_DROP_KM = '0';
   let TOTAL_DROP_DURATION: string | null = null;
-  let vehicle_cost_for_the_day = 0;
-  let time_limit_id = 0;
-  let kms_limit_id = 0;
-  let TOTAL_LOCAL_EXTRA_KM = 0;
-  let TOTAL_LOCAL_EXTRA_KM_CHARGES = 0;
-  let TOTAL_LOCAL_EXTRA_HOURS = 0;
-  let TOTAL_LOCAL_EXTRA_HOUR_CHARGES = 0;
-  let TOTAL_ALLOWED_LOCAL_KM = 0;
-  let TOTAL_ALLOWED_OUTSTATION_KM = 0;
-  let chargeable_time_limit_id: number | undefined;
-  let chargeable_slab_title: string | undefined;
-  let chargeable_slab_hours_limit = 0;
-  let chargeable_slab_km_limit = 0;
-  let slab_upgraded = false;
-  let original_slab_title: string | undefined;
-
   const hotspotMetrics = await getRouteHotspotMetrics(
     prisma,
     itinerary_plan_ID,
@@ -3091,11 +3124,6 @@ suppressSyntheticLocalPickup = shouldSuppressSyntheticLocalPickup({
   TOTAL_RUNNING_KM = String(effectiveRunningKm.toFixed(2));
   SIGHT_SEEING_TRAVELLING_KM = String(effectiveSightseeingKm.toFixed(2));
   SIGHT_SEEING_TRAVELLING_TIME = secondsToHms(effectiveSightseeingTimeSeconds);
-  const hasActualSightseeingOnEdgeRoute =
-    travel_type === 1 &&
-    isItineraryEdgeTransferRoute &&
-    toNum(SIGHT_SEEING_TRAVELLING_KM) > 0;
-
 // Total KM includes pickup + running + sightseeing + drop.
 const totalKmNum =
   toNum(TOTAL_PICKUP_KM) +
@@ -3211,7 +3239,7 @@ if (debugInsert) {
 
  // Duty time should use pickup + timed route/hotspot usage + drop.
   let routeServiceHours = totalRouteSeconds / 3600;
-  if ((travel_type !== 1 || noVehicle) && route.route_start_time && route.route_end_time) {
+  if ((travel_type !== 1 || noVehicle || explicitLocal) && route.route_start_time && route.route_end_time) {
     const parseTimeToSeconds = (value: any): number | null => {
       if (!value) return null;
       if (value instanceof Date) {
@@ -3275,6 +3303,59 @@ if (debugInsert) {
   );
   const permit_charges = permitCharges;
 
+  return priceRouteVehicleUsage(ctx, route, route_count, total_routes, {
+    travel_type, routeServiceHours, TOTAL_RUNNING_KM, TOTAL_TRAVELLING_TIME, SIGHT_SEEING_TRAVELLING_KM,
+    SIGHT_SEEING_TRAVELLING_TIME, TOTAL_PICKUP_KM, TOTAL_PICKUP_DURATION, TOTAL_DROP_KM, TOTAL_DROP_DURATION,
+    TOTAL_KM, TOTAL_TIME, VEHICLE_TOLL_CHARGE, VEHICLE_PARKING_CHARGE, permit_charges, tollBreakup, PICKUP_DEBUG: pickupDebug,
+  });
+}
+
+export type VehicleTariffContext = Pick<VehicleCalculationContext,
+  'prisma' | 'itinerary_plan_ID' | 'vehicle_type_id' | 'vendor_id' | 'vendor_vehicle_type_ID' | 'vendor_branch_id' |
+  'extra_km_charge' | 'extra_hour_charge' | 'selected_time_limit_id' | 'get_kms_limit' | 'driver_batta' | 'food_cost' |
+  'accomodation_cost' | 'extra_cost' | 'driver_early_morning_charges' | 'driver_evening_charges' |
+  'early_morning_charges' | 'evening_charges' | 'transport_trip_type' | 'transport_local_package_hours' |
+  'transport_local_package_km' | 'explicitLocalDailyUsage' | 'draftQuote'
+>;
+
+type VehicleTariffUsage = Pick<RouteCalculationResult,
+  'travel_type' | 'TOTAL_RUNNING_KM' | 'TOTAL_TRAVELLING_TIME' | 'SIGHT_SEEING_TRAVELLING_KM' |
+  'SIGHT_SEEING_TRAVELLING_TIME' | 'TOTAL_PICKUP_KM' | 'TOTAL_PICKUP_DURATION' | 'TOTAL_DROP_KM' |
+  'TOTAL_DROP_DURATION' | 'TOTAL_KM' | 'TOTAL_TIME' | 'VEHICLE_TOLL_CHARGE' | 'VEHICLE_PARKING_CHARGE' |
+  'permit_charges' | 'PICKUP_DEBUG'
+> & { routeServiceHours: number; tollBreakup: RouteCalculationResult['TOLL_BREAKUP'] };
+
+/** Price measured service usage without regenerating fleet eligibility or querying routing providers. */
+export async function priceRouteVehicleUsage(
+  ctx: VehicleTariffContext, route: RouteData, route_count: number, total_routes: number, usage: VehicleTariffUsage,
+): Promise<RouteCalculationResult> {
+  const { prisma, itinerary_plan_ID, vehicle_type_id, vendor_id, vendor_vehicle_type_ID, vendor_branch_id } = ctx;
+  const { travel_type, routeServiceHours, TOTAL_RUNNING_KM, TOTAL_TRAVELLING_TIME, SIGHT_SEEING_TRAVELLING_KM,
+    SIGHT_SEEING_TRAVELLING_TIME, TOTAL_PICKUP_KM, TOTAL_PICKUP_DURATION, TOTAL_DROP_KM, TOTAL_DROP_DURATION,
+    TOTAL_KM, TOTAL_TIME, VEHICLE_TOLL_CHARGE, VEHICLE_PARKING_CHARGE, permit_charges, tollBreakup, PICKUP_DEBUG: pickupDebug } = usage;
+  const totalKmNum = toNum(TOTAL_KM);
+  const explicitLocal = ctx.transport_trip_type === 'local';
+  const plannedRouteKm = toNum(route.no_of_km);
+  const isItineraryEdgeTransferRoute = route_count === 1 || route_count === total_routes;
+  const hasActualSightseeingOnEdgeRoute = travel_type === 1 && isItineraryEdgeTransferRoute && toNum(SIGHT_SEEING_TRAVELLING_KM) > 0;
+  const debugVehicleTrace = process.env.DEBUG_DVI20260594_INSERT === 'true' || process.env.DEBUG_VEHICLE_DUPLICATE_TRACE === 'true';
+  const isMuvTrace = vehicle_type_id === 23;
+  let vehicle_cost_for_the_day = 0;
+  let time_limit_id = 0;
+  let kms_limit_id = 0;
+  let TOTAL_LOCAL_EXTRA_KM = 0;
+  let TOTAL_LOCAL_EXTRA_KM_CHARGES = 0;
+  let TOTAL_LOCAL_EXTRA_HOURS = 0;
+  let TOTAL_LOCAL_EXTRA_HOUR_CHARGES = 0;
+  let TOTAL_ALLOWED_LOCAL_KM = 0;
+  let TOTAL_ALLOWED_OUTSTATION_KM = 0;
+  let chargeable_time_limit_id: number | undefined;
+  let chargeable_slab_title: string | undefined;
+  let chargeable_slab_hours_limit = 0;
+  let chargeable_slab_km_limit = 0;
+  let slab_upgraded = false;
+  let original_slab_title: string | undefined;
+
  // Extract day, month, year from route date
   const routeDate = new Date(route.itinerary_route_date);
  const day = ctx.draftQuote ? routeDate.getUTCDate() : routeDate.getDate(); // 1-31
@@ -3284,7 +3365,7 @@ if (debugInsert) {
   const year = (ctx.draftQuote ? routeDate.getUTCFullYear() : routeDate.getFullYear()).toString();
 
  // Get kms_limit_id for outstation pricing
-  kms_limit_id = await getKmsLimitId(
+  kms_limit_id = explicitLocal ? 0 : await getKmsLimitId(
     prisma,
     vendor_id,
     vendor_vehicle_type_ID,
@@ -3296,7 +3377,27 @@ if (debugInsert) {
   const isFirstLocalArrivalLeg =
     travel_type === 1 && route_count === 1;
 
-  if (travel_type === 1) {
+  if (explicitLocal) {
+    const selected = {hours:Number(ctx.transport_local_package_hours),km:Number(ctx.transport_local_package_km)};
+    if (!isLocalPackage(selected.hours,selected.km)) throw new ExplicitTransportPricingError('Local rental package is required.');
+    try {
+      const rate = await resolveExplicitLocalRate(prisma,{vendorId:vendor_id,branchId:vendor_branch_id,vendorVehicleTypeId:vendor_vehicle_type_ID,date:routeDate.toISOString().slice(0,10)},selected);
+      const dayKey = routeDate.toISOString().slice(0,10);
+      const usage = ctx.explicitLocalDailyUsage ??= new Map();
+      const fare = allocateExplicitLocalFare(selected,rate.price,usage.get(dayKey),routeServiceHours,totalKmNum,ctx.extra_hour_charge,ctx.extra_km_charge);
+      usage.set(dayKey, fare.usage);
+      time_limit_id = chargeable_time_limit_id = rate.timeLimitId;
+      chargeable_slab_title = selected.hours+' Hrs / '+selected.km+' KM';
+      chargeable_slab_hours_limit = selected.hours;
+      chargeable_slab_km_limit = TOTAL_ALLOWED_LOCAL_KM = selected.km;
+      TOTAL_LOCAL_EXTRA_HOURS = fare.extraHours;
+      TOTAL_LOCAL_EXTRA_HOUR_CHARGES = fare.extraHourCharge;
+      TOTAL_LOCAL_EXTRA_KM = fare.extraKm;
+      TOTAL_LOCAL_EXTRA_KM_CHARGES = fare.extraKmCharge;
+      // The existing summary adds extra-KM separately; don't double count it here.
+      vehicle_cost_for_the_day = fare.baseFare + fare.extraHourCharge;
+    } catch(error) { throw new ExplicitTransportPricingError(error instanceof Error ? error.message : 'Local rate unavailable.'); }
+  } else if (travel_type === 1) {
     kms_limit_id = 0;
     let slabSelectionHours = routeServiceHours;
     let slabSelectionKm = totalKmNum;

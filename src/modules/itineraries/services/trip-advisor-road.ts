@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export type TripPoint = { lat: number; lon: number };
 export type RoadLeg = [minutes: number, kilometres: number];
 
@@ -51,29 +53,44 @@ function sightseeingRouteEndpoint(): string | undefined {
   return endpoint && /^https?:\/\/[^/?#]+\/.*route\/v1\/[^/?#]+$/.test(endpoint) ? endpoint : undefined;
 }
 
+// Persist only an opaque identity. A replay must resolve to the same configured
+// provider and profile, never a caller-supplied URL or another fallback graph.
+function stayProviders() {
+  // A dedicated sightseeing route may be configured without a table override.
+  // Ask that same profile for the matrix before trying the general providers.
+  const tables = roadTableEndpoints();
+  const dedicated = sightseeingRouteEndpoint()?.replace('/route/v1/', '/table/v1/');
+  if (dedicated) tables.unshift(dedicated);
+  return [...new Set(tables)].map(table => ({ table, graph: createHash('sha256').update(table).digest('hex') }));
+}
+export const stayRoadGraphs = () => stayProviders().map(p => p.graph);
+
 export async function tripAdvisorRoadTable(points: TripPoint[], request: typeof fetch = fetch, maxSnapMetres?: number,
-  useSchedulingGraph = false): Promise<(RoadLeg | null)[][] | null> {
+  useSchedulingGraph = false, optionalPointIndexes?: ReadonlySet<number>, graph?: string): Promise<(RoadLeg | null)[][] | null> {
   if (points.length < 2 || points.length > 60) return null;
   const dedicated = useSchedulingGraph ? sightseeingRouteEndpoint() : undefined;
-  const tables = dedicated ? [dedicated.replace('/route/v1/', '/table/v1/')] : roadTableEndpoints();
+  const tables = graph ? stayProviders().filter(p => p.graph === graph).map(p => p.table) : dedicated ? [dedicated.replace('/route/v1/', '/table/v1/')] : roadTableEndpoints();
+  const mayOmitPoint = Boolean(dedicated || optionalPointIndexes?.size);
+  const attempts = mayOmitPoint ? 4 : 1;
   for (const table of tables) {
     try {
       const indexes = points.map((_, index) => index);
-      for (let attempt = 0; attempt < (dedicated ? 4 : 1) && indexes.length > 1; attempt++) {
+      for (let attempt = 0; attempt < attempts && indexes.length > 1; attempt++) {
         const coordinates = indexes.map(index => {
           const { lon, lat } = points[index];
           return `${lon.toFixed(6)},${lat.toFixed(6)}`;
         }).join(';');
         const radiuses = maxSnapMetres === undefined ? '' : `&radiuses=${indexes.map(() => maxSnapMetres).join(';')}`;
         const response = await request(`${table}/${coordinates}?annotations=duration,distance${radiuses}`, { signal: AbortSignal.timeout(4200), redirect: 'error' });
-        if (!response.ok && (!dedicated || response.status !== 400)) break;
+        if (!response.ok && (!mayOmitPoint || response.status !== 400)) break;
         const { code, message, durations, distances } = await response.json() as {
           code: string; message?: string; durations?: unknown[][]; distances?: unknown[][];
         };
-        // OSRM rejects the whole matrix if one candidate cannot snap to the road network.
-        const unsnapped = dedicated && code === 'NoSegment' && message?.match(/matching segment for coordinate (\d+)$/);
-        if (unsnapped && Number(unsnapped[1]) < indexes.length) {
-          indexes.splice(Number(unsnapped[1]), 1);
+        // OSRM reports an index in this request. Check the original index before omitting it.
+        const unsnapped = mayOmitPoint && code === 'NoSegment' && message?.match(/matching segment for coordinate (\d+)$/);
+        const index = unsnapped ? Number(unsnapped[1]) : -1;
+        if (index >= 0 && index < indexes.length && (!optionalPointIndexes || optionalPointIndexes.has(indexes[index]))) {
+          indexes.splice(index, 1);
           continue;
         }
         const size = indexes.length;
@@ -117,17 +134,75 @@ function roadShape(leg: RouteLeg): RoutedLeg | null {
   return { coordinates, km: Math.round(leg.distance / 100) / 10, minutes: Math.ceil(leg.duration / 60) };
 }
 
-export async function proposedRoadShapes(points: (TripPoint | null)[], request: typeof fetch = fetch, useSchedulingGraph = false) {
+function defaultRouteEndpoints() {
+  return roadTableEndpoints().map(table => table.replace('/table/v1/', '/route/v1/'));
+}
+
+export function proposedRoadShapes(points: (TripPoint | null)[], request: typeof fetch = fetch, useSchedulingGraph = false) {
+  const dedicated = useSchedulingGraph ? sightseeingRouteEndpoint() : undefined;
+  return routeShapes(points, dedicated ? [dedicated] : defaultRouteEndpoints(), request);
+}
+
+/** Smart Add checks the sightseeing graph first and can fall back to the general directions providers. */
+export function proposedSmartAddRoadShapes(points: (TripPoint | null)[], request: typeof fetch = fetch, graph?: string) {
+  if (graph) return routeShapes(points, stayProviders().filter(p => p.graph === graph)
+    .map(p => p.table.replace('/table/v1/', '/route/v1/')), request);
+  const dedicated = sightseeingRouteEndpoint();
+  const routes = defaultRouteEndpoints();
+  if (dedicated) routes.unshift(dedicated);
+  return routeShapes(points, [...new Set(routes)], request);
+}
+
+// Saved maps can display independent sections. Never use this for a proposed
+// schedule: approval requires a complete route through every required stop.
+export async function savedRoadShapes(points: (TripPoint | null)[], smart: boolean, request: typeof fetch = fetch,
+  unavailable?: (index: number) => void) {
+  if (points.length < 2 || points.length > 60) return null;
+  const dedicated = sightseeingRouteEndpoint();
+  const routes = dedicated ? [dedicated, ...(smart ? defaultRouteEndpoints() : [])] : defaultRouteEndpoints();
+  const result = Array<RoutedLeg | null>(points.length - 1).fill(null);
+  // Never join the stops on opposite sides of an unresolved waypoint.
+  const pending: [number, number][] = [];
+  let start = 0;
+  for (let i = 0; i <= points.length; i++) {
+    const p = points[i];
+    if (p && tripPoint(p.lat, p.lon)) continue;
+    if (i - start >= 2) pending.push([start, i]);
+    start = i + 1;
+  }
+  // Bound follow-up work even for old, heavily fragmented quotes.
+  for (let i = 0; i < pending.length && i < 5; i++) {
+    const [from, to] = pending[i];
+    let missing: number | undefined;
+    const shapes = await routeShapes(points.slice(from, to), [...new Set(routes)], request,
+      index => { missing ??= index; });
+    if (shapes) result.splice(from, shapes.length, ...shapes);
+    else if (missing !== undefined && missing >= 0 && from + missing < to) {
+      const gap = from + missing;
+      unavailable?.(gap);
+      if (gap - from >= 2) pending.push([from, gap]);
+      if (to - gap > 2) pending.push([gap + 1, to]);
+    }
+  }
+  return result.some(Boolean) ? result : null;
+}
+
+async function routeShapes(points: (TripPoint | null)[], routes: string[], request: typeof fetch,
+  onNoSegment?: (index: number) => void) {
   if (points.length < 2 || points.length > 60 || points.some(p => !p || !tripPoint(p.lat, p.lon))) return null;
   const coordinates = points.map(p => `${p!.lon.toFixed(6)},${p!.lat.toFixed(6)}`).join(';');
   const params = new URLSearchParams({ overview: 'false', steps: 'true', geometries: 'geojson',
     continue_straight: 'false', radiuses: points.map(() => '2000').join(';') });
-  const dedicated = useSchedulingGraph ? sightseeingRouteEndpoint() : undefined;
-  const routes = dedicated ? [dedicated] : roadTableEndpoints().map(table => table.replace('/table/v1/', '/route/v1/'));
   for (const route of routes) {
     try {
       const response = await request(`${route}/${coordinates}?${params}`,
         { signal: AbortSignal.timeout(6500), redirect: 'error' });
+      if (onNoSegment && response.status === 400) {
+        const failure = await response.json();
+        const bad = failure?.code === 'NoSegment' && failure.message?.match(/matching segment for coordinate (\d+)$/);
+        if (bad) onNoSegment(Number(bad[1]));
+        continue;
+      }
       if (!response.ok) continue;
       const payload = await response.json();
       const legs: RouteLeg[] = payload.routes?.[0]?.legs;

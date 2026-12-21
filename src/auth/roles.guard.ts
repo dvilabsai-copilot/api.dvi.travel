@@ -5,8 +5,10 @@ import {
   Injectable,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { ROLES_KEY, Role } from './roles.decorator';
+import { OPERATION_ACCESS_KEY, ROLES_KEY, Role } from './roles.decorator';
 import { GqlExecutionContext } from '@nestjs/graphql';
+import { getRoleId, SystemRole } from '../modules/auth/constants/system-role.constants';
+import { canOperationAccessApi } from './operation-api-access';
 
 @Injectable()
 export class RolesGuard implements CanActivate {
@@ -22,18 +24,24 @@ export class RolesGuard implements CanActivate {
   }
 
   canActivate(context: ExecutionContext): boolean {
+    const request = this.getRequest(context);
+    const user = request?.user;
+    const targets = [context.getHandler(), context.getClass()];
+
+    if (getRoleId(user) === SystemRole.OPERATION) {
+      return this.reflector.getAllAndOverride<boolean>(OPERATION_ACCESS_KEY, targets) === true ||
+        (context.getType<string>() === 'http' && canOperationAccessApi(
+          String(request?.method ?? ''),
+          String(request?.path ?? request?.originalUrl ?? ''),
+        ));
+    }
+
     const requiredRoles =
-      this.reflector.getAllAndOverride<Role[]>(ROLES_KEY, [
-        context.getHandler(),
-        context.getClass(),
-      ]);
+      this.reflector.getAllAndOverride<Role[]>(ROLES_KEY, targets);
 
     if (!requiredRoles || requiredRoles.length === 0) {
       return true;
     }
-
-    const request = this.getRequest(context);
-    const user = request.user;
 
     if (!user || !user.role) {
       return false;

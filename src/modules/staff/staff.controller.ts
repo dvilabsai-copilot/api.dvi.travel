@@ -117,7 +117,12 @@ export class StaffController {
   async create(@Req() req: any, @Body() body: any) {
     const user = req.user;
     const userRole = Number(user.role ?? user.roleID ?? 0);
+    const requestedRole = Number(body.roleId ?? 0);
     let finalAgentId = Number(body.agentId ?? 0);
+
+    if (requestedRole === SystemRole.OPERATION && userRole !== SystemRole.ADMIN) {
+      throw new ForbiddenException('Only Super Admin can assign the Operation role');
+    }
 
  // Agents may create staff only for their own agent account.
     if (userRole === SystemRole.AGENT) {
@@ -133,7 +138,7 @@ export class StaffController {
       // gives the new account access to the parent agent's profile endpoints.
       roleId: userRole === SystemRole.AGENT
         ? SystemRole.STAFF
-        : Number(body.roleId ?? 0),
+        : requestedRole,
       status: Number(body.status ?? 1),
       loginEmail: body.loginEmail,
       password: body.password,
@@ -152,7 +157,7 @@ export class StaffController {
       finalAgentId = Number(user.agentId);
     }
 
-    return this.staffService.update(id, {
+    return this.staffService.update(id, Number(user.role ?? user.roleID ?? 0), {
       agentId: finalAgentId,
       staffName: body.staffName,
       staffMobile: body.staffMobile,
@@ -167,7 +172,7 @@ export class StaffController {
 
  // DELETE (soft)
   @Delete(':id')
-  async softDelete(@Param('id', new ParseIntPipe()) id: number) {
-    return this.staffService.softDelete(id);
+  async softDelete(@Req() req: any, @Param('id', new ParseIntPipe()) id: number) {
+    return this.staffService.softDelete(id, Number(req.user?.role ?? req.user?.roleID ?? 0));
   }
 }

@@ -4,7 +4,7 @@ import {
   resolveOrdinaryMealPlanCost,
   resolveOrdinaryMealPlanCostForNight,
 } from './hotel-payable-pricing.util';
-import { resolveOfflineHotelPayablePricing } from './hotel-selection-pricing.util';
+import { normalizeAxisRoomsChildSupplement, resolveOfflineHotelPayablePricing } from './hotel-selection-pricing.util';
 import { isFullStayHotelSelection } from './hotel-route-total.util';
 import { projectTboBatchRecommendationNight } from './tbo-map-fallback.util';
 import { assertTboMultiBatchStay, type TboMultiBatchStaySnapshot } from '../../hotels/utils/tbo-multi-batch-stay.util';
@@ -247,11 +247,12 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
     (night: any) => String(night?.date || '').slice(0, 10) === String(routeDate || '').slice(0, 10),
   );
   const pricingScope = String(snapshot?.pricingScope || '').trim().toUpperCase();
-  const isOffline = String(snapshot?.provider ?? row?.provider ?? row?.hotel_provider ?? '')
-    .trim().toLowerCase() === 'offline';
+  const rateProvider = String(snapshot?.provider ?? row?.provider ?? row?.hotel_provider ?? '').trim().toLowerCase();
+  const isOffline = rateProvider === 'offline';
   const isLegacyContinuousOfflineSnapshot = isOffline && pricingScope !== 'ROUTE_NIGHT' && nightlyRates.length > 1;
-  const projectRouteNight = (night: any) => {
-    const nightIndex = nightlyRates.indexOf(night);
+  const projectRouteNight = (savedNight: any) => {
+    const nightIndex = nightlyRates.indexOf(savedNight);
+    const night = normalizeAxisRoomsChildSupplement(savedNight ?? {}, rateProvider);
     const legacyRoomCount = snapshot?.roomCount ?? snapshot?.totalRooms ?? row?.roomCount ?? row?.noOfRooms;
     const roomCount = isOffline
       ? [row?.total_no_of_rooms, row?.noOfRooms, night?.roomCount, snapshot?.roomCount,
@@ -282,7 +283,8 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
     const extraBedCount = Number(snapshot?.extraBedCount ?? nestedSelection.extraBedCount ?? row?.extraBedCount ?? 0);
     const extraBedRate = Number(snapshot?.extraBedRate ?? nestedSelection.extraBedRate ?? row?.extraBedRate ?? 0);
     const childWithBedCount = Number(snapshot?.childWithBedCount ?? nestedSelection.childWithBedCount ?? row?.childWithBedCount ?? 0);
-    const childWithBedRate = Number(snapshot?.childWithBedRate ?? nestedSelection.childWithBedRate ?? row?.childWithBedRate ?? 0);
+    const childWithBedRate = Number((rateProvider === 'axisrooms' ? night?.childWithBedRate : undefined) ??
+      snapshot?.childWithBedRate ?? nestedSelection.childWithBedRate ?? row?.childWithBedRate ?? 0);
     const childWithoutBedCount = Number(snapshot?.childWithoutBedCount ?? nestedSelection.childWithoutBedCount ?? row?.childWithoutBedCount ?? 0);
     const childWithoutBedRate = Number(snapshot?.childWithoutBedRate ?? nestedSelection.childWithoutBedRate ?? row?.childWithoutBedRate ?? 0);
     const extraBedAmount = isLegacyContinuousOfflineSnapshot && extraBedRate > 0
@@ -293,7 +295,8 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
       : Number(night?.childWithBedAmount ?? nestedSelection.childWithBedAmount ?? snapshot?.childWithBedAmount ?? row?.childWithBedAmount ?? 0);
     const childWithoutBedAmount = isLegacyContinuousOfflineSnapshot && childWithoutBedRate > 0
       ? Number((childWithoutBedRate * childWithoutBedCount).toFixed(2))
-      : Number(night?.childWithoutBedAmount ?? nestedSelection.childWithoutBedAmount ?? snapshot?.childWithoutBedAmount ?? row?.childWithoutBedAmount ?? 0);
+      : Number(night?.childWithoutBedAmount ?? nestedSelection.childWithoutBedAmount ?? snapshot?.childWithoutBedAmount ?? row?.childWithoutBedAmount ?? 0) ||
+        (rateProvider === 'axisrooms' ? Number(night?.extraChildAmount || 0) : 0);
     const tboMapFallbackApplied = [night, snapshot, row].some((source: any) =>
       source?.tboMapFallbackApplied === true,
     );
@@ -332,8 +335,7 @@ const selectedView = (row: any, routeId: number, routeDate: string): HotelSelect
       marginPercentage,
     });
     const marginBase = offlinePricing.subtotal;
-    const provider = String(snapshot?.provider ?? row?.provider ?? '').trim().toLowerCase();
-    const hasVsrNightPrice = (provider === 'tbo' || provider === 'vsr') &&
+    const hasVsrNightPrice = (rateProvider === 'tbo' || rateProvider === 'vsr') &&
       night?.pricingIncludesHotelMargin === true && night.marginAmount != null && Number(night.sellAmount) > 0;
     const marginAmount = hasVsrNightPrice ? Number(night.marginAmount) : offlinePricing.marginAmount;
     const payableTotal = hasVsrNightPrice ? Number(night.sellAmount) : offlinePricing.totalPrice;
