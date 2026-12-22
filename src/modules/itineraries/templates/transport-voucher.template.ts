@@ -2,6 +2,8 @@ import { TransportVoucherDetails } from '../dto/transport-voucher-details.dto';
 import { TRANSPORT_VOUCHER_STYLES } from './transport-voucher.styles';
 
 type TransportVoucherRenderAssets = {
+  agentBranded?: boolean;
+  agentAddress?: string;
   logoDataUri?: string | null;
   vehicleImageDataUri?: string | null;
   qrDataUri?: string | null;
@@ -495,8 +497,10 @@ const renderVehicleCard = (
     <div class="logo-area">
       ${
         assets.logoDataUri
-          ? `<img src="${assets.logoDataUri}" alt="DVI Holidays Logo">`
-          : `
+          ? `<img src="${assets.logoDataUri}" alt="${assets.agentBranded ? safeText(brandTitle) : 'DVI Holidays'} Logo">`
+          : assets.agentBranded
+            ? `<div class="dvi-logo-fallback">${safeText(brandTitle)}</div>`
+            : `
             <div class="dvi-logo-fallback">
               <div class="dvi-mark">DVI</div>
               <div class="dvi-sub">holidays</div>
@@ -506,11 +510,11 @@ const renderVehicleCard = (
     </div>
    <div class="brand-address">
   <div class="brand-address-name">
-    DoView Holidays India Pvt. Ltd.
+    ${assets.agentBranded ? safeText(brandTitle) : 'DoView Holidays India Pvt. Ltd.'}
   </div>
 
   <div class="brand-address-line">
-    ${safeText(process.env.DVI_VOUCHER_ADDRESS || '')}
+    ${safeText(assets.agentBranded ? assets.agentAddress || '' : process.env.DVI_VOUCHER_ADDRESS || '')}
   </div>
 </div>
       </div>

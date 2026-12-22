@@ -2623,6 +2623,17 @@ const clientIp = String(
     await this.itineraryPdfService.downloadVoucherPdf(id, res);
   }
 
+  @Get(':id/agent-hotel-voucher-pdf')
+  @ApiOperation({ summary: 'Download agent-branded hotel voucher PDF' })
+  async downloadAgentHotelVoucherPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @Res() res: Response,
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
+    await this.itineraryPdfService.downloadHotelVoucherPdf(id, res, 'agent');
+  }
+
   @Get(':id/hotel-voucher-pdf')
   @ApiOperation({ summary: 'Download hotel voucher PDF for a confirmed itinerary' })
   async downloadHotelVoucherPdf(
@@ -2632,6 +2643,17 @@ const clientIp = String(
   ) {
     await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
     await this.itineraryPdfService.downloadHotelVoucherPdf(id, res);
+  }
+
+  @Get(':id/agent-vehicle-voucher-pdf')
+  @ApiOperation({ summary: 'Download agent-branded vehicle voucher PDF' })
+  async downloadAgentVehicleVoucherPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @Res() res: Response,
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
+    await this.itineraryPdfService.downloadVehicleVoucherPdf(id, res, 'agent');
   }
 
   @Get(':id/vehicle-voucher-pdf')
@@ -2680,6 +2702,28 @@ async getPluckCardData(
 
   return this.svc.getPluckCardData(id);
 }
+
+  @Get(':id/agent-pluck-card-pdf')
+  @ApiOperation({ summary: 'Download agent-branded pluck card PDF' })
+  async downloadAgentPluckCardPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @Res() res: Response,
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
+    await this.itineraryPdfService.downloadPluckCardPdf(id, res, 'agent');
+  }
+
+  @Get(':id/dvi-pluck-card-pdf')
+  @ApiOperation({ summary: 'Download DVI-branded pluck card PDF' })
+  async downloadDviPluckCardPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @Res() res: Response,
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
+    await this.itineraryPdfService.downloadPluckCardPdf(id, res, 'dvi');
+  }
 
 @Get(':id/pluck-card-pdf')
 @ApiOperation({
