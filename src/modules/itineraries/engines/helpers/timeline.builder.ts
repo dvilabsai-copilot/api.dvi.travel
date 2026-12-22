@@ -1292,17 +1292,20 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
         skipInitialRefreshmentForImmediateHotelCheckin,
       } = arrivalHotelDecision;
 
-      if (options?.prepareAirportSightseeingWindow && Number(options.scopeToRouteId) === Number(route.itinerary_route_ID) &&
+      const freshScopedRebuild = options?.allowScopedSameCityFallback === true && options.preserveExistingHotspots === false;
+      const addDirectAirportWindow = async (earliestPickup = 0): Promise<boolean> => {
+        if (!(options?.prepareAirportSightseeingWindow && Number(options.scopeToRouteId) === Number(route.itinerary_route_ID) &&
           isLastRoute && !isFirstRoute && !isHouseboatDay && isPlanAirportDepartureRoute(route, plan) &&
           !options.protectedHotspotIds?.length &&
           !normaliseViaSelectedHotspotIds((route as any).via_selected_hotspot_ids).length &&
-          !(existingHotspots ?? []).some(row => Number(row.itinerary_route_ID) === Number(route.itinerary_route_ID) && Number(row.item_type) === 4 && Number(row.deleted) === 0 && Number(row.status) === 1)) {
+          !(existingHotspots ?? []).some(row => Number(row.itinerary_route_ID) === Number(route.itinerary_route_ID) && Number(row.item_type) === 4 && Number(row.deleted) === 0 && Number(row.status) === 1))) return false;
         const previousRoute = previousRouteByRouteId.get(Number(route.itinerary_route_ID));
         const hasVia = await tx.dvi_itinerary_via_route_details.count({ where: {
           itinerary_route_ID: route.itinerary_route_ID, itinerary_plan_ID: planId, deleted: 0, status: 1,
         }});
         if (previousRoute && this.isSameCity(previousRoute.next_visiting_location || '', sourceCity) && !hasVia) {
-          const pickup = readMorningRouteClock(route.route_start_time);
+          const routePickup = readMorningRouteClock(route.route_start_time);
+          const pickup = routePickup === null ? null : Math.max(routePickup, earliestPickup);
           const deadline = Math.min(lastRouteArrivalDeadlineSeconds, timeToSeconds(routeEndTime));
           const transportOnly = Number(plan.itinerary_preference) === 2;
           if (pickup === null || !Number.isFinite(deadline) || deadline <= pickup) {
@@ -1341,9 +1344,11 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
           hotspotRows.push(terminal);
           this.logBookingRule({ rule: 'AIRPORT_TIME_EDIT_VERIFIED_LEISURE_WINDOW', planId, routeId: route.itinerary_route_ID,
             pickup, deadline, transferStart, leisureSeconds: transferStart - pickup, distanceKm: terminal.hotspot_travelling_distance });
-          continue;
+          return true;
         }
-      }
+        return false;
+      };
+      if (!freshScopedRebuild && await addDirectAirportWindow()) continue;
       const baseRouteKm = Number(String((route as any).no_of_km ?? '').trim());
       const hillStationCity =
         destinationCityId > 0 && Number.isFinite(baseRouteKm) && baseRouteKm > 250
@@ -3788,7 +3793,6 @@ const strictHotspots = (
         const automaticSelections = !hasExplicitViaRouteOnCurrentRoute &&
           !viaSelectedIds.length && !routeDesiredMovableSet.size &&
           !selectedHotspots.some(h => h.isManualSelection || h.isManual || isScopedProtectedHotspot(h.hotspot_ID));
-        const freshScopedRebuild = options?.allowScopedSameCityFallback === true && options.preserveExistingHotspots === false;
         const automaticDay = automaticSelections && (!options?.scopeToRouteId || (automaticHotels && options.preserveExistingHotspots === false));
         const canTrySameCityFallback = automaticSelections && sameCityFallback.size > 0 &&
           (!options?.scopeToRouteId || freshScopedRebuild) &&
@@ -8810,8 +8814,17 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
 
         const pickupSeconds = readMorningRouteClock(route.route_start_time);
         const previousRoute = previousRouteByRouteId.get(Number(route.itinerary_route_ID));
-        const dayHasMovement = hotspotRows.some(row => Number(row.itinerary_route_ID) === route.itinerary_route_ID &&
-          ([4, 5, 7].includes(row.item_type) || row.item_type === 3 && !row.allow_break_hours));
+        const finalRouteRows = hotspotRows.filter(row => Number(row.itinerary_route_ID) === route.itinerary_route_ID);
+        const dayHasMovement = finalRouteRows.some(row =>
+          [4, 5, 7].includes(row.item_type) || row.item_type === 3 && !row.allow_break_hours);
+        // Give Auto Add the first chance to use the window. Keep the verified
+        // direct pickup and leisure block when no visit or other movement fits.
+        if (freshScopedRebuild && !dayHasMovement) {
+          // Candidate evaluation can advance currentTime without adding a timeline row.
+          const endOfScheduledBlocks = Math.max(0, ...finalRouteRows.map(row =>
+            timeToSeconds(TimeConverter.toTimeString(row.hotspot_end_time))));
+          if (await addDirectAirportWindow(endOfScheduledBlocks)) continue;
+        }
         const verifiedHotelTransferOnly = !isFirstRoute && !isHouseboatDay && Number(plan.itinerary_preference) === 3 &&
           isTransferOnlyLastRouteByReportDeadline && !dayHasMovement &&
           (!options?.scopeToRouteId || options.preserveExistingHotspots === false);

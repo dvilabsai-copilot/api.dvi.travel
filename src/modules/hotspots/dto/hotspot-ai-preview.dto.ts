@@ -44,6 +44,7 @@ export type HotspotAiSuggestions = Partial<{
   name: string;
   type: string;
   description: string;
+  disclaimer: string;
   address: string;
   landmark: string;
   locations: string[];

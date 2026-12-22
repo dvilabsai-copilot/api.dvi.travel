@@ -1679,6 +1679,7 @@ const shouldRebuildTimeline =
         : oldRoutes;
 
 const retimedRouteIds = new Set<number>();
+let retimedDepartureRouteId: number | undefined;
 if (!shouldRebuildRouteData && itineraryStartTimeChanged) {
   const firstRoute = await tx.dvi_itinerary_route_details.findFirst({
     where: {
@@ -1729,6 +1730,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
   });
 
   if (lastRoute && persistedEndTime) {
+    retimedDepartureRouteId = lastRoute.itinerary_route_ID;
     retimedRouteIds.add(lastRoute.itinerary_route_ID);
     const [endHour, endMinute, endSecond] =
       persistedEndTime.split(':').map((value) => Number(value || 0));
@@ -2283,6 +2285,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
         hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
         for (const scopeToRouteId of rebuildScopes) {
           const freshExplore = scopeToRouteId !== undefined && exploreRouteIds.has(scopeToRouteId);
+          const rerunDepartureAutoAdd = scopeToRouteId !== undefined && scopeToRouteId === retimedDepartureRouteId;
           const rebuild = await this.hotspotEngine.rebuildRouteHotspots(
             tx,
             planId,
@@ -2294,7 +2297,8 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
               acceptedVisits,
               scopeToRouteId,
               allowAirportPickupWarnings: true,
-              ...(freshExplore ? { preserveExistingHotspots: false } : {}),
+              ...(freshExplore || rerunDepartureAutoAdd ? { preserveExistingHotspots: false } : {}),
+              ...(rerunDepartureAutoAdd ? { allowScopedSameCityFallback: true } : {}),
             },
           ).catch((error: unknown) => {
             const lastSavedQuoteId = String(previousRoutePlan?.itinerary_quote_ID ?? '').trim();

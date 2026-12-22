@@ -64,7 +64,8 @@ export class TimelineManualPlacementOrderingService {
       }
     }
 
-    if (options?.scopeToRouteId && scopedPreviewAllowedHotspotIds.size > 0) {
+    const freshScopedRebuild = options?.allowScopedSameCityFallback === true && options.preserveExistingHotspots === false;
+    if (options?.scopeToRouteId && !freshScopedRebuild && scopedPreviewAllowedHotspotIds.size > 0) {
       const beforeScopedPreviewFilterCount = selectedHotspots.length;
       selectedHotspots = selectedHotspots.filter((hotspot: any) => {
         const hotspotId = Number(hotspot?.hotspot_ID || 0);
