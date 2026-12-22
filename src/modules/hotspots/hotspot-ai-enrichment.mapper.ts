@@ -181,6 +181,12 @@ export function mapVenues(
     for (const field of ['description', 'type', 'duration'] as const) {
       evidence(field, suggestions[field] ? 'suggested' : 'unknown', suggestions[field] ? [identity] : []);
     }
+    const disclaimer = plainText(row.disclaimer, 500);
+    const disclaimerSource = sourceFor(row.disclaimerUrl);
+    if (disclaimer && disclaimerSource) {
+      suggestions.disclaimer = disclaimer;
+      evidence('disclaimer', 'verified', [disclaimerSource]);
+    }
 
     const hours = Array.isArray(row.hours) && row.hours.length <= 28 ? row.hours.map(record) : [];
     for (const day of hotspotWeekdays) {

@@ -577,9 +577,15 @@ planUpdateData.transport_early_arrival_location_name =
       });
 
  // 4) Rebuild itinerary timeline rows (same core build as createPlan hotspot stage)
+      const rerunDepartureAutoAdd = departureTimeForPlan !== null && departureTimeForPlan !== currentPlanDepartureTime;
       const rebuildResult = isDay1RouteUpdated
         ? await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId)
-        : await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId, undefined, { scopeToRouteId: normalizedRouteId, prepareAirportSightseeingWindow: isLastRouteUpdated && departureType === 1 && (changeType === 'ROUTE_START' || changeType === 'FINAL_DAY_DEPARTURE' || changeType === 'ROUTE_END') });
+        : await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId, undefined, {
+          scopeToRouteId: normalizedRouteId,
+          ...(rerunDepartureAutoAdd ? { preserveExistingHotspots: false, allowScopedSameCityFallback: true } : {}),
+          prepareAirportSightseeingWindow: isLastRouteUpdated && departureType === 1 &&
+            (changeType === 'ROUTE_START' || changeType === 'FINAL_DAY_DEPARTURE' || changeType === 'ROUTE_END'),
+        });
       if (isLastRouteUpdated && departureType === 1 && String(targetRoute.vehicle_usage || '') !== 'STANDBY' && /\bairport\b/i.test(String(targetRoute.next_visiting_location || ''))) {
         const terminalRows = await tx.dvi_itinerary_route_hotspot_details.findMany({ where: {
           itinerary_plan_ID: normalizedPlanId, itinerary_route_ID: normalizedRouteId, item_type: 7, status: 1, deleted: 0,
