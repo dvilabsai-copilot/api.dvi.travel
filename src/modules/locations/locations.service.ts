@@ -2591,48 +2591,137 @@ const rows = await this.prisma.$queryRawUnsafe<any[]>(
     return { distance: String(distanceKm), duration: this.estimateDurationText(distanceKm) };
   }
 
-  private async resolveReturnRoute(tx: Prisma.TransactionClient, route: dvi_stored_locations) {
-    const matches = await tx.dvi_stored_locations.findMany({
-      where: {
-        source_location: route.destination_location,
-        destination_location: route.source_location,
-        deleted: 0,
-      },
-      orderBy: [{ status: 'desc' }, { location_ID: 'asc' }],
-      take: 2,
-    });
-    const active = matches.filter((row) => row.status === 1);
-    if (active.length === 1) return { route: active[0], created: false };
-    if (matches.length) {
-      throw new ConflictException('The return route is inactive or ambiguous. Check the Routes master before adding this via stop.');
-    }
+private async resolveReturnRoute(
+  tx: Prisma.TransactionClient,
+  route: dvi_stored_locations,
+) {
+  const matches = await tx.dvi_stored_locations.findMany({
+    where: {
+      source_location: route.destination_location,
+      destination_location: route.source_location,
+      deleted: 0,
+    },
+    orderBy: [
+      { status: 'desc' },
+      { location_ID: 'asc' },
+    ],
+  });
 
-    const reverse = await tx.dvi_stored_locations.create({
-      data: {
-        source_location: route.destination_location,
-        source_location_city: route.destination_location_city,
-        source_city_id: route.destination_city_id,
-        source_location_state: route.destination_location_state,
-        source_location_lattitude: route.destination_location_lattitude,
-        source_location_longitude: route.destination_location_longitude,
-        destination_location: route.source_location,
-        destination_location_city: route.source_location_city,
-        destination_city_id: route.source_city_id,
-        destination_location_state: route.source_location_state,
-        destination_location_lattitude: route.source_location_lattitude,
-        destination_location_longitude: route.source_location_longitude,
-        distance: route.distance,
-        duration: route.duration,
-        location_description: route.location_description,
-        created_from: route.created_from,
-        createdby: route.createdby,
-        createdon: new Date(),
-        status: 1,
-        deleted: 0,
-      },
-    });
-    return { route: reverse, created: true };
+  const active = matches.filter(
+    (row) => row.status === 1,
+  );
+
+  if (active.length === 1) {
+    return {
+      route: active[0],
+      created: false,
+    };
   }
+
+  if (active.length > 1) {
+    const first = active[0];
+
+    const identityFields = [
+      'source_location',
+      'destination_location',
+      'source_location_lattitude',
+      'source_location_longitude',
+      'destination_location_lattitude',
+      'destination_location_longitude',
+      'source_city_id',
+      'destination_city_id',
+      'source_location_city',
+      'destination_location_city',
+      'source_location_state',
+ 'destination_location_state',
+'distance',
+'location_description',
+    ] as const;
+
+    const normalize = (
+      value: unknown,
+    ): string | null =>
+      value == null ? null : String(value);
+
+    const identical = active.every((candidate) =>
+      identityFields.every(
+        (field) =>
+          normalize(candidate[field]) ===
+          normalize(first[field]),
+      ),
+    );
+
+  if (identical) {
+  const durationMatches = active.filter(
+    (candidate) =>
+      normalize(candidate.duration) ===
+      normalize(route.duration),
+  );
+
+  if (durationMatches.length === 1) {
+    return {
+      route: durationMatches[0],
+      created: false,
+    };
+  }
+
+  const sameDuration = active.every(
+    (candidate) =>
+      normalize(candidate.duration) ===
+      normalize(first.duration),
+  );
+
+  if (sameDuration) {
+    return {
+      route: first,
+      created: false,
+    };
+  }
+}
+  }
+
+  if (matches.length) {
+    throw new ConflictException(
+      'The return route is inactive or ambiguous. Check the Routes master before adding this via stop.',
+    );
+  }
+
+  const reverse = await tx.dvi_stored_locations.create({
+    data: {
+      source_location: route.destination_location,
+      source_location_city: route.destination_location_city,
+      source_city_id: route.destination_city_id,
+      source_location_state: route.destination_location_state,
+      source_location_lattitude:
+        route.destination_location_lattitude,
+      source_location_longitude:
+        route.destination_location_longitude,
+
+      destination_location: route.source_location,
+      destination_location_city: route.source_location_city,
+      destination_city_id: route.source_city_id,
+      destination_location_state: route.source_location_state,
+      destination_location_lattitude:
+        route.source_location_lattitude,
+      destination_location_longitude:
+        route.source_location_longitude,
+
+      distance: route.distance,
+      duration: route.duration,
+      location_description: route.location_description,
+      created_from: route.created_from,
+      createdby: route.createdby,
+      createdon: new Date(),
+      status: 1,
+      deleted: 0,
+    },
+  });
+
+  return {
+    route: reverse,
+    created: true,
+  };
+}
 
     async addViaRoute(
     locationId: number,

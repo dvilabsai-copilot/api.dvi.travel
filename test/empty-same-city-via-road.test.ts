@@ -27,3 +27,148 @@ test('moved endpoint, missing route master and multi-via are not eligible',async
   assert.equal(await resolveEmptySameCityViaRoad(fixture(viaMaster,null),input),null);
   assert.equal(await resolveEmptySameCityViaRoad(fixture(),{...input,vias:[...input.vias,...input.vias]}),null);
 });
+
+
+test('OSRM recovers incomplete Via Route', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.OSRM_BASE_URL;
+  let calls = 0;
+
+  try {
+    process.env.OSRM_BASE_URL =
+      'https://routing.example.test/route/v1/driving';
+
+    globalThis.fetch = (async (url: any) => {
+      calls++;
+      assert.ok(String(url).includes(
+        `${city.lon.toFixed(6)},${city.lat.toFixed(6)}`
+      ));
+
+      return {
+        ok: true,
+        json: async () => ({
+          code: 'Ok',
+          routes: [{
+            legs: [
+              { distance: 209326, duration: 9900 },
+              { distance: 209359, duration: 9900 },
+            ],
+          }],
+        }),
+      };
+    }) as typeof fetch;
+
+    const tx = fixture({
+      ...viaMaster,
+      distance_from_via_route_to_destination: null,
+      duration_from_via_route_to_destination: null,
+    });
+
+    const result = await resolveEmptySameCityViaRoad(tx, input);
+
+    assert.ok(result);
+    assert.equal(result.distanceKm.toFixed(3), '418.685');
+    assert.equal(result.travelTime, '05:30:00');
+    assert.equal(result.bufferTime, input.bufferTime);
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) {
+      delete process.env.OSRM_BASE_URL;
+    } else {
+      process.env.OSRM_BASE_URL = originalUrl;
+    }
+  }
+});
+
+test('OSRM unavailable does not invent a return journey', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.OSRM_BASE_URL;
+
+  try {
+    process.env.OSRM_BASE_URL =
+      'https://routing.example.test/route/v1/driving';
+
+    globalThis.fetch = (async () => {
+      throw new Error('Routing unavailable');
+    }) as typeof fetch;
+
+    const result = await resolveEmptySameCityViaRoad(
+      fixture({
+        ...viaMaster,
+        distance_from_via_route_to_destination: null,
+        duration_from_via_route_to_destination: null,
+      }),
+      input,
+    );
+
+    assert.equal(result, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) {
+      delete process.env.OSRM_BASE_URL;
+    } else {
+      process.env.OSRM_BASE_URL = originalUrl;
+    }
+  }
+});
+
+test('OSRM recovered journey still obeys daily KM limit', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.OSRM_BASE_URL;
+
+  try {
+    process.env.OSRM_BASE_URL =
+      'https://routing.example.test/route/v1/driving';
+
+    globalThis.fetch = (async () => ({
+      ok: true,
+      json: async () => ({
+        code: 'Ok',
+        routes: [{
+          legs: [
+            { distance: 240000, duration: 10800 },
+            { distance: 230000, duration: 10800 },
+          ],
+        }],
+      }),
+    })) as typeof fetch;
+
+    const tx = fixture({
+      ...viaMaster,
+      distance_from_via_route_to_destination: null,
+      duration_from_via_route_to_destination: null,
+    });
+
+    const leg = await resolveEmptySameCityViaRoad(tx, input);
+    assert.ok(leg);
+
+    const built = await new HotelTravelBuilder().buildToHotel(tx, {
+      planId: 1,
+      routeId: 2,
+      order: 1,
+      startTime: '08:00:00',
+      travelLocationType: 2,
+      userId: 1,
+      sourceLocationName: 'Tirupathi',
+      destinationLocationName: 'Tirupathi',
+      scheduledRoadLeg: leg,
+    });
+
+    const violations = dailyViolations(
+      [{ itinerary_route_ID: 2, no_of_days: 2 }],
+      [built.row],
+      450,
+    );
+
+    assert.equal(violations.length, 1);
+    assert.equal(violations[0].km, 470);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) {
+      delete process.env.OSRM_BASE_URL;
+    } else {
+      process.env.OSRM_BASE_URL = originalUrl;
+    }
+  }
+});
