@@ -1173,7 +1173,7 @@ const isLegacyTravelExpertStaff =
 
 if (!canQuickOnboardAgent(authenticatedUser)) {
   throw new ForbiddenException(
-    'Only Admin or Travel Expert can quick-onboard an Agent.',
+    'Only Admin, Operation or Travel Expert can quick-onboard an Agent.',
   );
 }
 

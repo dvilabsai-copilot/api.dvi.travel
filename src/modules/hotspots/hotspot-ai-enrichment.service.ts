@@ -224,7 +224,7 @@ export class HotspotAiEnrichmentService {
     const id = Number(user?.userId ?? 0);
     const role = getRoleId(user);
     if (Number.isSafeInteger(id) && id > 0) {
-      if (role === SystemRole.ADMIN || role === SystemRole.ACCOUNTS || role === SystemRole.TRAVEL_EXPERT ||
+      if (role === SystemRole.ADMIN || role === SystemRole.ACCOUNTS || role === SystemRole.OPERATION || role === SystemRole.TRAVEL_EXPERT ||
         (action === 'create' && isLegacyTravelExpertUser(user))) return id;
 
       if (role === SystemRole.STAFF && Number(user?.permissionRoleId) > 0 && Number(user?.staffId) > 0) {
