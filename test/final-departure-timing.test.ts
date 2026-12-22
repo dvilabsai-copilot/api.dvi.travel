@@ -14,6 +14,7 @@ function harness(departureType = 1, singleDay = false, failRebuild = false) {
   const writes: any[] = [];
   const events: string[] = [];
   const rebuildScopes: (number | undefined)[] = [];
+  const autoAddRuns: boolean[] = [];
   const tx: any = {
     $queryRaw: async () => { events.push('lock'); return [{ itinerary_plan_ID: 1 }]; },
     dvi_itinerary_route_details: {
@@ -30,8 +31,11 @@ function harness(departureType = 1, singleDay = false, failRebuild = false) {
     } },
   };
   const engine: any = {
-    rebuildRouteHotspots: async (_tx: unknown, _planId: number, _existing: unknown, options?: { scopeToRouteId?: number }) => {
+    rebuildRouteHotspots: async (_tx: unknown, _planId: number, _existing: unknown, options?: {
+      scopeToRouteId?: number; preserveExistingHotspots?: boolean; allowScopedSameCityFallback?: boolean;
+    }) => {
       rebuildScopes.push(options?.scopeToRouteId);
+      autoAddRuns.push(options?.preserveExistingHotspots === false && options.allowScopedSameCityFallback === true);
       events.push('rebuild'); if (failRebuild) throw Error('rebuild failed');
       return { rebuildSummary: {}, warnings: [] };
     },
@@ -46,7 +50,7 @@ function harness(departureType = 1, singleDay = false, failRebuild = false) {
   const update = (changeType: 'FINAL_DAY_DEPARTURE' | 'ROUTE_END', time = '21:00:00', routeId = 30) =>
     service.updateRouteTimes(1, routeId, '07:06:00', time, undefined, undefined,
       undefined, undefined, undefined, undefined, changeType);
-  return { update, writes, events, rebuildScopes, service, prisma };
+  return { update, writes, events, rebuildScopes, autoAddRuns, service, prisma, plan, route, tx };
 }
 
 test('actual departure and buffered cutoff save together before rebuild, parking and pricing', async () => {
@@ -59,6 +63,7 @@ test('actual departure and buffered cutoff save together before rebuild, parking
     assert.equal(h.writes.find(x => x.kind === 'route').data.route_end_time.toISOString().slice(11, 19), cutoff);
     assert.deepEqual(h.events, ['lock', 'rebuild', 'parking', 'pricing']);
     assert.deepEqual(h.rebuildScopes, [30]);
+    assert.deepEqual(h.autoAddRuns, [true]);
     assert.equal('transport_early_arrival_option' in h.writes.find(x => x.kind === 'plan').data, false);
   }
 });
@@ -69,6 +74,17 @@ test('ordinary day-end edit preserves the actual departure', async () => {
   assert.equal(result.routeTimes.endTime, '20:00:00');
   assert.equal('trip_end_date_and_time' in h.writes.find(x => x.kind === 'plan').data, false);
   assert.deepEqual(h.rebuildScopes, [30]);
+  assert.deepEqual(h.autoAddRuns, [false]);
+});
+
+test('an earlier departure reruns Auto Add, while repeating the saved time just retimes the last route', async () => {
+  const h = harness();
+  const result = await h.update('FINAL_DAY_DEPARTURE', '11:00:00');
+  assert.equal(result.routeTimes.endTime, '09:00:00');
+  h.plan.trip_end_date_and_time = h.writes.find(x => x.kind === 'plan').data.trip_end_date_and_time;
+  await h.update('FINAL_DAY_DEPARTURE', '11:00:00');
+  assert.deepEqual(h.autoAddRuns, [true, false]);
+  assert.deepEqual(h.rebuildScopes, [30, 30]);
 });
 
 test('single-day departure edit leaves arrival and early-arrival preferences untouched', async () => {
@@ -78,6 +94,7 @@ test('single-day departure edit leaves arrival and early-arrival preferences unt
   assert.equal('trip_start_date_and_time' in data, false);
   assert.equal('transport_early_arrival_option' in data, false);
   assert.equal(result.itineraryBoundaries.day1RouteUpdated, false);
+  assert.deepEqual(h.autoAddRuns, [true]);
 });
 
 test('non-final departure, malformed time and unsupported negative cutoff fail before saving', async () => {
@@ -94,6 +111,31 @@ test('rebuild failure rolls back departure writes and skips external pricing wor
   await assert.rejects(() => h.update('FINAL_DAY_DEPARTURE'), /rebuild failed/);
   assert.equal(h.writes.length, 0);
   assert.deepEqual(h.events, ['lock', 'rebuild']);
+});
+
+test('airport departure Auto Add commits only with a rebuilt transfer inside the reporting window', async () => {
+  for (const end of ['18:45:00', '19:01:00']) {
+    const h = harness();
+    h.route.next_visiting_location = 'Madurai Airport';
+    h.tx.dvi_itinerary_route_hotspot_details = {
+      findMany: async ({ where }: any) => {
+        assert.equal(where.itinerary_route_ID, 30);
+        assert.equal(where.item_type, 7);
+        assert.deepEqual(h.events, ['lock', 'rebuild']);
+        return [{ hotspot_start_time: '17:00:00', hotspot_end_time: end, hotspot_traveling_time: '01:30:00',
+          itinerary_travel_type_buffer_time: '00:10:00' }];
+      },
+    };
+    if (end === '18:45:00') {
+      assert.equal((await h.update('FINAL_DAY_DEPARTURE')).routeTimes.endTime, '19:00:00');
+      assert.deepEqual(h.events, ['lock', 'rebuild', 'parking', 'pricing']);
+    } else {
+      await assert.rejects(() => h.update('FINAL_DAY_DEPARTURE'), /reporting deadline/);
+      assert.equal(h.writes.length, 0);
+      assert.deepEqual(h.events, ['lock', 'rebuild']);
+    }
+    assert.deepEqual(h.autoAddRuns, [true]);
+  }
 });
 
 test('conflict after rebuilding rolls back and replays DB work with parking and pricing once', async () => {

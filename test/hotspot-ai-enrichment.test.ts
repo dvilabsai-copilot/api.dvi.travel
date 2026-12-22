@@ -93,6 +93,26 @@ test('previews exact sourced data, preserving split windows and distinct closure
   assert.deepEqual(result.usage, usage);
 });
 
+test('suggests a disclaimer with evidence only when the returned source supports safe text', async () => {
+  const disclaimer = 'Remove footwear before entering the inner courtyard.';
+  const sourced = await fixture([{ ...venue, disclaimer: ` ${disclaimer} `, disclaimerUrl: operator }])
+    .service.preview(admin, input);
+  assert.equal(sourced.suggestions.disclaimer, disclaimer);
+  const evidence = sourced.fieldEvidence.find(item => item.field === 'disclaimer');
+  assert.equal(evidence?.status, 'verified');
+  assert.equal(evidence?.sources[0].url, operator);
+
+  for (const fields of [
+    { disclaimer, disclaimerUrl: 'https://unverified.example/visit' },
+    { disclaimer: '<b>Dress code</b>', disclaimerUrl: operator },
+    { disclaimer: 'x'.repeat(501), disclaimerUrl: operator },
+  ]) {
+    const result = await fixture([{ ...venue, ...fields }]).service.preview(admin, input);
+    assert.equal(result.suggestions.disclaimer, undefined);
+    assert.equal(result.fieldEvidence.some(item => item.field === 'disclaimer'), false);
+  }
+});
+
 test('detects an existing normalized name and city before any provider call', async () => {
   const { service, calls } = fixture([], [
     { hotspot_ID: 101, hotspot_name: 'PAlace–Museum ', hotspot_location: 'Mysore, Railway Station|Mysore' },

@@ -339,8 +339,12 @@ const manualHotspots = existingHotspots.filter((h: any) => {
       where: { itinerary_plan_ID: planId, itinerary_route_ID: { in: kmCheckedRoutes.filter(r=>Number(r.itinerary_route_ID)!==Number(options.scopeToRouteId)).map(r=>r.itinerary_route_ID) }, status: 1, deleted: 0 },
       select: { itinerary_route_ID:true,item_type:true,hotspot_ID:true,allow_break_hours:true,allow_via_route:true,hotspot_travelling_distance:true,hotspot_traveling_time:true },
     }) : [];
+    // A fresh scoped selection still needs manual placements and sibling visits for deduplication.
+    const timelineExistingHotspots = options?.scopeToRouteId && options.preserveExistingHotspots === false && options.allowScopedSameCityFallback
+      ? existingHotspots.filter(row => Number(row.itinerary_route_ID) !== options.scopeToRouteId || Number(row.hotspot_plan_own_way) === 1)
+      : existingHotspots;
     const buildWithinTiming = () => rebuildWithOptionalDirectTransferRetry({
-      build: suppressOptionalSightseeingRouteIds => new TimelineBuilder().buildTimelineForPlan(tx, planId, existingHotspots, {
+      build: suppressOptionalSightseeingRouteIds => new TimelineBuilder().buildTimelineForPlan(tx, planId, timelineExistingHotspots, {
         manualPlacementByRoute,
         sameCityAllocationPlan: options?.sameCityAllocationPlan || null,
         osrmRouteCache: options?.osrmRouteCache,
