@@ -33,6 +33,8 @@ test('Operation can use its transport and hotel pages', () => {
   assert.equal(canOperationAccessApi('PUT', '/api/v1/itineraries/42'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/itineraries/route-optimization/preview'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/itinerary-via-routes/check-distance-limit'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/itinerary-via-routes/form?source=Chennai'), true);
+  assert.equal(canOperationAccessApi('POST', '/api/v1/itinerary-via-routes/optimize-preview'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/vendors/12/pricebook/one-way'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/vendor-bank-details/requests/9/approve'), true);
 });

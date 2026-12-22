@@ -63,6 +63,8 @@ const routes: Array<[string, RegExp]> = [
   ['GET', /^\/itineraries\/hotel_details\/[^/]+\/persisted$/],
   ['GET', /^\/itineraries\/\d+\/guides(?:\/options)?$/],
   ['POST', /^\/itinerary-via-routes\/check-distance-limit$/],
+  ['GET', /^\/itinerary-via-routes\/form$/],
+  ['POST', /^\/itinerary-via-routes\/optimize-preview$/],
   ['GET', /^\/itineraries\/(?:confirmed(?:\/(?:agents|locations|\d+(?:\/guides|\/pluck-card-data)?))?|details\/[^/]+|edit\/\d+)$/],
   ['GET', /^\/daily-moment-tracker(?:\/day-view\/\d+)?$/],
 ];
