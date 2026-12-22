@@ -136,9 +136,7 @@ sendEmailLoginOtp(@Body() body: SendEmailLoginOtpDto) {
      * The global JwtAuthGuard therefore
      * requires an authenticated user.
      *
-     * AuthService independently validates
-     * that the authenticated role is only
-     * ADMIN, current TRAVEL_EXPERT, or a legacy PHP Travel Expert.
+     * AuthService independently validates the authenticated role.
      */
     return this.auth
       .quickOnboardPartner(

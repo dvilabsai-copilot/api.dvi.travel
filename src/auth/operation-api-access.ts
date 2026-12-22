@@ -31,12 +31,46 @@ const routes: Array<[string, RegExp]> = [
   ['POST', /^\/vendor-bank-details\/(?:\d+\/requests|requests\/\d+\/(?:approve|reject))$/],
   ['GET', /^\/(?:hotel-amenities(?:\/\d+)?|pricebook|dropdowns(?:\/[^/]+)?|locations(?:\/[^/]+)?|states|cities|dvi\/(?:states|cities)|json\/(?:searchhotel|searchroomtype)|meta(?:\/[^/]+)?|hotel-categories(?:\/[^/]+)?)$/],
   ['POST', /^\/(?:hotel-amenities(?:\/bulk)?|hotel-meal-pricebook|hotel-amenities-pricebook)$/],
+  ['GET', /^\/hotspots(?:\/(?:form-options|\d+(?:\/form)?|parking-charge\/(?:sample\.csv|templist|records)))?$/],
+  ['POST', /^\/hotspots\/(?:form|ai-enrichment\/(?:preview|gallery-video)|\d+\/(?:ai-enrichment\/(?:preview|gallery-video)|gallery\/(?:upload|credited-upload))|parking-charge\/(?:upload|confirm))$/],
+  ['PATCH', /^\/hotspots\/(?:\d+\/(?:form|opening-hours|priority-value|priority-in-results|priority)|parking-charge\/records)$/],
+  ['DELETE', /^\/hotspots\/(?:\d+|parking-charge\/records\/\d+)$/],
+  ['GET', /^\/activities(?:\/(?:hotspots|\d+(?:\/pricebook|\/preview)?))?$/],
+  ['POST', /^\/activities(?:\/\d+\/(?:images(?:\/upload)?|time-slots|pricebook|reviews))?$/],
+  ['PUT', /^\/activities\/\d+(?:\/reviews\/\d+)?$/],
+  ['PATCH', /^\/activities\/\d+\/status$/],
+  ['DELETE', /^\/activities\/\d+(?:\/(?:images|reviews)\/\d+)?$/],
+  ['GET', /^\/locations(?:\/(?:dropdowns|between-hotspots(?:\/filters)?|autosuggest\/(?:cities|vehicle-origins|states)|tolls\/bulk-export|\d+(?:\/(?:via-routes(?:\/place-details)?|suggested-routes|tolls))?))?$/],
+  ['POST', /^\/locations(?:\/\d+\/(?:via-routes|suggested-routes|tolls))?$/],
+  ['PATCH', /^\/locations\/(?:location-name|\d+(?:\/(?:modify-name|restore|via-routes\/\d+|suggested-routes\/\d+))?)$/],
+  ['DELETE', /^\/locations\/(?:location-name|\d+(?:\/(?:via-routes|suggested-routes)\/\d+)?)$/],
+  ['GET', /^\/hotspot-distance-cache(?:\/(?:form-options|export\/excel|\d+))?$/],
+  ['POST', /^\/hotspot-distance-cache(?:\/bulk-delete)?$/],
+  ['PUT', /^\/hotspot-distance-cache(?:\/\d+)?$/],
+  ['DELETE', /^\/hotspot-distance-cache(?:\/\d+)?$/],
+  ['GET', /^\/route-vehicle-restrictions(?:\/(?:route-options|vehicle-options|\d+))?$/],
+  ['POST', /^\/route-vehicle-restrictions$/],
+  ['PATCH', /^\/route-vehicle-restrictions\/\d+$/],
+  ['DELETE', /^\/route-vehicle-restrictions\/\d+$/],
+  ['GET', /^\/agents\/full$/],
+  ['POST', /^\/auth\/partners\/quick-onboard$/],
+  ['GET', /^\/itinerary-dropdowns\/(?:locations|route-destination-status|itinerary-types|travel-types|entry-ticket-options|guide-options|nationalities|food-preferences|meal-plans|vehicle-types|hotel-categories|hotel-facilities|via-routes)$/],
+  ['POST', /^\/itinerary-dropdowns\/(?:eligible-vehicle-types|vehicle-upgrade-prices)$/],
+  ['POST', /^\/itineraries$/],
+  ['PUT', /^\/itineraries\/\d+$/],
+  ['POST', /^\/itineraries\/(?:route-optimization\/preview|route-family\/sync-selection|hotel-arrival-policy)$/],
+  ['GET', /^\/itineraries\/(?:templates\/match|hotel_details\/[^/]+)$/],
+  ['GET', /^\/itineraries\/hotel_details\/[^/]+\/persisted$/],
+  ['GET', /^\/itineraries\/\d+\/guides(?:\/options)?$/],
+  ['POST', /^\/itinerary-via-routes\/check-distance-limit$/],
+  ['GET', /^\/itinerary-via-routes\/form$/],
+  ['POST', /^\/itinerary-via-routes\/optimize-preview$/],
   ['GET', /^\/itineraries\/(?:confirmed(?:\/(?:agents|locations|\d+(?:\/guides|\/pluck-card-data)?))?|details\/[^/]+|edit\/\d+)$/],
   ['GET', /^\/daily-moment-tracker(?:\/day-view\/\d+)?$/],
 ];
 
 export function canOperationAccessApi(method: string, requestPath: string): boolean {
-  const path = requestPath.split('?')[0].replace(/^\/api\/v1(?=\/|$)/, '') || '/';
+  const path = requestPath.split('?')[0].replace(/^\/api\/v1(?=\/|$)/, '').replace(/\/+$/, '') || '/';
   const verb = method.toUpperCase();
   return routes.some(([allowedVerb, pattern]) => allowedVerb === verb && pattern.test(path));
 }

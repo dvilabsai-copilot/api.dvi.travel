@@ -81,6 +81,7 @@ export function canQuickOnboardAgent(user: any): boolean {
 
   return (
     roleId === SystemRole.ADMIN ||
+    roleId === SystemRole.OPERATION ||
     roleId === SystemRole.TRAVEL_EXPERT ||
     isLegacyTravelExpertUser(user)
   );
