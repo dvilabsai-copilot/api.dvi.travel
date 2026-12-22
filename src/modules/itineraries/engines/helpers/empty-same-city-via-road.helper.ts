@@ -43,8 +43,96 @@ export async function resolveEmptySameCityViaRoad(tx: any, input: {
   if (!waypoint || equal(waypoint, input.origin)) return null;
   const a = positive(master.distance_from_source_to_via_route), b = positive(master.distance_from_via_route_to_destination);
   const am = minutes(master.duration_from_source_to_via_route), bm = minutes(master.duration_from_via_route_to_destination);
-  if (a == null || b == null || am == null || bm == null || (a <= 0.5 && am > 30) || (b <= 0.5 && bm > 30)) return null;
+  if (a == null || b == null || am == null || bm == null || (a <= 0.5 && am > 30) || (b <= 0.5 && bm > 30)) {
+    return resolveVerifiedViaRoad(
+      input.origin,
+      waypoint,
+      input.destination,
+      input.bufferTime,
+    );
+  }
   const total = am + bm;
   if (!Number.isSafeInteger(total) || total >= 1440 || !Number.isSafeInteger(Math.round((a + b) * 100))) return null;
   return { distanceKm: a + b, travelTime: `${String(Math.floor(total / 60)).padStart(2,'0')}:${String(total % 60).padStart(2,'0')}:00`, bufferTime: input.bufferTime };
+}
+
+
+async function resolveVerifiedViaRoad(
+  origin: ViaPoint,
+  waypoint: ViaPoint,
+  destination: ViaPoint,
+  bufferTime: string,
+): Promise<DistanceResult | null> {
+  try {
+    const base = String(process.env.OSRM_BASE_URL ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+
+    if (!/\/route\/v1\/[^/?#]+$/.test(base)) return null;
+
+    const url = new URL(base);
+
+    if (
+      !['http:', 'https:'].includes(url.protocol) ||
+      url.username || url.password || url.search || url.hash
+    ) return null;
+
+    const coordinates = [origin, waypoint, destination]
+      .map(p => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`)
+      .join(';');
+
+    const response = await fetch(
+      `${base}/${coordinates}?overview=false&steps=false`,
+      {
+        signal: AbortSignal.timeout(8000),
+        redirect: 'error',
+      },
+    );
+
+    if (!response.ok) return null;
+
+    const data = await response.json();
+    const route = data?.code === 'Ok'
+      ? data.routes?.[0]
+      : null;
+
+    if (!route || !Array.isArray(route.legs) ||
+        route.legs.length !== 2) return null;
+
+    const legs = route.legs;
+
+    if (legs.some((leg: any) =>
+      typeof leg?.distance !== 'number' ||
+      !Number.isFinite(leg.distance) ||
+      leg.distance <= 0 ||
+      typeof leg?.duration !== 'number' ||
+      !Number.isFinite(leg.duration) ||
+      leg.duration <= 0
+    )) return null;
+
+    const distanceKm =
+      (legs[0].distance + legs[1].distance) / 1000;
+
+    const totalMinutes = Math.ceil(
+      (legs[0].duration + legs[1].duration) / 60,
+    );
+
+    if (
+      !Number.isFinite(distanceKm) ||
+      !Number.isSafeInteger(Math.round(distanceKm * 100)) ||
+      distanceKm <= 0 ||
+      !Number.isSafeInteger(totalMinutes) ||
+      totalMinutes <= 0 ||
+      totalMinutes >= 1440
+    ) return null;
+
+    return {
+      distanceKm,
+      travelTime:
+        `${String(Math.floor(totalMinutes / 60)).padStart(2, '0')}:${String(totalMinutes % 60).padStart(2, '0')}:00`,
+      bufferTime,
+    };
+  } catch {
+    return null;
+  }
 }
