@@ -42,7 +42,7 @@ export type ElasticOpenInput = { mode?: ElasticMode; resumeId?: string; search?:
 export type ElasticEventsInput = { expectedVersion: number; mutationId: string; actions: ElasticAction[] };
 export type ElasticDiscardInput = { expectedVersion: number; mutationId: string };
 export type ElasticProofInput = { version: number; stateHash: string };
-export type ElasticPreviewInput = ElasticProofInput & { mode: ElasticMode; alternatives?: boolean; deeper?: boolean };
+export type ElasticPreviewInput = ElasticProofInput & { mode: ElasticMode; alternatives?: boolean; deeper?: boolean; lunchOnly?: boolean };
 export type ElasticQuickPickInput = ElasticProofInput & { mode: ElasticMode; count: number; search?: string };
 export type ElasticQuickPickResponse = ElasticProofInput & { venueIds: number[]; reason?: string };
 export type ElasticReviewInput = ElasticProofInput & { draftId: string; previewId: string };
@@ -91,6 +91,7 @@ export type ElasticPreview = ElasticProofInput & {
   draftId: string;
   previewId: string;
   mode: ElasticMode;
+  lunchOnly?: boolean;
   coverage: ElasticCoverage;
   source: ElasticSource;
   requestedIds: number[];

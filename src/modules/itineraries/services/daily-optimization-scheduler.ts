@@ -586,7 +586,7 @@ export function scheduledLunch(day: SavedDay, stops: Pick<DraftVisit, 'kind' | '
   return meal ? { start: meal.start, end: meal.end } : day.lunch ? { start: lunchStart, end: lunchEnd } : null;
 }
 
-function scheduleMetrics(day: SavedDay, visits: DraftVisit[], arrival: number, target: number) {
+export function scheduleMetrics(day: SavedDay, visits: DraftVisit[], arrival: number, target: number) {
   const bufferedDriveMinutes = visits.reduce((total, stop) => total + stop.bufferedDriveMinutes, 0);
   const sightseeingMinutes = visits.reduce((total, stop) => total + (stop.kind === 'visit' ? stop.end - stop.start : 0), 0);
   const commitmentMinutes = visits.reduce((total, stop) => total + (stop.kind === 'fixed' ? stop.end - stop.start : 0), 0);
