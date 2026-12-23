@@ -21,6 +21,7 @@ import { tripDay } from './whole-trip-policy';
 import { capacityBlocker, fixedOpeningGapReason, omissionReasons } from './elastic-option-evidence';
 import type { SavedDay } from './daily-optimization.types';
 import { explainElasticDetour, explainLegacyGroup, type StoredElasticDetour } from './elastic-detour';
+import { canCheckRetainedLunch, retainedLunch } from './elastic-retained-lunch';
 
 type Stay = Awaited<ReturnType<typeof prepareStay>>;
 type InitialDay = { routeId: number; start: number; deadline: number };
@@ -32,11 +33,13 @@ export const elasticPreviewKind = 'elastic-preview';
 export const elasticStale = () => new ConflictException('The saved route or Smart Add draft changed. Check the selection again.');
 export const elasticHash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 export function parseElasticPreview(body: unknown): ElasticPreviewInput {
-  if (!elasticOnly(body, ['version', 'stateHash', 'mode', 'alternatives', 'deeper']) ||
+  if (!elasticOnly(body, ['version', 'stateHash', 'mode', 'alternatives', 'deeper', 'lunchOnly']) ||
       !Number.isSafeInteger(body.version) || Number(body.version) < 0 || !elasticHash(body.stateHash) ||
       (body.mode !== 'stay' && body.mode !== 'day') ||
       (body.alternatives !== undefined && typeof body.alternatives !== 'boolean') ||
-      (body.deeper !== undefined && typeof body.deeper !== 'boolean')) throw new BadRequestException('Invalid Smart Add preview request.');
+      (body.deeper !== undefined && typeof body.deeper !== 'boolean') ||
+      (body.lunchOnly !== undefined && typeof body.lunchOnly !== 'boolean') ||
+      (body.lunchOnly === true && body.mode !== 'day')) throw new BadRequestException('Invalid Smart Add preview request.');
   return body as ElasticPreviewInput;
 }
 
@@ -433,6 +436,34 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
   const draft = elasticDraftView(row);
   if (row.discarded_at || row.expires_at <= new Date() || row.saved_hash !== context.savedHash ||
       draft.version !== input.version || draft.stateHash !== input.stateHash) throw elasticStale();
+  async function savePreview(response: PreviewResponse, options: StoredOption[], detours: StoredElasticDetour[] = []) {
+    const snapshot: PreviewSnapshot = { response, savedHash: row.saved_hash, contextHash: elasticContextHash(stay),
+      planId: scope.planId, anchorRouteId: scope.routeId, options, ...(detours.length && { detours }) };
+    const latest = await readElasticDraft(db, scope, context, draftId);
+    if (latest.version !== draft.version || latest.discarded_at) throw elasticStale();
+    await db.dvi_destination_planning_runs.create({ data: {
+      kind: elasticPreviewKind, scope: quote, actor_id: scope.actor, context_hash: approvalHash(response.previewId),
+      snapshot: destinationJson(snapshot),
+    } });
+    return response;
+  }
+  if (input.lunchOnly) {
+    if (!canCheckRetainedLunch(draft, input, scope.routeId)) throw new BadRequestException('Clear pending Smart Add edits before checking flexible lunch.');
+    const proposal = await retainedLunch(stay, scope.routeId);
+    const options: StoredOption[] = proposal && respectsRest([proposal.part], stay.days.map(({ day }) => day)) ? [{
+      option: { optionId: randomUUID(), status: 'verified', included: [], omitted: [], removed: [], moves: [],
+        timeChanges: [], evidenceCodes: ['FLEXIBLE_LUNCH'], days: [showElasticDay(proposal.part)] },
+      parts: [proposal.part],
+    }] : [];
+    const response: PreviewResponse = {
+      ...input, draftId, previewId: randomUUID(), requestedIds: draft.requests.map(visit => visit.venueId),
+      source: 'rules', coverage: 'complete', options: options.map(option => option.option),
+      recommendedOptionId: options[0]?.option.optionId ?? null, expiresAt: new Date(Date.now() + duration).toISOString(),
+      reasons: [], checks: { states: 1, evaluated: 1, cached: 0 },
+    };
+    response.comparisonCards = elasticComparisonCards(response);
+    return savePreview(response, options);
+  }
   const deadline = Date.now() + (input.deeper ? 19_000 : 8_000);
   const baseline = elasticInitialDays(row.baseline.snapshot);
   const ledger = row.state as unknown as ElasticDraftState;
@@ -686,7 +717,7 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
       const reason = !slot.requestable ? slot.reason :
         roadEvidence?.missingRoadLeg || roadEvidence?.admissionUnconfirmed ? roadEvidence.reason :
         target && fixedOpeningGapReason(target.context.day, target.bounds, slot);
-      return reason ? [slot.date + ' · ' + reason] : [];
+      return reason ? [slot.date + ' Â· ' + reason] : [];
     }) ?? [];
     const explanation = explanations.length ? explanations.join(' ') : undefined;
     if (result.coverage === 'limited') return [{ venueId: visit.venueId, code: 'LIMITED', reason: 'The search budget ran out before the full result could be determined.' }];
@@ -727,13 +758,5 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     ...(detourDays.length && { detourDays }), checks: result.checks };
   response.comparisonCards = elasticComparisonCards(response,
     canExtend ? undefined : 'The saved arrival, departure or driver-rest limits leave no permitted earlier start or later return.');
-  const snapshot: PreviewSnapshot = { response, savedHash: row.saved_hash, contextHash: elasticContextHash(stay),
-    planId: scope.planId, anchorRouteId: scope.routeId, options, ...(detours.length && { detours }) };
-  const latest = await readElasticDraft(db, scope, context, draftId);
-  if (latest.version !== draft.version || latest.discarded_at) throw elasticStale();
-  await db.dvi_destination_planning_runs.create({ data: {
-    kind: elasticPreviewKind, scope: quote, actor_id: scope.actor, context_hash: approvalHash(previewId),
-    snapshot: destinationJson(snapshot),
-  } });
-  return response;
+  return savePreview(response, options, detours);
 }
