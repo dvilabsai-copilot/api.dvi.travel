@@ -90,6 +90,7 @@ import { ItineraryAutomaticOptimizationService } from './services/itinerary-auto
 import { itineraryAutomaticOptimizationEnabled, smartAddEnabled } from './services/itinerary-approval-state';
 import { SystemRole as SavedLegRole, getRoleId as getSavedLegRole, isLegacyTravelExpertUser as isSavedLegLegacyTE } from '../auth/constants/system-role.constants';
 import { isAgentRole } from './utils/itinerary-cost-visibility.util';
+import { canDownloadHotelProfitInvoice } from './services/confirmed-hotel-profit-invoice-data';
 import { HotelBlockingService } from './services/hotel-blocking.service';
 import { parseNightEdit } from './services/elastic-night';
 import { SmartAddService } from './services/smart-add.service';
@@ -2552,6 +2553,26 @@ const clientIp = String(
   @ApiOkResponse({ description: 'Returns unique locations from arrival and departure' })
   async getConfirmedLocations(@Req() req: Request) {
     return this.svc.getLocationsForFilter(req);
+  }
+
+  @Get('confirmed/:confirmedId/hotel-profit-invoice.pdf')
+  @ApiOperation({ summary: 'Download internal itinerary cost and profit invoice (Admin / Accounts only)' })
+  async downloadHotelProfitInvoice(
+    @Param('confirmedId', ParseIntPipe) confirmedId: number,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    // Check the authenticated role before reading any confirmed booking data.
+    const user = (req as any).user;
+    if (!canDownloadHotelProfitInvoice(user)) {
+      throw new ForbiddenException('Only Admin and Accounts can download itinerary profit invoices.');
+    }
+    const pdf = await this.itineraryPdfService.generateHotelProfitInvoice(confirmedId);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="itinerary-invoice-${confirmedId}.pdf"`);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.send(pdf);
   }
 
   @Get('confirmed/:confirmedId')

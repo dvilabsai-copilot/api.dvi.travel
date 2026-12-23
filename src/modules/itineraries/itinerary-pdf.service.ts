@@ -17,6 +17,7 @@ import { ItinerariesService } from './itineraries.service';
 import { PrismaService } from '../../prisma.service';
 import { TransportVoucherDetails } from './dto/transport-voucher-details.dto';
 import { renderInvoicePdfKit } from './templates/invoice-pdfkit.template';
+import { generateConfirmedHotelProfitInvoice } from './services/confirmed-hotel-profit-invoice';
 import { getPdfHotelRatingText } from './templates/hotel-rating-pdf-text';
 import { renderTransportVoucherHtml } from './templates/transport-voucher.template';
 
@@ -45,6 +46,10 @@ constructor(
   private readonly prisma: PrismaService,
   private readonly hotelBlocking: HotelBlockingService,
 ) {}
+
+  async generateHotelProfitInvoice(confirmedId: number): Promise<Buffer> {
+    return generateConfirmedHotelProfitInvoice(this.prisma, confirmedId);
+  }
 
   private normalizeCurrency(value: any): string {
     return Number(value || 0).toLocaleString('en-IN', {
