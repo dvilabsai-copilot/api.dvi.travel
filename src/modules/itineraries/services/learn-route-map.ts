@@ -11,14 +11,14 @@ import { savedRoadShapes, tripPoint, type RoutedLeg } from './trip-advisor-road'
 import type { SelectionResult } from './hotspot-selection-evidence';
 import { findTerminalTravelAndOvernightRows } from '../engines/helpers/terminal-route-pair.helper';
 import { hotelDriveAfterWait } from '../engines/helpers/timeline-hotel-wait-display';
-import { LUNCH_LABEL, LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
+import { isFullLunch, LUNCH_LABEL } from '../engines/helpers/timeline-lunch-policy';
 import { savedLunchVenue } from './en-route-lunch';
 
 type Row = RebuildRows['timeline'][number];
 type Stop = { kind: 'start' | 'end' | 'visit' | 'via' | 'lunch'; name: string; point: SavedDay['points'][number]['point'];
   hotspotId: number | null; start: number | null; end: number | null; manual?: boolean;
   incoming: { start: number | null; end: number | null; km: number | null } | null };
-const minutes = (value: Date | string | null) => value == null ? null : Math.floor(approvedWallClock(value));
+const minutes = (value: Date | string | null | undefined) => value == null ? null : Math.floor(approvedWallClock(value));
 
 export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias' | 'route'>, timeline: Row[], alignHotelPickup = false): Stop[] {
   const rows = timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 && row.deleted === 0)
@@ -61,9 +61,14 @@ export function savedRouteStops(day: Pick<SavedDay, 'routeId' | 'points' | 'vias
     const end = minutes(row.hotspot_end_time);
     if (row.allow_via_route && !row.allow_break_hours) {
       const via = day.vias.find(p => p.name.toLowerCase() === row.via_location_name?.trim().toLowerCase());
-      const lunch = !via && savedLunchVenue(row.via_location_name);
-      stops.push(lunch ? { kind: 'lunch', name: lunch.name, point: lunch.point,
-        hotspotId: null, start: LUNCH_START_SECONDS / 60, end: LUNCH_END_SECONDS / 60, incoming: incoming(row) } :
+      const venue = !via && savedLunchVenue(row.via_location_name);
+      const following = rows[index + 1];
+      const meal = following?.allow_break_hours === 1 && !following.via_location_name ? rows[index + 2] : following;
+      const lunchStart = minutes(meal?.hotspot_start_time), lunchEnd = minutes(meal?.hotspot_end_time);
+      const lunch = venue && meal?.allow_break_hours === 1 && meal.via_location_name === LUNCH_LABEL &&
+        lunchStart !== null && lunchEnd !== null && isFullLunch(lunchStart, lunchEnd);
+      stops.push(lunch && venue ? { kind: 'lunch', name: venue.name, point: venue.point,
+        hotspotId: null, start: lunchStart, end: lunchEnd, incoming: incoming(row) } :
         { kind: 'via', name: row.via_location_name || 'Via', point: via?.point ?? null,
           hotspotId: null, start: end, end, incoming: incoming(row) });
       drive = undefined;

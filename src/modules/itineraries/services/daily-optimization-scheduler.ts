@@ -1,12 +1,12 @@
 import { arrivalMarginMinutes, bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-policy';
-import { LUNCH_END_SECONDS, LUNCH_START_SECONDS, overlapsLunch } from '../engines/helpers/timeline-lunch-policy';
+import { flexibleLunchWindow, LUNCH_DURATION_MINUTES, LUNCH_END_SECONDS, LUNCH_START_SECONDS, overlapsLunch } from '../engines/helpers/timeline-lunch-policy';
 import { TimelineOperatingHoursService, type TimingMap } from '../engines/helpers/timeline-operating-hours.service';
 import { TimelineSlotPolicyService } from '../engines/helpers/timeline-slot-policy.service';
 import { secondsToTime } from '../engines/helpers/time.helper';
 import { visitOptions } from './automatic-hotspot-preview.optimizer';
 import { END, MAX_DRAFT_STOPS, START, venueRef, type DraftRoadContext, type DraftRoads, type DraftStop, type EligibleStop, type FixedStop, type SavedDay } from './daily-optimization.types';
 import { visitsRepeatVenue } from './sightseeing-venue-identity';
-import { lunchVenueCandidates } from './en-route-lunch';
+import { lunchAtVenue, lunchVenueCandidates, measuredLunchDays, measuredLunchLeg } from './en-route-lunch';
 import { stayRoadGraphs, tripAdvisorRoadTable, type RoadLeg } from './trip-advisor-road';
 
 const slots = new TimelineSlotPolicyService();
@@ -19,12 +19,15 @@ const pendingRoads = new Map<string, ReturnType<typeof tripAdvisorRoadTable>>();
 export async function loadDailyRoadContext(day: SavedDay, fresh = false,
   options?: { explainDetoursFor?: number; manualDetour?: boolean; smartAdd?: boolean; explainAll?: boolean; stayGraph?: string; deadlineMs?: number }) {
   const heldRefs = new Set(day.candidates.filter(candidate => candidate.routingHold).map(candidate => venueRef(candidate.id)));
-  const routePoints = options?.smartAdd ? [...day.points, ...lunchVenueCandidates(day)] : day.points;
+  const lunchOptions = lunchVenueCandidates(day);
+  const routePoints = [...day.points, ...lunchOptions];
   const points = routePoints.flatMap(item => item.point && !heldRefs.has(item.ref) ? [{ ref: item.ref, point: item.point }] : []);
   const coordinates = points.map(item => item.point);
   const requiredRefs = options?.smartAdd ? new Set([START, END,
     ...[...day.vias, ...day.fixed, ...day.saved.stops].map(stop => stop.ref)]) : undefined;
-  const optionalIndexes = requiredRefs ? points.flatMap((point, index) => requiredRefs.has(point.ref) ? [] : [index]) : undefined;
+  const lunchRefs = new Set(lunchOptions.map(point => point.ref));
+  const optionalIndexes = points.flatMap((point, index) =>
+    lunchRefs.has(point.ref) || (requiredRefs && !requiredRefs.has(point.ref)) ? [index] : []);
   if (options?.stayGraph) {
     // Deduplicate only the matrix request. Keep every physical stop and reference.
     // A shared coordinate is mandatory if any one of its stops is mandatory.
@@ -40,7 +43,7 @@ export async function loadDailyRoadContext(day: SavedDay, fresh = false,
       positions = positions.map((_,i) => i ? 1 : 0);
       unique.push(unique[0]);
     }
-    const mandatory = new Set(positions.filter((_, i) => !optionalIndexes?.includes(i)));
+    const mandatory = new Set(positions.filter((_, i) => !optionalIndexes.includes(i)));
     const optional = unique.flatMap((_,i) => mandatory.has(i) ? [] : [i]);
     const graphs = options.stayGraph === 'auto' ? stayRoadGraphs() : [options.stayGraph];
     for (const graph of graphs) {
@@ -59,7 +62,7 @@ export async function loadDailyRoadContext(day: SavedDay, fresh = false,
   }
   const key = JSON.stringify([process.env.ROUTE_OPT_OSRM_TABLE_URL, process.env.OSRM_BASE_URL, coordinates, optionalIndexes]);
   const matrix = await readTable(key, () => tripAdvisorRoadTable(coordinates, undefined, 2_000, false,
-    optionalIndexes && new Set(optionalIndexes)), fresh);
+    optionalIndexes.length ? new Set(optionalIndexes) : undefined), fresh);
   return dailyRoadEligibility(day, matrix ? { refs: points.map(item => item.ref), matrix } : null,
     options?.explainDetoursFor, options?.manualDetour, options?.smartAdd, options?.explainAll);
 }
@@ -234,7 +237,7 @@ export function dailyRoadEligibility(day: SavedDay, roads: DraftRoads, explainDe
 type DraftVisit = { ref: string; name: string; kind: 'visit' | 'fixed' | 'via' | 'lunch' | 'end';
   id: number | null; departPrevious: number; arrive: number; start: number; end: number;
   roadMinutes: number; bufferedDriveMinutes: number; km: number; fallback: boolean };
-type State = { ref: string; time: number; next: number; anchor: number; via: number; fallbacks: number; visits: DraftVisit[]; additions?: number; lunched?: boolean };
+type State = { ref: string; time: number; next: number; anchor: number; via: number; fallbacks: number; visits: DraftVisit[]; additions?: number; lunched?: boolean; lunchFrom?: string };
 
 function timedLeg(leg: RoadLeg, at: number, final: boolean, lunch: boolean) {
   const [roadMinutes, km] = leg;
@@ -281,13 +284,14 @@ export function measureSavedInsertion(context: DraftRoadContext, selected: numbe
 
 function illustrateSavedInsertion(context: DraftRoadContext, path: readonly string[]) {
   const { day, roads } = context;
+  const fixedLunch = day.lunch && !day.lunchStop;
   const travel = lookup(roads);
   type Row = { kind: string; name: string; start: number; end: number; km: number | null;
     hotspotId?: number; openingWindows?: EligibleStop['windows']; conflict?: string };
   const rows: Row[] = [];
   let at = day.start;
   const waitUntil = (end: number) => {
-    if (day.lunch && at <= lunchStart && end >= lunchEnd) {
+    if (fixedLunch && at <= lunchStart && end >= lunchEnd) {
       if (at < lunchStart) rows.push({ kind: 'Wait', name: 'Waiting', start: at, end: lunchStart, km: null });
       rows.push({ kind: 'Lunch', name: 'Lunch Break', start: lunchStart, end: lunchEnd, km: null });
       at = lunchEnd;
@@ -300,14 +304,16 @@ function illustrateSavedInsertion(context: DraftRoadContext, path: readonly stri
     const leg = travel(path[i], to);
     if (!leg) return;
     const name = day.points.find(p => p.ref === to)?.name ?? day.route.to;
-    const drive = timedLeg(leg, at, to === END, day.lunch);
+    const drive = timedLeg(leg, at, to === END, fixedLunch);
     waitUntil(drive.departPrevious);
     rows.push({ kind: 'Drive', name, start: at, end: drive.arrive, km: drive.km });
     at = drive.arrive;
     if (to === day.lunchStop?.ref) {
-      waitUntil(Math.max(at, lunchStart));
-      if (at > lunchStart) return;
-      waitUntil(lunchEnd);
+      const lunch = lunchAtVenue(day, at);
+      if (!lunch) return;
+      waitUntil(lunch.start);
+      rows.push({ kind: 'Lunch', name, ...lunch, km: null });
+      at = lunch.end;
       continue;
     }
     if (to === END || day.vias.some(v => v.ref === to)) {
@@ -322,11 +328,11 @@ function illustrateSavedInsertion(context: DraftRoadContext, path: readonly stri
     const venue = context.eligible.find(item => item.id === id) ?? original;
     const duration = fixed ? fixed.end - fixed.start : venue?.duration;
     if (!venue || !duration) return;
-    const slot = fixed ?? visitOptions({ ...venue, duration, preference: undefined, phase: 0 }, at, day.lunch)
+    const slot = fixed ?? visitOptions({ ...venue, duration, preference: undefined, phase: 0 }, at, fixedLunch)
       .filter(v => venue.admissionStart === undefined || v.start === venue.admissionStart).sort((a, b) => a.start - b.start)[0];
     const conflict = !slot ? 'No valid visit window' : at > slot.start ? `${at - slot.start} min late` : undefined;
     let start = Math.max(at, slot?.start ?? at);
-    if (!slot && day.lunch && overlapsLunch(start * 60, (start + duration) * 60)) start = lunchEnd;
+    if (!slot && fixedLunch && overlapsLunch(start * 60, (start + duration) * 60)) start = lunchEnd;
     waitUntil(start);
     at += slot ? slot.end - slot.start : duration;
     // Eligible windows can be shortened by pickup, shopping or reservation rules.
@@ -339,18 +345,19 @@ function illustrateSavedInsertion(context: DraftRoadContext, path: readonly stri
 export function timeSavedInsertion(context: DraftRoadContext, selected: number,
   position: NonNullable<ReturnType<typeof measureSavedInsertion>>) {
   const { day, roads } = context;
+  const fixedLunch = day.lunch && !day.lunchStop;
   const [from, ref, to] = position.path.slice(position.index, position.index + 3);
   const travel = lookup(roads);
   const before = travel(from, ref), after = travel(ref, to);
   const venue = context.eligible.find(item => item.id === selected);
   const departure = from === START ? day.start : day.saved.stops[position.index - 1]?.end;
   if (departure == null || !before || !after || !venue?.duration) return;
-  const arrival = timedLeg(before, departure, false, day.lunch).arrive;
-  const slot = visitOptions({ ...venue, duration: venue.duration, preference: undefined, phase: 0 }, arrival, day.lunch)
+  const arrival = timedLeg(before, departure, false, fixedLunch).arrive;
+  const slot = visitOptions({ ...venue, duration: venue.duration, preference: undefined, phase: 0 }, arrival, fixedLunch)
     .filter(item => venue.admissionStart === undefined || item.start === venue.admissionStart)
     .sort((a, b) => a.start - b.start)[0];
   const start = slot?.start ?? arrival, end = slot?.end ?? start + venue.duration;
-  const nextArrival = timedLeg(after, end, to === END, day.lunch).arrive;
+  const nextArrival = timedLeg(after, end, to === END, fixedLunch).arrive;
   const nextSaved = day.saved.stops[position.index];
   const nextDue = to === END ? arrivalPolicy(day).target : nextSaved?.start;
   return { start, end, openingConflict: !slot, nextArrival, nextDue, nextIsDestination: to === END };
@@ -389,6 +396,7 @@ export function directRequestConflict(context: DraftRoadContext, requested: read
 /** Validate the saved clock times with the same directional legs and lunch policy as proposals. */
 export function savedSightseeingConflict(context: DraftRoadContext) {
   const { day, roads, eligible } = context;
+  const fixedLunch = day.lunch && !day.lunchStop;
   const { stops, arrival } = day.saved;
   const policy = arrivalPolicy(day);
   if (day.blockers.length) return day.blockers[0];
@@ -411,7 +419,7 @@ export function savedSightseeingConflict(context: DraftRoadContext) {
   for (const { ref, name, kind, start, end } of [...stops, { ref: END, name: 'arrival', kind: 'end', start: arrival, end: arrival }]) {
     if (start === null || end === null || end < start) return `The saved time for ${name} could not be verified.`;
     const leg = travel(previous, ref);
-    if (!leg || timedLeg(leg, time, ref === END, day.lunch).arrive > start) {
+    if (!leg || timedLeg(leg, time, ref === END, fixedLunch).arrive > start) {
       return `The saved travel time to ${name} could not be verified.`;
     }
     if (kind === 'fixed' || kind === 'visit') {
@@ -420,7 +428,7 @@ export function savedSightseeingConflict(context: DraftRoadContext) {
           (kind === 'visit' && !editable.has(ref)) ||
           !(venue.bookedAdmission || venue.windows.some(window => start >= window.start && end <= window.end &&
             start <= (window.lastEntry ?? window.end))) ||
-          (day.lunch && overlapsLunch(start * 60, end * 60))) {
+          (fixedLunch && overlapsLunch(start * 60, end * 60))) {
         return `The saved time for ${name} conflicts with current visit constraints.`;
       }
     }
@@ -441,7 +449,7 @@ function fixedGroups(fixed: FixedStop[]) {
   return groups;
 }
 
-function prepareDay({ day, roads, eligible }: DraftRoadContext) {
+function prepareDay({ day, roads, eligible, lunchDistanceLimit }: DraftRoadContext) {
   const travel = lookup(roads);
   const editable = new Map(eligible.map(candidate => [candidate.id, candidate]));
   const fixed = fixedGroups(day.fixed);
@@ -451,14 +459,16 @@ function prepareDay({ day, roads, eligible }: DraftRoadContext) {
     hotspot_start_time: secondsToTime(window.start * 60),
     hotspot_end_time: window.end === 1440 ? '23:59:59' : secondsToTime(window.end * 60),
   }))]]));
+  const fixedLunch = day.lunch && !day.lunchStop;
   function arrival(state: State, ref: string) {
     const leg = travel(state.ref, ref);
-    return leg ? timedLeg(leg, state.time, ref === END, day.lunch) : null;
+    if (!leg || (state.lunchFrom && roads && !measuredLunchLeg(roads, state.lunchFrom, state.ref, ref))) return null;
+    return timedLeg(leg, state.time, ref === END, fixedLunch);
   }
-  return { day, roads, travel, editable, fixed, timing, weekday, arrival };
+  return { day, roads, travel, editable, fixed, timing, weekday, arrival, fixedLunch, lunchDistanceLimit };
 }
 
-function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: ReturnType<typeof prepareDay>, chosen: DraftStop[], cutoff: number,
+function fitDayWithLunch({ day, roads, editable, fixed, timing, weekday, arrival, fixedLunch }: ReturnType<typeof prepareDay>, chosen: DraftStop[], cutoff: number,
   reserve?: ReadonlySet<number>, preserveSavedOrder = false, pool: DraftStop[] = [], count = pool.length) {
   if (!roads || day.blockers.length || visitsRepeatVenue(chosen.map(stop => stop.id), editable)) return null;
   const keptRefs = new Set(preserveSavedOrder ? [...chosen.map(stop => venueRef(stop.id)),
@@ -473,25 +483,27 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
     const add = (state: State, visit: DraftVisit, next: number, anchor: number, via: number, mask = state.additions ?? 0) => {
       if (visit.end > cutoff) return;
       const lunched = state.lunched || visit.kind === 'lunch';
-      if (day.lunchStop && !lunched && visit.end > lunchStart) return;
+      if (day.lunchStop && !lunched && visit.end > (day.lunchTime?.start ?? flexibleLunchWindow().end - LUNCH_DURATION_MINUTES)) return;
       if (savedSet.has(visit.ref)) {
         const kept = state.visits.filter(stop => savedSet.has(stop.ref)).length;
         if (savedRefs[kept] !== visit.ref) return;
       }
       const fallbacks = state.fallbacks + Number(visit.fallback);
       // For insertion search keep distinct times. Some venues prohibit waiting until opening.
-      const prefix = `${next}:${anchor}:${via}:${visit.ref}:${fallbacks}:${Number(!!lunched)}`;
+      const lunchFrom = visit.kind === 'lunch' ? state.ref : undefined;
+      const prefix = `${next}:${anchor}:${via}:${visit.ref}:${fallbacks}:${Number(!!lunched)}:${lunchFrom ?? ''}`;
       const key = pool.length ? `${prefix}:${mask}:${visit.end}` : prefix;
       if ((best.get(key)?.time ?? Infinity) <= visit.end) return;
-      best.set(key, { ref: visit.ref, time: visit.end, next, anchor, via, fallbacks, lunched, additions: mask, visits: [...state.visits, visit] });
+      best.set(key, { ref: visit.ref, time: visit.end, next, anchor, via, fallbacks, lunched, lunchFrom, additions: mask, visits: [...state.visits, visit] });
     };
     for (const state of frontier) {
       const lunch = day.lunchStop;
       if (lunch && !state.lunched) {
         const leg = arrival(state, lunch.ref);
-        if (leg && leg.arrive <= lunchStart) {
+        const interval = leg && lunchAtVenue(day, leg.arrive);
+        if (leg && interval) {
           add(state, { ...leg, ref: lunch.ref, name: lunch.name, kind: 'lunch', id: null,
-            start: lunchStart, end: lunchEnd, fallback: false }, state.next, state.anchor, state.via);
+            ...interval, fallback: false }, state.next, state.anchor, state.via);
         }
       }
       const via = day.vias[state.via];
@@ -503,7 +515,7 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
       const commitment = fixed[state.anchor];
       if (commitment) {
         const leg = arrival(state, commitment.ref);
-        if (leg && leg.arrive <= commitment.start && !(day.lunch && overlapsLunch(commitment.start * 60, commitment.end * 60))) {
+        if (leg && leg.arrive <= commitment.start && !(fixedLunch && overlapsLunch(commitment.start * 60, commitment.end * 60))) {
           add(state, { ...leg, ...commitment, kind: 'fixed', fallback: false }, state.next, state.anchor + 1, state.via);
         }
       }
@@ -524,10 +536,10 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
         const ref = venueRef(candidate.id), leg = arrival(state, ref);
         if (!leg) continue;
         const preference = selected.preference ?? undefined;
-        const options = visitOptions({ ...candidate, duration: candidate.duration, preference, phase: state.via }, leg.arrive, day.lunch);
+        const options = visitOptions({ ...candidate, duration: candidate.duration, preference, phase: state.via }, leg.arrive, fixedLunch);
         for (const visit of options) {
           if (candidate.admissionStart !== undefined && visit.start !== candidate.admissionStart) continue;
-          const lunchWait = day.lunch && visit.start === LUNCH_END_SECONDS / 60 &&
+          const lunchWait = fixedLunch && visit.start === lunchEnd &&
             overlapsLunch(leg.arrive * 60, (leg.arrive + candidate.duration) * 60);
           if (visit.start !== leg.arrive && candidate.admissionStart === undefined && !reserve?.has(candidate.id) && !slots.shouldAllowWaitUntilOpenForCandidate(candidate.priority, candidate.type) &&
               !lunchWait && !(preference === 'evening' && visit.start === 960)) continue;
@@ -553,11 +565,33 @@ function fitDay({ day, roads, editable, fixed, timing, weekday, arrival }: Retur
   return final ?? null;
 }
 
+function fitDay(prepared: ReturnType<typeof prepareDay>, ...args: [
+  chosen: DraftStop[], cutoff: number, reserve?: ReadonlySet<number>,
+  preserveSavedOrder?: boolean, pool?: DraftStop[], count?: number,
+]) {
+  let best = fitDayWithLunch(prepared, ...args);
+  for (const day of measuredLunchDays(prepared.day, prepared.roads)) {
+    const candidate = fitDayWithLunch(prepareDay({ day, roads: prepared.roads,
+      eligible: [...prepared.editable.values()], ineligible: [] }), ...args);
+    if (candidate && prepared.lunchDistanceLimit &&
+      Math.round(candidate.visits.reduce((km, stop) => km + stop.km, 0) * 10) / 10 > prepared.lunchDistanceLimit) continue;
+    if (candidate && (!best || candidate.fallbacks < best.fallbacks ||
+      (candidate.fallbacks === best.fallbacks && candidate.arrive < best.arrive))) best = candidate;
+  }
+  return best;
+}
+
+export function scheduledLunch(day: SavedDay, stops: Pick<DraftVisit, 'kind' | 'start' | 'end'>[]) {
+  const meal = stops.find(stop => stop.kind === 'lunch');
+  return meal ? { start: meal.start, end: meal.end } : day.lunch ? { start: lunchStart, end: lunchEnd } : null;
+}
+
 function scheduleMetrics(day: SavedDay, visits: DraftVisit[], arrival: number, target: number) {
   const bufferedDriveMinutes = visits.reduce((total, stop) => total + stop.bufferedDriveMinutes, 0);
   const sightseeingMinutes = visits.reduce((total, stop) => total + (stop.kind === 'visit' ? stop.end - stop.start : 0), 0);
   const commitmentMinutes = visits.reduce((total, stop) => total + (stop.kind === 'fixed' ? stop.end - stop.start : 0), 0);
-  const overlap = (start: number, end: number) => day.lunch ? Math.max(0, Math.min(end, lunchEnd) - Math.max(start, lunchStart)) : 0;
+  const lunch = scheduledLunch(day, visits);
+  const overlap = (start: number, end: number) => lunch ? Math.max(0, Math.min(end, lunch.end) - Math.max(start, lunch.start)) : 0;
   const lunchMinutes = overlap(day.start, Math.max(arrival, target));
   const waitingMinutes = Math.max(0, arrival - day.start - bufferedDriveMinutes - sightseeingMinutes - commitmentMinutes - overlap(day.start, arrival));
   const unallocatedMinutes = Math.max(0, target - arrival - overlap(arrival, target));
@@ -659,6 +693,7 @@ export function validateDailyDraft(context: DraftRoadContext, requested: DraftSt
   return { status, policy, requested, placed: matched, skipped, blockers, warnings, admission,
     lunchComparison: lunchComparison(context, travel), direct, saved: { ...day.saved, road: savedRoad }, proposed: solution ? {
       arrival: solution.arrive, stops: solution.visits, road: proposedRoad,
+      lunch: scheduledLunch(day, solution.visits),
       ...scheduleMetrics(day, solution.visits, solution.arrive, policy.target),
     } : null };
 }

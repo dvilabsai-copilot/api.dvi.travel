@@ -5,7 +5,6 @@ import type { Prisma } from '@prisma/client';
 import type { DailyOptimizationContextService } from './daily-optimization-context';
 import { admissionUnconfirmed, arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-policy';
-import { LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
 import { END, START, MAX_DRAFT_STOPS, venueRef, type DraftRoadContext } from './daily-optimization.types';
 import { destinationJson } from './destination-intelligence.service';
 import type { ElasticBoundary, ElasticDraft, ElasticPlanBlocker, ElasticPreviewDay, ElasticPreviewInput, ElasticPreviewResponse, ElasticQuickPickInput, ElasticQuickPickResponse, ElasticRetiming, ElasticSavedVisit } from './elastic-contract';
@@ -359,7 +358,7 @@ export const showElasticDay = ({ context: { day }, validation }: ElasticPart): E
   destination: day.points.find(p => p.ref === END)?.name ?? day.route.to,
   previousArrival: day.saved.arrival, warnings: validation.warnings,
   visitMinutes: validation.proposed!.stops.reduce((sum, stop) => sum + (stop.id === null ? 0 : stop.end - stop.start), 0),
-  ...(day.lunch && { lunch: { start: LUNCH_START_SECONDS / 60, end: LUNCH_END_SECONDS / 60 } }),
+  ...(validation.proposed!.lunch && { lunch: validation.proposed!.lunch }),
   routeId: day.routeId, day: day.day, start: day.start, arrival: validation.proposed!.arrival, target: validation.policy.target,
   cutoff: day.deadline, waiting: validation.proposed!.waitingMinutes, roadKm: validation.proposed!.road!.km,
   roadMinutes: validation.proposed!.road!.minutes, previousKm: day.saved.recordedKm, previousMinutes: day.saved.recordedDriveMinutes,

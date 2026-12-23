@@ -174,7 +174,10 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
       ? legacyChangeDay(target.context, retimeRows, removeRows) : target.context.day;
     if (!saved) throw elasticStale();
     const originalOrder = saved.saved.stops.filter(stop => stop.kind === 'visit').map(stop => Number(stop.ref.slice(1)));
-    if (!schedule.legacy && old.actual.join() === originalOrder.join() && !shifted.includes(saved.routeId)) continue;
+    const proposedMeal = old.validation.proposed?.stops.find(stop => stop.kind === 'lunch');
+    const changedLunch = proposedMeal && (proposedMeal.ref !== saved.lunchStop?.ref ||
+      proposedMeal.start !== saved.lunchTime?.start || proposedMeal.end !== saved.lunchTime?.end);
+    if (!schedule.legacy && !changedLunch && old.actual.join() === originalOrder.join() && !shifted.includes(saved.routeId)) continue;
     const start = old.context.day.start, cutoff = old.context.day.deadline;
     const initial = elasticInitialDays(row.baseline.snapshot).find(item => item.routeId === saved.routeId);
     const approvedLaterStart = selected.option.timeChanges.some(change => change.routeId === saved.routeId &&
@@ -192,7 +195,7 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     const trial = evaluateElasticPart(eligible, old.actual, old.selected, old.manual, saved, stay.policy.rules.maxKm);
     if (!trial) throw elasticStale();
 
-    const points = new Map(day.points.map(item => [item.ref, item.point]));
+    const points = new Map(trial.context.day.points.map(item => [item.ref, item.point]));
     const refs = ['start', ...trial.validation.proposed!.stops.map(stop => stop.ref)];
     const legs = await proposedSmartAddRoadShapes(refs.map(ref => points.get(ref) ?? null), (url, init) =>
       fetch(url, { ...init, signal: AbortSignal.timeout(Math.max(1, Math.min(4500, until - Date.now()))) }), roads.graph);

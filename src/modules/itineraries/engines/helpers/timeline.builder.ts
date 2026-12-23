@@ -54,6 +54,8 @@ import { matchingHotelPoint } from '../../services/matching-hotel-point';
 import { loadSightseeingLegs, shouldSwapForClosingTime, visitDuringOpeningWait } from './automatic-sightseeing-roads';
 import { fillAutomaticSightseeingGaps } from './automatic-sightseeing-gap';
 import { dailyKmLimit } from './strict-daily-km.helper';
+import { planFlexibleRouteLunch } from './timeline-flexible-lunch';
+import { tripPoint } from '../../services/trip-advisor-road';
 import type { dvi_itinerary_plan_details } from '@prisma/client';
 import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasibility.service';
 import { TimelineCandidatePolicyService } from './timeline-candidate-policy.service';
@@ -9166,6 +9168,35 @@ if (
         message: error instanceof Error ? error.message : String(error) });
       return undefined;
     });
+
+    if (lunchRouteIds.size) {
+      const activities = await tx.dvi_itinerary_route_activity_details.findMany({
+        where: { itinerary_plan_ID: planId, itinerary_route_ID: { in: [...lunchRouteIds] }, status: 1, deleted: 0 },
+        select: { itinerary_route_ID: true, hotspot_ID: true },
+      });
+      for (const routeId of lunchRouteIds) {
+        const route = routes.find(item => Number(item.itinerary_route_ID) === routeId);
+        if (!route) continue;
+        const day = (new Date(route.itinerary_route_date).getUTCDay() + 6) % 7;
+        const rows = hotspotRows.filter(row => Number(row.itinerary_route_ID) === routeId);
+        const fixed = new Set(activities.filter(item => item.itinerary_route_ID === routeId).map(item => item.hotspot_ID));
+        const flexibleRows = await planFlexibleRouteLunch(rows, {
+          point: id => {
+            const place = hotspotMap.get(id);
+            return tripPoint(place?.hotspot_latitude, place?.hotspot_longitude);
+          },
+          canAdvance: (id, start, end) => !isScopedProtectedHotspot(id) && !fixed.has(id) &&
+            this.checkHotspotOperatingHoursFromMap(timingMap, id, day, start, end).canVisitNow,
+          distanceLimit: dailyKmLimit(globalSettingsForBuilder?.itinerary_distance_limit),
+        });
+        if (!flexibleRows) continue;
+        const index = hotspotRows.findIndex(row => Number(row.itinerary_route_ID) === routeId);
+        for (let i = hotspotRows.length - 1; i >= index; i--) {
+          if (Number(hotspotRows[i].itinerary_route_ID) === routeId) hotspotRows.splice(i, 1);
+        }
+        hotspotRows.splice(index, 0, ...flexibleRows);
+      }
+    }
 
  // FINAL VALIDATION: Enforce route_end_time constraints before returning
  // Check each row to ensure it doesn't exceed its route's end time

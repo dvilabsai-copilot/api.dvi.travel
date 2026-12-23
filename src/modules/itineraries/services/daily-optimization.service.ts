@@ -11,10 +11,11 @@ import { itineraryAiModel, tripAdvisorUsage, type TripAdvisorProviderResponse } 
 import { adaptTemplate, resolveTemplateOrder, reusableStopIds, SightseeingTemplatesService } from './sightseeing-templates.service';
 import { draftApprovalBaseline, quoteVenuePrices } from './itinerary-approval-state';
 import { findAutomaticSequence } from './itinerary-automatic-reuse';
+import { flexibleLunchWindow } from '../engines/helpers/timeline-lunch-policy';
 
 const endpoint = 'https://api.openai.com/v1/responses';
 const lifetime = 24 * 60 * 60 * 1000;
-const validationVersion = 1;
+const validationVersion = 2;
 type DraftRow = dvi_daily_optimization_drafts;
 type Source = 'ai' | 'approved' | 'template' | 'rules' | 'edit' | 'optimize' | 'reuse';
 type TemplateMatch = Awaited<ReturnType<SightseeingTemplatesService['matches']>>[number];
@@ -25,7 +26,7 @@ type Result = { recommendation: OptimizationAdvice; validation: DraftValidation;
   template?: { versionId: number; version: number; mode: 'approved-order' | 'adapted' } };
 
 const hash = (day: SavedDay, model: string) => createHash('sha256')
-  .update(JSON.stringify([validationVersion, DAILY_OPTIMIZER_PROMPT, model, day])).digest('hex');
+  .update(JSON.stringify([validationVersion, DAILY_OPTIMIZER_PROMPT, model, day, day.lunch && flexibleLunchWindow()])).digest('hex');
 const json = <T>(value: T) => value as unknown as Prisma.InputJsonValue;
 
 function freshApproval(context: DraftRoadContext): DraftStop[] | null {
