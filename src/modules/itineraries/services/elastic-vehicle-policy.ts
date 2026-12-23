@@ -158,6 +158,11 @@ export async function planElasticVehiclePrices(tx: Prisma.TransactionClient, sta
   const result: ElasticVehiclePrices = { days: [], vendors: [], selectedBefore: 0, selectedAfter: 0 };
   const plan = state.plan;
   if (!plan || state.confirmed) throw invalid();
+  if (!parts.length) {
+    const total = round(selectedVehicleOffers(state.fleet)
+      .reduce((sum, { offer, quantity }) => sum + round(offer.vehicle_grand_total * quantity), 0));
+    return { ...result, selectedBefore: total, selectedAfter: total };
+  }
   const changed = new Map(parts.map(part => [part.context.day.routeId, part]));
   const affected = state.fleet.vehicleDays.filter(day => active(day) && changed.has(day.itinerary_route_id));
   if (!affected.length) return result;

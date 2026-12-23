@@ -586,11 +586,11 @@ export function scheduledLunch(day: SavedDay, stops: Pick<DraftVisit, 'kind' | '
   return meal ? { start: meal.start, end: meal.end } : day.lunch ? { start: lunchStart, end: lunchEnd } : null;
 }
 
-export function scheduleMetrics(day: SavedDay, visits: DraftVisit[], arrival: number, target: number) {
+export function scheduleMetrics(day: SavedDay, visits: DraftVisit[], arrival: number, target: number,
+  lunch = scheduledLunch(day, visits)) {
   const bufferedDriveMinutes = visits.reduce((total, stop) => total + stop.bufferedDriveMinutes, 0);
   const sightseeingMinutes = visits.reduce((total, stop) => total + (stop.kind === 'visit' ? stop.end - stop.start : 0), 0);
   const commitmentMinutes = visits.reduce((total, stop) => total + (stop.kind === 'fixed' ? stop.end - stop.start : 0), 0);
-  const lunch = scheduledLunch(day, visits);
   const overlap = (start: number, end: number) => lunch ? Math.max(0, Math.min(end, lunch.end) - Math.max(start, lunch.start)) : 0;
   const lunchMinutes = overlap(day.start, Math.max(arrival, target));
   const waitingMinutes = Math.max(0, arrival - day.start - bufferedDriveMinutes - sightseeingMinutes - commitmentMinutes - overlap(day.start, arrival));

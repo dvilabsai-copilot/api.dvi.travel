@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { planFlexibleRouteLunch } from '../src/modules/itineraries/engines/helpers/timeline-flexible-lunch';
+import { fitLunchBeforeOpening, planFlexibleRouteLunch } from '../src/modules/itineraries/engines/helpers/timeline-flexible-lunch';
 import { LUNCH_LABEL } from '../src/modules/itineraries/engines/helpers/timeline-lunch-policy';
 import { TimeConverter } from '../src/modules/itineraries/engines/helpers/time-converter';
 import type { HotspotDetailRow } from '../src/modules/itineraries/engines/helpers/types';
@@ -41,6 +41,45 @@ const options = {
   distanceLimit: 450,
   roadTable: async () => matrix,
 };
+
+function openingWait() {
+  const template = rows()[0];
+  const saved = (item_type: number, start: string, end: string, extra: Partial<HotspotDetailRow> = {}) => ({
+    ...template, item_type, hotspot_ID: 0, hotspot_start_time: start, hotspot_end_time: end, ...extra,
+  });
+  const drive = saved(3, '12:36:00', '12:59:00', { hotspot_ID: 934, hotspot_travelling_distance: '8.80' });
+  const arrivalWait = saved(3, '12:59:00', '13:00:00', { allow_break_hours: 1 });
+  const lunch = saved(3, '13:00:00', '13:45:00', { allow_break_hours: 1, via_location_name: LUNCH_LABEL });
+  const reopeningWait = saved(3, '13:45:00', '16:00:00', { allow_break_hours: 1 });
+  const visit = saved(4, '16:00:00', '17:30:00', { hotspot_ID: 934 });
+  return { drive, arrivalWait, lunch, reopeningWait, visit, timeline: [visit, drive, arrivalWait, lunch, reopeningWait] };
+}
+
+test('absorbs the wait before lunch while keeping the opening and every travel row unchanged', () => {
+  const saved = openingWait();
+  const updated = fitLunchBeforeOpening(saved.timeline, (id, arrived, start, end) =>
+    id === 934 && arrived === 779 * 60 && start === 960 * 60 && end === 1050 * 60);
+  assert(updated);
+  assert.deepEqual(updated.lunch, { start: 779, end: 824 });
+  assert.equal(updated.rows.length, 4);
+  assert.equal(updated.rows[0], saved.visit);
+  assert.equal(updated.rows[1], saved.drive);
+  assert.equal(time(updated.rows[2]), '12:59:00');
+  assert.equal(TimeConverter.toTimeString(updated.rows[2].hotspot_end_time), '13:44:00');
+  assert.equal(time(updated.rows[3]), '13:44:00');
+  assert.equal(TimeConverter.toTimeString(updated.rows[3].hotspot_end_time), '16:00:00');
+  assert.equal(TimeConverter.toTimeString(updated.rows[3].hotspot_traveling_time), '02:16:00');
+  assert.equal(time(saved.lunch), '13:00:00');
+  assert.equal(fitLunchBeforeOpening(updated.rows, () => true), undefined);
+});
+
+test('keeps the existing lunch if the opening or adjacent waits cannot be verified', () => {
+  const saved = openingWait();
+  assert.equal(fitLunchBeforeOpening(saved.timeline, () => false), undefined);
+  assert.equal(fitLunchBeforeOpening(saved.timeline.map(row => row === saved.reopeningWait
+    ? { ...row, hotspot_end_time: '15:55:00' } : row), () => true), undefined);
+  assert.equal(fitLunchBeforeOpening(rows(), () => true), undefined);
+});
 
 test('moves the idle lunch into a 45-minute measured stop and retains every visit duration', async () => {
   const before = rows();

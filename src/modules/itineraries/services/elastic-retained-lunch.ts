@@ -1,5 +1,5 @@
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
-import { planFlexibleRouteLunch } from '../engines/helpers/timeline-flexible-lunch';
+import { fitLunchBeforeOpening, planFlexibleRouteLunch } from '../engines/helpers/timeline-flexible-lunch';
 import { LUNCH_LABEL } from '../engines/helpers/timeline-lunch-policy';
 import type { HotspotDetailRow } from '../engines/helpers/types';
 import { admissionUnconfirmed, arrivalPolicy, scheduleMetrics } from './daily-optimization-scheduler';
@@ -39,7 +39,13 @@ export async function retainedLunch(stay: Stay, routeId: number, exact = false) 
   const projectable = active.map(row => ({
     ...row, createdon: row.createdon ?? undefined, isConflict: row.is_conflict === 1,
   })) as HotspotDetailRow[];
-  const proposal = await planFlexibleRouteLunch(projectable, {
+  const opening = fitLunchBeforeOpening(projectable, (id, arrived, start, end) => {
+    const candidate = day.candidates.find(item => item.id === id);
+    return !!candidate && candidate.hours !== 'closed' && !candidate.routingHold &&
+      !candidate.windows.some(window => window.start < start / 60 && window.end > arrived / 60) &&
+      candidate.windows.some(window => window.start === start / 60 && window.end >= end / 60);
+  });
+  const proposal = opening?.rows ?? await planFlexibleRouteLunch(projectable, {
     point: id => points.get(venueRef(id)) ?? null,
     distanceLimit: stay.policy.rules.maxKm,
     canAdvance: (id, start, end) => {
@@ -52,9 +58,9 @@ export async function retainedLunch(stay: Stay, routeId: number, exact = false) 
   if (!proposal) return;
   const inbound = proposal.find(row => row.allow_via_route && savedLunchVenue(row.via_location_name));
   const venue = savedLunchVenue(inbound?.via_location_name);
-  if (!inbound || !venue) return;
+  if (!opening && (!inbound || !venue)) return;
   const formerWait = active[active.findIndex(row => row.via_location_name === LUNCH_LABEL) - 1];
-  if (!formerWait) return;
+  if (!opening && !formerWait) return;
   const needsNewRow = proposal.length > active.length;
   const byId = new Map(active.map(row => [row.route_hotspot_ID, row]));
   const timeline: Row[] = [];
@@ -85,7 +91,7 @@ export async function retainedLunch(stay: Stay, routeId: number, exact = false) 
     const drive = timeline.find(row => [3, 5].includes(row.item_type) && !row.allow_break_hours &&
       approvedWallClock(row.hotspot_start_time) === leg.start && approvedWallClock(row.hotspot_end_time) === leg.end &&
       Number(row.hotspot_travelling_distance) === leg.km);
-    const ref = stop.hotspotId ? venueRef(stop.hotspotId) : stop.kind === 'lunch' ? venue.ref :
+    const ref = stop.hotspotId ? venueRef(stop.hotspotId) : stop.kind === 'lunch' ? venue?.ref :
       stop.kind === 'end' ? END : day.vias.find(point => point.name === stop.name)?.ref;
     if (!drive || !ref || stop.kind === 'start') return;
     stops.push({
@@ -95,12 +101,13 @@ export async function retainedLunch(stay: Stay, routeId: number, exact = false) 
       bufferedDriveMinutes: leg.end - leg.start, fallback: false,
     });
   }
-  const meal = stops.find(stop => stop.kind === 'lunch');
+  const meal = opening?.lunch ?? stops.find(stop => stop.kind === 'lunch');
   const terminal = stops.at(-1);
   const checkIn = timeline.find(row => row.item_type === 6);
   const policy = arrivalPolicy(day);
   if (!meal || terminal?.ref !== END || !checkIn || terminal.end !== approvedWallClock(checkIn.hotspot_start_time) ||
-      terminal.end > policy.target || checked[0]?.point == null || stops[0]?.departPrevious !== day.start) return;
+      (opening ? terminal.end !== day.saved.arrival || terminal.end > day.deadline : terminal.end > policy.target) ||
+      checked[0]?.point == null || stops[0]?.departPrevious !== day.start) return;
   const arrival = terminal.end;
   const road = {
     minutes: stops.reduce((sum, stop) => sum + stop.roadMinutes, 0),
@@ -108,25 +115,28 @@ export async function retainedLunch(stay: Stay, routeId: number, exact = false) 
   };
   const lunch = { start: meal.start, end: meal.end };
   const part: ElasticPart = {
-    context: { day: { ...day, points: [...day.points, venue], lunchStop: venue }, roads: null, eligible: [], ineligible: [] },
+    context: { day: venue ? { ...day, points: [...day.points, venue], lunchStop: venue } : day, roads: null, eligible: [], ineligible: [] },
     selected: [], manual: [], actual: stops.flatMap(stop => stop.id ? [stop.id] : []),
     originalStart: day.start, originalCutoff: day.deadline,
     validation: {
       status: 'verified', policy, requested: [], placed: [], skipped: [], blockers: [], warnings: day.warnings,
       admission: [], lunchComparison: null, direct: null, saved: { ...day.saved, road: null },
-      proposed: { arrival, stops, road, lunch, ...scheduleMetrics(day, stops, arrival, policy.target) },
+      proposed: { arrival, stops, road, lunch, ...scheduleMetrics(day, stops, arrival, policy.target, lunch) },
     },
   };
   let legs: RoutedLeg[] | null = null;
   if (exact) {
     const request: typeof fetch = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(4500) });
     legs = await proposedSmartAddRoadShapes(checked.map(stop => stop.point), request, route.graph);
-    const mealIndex = stops.indexOf(meal);
-    if (!legs || legs.length !== stops.length || ![mealIndex, mealIndex + 1].every(index =>
-      legs?.[index].minutes === stops[index].roadMinutes && legs?.[index].km === stops[index].km)) return;
+    if (!legs || legs.length !== stops.length) return;
+    if (!opening) {
+      const mealIndex = stops.findIndex(stop => stop.kind === 'lunch');
+      if (![mealIndex, mealIndex + 1].every(index =>
+        legs?.[index].minutes === stops[index].roadMinutes && legs?.[index].km === stops[index].km)) return;
+    }
   }
   return {
-    part, legs,
+    part, legs, lunchInOpeningWait: !!opening,
     planned: {
       timeline: [...original.filter(row => row.status !== 1 || row.deleted !== 0),
         ...timeline.map(row => row.route_hotspot_ID ? row : { ...row, route_hotspot_ID: undefined })],
