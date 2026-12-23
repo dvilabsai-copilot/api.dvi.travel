@@ -54,7 +54,7 @@ import { matchingHotelPoint } from '../../services/matching-hotel-point';
 import { loadSightseeingLegs, shouldSwapForClosingTime, visitDuringOpeningWait } from './automatic-sightseeing-roads';
 import { fillAutomaticSightseeingGaps } from './automatic-sightseeing-gap';
 import { dailyKmLimit } from './strict-daily-km.helper';
-import { planFlexibleRouteLunch } from './timeline-flexible-lunch';
+import { fitLunchBeforeOpening, planFlexibleRouteLunch } from './timeline-flexible-lunch';
 import { tripPoint } from '../../services/trip-advisor-road';
 import type { dvi_itinerary_plan_details } from '@prisma/client';
 import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasibility.service';
@@ -9180,7 +9180,12 @@ if (
         const day = (new Date(route.itinerary_route_date).getUTCDay() + 6) % 7;
         const rows = hotspotRows.filter(row => Number(row.itinerary_route_ID) === routeId);
         const fixed = new Set(activities.filter(item => item.itinerary_route_ID === routeId).map(item => item.hotspot_ID));
-        const flexibleRows = await planFlexibleRouteLunch(rows, {
+        const openingLunch = fitLunchBeforeOpening(rows, (id, arrived, visitStart, visitEnd) => {
+          const opening = this.checkHotspotOperatingHoursFromMap(timingMap, id, day, arrived, arrived).nextWindowStart;
+          return opening !== null && timeToSeconds(opening) === visitStart &&
+            this.checkHotspotOperatingHoursFromMap(timingMap, id, day, visitStart, visitEnd).canVisitNow;
+        });
+        const flexibleRows = openingLunch?.rows ?? await planFlexibleRouteLunch(rows, {
           point: id => {
             const place = hotspotMap.get(id);
             return tripPoint(place?.hotspot_latitude, place?.hotspot_longitude);

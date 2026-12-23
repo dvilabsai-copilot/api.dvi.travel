@@ -1,12 +1,49 @@
 import { lunchVenuesNear, splitMeasuredLunchLeg } from '../../services/en-route-lunch';
 import { tripAdvisorRoadTable, type TripPoint } from '../../services/trip-advisor-road';
-import { LUNCH_LABEL } from './timeline-lunch-policy';
+import { flexibleLunchWindow, LUNCH_DURATION_MINUTES, LUNCH_LABEL } from './timeline-lunch-policy';
 import { timeToSeconds } from './time.helper';
 import { TimeConverter } from './time-converter';
 import type { HotspotDetailRow } from './types';
 
 const seconds = (value: Date | string) => timeToSeconds(TimeConverter.toTimeString(value));
 const at = (value: number) => TimeConverter.secondsToDate(value);
+
+/** Use the existing opening-hours gap without moving a visit or creating a drive. */
+export function fitLunchBeforeOpening<Row extends HotspotDetailRow>(
+  rows: readonly Row[],
+  opensAt: (id: number, arrived: number, visitStart: number, visitEnd: number) => boolean,
+) {
+  const ordered = [...rows].sort((a, b) => seconds(a.hotspot_start_time) - seconds(b.hotspot_start_time) ||
+    seconds(a.hotspot_end_time) - seconds(b.hotspot_end_time));
+  const meals = ordered.filter(row => row.via_location_name === LUNCH_LABEL);
+  if (meals.length !== 1) return;
+  const meal = meals[0], index = ordered.indexOf(meal);
+  if (index < 2 || index + 2 >= ordered.length) return;
+  const [drive, before, , after, visit] = ordered.slice(index - 2, index + 3);
+  const wait = (row: Row) => row.item_type === 3 && row.allow_break_hours === 1 && !row.allow_via_route &&
+    !row.hotspot_ID && !row.isConflict;
+  if (!wait(before) || !wait(meal) || !wait(after) || before.via_location_name || after.via_location_name ||
+      drive.item_type !== 3 || drive.allow_break_hours || drive.allow_via_route || drive.isConflict ||
+      visit.item_type !== 4 || visit.isConflict || !visit.hotspot_ID || drive.hotspot_ID !== visit.hotspot_ID) return;
+  const start = seconds(drive.hotspot_end_time), visitStart = seconds(visit.hotspot_start_time);
+  const oldStart = seconds(meal.hotspot_start_time), oldEnd = seconds(meal.hotspot_end_time);
+  const duration = LUNCH_DURATION_MINUTES * 60;
+  const end = start + duration;
+  const window = flexibleLunchWindow();
+  if (start % 60 || start < window.start * 60 || end > window.end * 60 ||
+      seconds(drive.hotspot_start_time) >= start || seconds(before.hotspot_start_time) !== start || start >= oldStart ||
+      seconds(before.hotspot_end_time) !== oldStart || oldEnd - oldStart !== duration ||
+      seconds(after.hotspot_start_time) !== oldEnd || seconds(after.hotspot_end_time) !== visitStart ||
+      oldEnd >= visitStart || !opensAt(visit.hotspot_ID, start, visitStart, seconds(visit.hotspot_end_time))) return;
+  return {
+    lunch: { start: start / 60, end: end / 60 },
+    rows: rows.filter(row => row !== before).map(row => {
+      if (row === meal) return { ...row, hotspot_start_time: at(start), hotspot_end_time: at(end) };
+      if (row === after) return { ...row, hotspot_start_time: at(end), hotspot_traveling_time: at(visitStart - end) };
+      return row;
+    }),
+  };
+}
 
 /** Replace an idle, reserved lunch and the following drive using two measured
  * legs. Preserve the chosen visit order, visit durations and existing waits. */

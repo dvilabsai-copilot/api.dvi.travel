@@ -258,7 +258,9 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   });
   const before = onRoutes(stay.rows, routeIds);
   const planned = lunch?.planned ?? await planApprovedHotspotRebuild(db, plan, scope.actor, appliedDays(fresh), before);
-  const costs = await quotedPrices(db, state, fresh, before, planned);
+  // Lunch inside a saved wait changes neither passenger movements nor service hours.
+  const pricingParts = lunch?.lunchInOpeningWait ? [] : fresh;
+  const costs = await quotedPrices(db, state, pricingParts, before, planned);
   if (costs.changed && !scope.costs) throw new ForbiddenException('An authorized staff member must approve the changed charges.');
   const exact = fresh.map(showElasticDay);
   const fifoLegacy = selected.option.evidenceCodes.includes('LEGACY_DAY_CHANGE') && selected.option.evidenceCodes.includes('FIFO');
@@ -286,7 +288,8 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
   const fingerprint = approvalHash([scope, row.saved_hash, draft.stateHash, stored.contextHash, priceHash, venueHash,
     changesHash, approvedRowsEvidence(planned), costs]);
   return { draft, row, fresh, maps, costs, required, routeIds, before, planned, exact, changesHash, fingerprint, priceHash, venueHash,
-    selectedOption, legacyRetiming, source: stored.response.source, contextHash: stored.contextHash, previewId: stored.response.previewId, state, stay, lunchOnly };
+    selectedOption, legacyRetiming, source: stored.response.source, contextHash: stored.contextHash, previewId: stored.response.previewId,
+    state, stay, lunchOnly, pricingParts };
 }
 
 export async function reviewElasticOption(db: PrismaService, contexts: DailyOptimizationContextService, quote: string,
@@ -436,7 +439,7 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
     // rechecked timeline. The saved hash above also covers those rows.
     const currentRows = computed.lunchOnly ? computed.planned :
       await planApprovedHotspotRebuild(tx, plan, scope.actor, appliedDays(computed.fresh), computed.before);
-    const lockedCosts = await quotedPrices(tx, beforeState, computed.fresh, computed.before, currentRows);
+    const lockedCosts = await quotedPrices(tx, beforeState, computed.pricingParts, computed.before, currentRows);
     if (approvalHash(approvedRowsEvidence(currentRows)) !== approvalHash(approvedRowsEvidence(computed.planned)) ||
       approvalHash(lockedCosts) !== approvalHash(computed.costs)) throw elasticStale();
     const timeRows: SavedRouteTiming[] = [];
