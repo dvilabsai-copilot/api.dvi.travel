@@ -55,6 +55,8 @@ function fixture(hotels: ReturnType<typeof hotel>[], options: {
       assert.equal(where.deleted, 0);
       return (options.vehicles ?? []).filter(v => v.itineary_plan_assigned_status === 1 && v.cancellation_status === 0 && v.deleted === 0 && where.status.in.includes(v.status));
     } },
+    dvi_vendor_details: { findMany: async () => [{ vendor_id: 1, vendor_name: 'DVI' }] },
+    dvi_vendor_branches: { findMany: async () => [{ vendor_branch_id: 2, vendor_branch_name: 'DVI-CHENNAI' }] },
     dvi_vehicle_type: { findMany: async () => options.vehicleTypes ?? [] },
     dvi_confirmed_itinerary_plan_vendor_vehicle_details: { findMany: async () => options.vehicleDetails ?? [] },
     dvi_confirmed_itinerary_plan_vehicle_voucher_details: { findMany: async () => options.vehicleVouchers ?? [] },
@@ -190,7 +192,7 @@ test('missing historical pricing retains passenger counts without inventing hote
 
 const vehicle = (fields: Record<string, unknown> = {}) => ({
   confirmed_itinerary_plan_vendor_eligible_ID: 81, itinerary_plan_vendor_eligible_ID: 91,
-  vehicle_type_id: 8, total_vehicle_qty: 2, total_kms: '450',
+  vendor_id: 1, vendor_branch_id: 2, vehicle_type_id: 8, total_vehicle_qty: 2, total_kms: '450',
   vehicle_total_amount: 10000, vehicle_gst_amount: 500, vendor_margin_amount: 1000,
   vendor_margin_gst_amount: 50, vehicle_grand_total: 11550,
   status: 0, deleted: 0, cancellation_status: 0, itineary_plan_assigned_status: 1,
@@ -209,7 +211,7 @@ test('combined booking shows one full-trip transport row with confirmed quantiti
       vehicle({ cancellation_status: 1 }), vehicle({ deleted: 1 })] });
   const data = await loadConfirmedHotelProfitInvoiceData(prisma, 42);
   assert.equal(data.rows.length, 1);
-  assert.deepEqual(data.transportRows, [['15/07/2026 - 17/07/2026', 'Innova x 2',
+  assert.deepEqual(data.transportRows, [['15/07/2026 - 17/07/2026', 'Innova x 2', 'DVI-CHENNAI',
     'Cochin Airport', 'Madurai Airport', '450 / vehicle', '4', '20,000.00', '23,100.00', '2,000.00']]);
   const pdf = await generateConfirmedHotelProfitInvoice(prisma, 42);
   assert.equal((await PDFDocument.load(pdf)).getPageCount(), 1);
@@ -238,7 +240,7 @@ test('duplicate selected offers or partly cancelled service cannot double-count 
     const data = await loadConfirmedHotelProfitInvoiceData(fixture([hotel(1, '2026-07-15')], {
       preference: 3, plan: transportPlan, vehicleTypes, ...options,
     }), 42);
-    assert.equal(data.transportRows.length, 1);
+    assert.equal(data.transportRows.length, options.vehicles.length);
     assert.deepEqual(data.transportRows[0].slice(-3), ['N/A', 'N/A', 'N/A']);
   }
 });
@@ -263,7 +265,7 @@ test('transport-only invoice uses the booked fleet and never loads or displays s
   assert.equal(data.includesHotels, false);
   assert.equal(data.includesTransport, true);
   assert.deepEqual(data.rows, []);
-  assert.deepEqual(data.transportRows, [['15/07/2026 - 17/07/2026', 'Innova x 2',
+  assert.deepEqual(data.transportRows, [['15/07/2026 - 17/07/2026', 'Innova x 2', 'DVI-CHENNAI',
     'Cochin Airport', 'Madurai Airport', '450 / vehicle', '4', '20,000.00', '23,100.00', '2,000.00']]);
   const pdf = await PDFDocument.load(await generateConfirmedHotelProfitInvoice(prisma, 42));
   assert.equal(pdf.getTitle(), 'Transport Invoice - Internal');
@@ -293,7 +295,7 @@ test('transport purchase uses the saved pre-tax subtotal rather than subtracting
       vehicle_gst_amount: 1250, vendor_margin_amount: 2625,
       vendor_margin_gst_amount: 131.25, vehicle_grand_total: 29006.25 })],
   }), 42);
-  assert.equal(data.transportRows[0].length, 9);
+  assert.equal(data.transportRows[0].length, 10);
   assert.deepEqual(data.transportRows[0].slice(-3), ['25,000.00', '29,006.25', '2,625.00']);
 });
 
@@ -361,4 +363,16 @@ test('partial cancellation never invents a service amount and absent add-ons sta
   assert.equal(data.addonSections.find(s => s.title === 'Entry Ticket')?.rows[0][5], 'N/A');
   const empty = await loadConfirmedHotelProfitInvoiceData(fixture([], { preference: 2 }), 42);
   assert.deepEqual(empty.addonSections, []);
+});
+
+
+test('independent selected offers retain saved prices even when components do not reconcile', async () => {
+  const data = await loadConfirmedHotelProfitInvoiceData(fixture([], {
+    preference: 2, plan: transportPlan, vehicleTypes,
+    vehicles: [vehicle(), vehicle({ confirmed_itinerary_plan_vendor_eligible_ID: 82,
+      itinerary_plan_vendor_eligible_ID: 92, total_vehicle_qty: 1, vehicle_grand_total: 11000 })],
+  }), 42);
+  assert.equal(data.transportRows.length, 2);
+  assert.equal(data.transportRows[1][2], 'DVI-CHENNAI');
+  assert.deepEqual(data.transportRows[1].slice(-3), ['10,000.00', '11,000.00', '1,000.00 (saved margin)']);
 });
