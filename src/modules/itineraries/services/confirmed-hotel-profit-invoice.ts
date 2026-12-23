@@ -310,9 +310,9 @@ function renderInvoice(quote: string, rows: Row[], passengers: { adults: number;
     }
     if (includesTransport) {
       if (combined) y += 20;
-      renderTable(combined || addonSections.length ? 'Transport' : '', TRANSPORT_INVOICE_HEADINGS, [112, 100, 110, 110, 66, 55, 80, 80, 72],
-        transportRows.length ? transportRows : [['N/A', 'Confirmed transport pricing unavailable', 'N/A', 'N/A', 'N/A', 'N/A', 'N/A', 'N/A', 'N/A']],
-        [5], [4, 6, 7, 8]);
+      renderTable(combined || addonSections.length ? 'Transport' : '', TRANSPORT_INVOICE_HEADINGS, [100, 88, 86, 88, 88, 56, 49, 80, 78, 72],
+        transportRows.length ? transportRows : [['N/A', 'Confirmed transport pricing unavailable', 'N/A', 'N/A', 'N/A', 'N/A', 'N/A', 'N/A', 'N/A', 'N/A']],
+        [6], [5, 7, 8, 9]);
     }
     for (const section of addonSections) {
       y += 20;

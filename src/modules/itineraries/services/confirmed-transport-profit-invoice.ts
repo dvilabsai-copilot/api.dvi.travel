@@ -12,7 +12,7 @@ const dateLabel = (value: string) => value ? value.split('-').reverse().join('/'
 const paise = (amount: number) => Number.isFinite(amount) && amount >= 0 &&
   Number.isSafeInteger(Math.round(amount * 100)) ? Math.round(amount * 100) : null;
 
-export const TRANSPORT_INVOICE_HEADINGS = ['Date', 'Vehicle Name', 'Arrival', 'Departure', 'Total KM', 'No. of Pax', 'Purchase Price', 'Sale Price', 'Profit'] as const;
+export const TRANSPORT_INVOICE_HEADINGS = ['Date', 'Vehicle Name', 'Vendor Name', 'Arrival', 'Departure', 'Total KM', 'No. of Pax', 'Purchase Price', 'Sale Price', 'Profit'] as const;
 
 export async function loadConfirmedTransportInvoiceRows(tx: Prisma.TransactionClient, plan: Plan): Promise<string[][]> {
   const assigned = await tx.dvi_confirmed_itinerary_plan_vendor_eligible_list.findMany({
@@ -41,17 +41,23 @@ export async function loadConfirmedTransportInvoiceRows(tx: Prisma.TransactionCl
     orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_id: 'asc' }],
   });
   const pax = plan.total_adult + plan.total_children + plan.total_infants;
-  const duplicateTypes = new Set<number>();
-  const seen = new Set<number>();
-  for (const offer of offers) {
-    if (seen.has(offer.vehicle_type_id)) duplicateTypes.add(offer.vehicle_type_id);
-    seen.add(offer.vehicle_type_id);
-  }
-
-  const renderedTypes = new Set<number>();
+  const vendors = await tx.dvi_vendor_details.findMany({
+    where: { vendor_id: { in: [...new Set(offers.map(v => v.vendor_id))] } },
+    select: { vendor_id: true, vendor_name: true },
+  });
+  const branches = await tx.dvi_vendor_branches.findMany({
+    where: { vendor_branch_id: { in: [...new Set(offers.map(v => v.vendor_branch_id))] } },
+    select: { vendor_branch_id: true, vendor_branch_name: true },
+  });
+  const rendered = new Set<number>();
   return offers.flatMap(offer => {
-    if (renderedTypes.has(offer.vehicle_type_id)) return [];
-    renderedTypes.add(offer.vehicle_type_id);
+    if (rendered.has(offer.confirmed_itinerary_plan_vendor_eligible_ID)) return [];
+    rendered.add(offer.confirmed_itinerary_plan_vendor_eligible_ID);
+    const ambiguous = offer.itinerary_plan_vendor_eligible_ID > 0 && offers.some(other =>
+      other.confirmed_itinerary_plan_vendor_eligible_ID !== offer.confirmed_itinerary_plan_vendor_eligible_ID &&
+      other.itinerary_plan_vendor_eligible_ID === offer.itinerary_plan_vendor_eligible_ID);
+    const vendor = text(branches.find(v => v.vendor_branch_id === offer.vendor_branch_id)?.vendor_branch_name) ||
+      text(vendors.find(v => v.vendor_id === offer.vendor_id)?.vendor_name) || 'N/A';
     const related = details.filter(row => row.confirmed_itinerary_plan_vendor_eligible_ID === offer.confirmed_itinerary_plan_vendor_eligible_ID ||
       (!row.confirmed_itinerary_plan_vendor_eligible_ID && offer.itinerary_plan_vendor_eligible_ID > 0 &&
         row.itinerary_plan_vendor_eligible_ID === offer.itinerary_plan_vendor_eligible_ID));
@@ -76,27 +82,19 @@ export async function loadConfirmedTransportInvoiceRows(tx: Prisma.TransactionCl
     const margin = paise(offer.vendor_margin_amount);
     const marginTax = paise(offer.vendor_margin_gst_amount);
     const validQty = Number.isSafeInteger(qty) && qty > 0;
-    const amountsValid = sale !== null && base !== null && gst !== null && margin !== null && marginTax !== null;
-    const expected = (base ?? 0) + (gst ?? 0) + (margin ?? 0) + (marginTax ?? 0);
-    // Multiple selected offers for the same type or partial cancellation need
-    // reconciliation before prices can be relied on. Never double-count them.
-    const reconciles = !duplicateTypes.has(offer.vehicle_type_id) &&
-      !related.some(row => row.cancellation_status !== 0) && validQty && amountsValid &&
-      sale! > 0 && sale! >= expected - 2 &&
-      Number.isSafeInteger(sale! * qty) && Number.isSafeInteger(margin! * qty);
-    // Grand total may contain additional date-wise DVI margin incl. GST, which
-    // is not separately persisted. Print only the exact saved vendor margin,
-    // explicitly marked when additional margin exists; do not assume its tax.
-    // Purchase is the saved vehicle subtotal before GST and margin, not
-    // sale minus profit. Apply the same booked vehicle quantity as the sale.
-    const purchaseText = reconciles && Number.isSafeInteger(base! * qty)
-      ? formatHotelInvoiceMoney(base! * qty) : 'N/A';
-    const saleText = reconciles ? formatHotelInvoiceMoney(sale! * qty) : 'N/A';
-    const profitText = reconciles
-      ? formatHotelInvoiceMoney(margin! * qty) + (sale! > expected + 2 ? ' (saved margin)' : '') : 'N/A';
+    const safe = !ambiguous && validQty && !related.some(row => row.cancellation_status !== 0);
+    const saved = (amount: number | null) => safe && amount !== null && Number.isSafeInteger(amount * qty)
+      ? formatHotelInvoiceMoney(amount * qty) : 'N/A';
+    const purchaseText = saved(base);
+    const saleText = sale !== null && sale > 0 ? saved(sale) : 'N/A';
+    const expected = base !== null && gst !== null && margin !== null && marginTax !== null
+      ? base + gst + margin + marginTax : null;
+    const profit = saved(margin);
+    const profitText = profit === 'N/A' ? profit : profit +
+      (expected === null || sale === null || Math.abs(sale - expected) > 2 ? ' (saved margin)' : '');
 
-    return [[dateRange, name + (duplicateTypes.has(offer.vehicle_type_id) ? ' (verify selection)' : qty > 1 ? ' x ' + qty : ''), arrival, departure,
-      duplicateTypes.has(offer.vehicle_type_id) ? 'N/A' : kmValue,
+    return [[dateRange, name + (ambiguous ? ' (verify selection)' : qty > 1 ? ' x ' + qty : ''), vendor, arrival, departure,
+      ambiguous ? 'N/A' : kmValue,
       Number.isSafeInteger(pax) && pax >= 0 ? String(pax) + (offers.length > 1 ? ' (trip)' : '') : 'N/A',
       purchaseText, saleText, profitText]];
   });
