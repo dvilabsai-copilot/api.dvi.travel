@@ -9,7 +9,11 @@ export const ELASTIC_PREFERENCES: readonly ElasticPreference[] = [
   'neutral', 'earlier-return', 'avoid-early', 'less-waiting', 'less-driving',
 ];
 export type ElasticConstraint = { routeId: number; start: number | null; cutoff: number | null };
+export type ElasticTimelineField = 'visit-start' | 'visit-duration' | 'drive-start' | 'drive-buffer' | 'wait-drive' | 'wait-visit' | 'lunch';
+export type ElasticTimelineEdit = { routeId: number; ref: string; field: ElasticTimelineField; value: number };
 export type ElasticAction =
+  | { type: 'timeline'; routeId: number; ref: string; field: ElasticTimelineField; value: number | null }
+  | { type: 'timeline-clear'; routeId: number | null }
   | { type: 'keep-all'; value: boolean }
   | { type: 'place'; venueId: number; routeId: number | null }
   | { type: 'order'; ids: number[] }
@@ -37,6 +41,7 @@ export type ElasticDraft = {
   placements?: Record<number, number>;
   order?: number[];
   hours?: ElasticConstraint[];
+  timeline?: ElasticTimelineEdit[];
 };
 export type ElasticOpenInput = { mode?: ElasticMode; resumeId?: string; search?: string; offset?: number; limit?: number };
 export type ElasticEventsInput = { expectedVersion: number; mutationId: string; actions: ElasticAction[] };
@@ -99,6 +104,7 @@ export type ElasticPreview = ElasticProofInput & {
   expiresAt: string;
 };
 export type ElasticApproval =
+  | { type: 'TIMELINE'; routeId: number; hash: string }
   | { type: ElasticBoundary; routeId: number; value: number }
   | ({ type: 'RETIME_LEGACY' } & ElasticSavedVisit & { start: number; end: number })
   | { type: 'MOVE'; rowId: number; toRouteId: number }
@@ -115,9 +121,10 @@ export type ElasticConfirmInput = {
 export type ElasticPreviewDay = {
   routeId: number; day: number; start: number; arrival: number; target: number; cutoff: number; waiting: number;
   date?: string; pickup?: string; destination?: string; previousArrival?: number | null;
+  lunchRequired?: boolean; timelineEditable?: boolean;
   lunch?: { start: number; end: number }; visitMinutes?: number; warnings?: string[];
   roadKm: number; roadMinutes: number; previousKm: number | null; previousMinutes: number | null;
-  stops: { id: number | null; name: string; kind: string; start: number; end: number;
+  stops: { id: number | null; ref?: string; editableVisit?: boolean; name: string; kind: string; start: number; end: number;
     venueId?: number; roadMinutes?: number; bufferedDriveMinutes?: number;
     departPrevious: number; arrive: number; km: number }[];
 };

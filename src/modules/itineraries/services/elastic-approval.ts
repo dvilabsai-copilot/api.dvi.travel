@@ -57,6 +57,7 @@ function approval(value: unknown): value is ElasticApproval {
     case 'RETIME_LEGACY': return elasticOnly(value, ['type', 'rowId', 'routeId', 'start', 'end']) &&
       elasticId(value.rowId) && elasticId(value.routeId) && wallTime(value.start) && wallTime(value.end) &&
       Number(value.start) < Number(value.end);
+    case 'TIMELINE': return elasticOnly(value, ['type', 'routeId', 'hash']) && elasticId(value.routeId) && elasticHash(value.hash);
     case 'MOVE': return elasticOnly(value, ['type', 'rowId', 'toRouteId']) && elasticId(value.rowId) && elasticId(value.toRouteId);
     case 'REMOVE': return elasticOnly(value, ['type', 'rowId']) && elasticId(value.rowId);
     case 'OMIT': return elasticOnly(value, ['type', 'venueId']) && elasticId(value.venueId);
@@ -177,7 +178,7 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     const proposedMeal = old.validation.proposed?.stops.find(stop => stop.kind === 'lunch');
     const changedLunch = proposedMeal && (proposedMeal.ref !== saved.lunchStop?.ref ||
       proposedMeal.start !== saved.lunchTime?.start || proposedMeal.end !== saved.lunchTime?.end);
-    if (!schedule.legacy && !changedLunch && old.actual.join() === originalOrder.join() && !shifted.includes(saved.routeId)) continue;
+    if (!schedule.legacy && !changedLunch && !saved.timelineEdits?.length && old.actual.join() === originalOrder.join() && !shifted.includes(saved.routeId)) continue;
     const start = old.context.day.start, cutoff = old.context.day.deadline;
     const initial = elasticInitialDays(row.baseline.snapshot).find(item => item.routeId === saved.routeId);
     const approvedLaterStart = selected.option.timeChanges.some(change => change.routeId === saved.routeId &&
@@ -263,6 +264,10 @@ async function computeElasticReview(db: Prisma.TransactionClient, contexts: Dail
     ...(selected.option.omitted.length && !fifoLegacy && { omissionReasons: omissionReasons(stay, exact, selected.option.omitted) }),
   };
   const required: ElasticApproval[] = [
+    ...fresh.filter(part => part.context.day.timelineEdits?.length).map(part => ({
+      type: 'TIMELINE' as const, routeId: part.context.day.routeId,
+      hash: approvalHash([part.context.day.timelineEdits, showElasticDay(part)]),
+    })),
     ...selectedOption.timeChanges.flatMap(change => change.required.map(type => ({
       type, routeId: change.routeId, value: type === 'LATE_RETURN' ? change.newCutoff! : change.newStart,
     }))),
@@ -463,6 +468,7 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
     next.requests.sort((a,b) => a.sequence-b.sequence);
     next.confirmed = [...new Set([...(next.confirmed ?? []).filter(id => !removed.has(id)), ...computed.selectedOption.included])];
     delete next.hours;
+    next.timeline = next.timeline?.filter(edit => !computed.routeIds.includes(edit.routeId));
     delete next.order;
     delete next.placements;
     next.savedRequests = next.requests.filter(item => next.confirmed!.includes(item.venueId));
@@ -478,7 +484,7 @@ export async function confirmElasticReview(db: PrismaService, engine: HotspotEng
     } });
     const elastic: ElasticUndoSnapshot = { draftId: draft.id,
       state: { ...prior, requests: prior.savedRequests ?? prior.requests,
-        ...(prior.savedRequests && {hours:[],order:[],placements:{}}) }, baselineId: draft.baseline_id,
+        ...(prior.savedRequests && {hours:[],order:[],placements:{},timeline:[]}) }, baselineId: draft.baseline_id,
       draftVersion: draft.version, appliedVersion: draft.version + 1, timeRows, vehiclePrices: lockedCosts.vehicles };
     const result = await tx.dvi_destination_planning_runs.create({ data: {
       kind: 'apply', scope: quote, actor_id: scope.actor, context_hash: applicationKey,
