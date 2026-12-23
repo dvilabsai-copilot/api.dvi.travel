@@ -51,7 +51,8 @@ export function elasticDayVariant(day: SavedDay, start: number, deadline: number
 export function evaluateElasticPart(context: DraftRoadContext, actual: number[], selected: number[], manual: number[],
   original: SavedDay, maxKm: number): ElasticPart | null {
   if (actual.length + context.day.fixed.length > MAX_DRAFT_STOPS || !context.roads) return null;
-  const validation = validateDailyDraft(context, actual.map(id => ({ id, preference: null })), new Set(manual));
+  const validation = validateDailyDraft({ ...context, lunchDistanceLimit: maxKm },
+    actual.map(id => ({ id, preference: null })), new Set(manual));
   const proposed = validation.proposed;
   if (!proposed?.road || !validation.saved.road || validation.skipped.length || validation.blockers.length ||
       !['provisional', 'verified'].includes(validation.status) || (maxKm > 0 && proposed.road.km > maxKm) ||
@@ -72,7 +73,11 @@ export function evaluateElasticPart(context: DraftRoadContext, actual: number[],
     if (!after || !bypass || stop.roadMinutes + after.roadMinutes - bypass[0] > (direct <= 65 ? 70 : 40) ||
         Math.round((stop.km + after.km - bypass[1]) * 10) / 10 > (direct <= 65 ? 45 : 25)) return null;
   }
-  return { context, validation, actual, selected, manual, originalStart: original.start, originalCutoff: original.deadline };
+  const lunch = proposed.stops.find(stop => stop.kind === 'lunch');
+  const measured = lunch && measuredLunchDay(context.day, context.roads, lunch.ref);
+  if (lunch && !measured) return null;
+  return { context: measured ? { ...context, day: measured } : context, validation, actual, selected, manual,
+    originalStart: original.start, originalCutoff: original.deadline };
 }
 
 export function elasticAtBounds(roadContext: DraftRoadContext, day: SavedDay, actual: number[], selected: number[],
@@ -92,12 +97,7 @@ export function elasticAtBounds(roadContext: DraftRoadContext, day: SavedDay, ac
     if (Date.now() >= until) return { status: 'limited' as const };
     const changed = elasticDayVariant(day, start, limit);
     const eligibility = dailyRoadEligibility(changed, refTable, undefined, false, true, true, new Set(manual));
-    let part = evaluateElasticPart(eligibility, actual, selected, manual, day, maxKm);
-    if (!part && manual.length && !changed.lunchStop) {
-      const split = measuredLunchDay(changed, refTable);
-      if (split) part = evaluateElasticPart(dailyRoadEligibility(split, refTable, undefined, false, true, true, new Set(manual)),
-        actual, selected, manual, day, maxKm);
-    }
+    const part = evaluateElasticPart(eligibility, actual, selected, manual, day, maxKm);
     if (!part) continue;
     const neededCutoff = Math.max(day.deadline, part.validation.proposed!.arrival + part.validation.policy.minutes);
     const exact = neededCutoff === limit ? part : evaluateElasticPart(dailyRoadEligibility(

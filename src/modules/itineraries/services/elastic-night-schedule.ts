@@ -212,7 +212,7 @@ export function makeExtraHotelDay(source: SavedDay, routeId: number, date: strin
   const refs = new Set(ids.map(venueRef));
   const points = source.points.filter(point => refs.has(point.ref));
   if (points.length !== ids.length || points.some(point => !point.point)) return null;
-  const { lunchStop: _savedLunch, ...local } = source;
+  const { lunchStop: _savedLunch, lunchTime: _savedLunchTime, ...local } = source;
   return elasticDayVariant({
     ...local, routeId, day: source.day + 1, savedDate: date, date, route: { from: city, to: city },
     points: [{ ...hotel, ref: START }, ...points, hotel], candidates: source.candidates.filter(place => ids.includes(place.id)),

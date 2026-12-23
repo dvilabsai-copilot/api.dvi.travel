@@ -227,9 +227,12 @@ test('Smart Add routes both sides of a full lunch break before dropping a reques
   assert.equal(result.status, 'fit');
   if (result.status !== 'fit') return;
   assert.deepEqual(result.value.data.validation.proposed!.stops.map(stop => [stop.kind, stop.start, stop.end]),
-    [['visit', 612, 672], ['lunch', 780, 825], ['visit', 964, 984], ['end', 1012, 1012]]);
+    [['visit', 612, 672], ['lunch', 756, 801], ['visit', 940, 960], ['end', 988, 988]]);
+  const directRoad = roads.matrix[1][3];
+  roads.matrix[1][3] = [20, 11];
   const ordinary = run([1]);
   assert.ok(ordinary.status === 'fit' && !ordinary.value.data.context.day.lunchStop);
+  roads.matrix[1][3] = directRoad;
   assert.equal(run([1, 2], 145).status, 'no_fit');
   roads.matrix[1][4] = null;
   assert.equal(run([1, 2]).status, 'no_fit');
