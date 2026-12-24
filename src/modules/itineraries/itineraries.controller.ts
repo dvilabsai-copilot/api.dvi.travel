@@ -2555,6 +2555,32 @@ const clientIp = String(
     return this.svc.getLocationsForFilter(req);
   }
 
+  @Get('confirmed/:confirmedId/booking-invoices')
+  async listBookingInvoices(@Param('confirmedId', ParseIntPipe) id: number, @Req() req: Request) {
+    if (!canDownloadHotelProfitInvoice((req as any).user)) throw new ForbiddenException('Only Admin and Accounts can view booking invoice drafts.');
+    return this.itineraryPdfService.listBookingInvoices(id);
+  }
+
+  @Get('confirmed/:confirmedId/booking-invoices/:code.pdf')
+  async previewBookingInvoice(@Param('confirmedId', ParseIntPipe) id: number, @Param('code') code: string, @Req() req: Request, @Res() res: Response) {
+    if (!canDownloadHotelProfitInvoice((req as any).user)) throw new ForbiddenException('Only Admin and Accounts can view booking invoice drafts.');
+    const pdf = await this.itineraryPdfService.generateBookingInvoiceBundle(id, code);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${code}-${id}.pdf"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(pdf);
+  }
+
+  @Get('confirmed/:confirmedId/booking-invoices.zip')
+  async downloadBookingInvoices(@Param('confirmedId', ParseIntPipe) id: number, @Req() req: Request, @Res() res: Response) {
+    if (!canDownloadHotelProfitInvoice((req as any).user)) throw new ForbiddenException('Only Admin and Accounts can download booking invoice drafts.');
+    const zip = await this.itineraryPdfService.generateBookingInvoiceBundle(id);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="booking-invoices-${id}.zip"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(zip);
+  }
+
   @Get('confirmed/:confirmedId/hotel-profit-invoice.pdf')
   @ApiOperation({ summary: 'Download internal itinerary cost and profit invoice (Admin / Accounts only)' })
   async downloadHotelProfitInvoice(
