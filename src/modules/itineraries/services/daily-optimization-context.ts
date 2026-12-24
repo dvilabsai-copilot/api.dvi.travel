@@ -377,15 +377,20 @@ export class DailyOptimizationContextService {
     }
     const savedStops: SavedStop[] = [];
     const viaMarkers = new Set<string>();
+    const savedMeal = rows.find(row => row.item_type === 3 && row.allow_break_hours === 1 &&
+      row.via_location_name === LUNCH_LABEL && clock(row.hotspot_start_time) != null && clock(row.hotspot_end_time) != null &&
+      isFullLunch(clock(row.hotspot_start_time) ?? -1, clock(row.hotspot_end_time) ?? -1));
     let lunchStop: RoutePoint | undefined;
-    let lunchTime: SavedDay['lunchTime'];
+    let lunchTime: SavedDay['lunchTime'] = savedMeal && {
+      start: clock(savedMeal.hotspot_start_time)!, end: clock(savedMeal.hotspot_end_time)!,
+    };
     for (const [index, row] of rows.entries()) {
       const via = routeVias.find(item => key(item.name) === key(row.via_location_name) && !viaMarkers.has(item.ref));
       if (via && row.allow_via_route === 1) {
         viaMarkers.add(via.ref);
         savedStops.push({ ref: via.ref, name: via.name, kind: 'via', start: clock(row.hotspot_end_time), end: clock(row.hotspot_end_time) });
       }
-      if (!lunchStop && facts.lunch && row.item_type === 3 && row.allow_via_route === 1 && !row.allow_break_hours) {
+      if (!lunchStop && (facts.lunch || savedMeal) && row.item_type === 3 && row.allow_via_route === 1 && !row.allow_break_hours) {
         const venue = savedLunchVenue(row.via_location_name);
         const following = rows[index + 1];
         const meal = following?.allow_break_hours === 1 && !following.via_location_name ? rows[index + 2] : following;
@@ -427,10 +432,10 @@ export class DailyOptimizationContextService {
       departureKind, lunch: Boolean(facts.lunch) };
     const day = withVenueRestrictions({ quoteId, routeId: evidence.routeId, day: number, savedDate: facts.date, date,
       route: { from: facts.from, to: facts.to }, start, deadline, departureKind,
-      departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch), vehicle,
+      departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch || savedMeal), lunchRequired: Boolean(facts.lunch), vehicle,
       arrival: number === 1 ? wallClock(context.arrival.time) : null, sightseeingAllowed: !houseboat,
       points, vias: routeVias, fixed, candidates: inventory, approved, blockers, warnings,
-      ...(lunchStop && { lunchStop, lunchTime }),
+      ...(lunchStop && { lunchStop }), ...(lunchTime && { lunchTime }),
       ...(skippedBeforeRouting && {skippedBeforeRouting}),
       saved: { stops: viaEvidence.stops, ...savedDrive(rows), arrival: clock(rows.filter(row => row.item_type === (facts.departureDay ? 7 : 6)).at(-1)
         ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } }, restrictions);

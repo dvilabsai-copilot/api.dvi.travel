@@ -16,11 +16,12 @@ type Stay = Awaited<ReturnType<typeof prepareStay>>;
 type Row = RebuildRows['timeline'][number];
 type Stop = NonNullable<ElasticPart['validation']['proposed']>['stops'][number];
 
-export function canCheckRetainedLunch(draft: ElasticDraft, input: ElasticPreviewInput) {
+export function canCheckRetainedLunch(draft: ElasticDraft, input: ElasticPreviewInput, routeId: number) {
   const confirmed = new Set(draft.confirmed);
   return input.mode === 'day' && draft.requests.length === confirmed.size &&
     draft.requests.every(request => confirmed.has(request.venueId)) && !draft.hours?.length &&
-    !draft.order?.length && !Object.keys(draft.placements ?? {}).length;
+    !draft.order?.length && !Object.keys(draft.placements ?? {}).length &&
+    !draft.timeline?.some(edit => edit.routeId === routeId);
 }
 
 /** Keep the saved row identities, including the ones linked to admissions and activities. */

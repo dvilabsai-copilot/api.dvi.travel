@@ -1,4 +1,4 @@
-import { flexibleLunchWindow, LUNCH_DURATION_MINUTES } from '../engines/helpers/timeline-lunch-policy';
+import { flexibleLunchWindow, LUNCH_DURATION_MINUTES, LUNCH_START_SECONDS } from '../engines/helpers/timeline-lunch-policy';
 import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-policy';
 import { END, START, type DraftRoads, type SavedDay } from './daily-optimization.types';
 import { distanceFromRoute } from './trip-advisor-road';
@@ -26,7 +26,7 @@ export const lunchVenuesNear = (anchors: { lat: number; lon: number }[]) =>
 
 export function lunchVenueCandidates(day: SavedDay) {
   const window = flexibleLunchWindow();
-  if (!day.lunch || day.lunchStop || day.start >= window.end - LUNCH_DURATION_MINUTES ||
+  if (!day.lunch || day.lunchStop || (day.lunchTime && day.lunchTime.start !== LUNCH_START_SECONDS / 60) || day.start >= window.end - LUNCH_DURATION_MINUTES ||
       day.deadline < window.start + LUNCH_DURATION_MINUTES || day.vehicle !== 'active' || day.departureKind) return [];
   const anchors = [day.points.find(point => point.ref === START)?.point,
     ...day.vias.map(via => via.point), day.points.find(point => point.ref === END)?.point];
@@ -71,9 +71,9 @@ export function measuredLunchDays(day: SavedDay, roads: DraftRoads): SavedDay[] 
   return lunchVenueCandidates(day).flatMap(venue => {
     const onCorridor = anchors.slice(1).some((to, i) => measuredLunchLeg(roads, anchors[i], venue.ref, to));
     const earliest = leg(START, venue.ref);
-    if (!onCorridor || !earliest || !lunchAtVenue({ ...day, lunchStop: venue }, day.start + sightseeingDriveMinutes(...earliest))) return [];
+    if (!onCorridor || !earliest || !lunchAtVenue({ ...day, lunchStop: venue, lunchTime: undefined }, day.start + sightseeingDriveMinutes(...earliest))) return [];
     const points = day.points.flatMap(point => point.ref === END ? [venue, point] : [point]);
-    return [{ ...day, lunchStop: venue, points }];
+    return [{ ...day, lunchTime: undefined, lunchStop: venue, points }];
   });
 }
 

@@ -1,3 +1,4 @@
+import type { ElasticTimelineEdit } from './elastic-contract';
 import type { PreviewWindow, VisitPreference } from './automatic-hotspot-preview.optimizer';
 import type { ApprovedStop } from './automatic-hotspot-reuse';
 import type { RoadLeg, TripPoint } from './trip-advisor-road';
@@ -46,6 +47,8 @@ export type SavedDay = {
   departureKind: 'flight' | 'train' | 'road' | null;
   departure: number | null;
   lunch: boolean;
+  lunchRequired?: boolean;
+  timelineEdits?: ElasticTimelineEdit[];
   lunchStop?: RoutePoint;
   lunchTime?: { start: number; end: number };
   vehicle: 'active' | 'standby' | 'own' | 'unavailable';

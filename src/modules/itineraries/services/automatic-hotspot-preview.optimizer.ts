@@ -1,4 +1,4 @@
-import { LUNCH_END_SECONDS, overlapsLunch } from '../engines/helpers/timeline-lunch-policy';
+import { LUNCH_END_SECONDS, LUNCH_START_SECONDS, overlapsLunch } from '../engines/helpers/timeline-lunch-policy';
 import type { ApprovedStop } from './automatic-hotspot-reuse';
 
 export type VisitPreference = 'morning' | 'evening';
@@ -34,19 +34,21 @@ function preferredHours(preference?: VisitPreference): [number, number] | undefi
   if (preference === 'evening') return [16 * 60, 24 * 60];
 }
 
-export function visitOptions(candidate: PreviewCandidate, arrive: number, lunch: boolean) {
+export function visitOptions(candidate: PreviewCandidate, arrive: number,
+  lunch: boolean | { start: number; end: number }) {
+  const meal = lunch === true ? { start: LUNCH_START_SECONDS / 60, end: LUNCH_END_SECONDS / 60 } : lunch;
   const preferred = preferredHours(candidate.preference);
   return candidate.windows.flatMap(window => {
     const duration = window.fixed ? window.end - window.start : candidate.duration;
     const start = window.fixed ? window.start : Math.max(arrive, window.start);
     const preferredStart = preferred ? Math.max(start, preferred[0]) : start;
     const starts = window.fixed ? [start] : [...new Set([start, preferredStart].map(time =>
-      lunch && overlapsLunch(time * 60, (time + duration) * 60) ? LUNCH_END_SECONDS / 60 : time))];
+      meal && time < meal.end && time + duration > meal.start ? meal.end : time))];
     return starts.flatMap(time => {
       const end = time + duration;
       const admission = window.fixed ? arrive : time;
       if (duration <= 0 || time < arrive || admission > (window.lastEntry ?? window.end) || end > window.end ||
-          (lunch && overlapsLunch(time * 60, end * 60))) return [];
+          (meal && time < meal.end && end > meal.start)) return [];
       return [{ start: time, end, fallback: Boolean(preferred && (time < preferred[0] || end > preferred[1])) }];
     });
   });

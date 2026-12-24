@@ -75,8 +75,8 @@ export async function planApprovedHotspotRebuild(tx: Tx, plan: dvi_itinerary_pla
       throw new ConflictException('The approved route is missing its full lunch break.');
     }
     const wait = (start: number, end: number) => {
-      const lunchStart = LUNCH_START_SECONDS / 60;
-      const lunchEnd = LUNCH_END_SECONDS / 60;
+      const lunchStart = proposed.lunch?.start ?? LUNCH_START_SECONDS / 60;
+      const lunchEnd = proposed.lunch?.end ?? LUNCH_END_SECONDS / 60;
       function add(from: number, to: number, lunch = false) {
         if (from < to) result.timeline.push(segment(3, from, to, { allow_break_hours: 1,
           via_location_name: lunch ? LUNCH_LABEL : null, hotspot_traveling_time: time(to - from) }));

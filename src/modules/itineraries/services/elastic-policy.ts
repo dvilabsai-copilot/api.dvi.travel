@@ -1,4 +1,4 @@
-import { requiresLunch } from '../engines/helpers/timeline-lunch-policy';
+import { timelineLunch, timelineMatches } from './elastic-timeline';
 import { arrivalPolicy, dailyRoadEligibility, validateDailyDraft } from './daily-optimization-scheduler';
 import { END, MAX_DRAFT_STOPS, START, venueRef, type DraftRoadContext, type SavedDay } from './daily-optimization.types';
 import { measuredLunchDay } from './en-route-lunch';
@@ -43,9 +43,7 @@ export function permittedElasticBounds(day: SavedDay, pickupHotel: boolean, over
 }
 
 export function elasticDayVariant(day: SavedDay, start: number, deadline: number) {
-  return { ...day, start, deadline,
-    lunch: day.lunch || requiresLunch({ isArrivalDay: day.day === 1, isDepartureDay: !!day.departureKind,
-      arrivalSeconds: (day.arrival ?? 0) * 60, routeStartSeconds: start * 60, routeEndSeconds: deadline * 60 }) };
+  return timelineLunch(day, start, deadline);
 }
 
 export function evaluateElasticPart(context: DraftRoadContext, actual: number[], selected: number[], manual: number[],
@@ -57,6 +55,7 @@ export function evaluateElasticPart(context: DraftRoadContext, actual: number[],
   if (!proposed?.road || !validation.saved.road || validation.skipped.length || validation.blockers.length ||
       !['provisional', 'verified'].includes(validation.status) || (maxKm > 0 && proposed.road.km > maxKm) ||
       proposed.arrival > arrivalPolicy(context.day).target ||
+      !timelineMatches(context.day, proposed.stops, proposed.lunch) ||
       proposed.stops.filter(visit => visit.kind === 'visit').map(visit => visit.id).join() !== actual.join()) return null;
 
   const table = context.roads;
