@@ -211,7 +211,7 @@ export class HotspotsController {
     payload: { hotspot_disclaimer?: string | null },
   ): void {
     if (payload.hotspot_disclaimer !== undefined && (
-      ![SystemRole.ADMIN, SystemRole.OPERATION].includes(getRoleId(user)) ||
+      (getRoleId(user) !== SystemRole.ADMIN && getRoleId(user) !== SystemRole.OPERATION) ||
       !Number.isSafeInteger(Number(user?.userId)) || Number(user?.userId) <= 0
     )) {
       throw new ForbiddenException('Only an administrator or Operation staff can change a hotspot disclaimer.');
