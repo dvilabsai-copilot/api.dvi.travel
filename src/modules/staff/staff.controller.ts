@@ -16,6 +16,7 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { StaffService } from './staff.service';
 import { JwtAuthGuard } from '../../auth/jwt-auth.guard';
+import { AllowOperation } from '../../auth/roles.decorator';
 import { SystemRole } from '../auth/constants/system-role.constants';
 
 @ApiTags('staff')
@@ -100,8 +101,13 @@ export class StaffController {
   }
  
  // GET ONE 
+  @AllowOperation()
   @Get(':id') 
-  async getOne(@Param('id', new ParseIntPipe()) id: number) { 
+  async getOne(@Param('id', new ParseIntPipe()) id: number, @Req() req: any) {
+    if (Number(req.user?.roleID ?? req.user?.role) === SystemRole.OPERATION &&
+        id !== Number(req.user?.staffId ?? req.user?.staff_id)) {
+      throw new ForbiddenException('Operation staff can view only their own profile');
+    }
     return this.staffService.getOne(id); 
   }
 
