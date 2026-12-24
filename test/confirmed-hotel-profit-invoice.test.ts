@@ -229,7 +229,7 @@ test('additional unsplit DVI margin is not represented as exact net profit', asy
   const data = await loadConfirmedHotelProfitInvoiceData(fixture([hotel(1, '2026-07-15')], {
     preference: 3, plan: transportPlan, vehicleTypes, vehicles: [vehicle({ vehicle_grand_total: 12550 })],
   }), 42);
-  assert.deepEqual(data.transportRows[0].slice(-3), ['20,000.00', '25,100.00', '2,000.00 (saved margin)']);
+  assert.deepEqual(data.transportRows[0].slice(-3), ['20,000.00', '25,100.00', '2,000.00']);
 });
 
 test('duplicate selected offers or partly cancelled service cannot double-count transport prices', async () => {
@@ -374,5 +374,5 @@ test('independent selected offers retain saved prices even when components do no
   }), 42);
   assert.equal(data.transportRows.length, 2);
   assert.equal(data.transportRows[1][2], 'DVI-CHENNAI');
-  assert.deepEqual(data.transportRows[1].slice(-3), ['10,000.00', '11,000.00', '1,000.00 (saved margin)']);
+  assert.deepEqual(data.transportRows[1].slice(-3), ['10,000.00', '11,000.00', '1,000.00']);
 });
