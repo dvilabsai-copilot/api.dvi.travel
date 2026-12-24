@@ -474,10 +474,25 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
   const readFailure = prepared.incomplete || !routeIds.length;
   const canExtend = [...prepared.contextsByRoute.values()].some(({ bounds, context: { day } }) =>
     bounds.earliest < day.start || bounds.latest > day.deadline);
+  // Reserve a bounded search for individual requests before the batch consumes the budget.
+  const targeted = !readFailure && input.deeper && input.alternatives && requested.length > 1
+    && !draft.keepAll && !draft.timeline?.length
+    ? requested.filter(visit => !scheduled.some(saved => saved.venueId === visit.venueId)).flatMap(visit => {
+      if (Date.now() >= deadline - 2500) return [];
+      const fixed = requested.filter(item => scheduled.some(saved => saved.venueId === item.venueId));
+      const single = solveElasticStay({ ...prepared, requested: [...fixed, visit], saved: scheduled,
+        preference: draft.preference, alternatives: false, keepAllOnly: false,
+        deadline: Math.min(deadline - 2000, Date.now() + 700), maxChecks: 800, compareTiming: canExtend });
+      if (single.coverage !== 'complete') return [];
+      return single.options.filter(solution => !solution.omitted.length && solution.removed.length === 1)
+        .slice(0, 2).map(solution => ({ ...solution,
+          omitted: requested.filter(item => !solution.order.some(day => day.stops.some(stop => stop.venueId === item.venueId))).map(item => item.venueId) }));
+    }) : [];
+  const targetedSet = new Set(targeted);
   const result = readFailure ? { coverage: 'limited' as const, checks: { states: 0, evaluated: 0, cached: 0 }, options: [] }
     : solveElasticStay({ ...prepared, saved: scheduled, preference: draft.preference, alternatives: input.alternatives, keepAllOnly: draft.keepAll,
       deadline, maxChecks, compareTiming: canExtend && requested.length > 0 });
-  const options = result.options.slice(0, 64).map<StoredOption>(solution => {
+  const options = [...targeted, ...result.options.slice(0, 64)].map<StoredOption>(solution => {
     const parts = solution.days.flatMap(day => day.data ? [day.data] : []);
     const timeChanges = parts.flatMap(({ context: { day }, validation, originalStart, originalCutoff }) => {
       const required: ElasticBoundary[] = [];
@@ -516,9 +531,10 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
       venueId: item.venueId, name: item.name,
       reason: item.reason ?? omissionReasons(stay, days, [item.venueId])[0].reason,
     }));
-    const status = result.coverage !== 'complete' && (removed.length || omitted.length) ? 'provisional' :
+    const status = !targetedSet.has(solution) && result.coverage !== 'complete' && (removed.length || omitted.length) ? 'provisional' :
       timeChanges.length || moves.length || removed.length || omitted.length || parts.some(p => p.context.day.timelineEdits?.length) ? 'needs_consent' : 'verified';
     const evidenceCodes = [omitted.length ? 'PARTIAL_REQUEST' : 'KEEP_ALL_MANUAL'];
+    if (targetedSet.has(solution)) evidenceCodes.push('INDIVIDUAL_REPLACEMENT_CHECK');
     if (timeChanges.length) evidenceCodes.push('BOUNDARY_CHANGE');
     if (moves.length) evidenceCodes.push('MOVED_VISIT');
     if (removed.length) evidenceCodes.push('REPLACED_VISIT');
@@ -686,7 +702,7 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     }
   }
   for (const { option } of options) {
-    if (result.coverage !== 'complete' && (option.removed.length || option.omitted.length)) option.status = 'provisional';
+    if (!option.evidenceCodes.includes('INDIVIDUAL_REPLACEMENT_CHECK') && result.coverage !== 'complete' && (option.removed.length || option.omitted.length)) option.status = 'provisional';
     if (option.omitted.length) {
       option.omissionReasons = option.evidenceCodes.includes('FIFO') && option.evidenceCodes.includes('LEGACY_DAY_CHANGE')
         ? option.omitted.map(venueId => ({ venueId, name: stay.all.find(item => item.id === venueId)?.name ?? 'Hotspot #' + venueId,
