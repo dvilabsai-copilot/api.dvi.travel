@@ -2,6 +2,7 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { PrismaService } from '../prisma.service';
+import { isAgentMappingQuarantined } from '../modules/auth/agent-mapping.policy';
 import { SystemRole } from '../modules/auth/constants/system-role.constants';
 import { IMPERSONATION_COOKIE_NAME, IMPERSONATION_TOKEN_TYPE } from '../modules/auth/impersonation.constants';
 
@@ -50,7 +51,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         this.prisma.dvi_users.findFirst({ where: { userID: session.target_user_id, roleID: session.target_role_id, status: 1, userbanned: 0, deleted: 0 } }),
       ]);
       if (!admin || !target) throw new UnauthorizedException('Impersonation identities are no longer eligible.');
-      if (this.isAgentRole(target.roleID)) this.assertAgentSession(payload, target);
+      if (this.isAgentRole(target.roleID)) {
+        if (target.agent_id !== Number(payload.agentId) ||
+            (target.roleID === SystemRole.AGENT && isAgentMappingQuarantined(target.userID))) {
+          throw new UnauthorizedException('Agent account mapping requires verification.');
+        }
+        this.assertAgentSession(payload, target);
+      }
       return {
         userId: payload.sub,
         email: payload.email,
@@ -90,6 +97,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         select: { userapproved: true, login_session_version: true },
       });
       if (!user) throw new UnauthorizedException('Your Agent login has been disabled.');
+      if (role === SystemRole.AGENT && isAgentMappingQuarantined(userId)) {
+        throw new UnauthorizedException('Agent account mapping requires verification.');
+      }
       this.assertAgentSession(payload, user);
     } else if (role === SystemRole.OPERATION || Number(payload.staffId) > 0) {
       const userId = String(payload.sub ?? '');
