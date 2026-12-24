@@ -14,6 +14,10 @@ test('Operation can use its transport and hotel pages', () => {
   assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/axisrooms'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/hotel-amenities'), true);
   assert.equal(canOperationAccessApi('GET', '/api/v1/dvi/states'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/types'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/percentages'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/meta/gst/types'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/meta/gst/percentages'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/hotels/tbo-master/bulk/import'), true);
   assert.equal(canOperationAccessApi('GET', '/api/v1/itineraries/details/DVI123'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/hotspots/form'), true);
