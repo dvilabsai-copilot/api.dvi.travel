@@ -43,7 +43,7 @@ async function loadBookingInvoiceData(prisma: PrismaService, id: number) {
     const masters = await tx.dvi_hotel.findMany({where:{hotel_id:{in:hotelIds}},select:{hotel_id:true,hotel_name:true}});
     const types = await tx.dvi_vehicle_type.findMany({where:{vehicle_type_id:{in:vehicles.map(v=>v.vehicle_type_id)}},select:{vehicle_type_id:true,vehicle_type_title:true}});
     const sections: {title:string; code:string; items:Item[]}[] = [
-      {title:'Hotel',code:'HTL',items:hotels.filter(h=>[1,3].includes(Number(plan.itinerary_preference))).map(h=>({label:[masters.find(m=>m.hotel_id===getConfirmedHotelCatalogId(h))?.hotel_name || 'Hotel',h.itinerary_route_location,`Check-in ${day(h.hotel_check_in_date || h.itinerary_route_date)}`,`Check-out ${day(h.hotel_check_out_date)}`,`${h.total_no_of_rooms} room(s)`].filter(Boolean).join(' | '),paise:confirmedHotelInvoiceAmounts(h).salePaise}))},
+      {title:'Hotel',code:'HTL',items:hotels.filter(h=>[1,3].includes(Number(plan.itinerary_preference))).map(h=>({label:[masters.find(m=>m.hotel_id===getConfirmedHotelCatalogId(h))?.hotel_name || 'Hotel',h.itinerary_route_location,`Check-in ${day(h.hotel_check_in_date || h.itinerary_route_date)}`,`Check-out ${day(h.hotel_check_out_date)}`].filter(Boolean).join(' | '),paise:confirmedHotelInvoiceAmounts(h).salePaise}))},
       {title:'Transport',code:'TRN',items:vehicles.filter(()=>[2,3].includes(Number(plan.itinerary_preference))).map(v=>({label:`${types.find(t=>t.vehicle_type_id===v.vehicle_type_id)?.vehicle_type_title || 'Vehicle'} | ${v.total_vehicle_qty} vehicle(s) | ${plan.arrival_location || ''} to ${plan.departure_location || ''}`,paise:cents(v.vehicle_grand_total)}))},
     ];
     for (const [title,code] of [['Entry Ticket','ENT'],['Guide','GDE'],['Activity','ACT']]) {
@@ -100,8 +100,62 @@ export async function generateBookingInvoiceBundle(prisma: PrismaService, id: nu
     field('Traveller Name',data.guest?.customer_name || 'Not recorded',310,y+144,243);
     field('Travel dates',`${day(data.plan.trip_start_date_and_time)} to ${day(data.plan.trip_end_date_and_time)}`,left,y+184,width);
     rule(y+220);
-    doc.font('Helvetica-Bold').fontSize(11).fillColor('#111111').text('PAYMENT BREAKUP',left,y+234,{width,align:'center'});
-    let rowY = y+258;
+
+    const adults = Number(data.plan.total_adult ?? 0);
+    const children = Number(data.plan.total_children ?? 0);
+    const infants = Number(data.plan.total_infants ?? 0);
+    const totalPax = adults + children + infants;
+
+    doc.font('Helvetica-Bold')
+      .fontSize(11)
+      .fillColor('#111111')
+      .text('PASSENGER & ROOM DETAILS', left, y+234, {
+        width,
+        align: 'center',
+      });
+
+    const passengerDetails = [
+      ['Adults', adults],
+      ['Children', children],
+      ['Infants', infants],
+      ['Total Pax', totalPax],
+      ['Room Count', data.plan.preferred_room_count ?? 0],
+      ['Extra Bed', data.plan.total_extra_bed ?? 0],
+      ['Child with Bed', data.plan.total_child_with_bed ?? 0],
+      ['Child without Bed', data.plan.total_child_without_bed ?? 0],
+    ] as const;
+
+    const boxY = y+256;
+    const columnWidth = width / 4;
+
+    doc.roundedRect(left, boxY, width, 72, 4)
+      .strokeColor('#999999')
+      .stroke();
+
+    passengerDetails.forEach(([label, value], index) => {
+      const column = index % 4;
+      const row = Math.floor(index / 4);
+
+      field(
+        label,
+        String(value),
+        left + column * columnWidth + 10,
+        boxY + row * 32 + 8,
+        columnWidth - 20,
+      );
+    });
+
+    rule(y+340);
+
+    doc.font('Helvetica-Bold')
+      .fontSize(11)
+      .fillColor('#111111')
+      .text('PAYMENT BREAKUP', left, y+354, {
+        width,
+        align: 'center',
+      });
+
+    let rowY = y+378;
     for (const item of section.items) {
       doc.font('Helvetica').fontSize(10);
       const h = Math.max(34,doc.heightOfString(item.label,{width:width-145})+20);
