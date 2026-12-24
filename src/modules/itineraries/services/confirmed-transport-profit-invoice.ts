@@ -90,8 +90,7 @@ export async function loadConfirmedTransportInvoiceRows(tx: Prisma.TransactionCl
     const expected = base !== null && gst !== null && margin !== null && marginTax !== null
       ? base + gst + margin + marginTax : null;
     const profit = saved(margin);
-    const profitText = profit === 'N/A' ? profit : profit +
-      (expected === null || sale === null || Math.abs(sale - expected) > 2 ? ' (saved margin)' : '');
+    const profitText = profit;
 
     return [[dateRange, name + (ambiguous ? ' (verify selection)' : qty > 1 ? ' x ' + qty : ''), vendor, arrival, departure,
       ambiguous ? 'N/A' : kmValue,
