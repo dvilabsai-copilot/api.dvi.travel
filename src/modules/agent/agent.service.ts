@@ -1,5 +1,6 @@
 // FILE: src/modules/agent/agent.service.ts
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { isAgentMappingQuarantined } from '../auth/agent-mapping.policy';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma.service';
 import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
@@ -1477,6 +1478,13 @@ async updateConfig(agentId: number, payload: UpdateAgentConfigDto) {
     }
 
  if (payload.password?.trim()) {
+  const linkedUsers = await tx.dvi_users.findMany({
+    where: { agent_id: agentId, roleID: SystemRole.AGENT, deleted: 0 },
+    select: { userID: true },
+  });
+  if (linkedUsers.some(user => isAgentMappingQuarantined(user.userID))) {
+    throw new BadRequestException('Conflicting agent account mapping. Verify ownership before changing passwords.');
+  }
   const passwordHash =
     await bcrypt.hash(
       payload.password.trim(),
@@ -2014,8 +2022,8 @@ private async addWallet(
     }
     return this.prisma.$transaction(async (tx) => {
       // Serialize competing ON/OFF operations for this Agent.
-      const agents = await tx.$queryRaw<Array<{ agent_ID: number }>>`
-        SELECT agent_ID FROM dvi_agent
+      const agents = await tx.$queryRaw<Array<{ agent_ID: number; agent_email_id: string | null; createdon: Date | null }>>`
+        SELECT agent_ID, agent_email_id, createdon FROM dvi_agent
         WHERE agent_ID = ${agentId} AND deleted = 0
         FOR UPDATE
       `;
@@ -2028,7 +2036,7 @@ private async addWallet(
       const users = await tx.dvi_users.findMany({
         where,
         orderBy: { userID: 'desc' },
-        select: { userID: true, status: true, userapproved: true, userbanned: true },
+        select: { userID: true, status: true, userapproved: true, userbanned: true, useremail: true, createdon: true, roleID: true },
       });
       if (!users.length) throw new NotFoundException('Agent login account not found');
       const now = new Date();
@@ -2042,6 +2050,9 @@ private async addWallet(
           },
         });
         return { agent_ID: agentId, login_enabled: false, changed: result.count > 0 };
+      }
+      if (users.some(u => u.roleID === SystemRole.AGENT && isAgentMappingQuarantined(u.userID))) {
+        throw new BadRequestException('Conflicting agent account mapping. Verify ownership before enabling login.');
       }
       if (users.some(u => u.status === 1 && u.userapproved === 1 && u.userbanned === 0)) {
         return { agent_ID: agentId, login_enabled: true, changed: false };

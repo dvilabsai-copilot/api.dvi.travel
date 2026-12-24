@@ -12,6 +12,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { randomBytes, createHash, randomUUID } from 'node:crypto';
 import { PrismaService } from '../../prisma.service';
+import { isAgentMappingQuarantined } from './agent-mapping.policy';
 import { SystemRole } from './constants/system-role.constants';
 import {
   IMPERSONATION_COOKIE_NAME,
@@ -169,7 +170,8 @@ export class ImpersonationService {
       const entity = await this.prisma.dvi_agent.findFirst({ where: { agent_ID: entityId, status: 1, deleted: 0 } });
       if (!entity) return [];
       const users = await this.prisma.dvi_users.findMany({ where: { agent_id: entityId, roleID: { in: [SystemRole.AGENT, SystemRole.VEHICLE_AGENT] }, status: 1, userbanned: 0, deleted: 0 } });
-      return selectMatchingUser(users);
+      return selectMatchingUser(users.filter(user =>
+        user.roleID !== SystemRole.AGENT || !isAgentMappingQuarantined(user.userID)));
     }
 
     if (entityType === 'staff') {
