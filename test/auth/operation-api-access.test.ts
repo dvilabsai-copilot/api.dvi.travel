@@ -51,3 +51,28 @@ test('Operation cannot use unrelated administrative APIs', () => {
   assert.equal(canOperationAccessApi('POST', '/api/v1/activities/storefront/bookings'), false);
   assert.equal(canOperationAccessApi('POST', '/api/v1/locations/future-admin-job'), false);
 });
+
+
+test('Operation can access Hotel GST metadata', () => {
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/types'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/percentages'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/meta/gst/types'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/meta/gst/percentages'), true);
+  assert.equal(canOperationAccessApi('POST', '/api/v1/meta/gst/types'), false);
+});
+
+test('Operation can manage Cities through permitted endpoints', () => {
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/states?countryId=101'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/by-state/12'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/by-country?countryId=101'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/12'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/12/delete-usage'), true);
+  assert.equal(canOperationAccessApi('POST', '/api/v1/cities'), true);
+  assert.equal(canOperationAccessApi('POST', '/api/v1/cities/suggest'), true);
+  assert.equal(canOperationAccessApi('POST', '/api/v1/cities/check-duplicate'), true);
+  assert.equal(canOperationAccessApi('PUT', '/api/v1/cities/12'), true);
+  assert.equal(canOperationAccessApi('DELETE', '/api/v1/cities/12'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/private-admin-report'), false);
+  assert.equal(canOperationAccessApi('DELETE', '/api/v1/cities'), false);
+});

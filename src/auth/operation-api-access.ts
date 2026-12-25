@@ -1,5 +1,10 @@
 /** Routes used by Operation pages. New API routes require an explicit entry. */
 const routes: Array<[string, RegExp]> = [
+  ['GET', /^\/meta\/gst\/(?:types|percentages)$/],
+  ['GET', /^\/cities\/(?:states|by-state\/\d+|by-country|\d+(?:\/delete-usage)?)$/],
+  ['POST', /^\/cities(?:\/(?:suggest|check-duplicate))?$/],
+  ['PUT', /^\/cities\/\d+$/],
+  ['DELETE', /^\/cities\/\d+$/],
   ['GET', /^\/hotels(?:\/(?:options|categories|meta\/(?:countries|states(?:\/\d+)?|cities(?:\/\d+)?|gst\/(?:types|percentages))|inbuilt-amenities|derived\/cities-by-state|code|room-types|meal-types|rooms\/pref-for|axisrooms(?:\/attempted|\/\d+\/preview)?))?$/],
   ['POST', /^\/hotels$/],
   ['POST', /^\/hotels\/(?:rooms|reviews|meal-pricebook\/\d+)$/],
