@@ -1,3 +1,4 @@
+import { generateBookingInvoiceBundle, listBookingInvoices } from './services/booking-invoice-bundle';
 import {
   Injectable,
   NotFoundException,
@@ -46,6 +47,12 @@ constructor(
   private readonly prisma: PrismaService,
   private readonly hotelBlocking: HotelBlockingService,
 ) {}
+
+  async listBookingInvoices(id: number) { return listBookingInvoices(this.prisma, id); }
+
+  async generateBookingInvoiceBundle(id: number, code?: string): Promise<Buffer> {
+    return generateBookingInvoiceBundle(this.prisma, id, code);
+  }
 
   async generateHotelProfitInvoice(confirmedId: number): Promise<Buffer> {
     return generateConfirmedHotelProfitInvoice(this.prisma, confirmedId);

@@ -58,3 +58,13 @@ test('Operation cannot use unrelated administrative APIs', () => {
   assert.equal(canOperationAccessApi('POST', '/api/v1/activities/storefront/bookings'), false);
   assert.equal(canOperationAccessApi('POST', '/api/v1/locations/future-admin-job'), false);
 });
+
+
+test('Operation can access Hotel GST metadata', () => {
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/types'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/percentages'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/meta/gst/types'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/meta/gst/percentages'), true);
+  assert.equal(canOperationAccessApi('POST', '/api/v1/meta/gst/types'), false);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/private'), false);
+});

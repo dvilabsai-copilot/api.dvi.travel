@@ -33,6 +33,7 @@ const routes: Array<[string, RegExp]> = [
   ['GET', /^\/cities\/(?:states|by-state\/\d+|by-country|\d+(?:\/delete-usage)?)$/],
   ['POST', /^\/cities(?:\/(?:suggest|check-duplicate))?$/],
   ['PUT', /^\/cities\/\d+$/],
+  ['GET', /^\/meta\/gst\/(?:types|percentages)$/],
   ['DELETE', /^\/cities\/\d+$/],
   ['POST', /^\/(?:hotel-amenities(?:\/bulk)?|hotel-meal-pricebook|hotel-amenities-pricebook)$/],
   ['GET', /^\/hotspots(?:\/(?:form-options|\d+(?:\/form)?|parking-charge\/(?:sample\.csv|templist|records)))?$/],
