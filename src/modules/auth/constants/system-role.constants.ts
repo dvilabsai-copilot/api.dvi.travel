@@ -19,9 +19,10 @@ export const SystemRole = {
   OPERATION: -11,
 } as const;
 
-/** Legacy dvi_rolemenu role used for Travel Expert permissions. */
+/** Permission roles stored in the legacy dvi_rolemenu catalog. */
 export const LegacyPermissionRole = {
   TRAVEL_EXPERT: 3,
+  STAFF: 8,
 } as const;
 
 export type SystemRoleId =

@@ -4,7 +4,7 @@ import { Injectable, BadRequestException, ForbiddenException, NotFoundException 
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma.service';
 import * as bcrypt from 'bcrypt';
-import { SystemRole } from '../auth/constants/system-role.constants';
+import { LegacyPermissionRole, SystemRole } from '../auth/constants/system-role.constants';
 
 type Tx = Prisma.TransactionClient;
 const operationRoleOption = { id: SystemRole.OPERATION, label: 'Operation' };
@@ -522,14 +522,26 @@ export class StaffService {
       const loginSelect = { userID: true, useremail: true, last_loggedon: true, status: true } as const;
       let savedLogin = null;
       if (login) {
+        const agentStaffLogin =
+          existing.agent_id > 0 &&
+          login.agent_id === existing.agent_id &&
+          login.roleID === SystemRole.STAFF &&
+          existing.roleID === LegacyPermissionRole.STAFF;
+        // The legacy Staff permission ID is also the application Travel Expert role ID.
+        const loginRoleId = agentStaffLogin && roleId === LegacyPermissionRole.STAFF
+          ? SystemRole.STAFF
+          : staff.roleID;
+        const invalidateSession =
+          (operationAccount && (roleId !== existing.roleID || status !== existing.status || Boolean(hash))) ||
+          (agentStaffLogin && (loginRoleId !== login.roleID || agentId !== login.agent_id ||
+            status !== login.status || emailChanged || Boolean(hash)));
         // Update the resolved user only. Never synchronize all rows sharing staff_id.
         savedLogin = await tx.dvi_users.update({
           where: { userID: login.userID },
-          data: { agent_id: agentId, roleID: staff.roleID, status: staff.status,
+          data: { agent_id: agentId, roleID: loginRoleId, status: staff.status,
             ...(emailChanged ? { useremail: input.loginEmail!.trim() } : {}),
             ...(hash ? { password: hash } : {}),
-            ...(operationAccount && (roleId !== existing.roleID || status !== existing.status || Boolean(hash))
-              ? { login_session_version: { increment: 1 } } : {}),
+            ...(invalidateSession ? { login_session_version: { increment: 1 } } : {}),
             updatedon: now },
           select: loginSelect,
         });

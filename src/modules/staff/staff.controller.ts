@@ -17,13 +17,23 @@ import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger'
 import { StaffService } from './staff.service';
 import { JwtAuthGuard } from '../../auth/jwt-auth.guard';
 import { AllowOperation } from '../../auth/roles.decorator';
-import { SystemRole } from '../auth/constants/system-role.constants';
+import { getRoleId, LegacyPermissionRole, SystemRole } from '../auth/constants/system-role.constants';
 
 @ApiTags('staff')
 @ApiBearerAuth()
 @Controller('staff')
 export class StaffController {
   constructor(private readonly staffService: StaffService) {}
+
+  private assertStaffManagementAccess(user: any) {
+    if (
+      getRoleId(user) === SystemRole.STAFF &&
+      Number(user?.permissionRoleId) === LegacyPermissionRole.STAFF &&
+      Number(user?.agentId ?? user?.agent_id) > 0
+    ) {
+      throw new ForbiddenException('Agent staff cannot manage staff accounts');
+    }
+  }
 
  // LIST (kept first)
   @UseGuards(JwtAuthGuard)
@@ -122,6 +132,7 @@ export class StaffController {
   @Post()
   async create(@Req() req: any, @Body() body: any) {
     const user = req.user;
+    this.assertStaffManagementAccess(user);
     const userRole = Number(user.role ?? user.roleID ?? 0);
     const requestedRole = Number(body.roleId ?? 0);
     let finalAgentId = Number(body.agentId ?? 0);
@@ -157,6 +168,7 @@ export class StaffController {
   @Put(':id')
   async update(@Req() req: any, @Param('id', new ParseIntPipe()) id: number, @Body() body: any) {
     const user = req.user;
+    this.assertStaffManagementAccess(user);
     let finalAgentId = body.agentId !== undefined ? Number(body.agentId) : undefined;
 
     if (user.role === 2 || user.role === 6) {
@@ -179,6 +191,7 @@ export class StaffController {
  // DELETE (soft)
   @Delete(':id')
   async softDelete(@Req() req: any, @Param('id', new ParseIntPipe()) id: number) {
+    this.assertStaffManagementAccess(req.user);
     return this.staffService.softDelete(id, Number(req.user?.role ?? req.user?.roleID ?? 0));
   }
 }
