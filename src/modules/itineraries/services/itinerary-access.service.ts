@@ -197,13 +197,9 @@ if (role === SystemRole.VENDOR) {
 
 if (
   role === SystemRole.ADMIN ||
-  role === SystemRole.ACCOUNTS
+  role === SystemRole.ACCOUNTS ||
+  role === SystemRole.OPERATION
 ) {
-  return true;
-}
-
-// Operation staff need confirmed booking details to allocate vehicles and drivers.
-if (role === SystemRole.OPERATION && Number(plan.quotation_status) === 1) {
   return true;
 }
 

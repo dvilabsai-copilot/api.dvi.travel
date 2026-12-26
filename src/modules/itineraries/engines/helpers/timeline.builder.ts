@@ -32,6 +32,7 @@ import {
 import { timeToSeconds, addSeconds, secondsToTime, wrapToDay, normalizeTimeRange } from "./time.helper";
 import { DistanceHelper } from "./distance.helper";
 import { resolveEmptySameCityViaRoad } from "./empty-same-city-via-road.helper";
+import { resolveSelectedSameCityRoad } from "./selected-same-city-road.helper";
 import { MandatoryRoadTransferResolver, sharedMandatoryRoadEnabled } from "./mandatory-road-transfer.helper";
 import { TimeConverter } from "./time-converter";
 import { queueDeferredMustVisitHotspot } from "./deferred-retry.helper";
@@ -54,6 +55,8 @@ import { matchingHotelPoint } from '../../services/matching-hotel-point';
 import { loadSightseeingLegs, shouldSwapForClosingTime, visitDuringOpeningWait } from './automatic-sightseeing-roads';
 import { fillAutomaticSightseeingGaps } from './automatic-sightseeing-gap';
 import { dailyKmLimit } from './strict-daily-km.helper';
+import { fitLunchBeforeOpening, planFlexibleRouteLunch } from './timeline-flexible-lunch';
+import { tripPoint } from '../../services/trip-advisor-road';
 import type { dvi_itinerary_plan_details } from '@prisma/client';
 import { TimelineCandidateFeasibilityService } from './timeline-candidate-feasibility.service';
 import { TimelineCandidatePolicyService } from './timeline-candidate-policy.service';
@@ -7887,7 +7890,7 @@ const finalOriginCoords = hasValidCurrentCoords ? {lat:Number(currentCoords!.lat
 // only for the original city endpoints of a transport-only route.
 const isSameCityMasterJourney =
   sourceCity.trim().toLowerCase() === finalTravelDestinationName.trim().toLowerCase();
-const atUnmovedCityEndpoints =
+const atOriginalCityEndpoints =
   !isHouseboatDay && !didHotelFirstCheckin &&
   !automaticHotelPoint && !hasValidHotelCoords &&
   viaSelectedIds.length === 0 &&
@@ -7903,6 +7906,12 @@ const atUnmovedCityEndpoints =
   !!routeStartCoords && !!finalOriginCoords && !!finalHotelCoords &&
   routeStartCoords.lat === finalOriginCoords.lat &&
   routeStartCoords.lon === finalOriginCoords.lon &&
+  !!destCityCoords &&
+  destCityCoords.lat === finalHotelCoords.lat &&
+  destCityCoords.lon === finalHotelCoords.lon;
+const atUnmovedCityEndpoints =
+  atOriginalCityEndpoints &&
+  !!finalOriginCoords && !!finalHotelCoords &&
   finalOriginCoords.lat === finalHotelCoords.lat &&
   finalOriginCoords.lon === finalHotelCoords.lon;
 const canUseSameCityMaster = atUnmovedCityEndpoints && !hasExplicitViaRouteOnCurrentRoute;
@@ -7927,6 +7936,30 @@ const preferUnselectedHotelSameCityMaster =
   isSameCityMasterJourney &&
   canUseSameCityMaster;
 
+// The timeline starts from the route's selected location_id. Resolve that same
+// active master rather than a potentially newer duplicate with the same names.
+// Distinct city anchor points are valid when both match the exact selected row.
+const eligibleSelectedSameCityRoad =
+  isSameCityMasterJourney && atOriginalCityEndpoints &&
+  !hasExplicitViaRouteOnCurrentRoute && !hotelInfo && !transportOvernightDestination &&
+  (Number(plan.itinerary_preference) === 2 ||
+    (Number(plan.itinerary_preference) === 3 &&
+      Number((plan as any).selected_hotel_group_type ?? 0) === 0));
+const selectedSameCityRoad = eligibleSelectedSameCityRoad
+  ? await resolveSelectedSameCityRoad(tx, {
+      locationId: route.location_id, source: routeSourceCity, destination: routeDestinationCity,
+      origin: finalOriginCoords!, destinationPoint: finalHotelCoords!,
+      bufferTime: await this.distanceHelper.getBufferTime(tx, 2),
+    })
+  : null;
+if (eligibleSelectedSameCityRoad && !selectedSameCityRoad) {
+  // No invented KM or blanket same-city bypass. Keep the existing distance
+  // resolution/strict daily validation and record the exact master to inspect.
+  console.warn('[SAME_CITY_SELECTED_MASTER_UNRESOLVED]', {
+    planId, routeId: route.itinerary_route_ID, locationId: route.location_id,
+    day: routeIndex, source: routeSourceCity, destination: routeDestinationCity,
+  });
+}
 const preferStoredRouteDistance =
   preferUnselectedHotelSameCityMaster ||
   (preferTransportRoute && (!isSameCityMasterJourney || canUseSameCityMaster)) || (
@@ -7980,7 +8013,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
 
     // Prefer actual selected-hotel coordinates, then a resolvable guest
     // overnight location. City coordinates are the legacy fallback.
-    scheduledRoadLeg: emptyViaRoad ?? mandatoryFinalRoad ?? (automaticHotelPoint ? roadLeg?.(currentCoords, automaticHotelPoint, hotelRoadBuffer) : undefined),
+    scheduledRoadLeg: emptyViaRoad ?? selectedSameCityRoad ?? mandatoryFinalRoad ?? (automaticHotelPoint ? roadLeg?.(currentCoords, automaticHotelPoint, hotelRoadBuffer) : undefined),
     destCoords: finalHotelCoords,
     preferStoredRouteDistance,
   });
@@ -8982,14 +9015,30 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
         }
 
         const returnTravelLocationType = this.getTravelLocationType(currentLocationName, departureCityName);
-        const estimatedReturn = await this.distanceHelper.fromSourceAndDestination(
-          tx,
-          currentLocationName,
-          departureCityName,
-          returnTravelLocationType,
-          addedHotspotIds.size > 0 ? currentCoords : undefined,
-          addedHotspotIds.size > 0 ? destCityCoords : undefined,
-        );
+        const selectedDepartureRoad =
+          currentCoords && destCityCoords
+            ? await resolveSelectedSameCityRoad(tx, {
+                locationId: route.location_id,
+                source: currentLocationName,
+                destination: departureCityName,
+                origin: currentCoords,
+                destinationPoint: destCityCoords,
+                bufferTime: await this.distanceHelper.getBufferTime(
+                  tx, returnTravelLocationType,
+                ),
+              })
+            : null;
+
+        const estimatedReturn =
+          selectedDepartureRoad ??
+          await this.distanceHelper.fromSourceAndDestination(
+            tx,
+            currentLocationName,
+            departureCityName,
+            returnTravelLocationType,
+            currentCoords,
+            destCityCoords,
+          );
         const estimatedReturnSeconds =
           timeToSeconds(estimatedReturn.travelTime) +
           timeToSeconds(estimatedReturn.bufferTime);
@@ -9074,8 +9123,9 @@ if (
             userId: createdByUserId,
             currentLocationName,
  // PHP PARITY: Only use coordinates (Haversine) if we actually visited hotspots.
-            sourceCoords: addedHotspotIds.size > 0 ? currentCoords : undefined,
-            destCoords: addedHotspotIds.size > 0 ? destCityCoords : undefined,
+            sourceCoords: currentCoords,
+            destCoords: destCityCoords,
+            scheduledRoadLeg: selectedDepartureRoad ?? undefined,
           });
 
         hotspotRows.push(returnRow);
@@ -9166,6 +9216,40 @@ if (
         message: error instanceof Error ? error.message : String(error) });
       return undefined;
     });
+
+    if (lunchRouteIds.size) {
+      const activities = await tx.dvi_itinerary_route_activity_details.findMany({
+        where: { itinerary_plan_ID: planId, itinerary_route_ID: { in: [...lunchRouteIds] }, status: 1, deleted: 0 },
+        select: { itinerary_route_ID: true, hotspot_ID: true },
+      });
+      for (const routeId of lunchRouteIds) {
+        const route = routes.find(item => Number(item.itinerary_route_ID) === routeId);
+        if (!route) continue;
+        const day = (new Date(route.itinerary_route_date).getUTCDay() + 6) % 7;
+        const rows = hotspotRows.filter(row => Number(row.itinerary_route_ID) === routeId);
+        const fixed = new Set(activities.filter(item => item.itinerary_route_ID === routeId).map(item => item.hotspot_ID));
+        const openingLunch = fitLunchBeforeOpening(rows, (id, arrived, visitStart, visitEnd) => {
+          const opening = this.checkHotspotOperatingHoursFromMap(timingMap, id, day, arrived, arrived).nextWindowStart;
+          return opening !== null && timeToSeconds(opening) === visitStart &&
+            this.checkHotspotOperatingHoursFromMap(timingMap, id, day, visitStart, visitEnd).canVisitNow;
+        });
+        const flexibleRows = openingLunch?.rows ?? await planFlexibleRouteLunch(rows, {
+          point: id => {
+            const place = hotspotMap.get(id);
+            return tripPoint(place?.hotspot_latitude, place?.hotspot_longitude);
+          },
+          canAdvance: (id, start, end) => !isScopedProtectedHotspot(id) && !fixed.has(id) &&
+            this.checkHotspotOperatingHoursFromMap(timingMap, id, day, start, end).canVisitNow,
+          distanceLimit: dailyKmLimit(globalSettingsForBuilder?.itinerary_distance_limit),
+        });
+        if (!flexibleRows) continue;
+        const index = hotspotRows.findIndex(row => Number(row.itinerary_route_ID) === routeId);
+        for (let i = hotspotRows.length - 1; i >= index; i--) {
+          if (Number(hotspotRows[i].itinerary_route_ID) === routeId) hotspotRows.splice(i, 1);
+        }
+        hotspotRows.splice(index, 0, ...flexibleRows);
+      }
+    }
 
  // FINAL VALIDATION: Enforce route_end_time constraints before returning
  // Check each row to ensure it doesn't exceed its route's end time

@@ -1,7 +1,22 @@
 /** Business-local wall-clock seconds, not UTC timestamps. */
 export const LUNCH_START_SECONDS = 13 * 3600;
-export const LUNCH_END_SECONDS = 13 * 3600 + 45 * 60;
+export const LUNCH_DURATION_MINUTES = 45;
+export const LUNCH_END_SECONDS = LUNCH_START_SECONDS + LUNCH_DURATION_MINUTES * 60;
 export const LUNCH_LABEL = 'Lunch Break';
+
+export function flexibleLunchWindow() {
+  const read = (value: string | undefined) => {
+    const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(value?.trim() ?? '');
+    return match ? Number(match[1]) * 60 + Number(match[2]) : undefined;
+  };
+  const start = read(process.env.DVI_LUNCH_WINDOW_START) ?? 12 * 60;
+  const end = read(process.env.DVI_LUNCH_WINDOW_END) ?? 15 * 60;
+  return end - start >= LUNCH_DURATION_MINUTES ? { start, end } : { start: 12 * 60, end: 15 * 60 };
+}
+
+export function isFullLunch(start: number, end: number): boolean {
+  return Number.isFinite(start) && start >= 0 && end < 1440 && end - start === LUNCH_DURATION_MINUTES;
+}
 export function overlapsLunch(start: number, end: number): boolean {
   return end > start && start < LUNCH_END_SECONDS && end > LUNCH_START_SECONDS;
 }

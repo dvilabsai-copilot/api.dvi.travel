@@ -1,3 +1,4 @@
+import { generateBookingInvoiceBundle, listBookingInvoices } from './services/booking-invoice-bundle';
 import {
   Injectable,
   NotFoundException,
@@ -17,6 +18,7 @@ import { ItinerariesService } from './itineraries.service';
 import { PrismaService } from '../../prisma.service';
 import { TransportVoucherDetails } from './dto/transport-voucher-details.dto';
 import { renderInvoicePdfKit } from './templates/invoice-pdfkit.template';
+import { generateConfirmedHotelProfitInvoice } from './services/confirmed-hotel-profit-invoice';
 import { getPdfHotelRatingText } from './templates/hotel-rating-pdf-text';
 import { renderTransportVoucherHtml } from './templates/transport-voucher.template';
 
@@ -24,7 +26,8 @@ import { renderOfflineHotelVoucher } from './templates/offline-hotel-voucher.tem
 
 import { renderOfflineVoucherPdf } from './services/offline-voucher-pdf';
 
-import { loadOfflineHotelVoucherContext } from './services/offline-hotel-voucher-context';
+import { loadOfflineHotelVoucherContext, type OfflineHotelVoucherContext } from './services/offline-hotel-voucher-context';
+import { loadConfirmedAgentVoucherBrand, type AgentVoucherBrand } from './services/confirmed-voucher-brand';
 
 import { loadOfflineHotelAddresses } from './services/offline-hotel-contacts';
 
@@ -44,6 +47,16 @@ constructor(
   private readonly prisma: PrismaService,
   private readonly hotelBlocking: HotelBlockingService,
 ) {}
+
+  async listBookingInvoices(id: number) { return listBookingInvoices(this.prisma, id); }
+
+  async generateBookingInvoiceBundle(id: number, code?: string): Promise<Buffer> {
+    return generateBookingInvoiceBundle(this.prisma, id, code);
+  }
+
+  async generateHotelProfitInvoice(confirmedId: number): Promise<Buffer> {
+    return generateConfirmedHotelProfitInvoice(this.prisma, confirmedId);
+  }
 
   private normalizeCurrency(value: any): string {
     return Number(value || 0).toLocaleString('en-IN', {
@@ -334,6 +347,31 @@ private resolveLogoPath(raw?: string | null): string | null {
     return doc;
   }
 
+  private async requireAgentVoucherBrand(planId: number): Promise<AgentVoucherBrand> {
+    const brand = await loadConfirmedAgentVoucherBrand(this.prisma, planId, this.resolveBackendRoot());
+    if (!brand) {
+      throw new NotFoundException('No agent is assigned to this confirmed itinerary. Please download the DVI voucher instead.');
+    }
+    return brand;
+  }
+
+  private agentHotelVoucherContext(
+    context: OfflineHotelVoucherContext,
+    brand?: AgentVoucherBrand,
+  ): OfflineHotelVoucherContext {
+    if (!brand) return context;
+    return {
+      ...context,
+      siteTitle: brand.name,
+      logoUrl: brand.logo?.dataUri,
+      travelExpert: {
+        name: brand.name,
+        phone: brand.phone || undefined,
+        email: brand.email || undefined,
+      },
+    };
+  }
+
 private async resolvePluckCardLogoPath(
   companyLogoUrl?: string | null,
 ): Promise<string | null> {
@@ -385,7 +423,11 @@ private async resolvePluckCardLogoPath(
 async downloadPluckCardPdf(
   itineraryPlanId: number,
   res: Response,
+  branding?: 'agent' | 'dvi',
 ) {
+  const agentBrand = branding === 'agent'
+    ? await this.requireAgentVoucherBrand(itineraryPlanId)
+    : undefined;
   const data: any =
     await this.itinerariesService.getPluckCardData(
       itineraryPlanId,
@@ -401,12 +443,12 @@ async downloadPluckCardPdf(
  * Resolve and validate the logo before starting
  * the PDF response stream.
  */
-const logoPath =
+const logoPath = agentBrand ? null :
   await this.resolvePluckCardLogoPath(
-    data?.companyLogoUrl,
+    branding === 'dvi' ? '/uploads/logo/dvi-voucher-logo.png' : data?.companyLogoUrl,
   );
 
-if (!logoPath) {
+if (!agentBrand && !logoPath) {
   throw new Error(
     `Pluck Card logo not found. Expected the logo inside public/uploads/logo. Backend root: ${this.resolveBackendRoot()}`,
   );
@@ -439,9 +481,23 @@ doc
   .rect(0, 0, pageWidth, pageHeight)
   .fill('#FFFFFF');
 
-doc.image(logoPath, 42.52, 42.52, {
-  fit: [127.56, 113.39],
-});
+if (agentBrand) {
+  let rendered = false;
+  if (agentBrand.logo) {
+    try {
+      doc.image(agentBrand.logo.bytes, 42.52, 42.52, { fit: [127.56, 113.39] });
+      rendered = true;
+    } catch {
+      // Invalid legacy image: never substitute an unrelated logo.
+    }
+  }
+  if (!rendered) {
+    doc.font('Helvetica-Bold').fontSize(18).fillColor('#000000')
+      .text(agentBrand.name, 42.52, 42.52, { width: 170, height: 72, ellipsis: true });
+  }
+} else if (logoPath) {
+  doc.image(logoPath, 42.52, 42.52, { fit: [127.56, 113.39] });
+}
 
  // Large centred WELCOME heading.
 doc
@@ -585,7 +641,11 @@ doc
  async downloadHotelVoucherPdf(
   itineraryPlanId: number,
   res: Response,
+  branding?: 'agent',
 ) {
+  const agentBrand = branding === 'agent'
+    ? await this.requireAgentVoucherBrand(itineraryPlanId)
+    : undefined;
   const data =
     await this.itinerariesService.getVoucherDetails(
       itineraryPlanId,
@@ -606,7 +666,7 @@ const downloadHotelReference = async () => {
     itineraryPlanId,
   );
 
-  const logoDataUri = this.fileToDataUri(
+  const logoDataUri = agentBrand ? agentBrand.logo?.dataUri : this.fileToDataUri(
     this.resolveLogoPath(
       '/uploads/logo/dvi-voucher-logo.png',
     ),
@@ -804,13 +864,14 @@ for (const rows of stays) {
 
   const voucher = renderOfflineHotelVoucher(
     {
-      ...context,
+      ...this.agentHotelVoucherContext(context, agentBrand),
       logoUrl: logoDataUri || undefined,
     },
     stay,
     details,
     {
       brandedPreview: true,
+      agentBranded: Boolean(agentBrand),
       hidePrices: true,
       mealPlans,
       cancellationPolicy,
@@ -975,19 +1036,19 @@ if (!selectedHotels.length) {
       itineraryPlanId,
     );
 
-  const logoDataUri = this.fileToDataUri(
+  const logoDataUri = agentBrand ? agentBrand.logo?.dataUri : this.fileToDataUri(
     this.resolveLogoPath(
       '/uploads/logo/dvi-voucher-logo.png',
     ),
   );
 
-  if (!logoDataUri) {
+  if (!agentBrand && !logoDataUri) {
     return downloadHotelReference();
   }
 
   const voucherContext = {
-    ...context,
-    logoUrl: logoDataUri,
+    ...this.agentHotelVoucherContext(context, agentBrand),
+    logoUrl: logoDataUri || undefined,
   };
 
   const addresses =
@@ -1143,6 +1204,7 @@ if (details.status !== 'confirmed') {
   details,
   {
     brandedPreview: true,
+    agentBranded: Boolean(agentBrand),
     hidePrices: true,
     hotelAddress: addresses.get(
       booking.hotel_key,
@@ -1223,10 +1285,30 @@ async createVehicleVoucherPdfBuffer(
 async downloadVehicleVoucherPdf(
   itineraryPlanId: number,
   res: Response,
+  branding?: 'agent',
 ) {
+  const agentBrand = branding === 'agent'
+    ? await this.requireAgentVoucherBrand(itineraryPlanId)
+    : undefined;
   const data = await this.itinerariesService.getTransportVoucherDetails(
     itineraryPlanId,
   );
+  if (agentBrand) {
+    data.company = {
+      ...data.company,
+      name: agentBrand.name,
+      tagline: '',
+      phone: agentBrand.phone,
+      email: agentBrand.email,
+      website: '',
+      logoPath: '',
+    };
+    data.footer = {
+      ...data.footer,
+      emergencyPhone: agentBrand.phone,
+      emergencyEmail: agentBrand.email,
+    };
+  }
 
   const safeVoucherNo =
     data?.voucher?.voucherNo || String(itineraryPlanId);
@@ -1237,7 +1319,7 @@ async downloadVehicleVoucherPdf(
 
   const html = renderTransportVoucherHtml(
     data,
-    await this.buildTransportVoucherAssets(data, itineraryPlanId),
+    await this.buildTransportVoucherAssets(data, itineraryPlanId, agentBrand),
   );
 
   const pdfBuffer = await this.renderHtmlToPdfBuffer(html);
@@ -1340,6 +1422,7 @@ async downloadVehicleVoucherPdf(
     itineraryPlanId: number,
     voucherEndpoint:
       | 'vehicle-voucher-pdf'
+      | 'agent-vehicle-voucher-pdf'
       | 'dvi-vehicle-voucher-pdf' =
       'vehicle-voucher-pdf',
   ): Promise<string | null> {
@@ -1377,13 +1460,16 @@ async downloadVehicleVoucherPdf(
 private async buildTransportVoucherAssets(
   data: TransportVoucherDetails,
   itineraryPlanId: number,
+  agentBrand?: AgentVoucherBrand,
 ): Promise<{
+  agentBranded?: boolean;
+  agentAddress?: string;
   logoDataUri?: string | null;
   vehicleImageDataUri?: string | null;
   qrDataUri?: string | null;
 }> {
-  // Always use the original DVI logo for Transport Vouchers.
-  const logoPath = this.resolveLogoPath(
+  // Preserve the legacy/DVI PDF; only explicit agent downloads change branding.
+  const logoPath = agentBrand ? null : this.resolveLogoPath(
     '/uploads/logo/dvi-voucher-logo.png',
   );
 
@@ -1392,11 +1478,14 @@ private async buildTransportVoucherAssets(
     || this.resolveTransportDefaultVehicleImage(data.vehicle.type);
 
   return {
-    logoDataUri: this.fileToDataUri(logoPath),
+    agentBranded: Boolean(agentBrand),
+    agentAddress: agentBrand?.address,
+    logoDataUri: agentBrand ? agentBrand.logo?.dataUri : this.fileToDataUri(logoPath),
     vehicleImageDataUri: this.fileToDataUri(vehicleImagePath),
     qrDataUri: await this.buildTransportVoucherQrDataUri(
       data,
       itineraryPlanId,
+      agentBrand ? 'agent-vehicle-voucher-pdf' : 'vehicle-voucher-pdf',
     ),
   };
 }

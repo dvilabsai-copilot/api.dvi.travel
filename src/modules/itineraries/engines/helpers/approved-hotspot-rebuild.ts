@@ -6,7 +6,8 @@ import type { SavedDay } from '../../services/daily-optimization.types';
 import type { validateDailyDraft } from '../../services/daily-optimization-scheduler';
 import { ParkingChargeBuilder } from './parking-charge.builder';
 import { TimeConverter } from './time-converter';
-import { LUNCH_END_SECONDS, LUNCH_LABEL, LUNCH_START_SECONDS } from './timeline-lunch-policy';
+import { isFullLunch, LUNCH_END_SECONDS, LUNCH_LABEL, LUNCH_START_SECONDS } from './timeline-lunch-policy';
+import { savedLunchVenue } from '../../services/en-route-lunch';
 
 type Tx = Prisma.TransactionClient;
 type Timeline = Prisma.dvi_itinerary_route_hotspot_detailsCreateManyInput;
@@ -68,14 +69,19 @@ export async function planApprovedHotspotRebuild(tx: Tx, plan: dvi_itinerary_pla
       if (start < 0 || start > end || end >= 1440) throw new ConflictException('A rebuilt time is outside its saved travel day.');
       return { ...base, item_type: type, hotspot_order: ++order, hotspot_start_time: time(start), hotspot_end_time: time(end), ...extras };
     };
+    const mealStops = proposed.stops.filter(stop => stop.kind === 'lunch');
+    const fixedLunch = day.lunch && mealStops.length === 0;
+    if (mealStops.length > 1 || (day.lunchStop && !mealStops.length)) {
+      throw new ConflictException('The approved route is missing its full lunch break.');
+    }
     const wait = (start: number, end: number) => {
-      const lunchStart = LUNCH_START_SECONDS / 60;
-      const lunchEnd = LUNCH_END_SECONDS / 60;
+      const lunchStart = proposed.lunch?.start ?? LUNCH_START_SECONDS / 60;
+      const lunchEnd = proposed.lunch?.end ?? LUNCH_END_SECONDS / 60;
       function add(from: number, to: number, lunch = false) {
         if (from < to) result.timeline.push(segment(3, from, to, { allow_break_hours: 1,
           via_location_name: lunch ? LUNCH_LABEL : null, hotspot_traveling_time: time(to - from) }));
       }
-      if (day.lunch && start < lunchEnd && end > lunchStart) {
+      if (fixedLunch && start < lunchEnd && end > lunchStart) {
         add(start, Math.min(end, lunchStart));
         add(Math.max(start, lunchStart), Math.min(end, lunchEnd), true);
         add(Math.max(start, lunchEnd), end);
@@ -104,10 +110,13 @@ export async function planApprovedHotspotRebuild(tx: Tx, plan: dvi_itinerary_pla
       }));
       wait(arrive, start);
       if (stop.kind === 'lunch') {
-        if (stop.ref !== day.lunchStop?.ref || start !== LUNCH_START_SECONDS / 60 || end !== LUNCH_END_SECONDS / 60) {
+        const venue = savedLunchVenue(stop.name);
+        if (!day.lunch || !venue || stop.ref !== venue.ref || (day.lunchStop && stop.ref !== day.lunchStop.ref) ||
+            !isFullLunch(start, end) || end > day.deadline) {
           throw new ConflictException('The approved route is missing its full lunch break.');
         }
-        wait(start, end);
+        result.timeline.push(segment(3, start, end, { allow_break_hours: 1,
+          via_location_name: LUNCH_LABEL, hotspot_traveling_time: time(end - start) }));
       }
       if (id !== null) {
         const hotspot = master.get(id);

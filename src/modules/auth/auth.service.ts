@@ -19,6 +19,7 @@ import {
   isBcryptPasswordHash,
   verifyLegacyPhpPassword,
 } from '../../common/utils/password-migration.util';
+import { isAgentMappingQuarantined } from './agent-mapping.policy';
 import { EmailLoginOtpService } from './email-login-otp.service';
 import { PartnerActivationService } from './partner-activation.service';
 import { RegisterPartnerDto } from './dto/register-partner.dto';
@@ -120,7 +121,7 @@ export class AuthService {
   );
 }
 
-this.assertLoginAllowed(
+await this.assertLoginAllowed(
   sessionUser,
 );
 
@@ -138,7 +139,7 @@ if (
     sessionUser,
   );
 
-this.assertLoginAllowed(
+await this.assertLoginAllowed(
   user,
 );
 
@@ -471,7 +472,7 @@ private async savePasswordForUser(
     return rows[0] || null;
   }
 
-  private assertLoginAllowed(user: any) {
+  private async assertLoginAllowed(user: any) {
     const statusIsInactive =
       user.status !== undefined && user.status !== null && Number(user.status) === 0;
 
@@ -486,6 +487,15 @@ private async savePasswordForUser(
       }
       if (Number(user.userapproved) !== 1) {
         throw new UnauthorizedException('Your partner account is pending approval.');
+      }
+      if (role === SystemRole.AGENT && Number(user.staff_id || 0) === 0) {
+        const agent = await this.prisma.dvi_agent.findFirst({
+          where: { agent_ID: Number(user.agent_id || 0), deleted: 0 },
+          select: { agent_email_id: true, createdon: true },
+        });
+        if (!agent || isAgentMappingQuarantined(user.userID)) {
+          throw new UnauthorizedException('Agent account mapping requires verification. Please contact support.');
+        }
       }
     }
   }
@@ -536,7 +546,7 @@ private async savePasswordForUser(
       );
     }
 
-    this.assertLoginAllowed(user);
+    await this.assertLoginAllowed(user);
 
     const email = this.normalizeEmail(user.useremail || '');
 
@@ -622,7 +632,7 @@ private async savePasswordForUser(
       );
     }
 
-    this.assertLoginAllowed(user);
+    await this.assertLoginAllowed(user);
 
     const email = this.normalizeEmail(user.useremail || '');
 
@@ -660,7 +670,7 @@ async validateUser(
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    this.assertLoginAllowed(user);
+    await this.assertLoginAllowed(user);
 
     const storedHash = user.password ?? '';
     let ok = false;
@@ -752,7 +762,7 @@ async changePassword(
   );
 }
 
-this.assertLoginAllowed(
+await this.assertLoginAllowed(
   sessionUser,
 );
 
@@ -770,7 +780,7 @@ if (
     sessionUser,
   );
 
-this.assertLoginAllowed(
+await this.assertLoginAllowed(
   user,
 );
 
@@ -890,7 +900,7 @@ async sendPasswordResetOtp(
    * Pending/unapproved Agents must still
    * activate their account first.
    */
-  this.assertLoginAllowed(user);
+  await this.assertLoginAllowed(user);
 
   return this.emailLoginOtp
     .createAndSendOtp(
@@ -950,7 +960,7 @@ async resetPasswordWithOtp(
     );
   }
 
-  this.assertLoginAllowed(
+  await this.assertLoginAllowed(
     sessionUser,
   );
 
@@ -959,7 +969,7 @@ async resetPasswordWithOtp(
       sessionUser,
     );
 
-  this.assertLoginAllowed(
+  await this.assertLoginAllowed(
     user,
   );
 
@@ -1054,7 +1064,7 @@ async login(
       ) {
         throw new UnauthorizedException('Vendor login record changed. Please retry.');
       }
-      this.assertLoginAllowed(dviVendorTargetUser);
+      await this.assertLoginAllowed(dviVendorTargetUser);
       const dviVendorHash = String(dviVendorTargetUser.password ?? '');
       const dviVendorPasswordIsValid = isBcryptPasswordHash(dviVendorHash)
         ? await bcrypt.compare(password, dviVendorHash)
@@ -1086,7 +1096,7 @@ async sendEmailLoginOtp(email: string) {
     );
   }
 
-  this.assertLoginAllowed(user);
+  await this.assertLoginAllowed(user);
 
   return this.emailLoginOtp
     .createAndSendOtp(
@@ -1110,7 +1120,7 @@ async sendEmailLoginOtp(email: string) {
     );
   }
 
-  this.assertLoginAllowed(user);
+  await this.assertLoginAllowed(user);
 
   await this.emailLoginOtp.verifyOtp(
     user.useremail || email,
@@ -1173,7 +1183,7 @@ const isLegacyTravelExpertStaff =
 
 if (!canQuickOnboardAgent(authenticatedUser)) {
   throw new ForbiddenException(
-    'Only Admin or Travel Expert can quick-onboard an Agent.',
+    'Only Admin, Operation or Travel Expert can quick-onboard an Agent.',
   );
 }
 
@@ -1811,7 +1821,7 @@ const travelExpertId =
       );
     }
 
-    this.assertLoginAllowed(user);
+    await this.assertLoginAllowed(user);
 
     return this.buildLoginResponse(
       user,
@@ -2048,7 +2058,7 @@ private async buildLoginResponse(user: any) {
         current.login_session_version !== user.login_session_version) {
       throw new UnauthorizedException('Your login session has changed. Please sign in again.');
     }
-    this.assertLoginAllowed(current);
+    await this.assertLoginAllowed(current);
     user = current;
   }
   const userId = user.userID.toString();

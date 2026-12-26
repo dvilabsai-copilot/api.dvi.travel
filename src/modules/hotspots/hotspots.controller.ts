@@ -23,7 +23,7 @@ import type { Response } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { HotspotsService } from './hotspots.service';
 import { HotspotAiEnrichmentService } from './hotspot-ai-enrichment.service';
-import { getRoleId, SystemRole } from '../auth/constants/system-role.constants';
+import { getRoleId, SystemRole, isLegacyTravelExpertUser } from '../auth/constants/system-role.constants';
 import { HotspotAiPreviewDto } from './dto/hotspot-ai-preview.dto';
 import { HotspotListQueryDto } from './dto/hotspot-list.query.dto';
 import { HotspotListResponseDto } from './dto/hotspot-list.response.dto';
@@ -211,9 +211,14 @@ export class HotspotsController {
     payload: { hotspot_disclaimer?: string | null },
   ): void {
     if (payload.hotspot_disclaimer !== undefined && (
-      getRoleId(user) !== SystemRole.ADMIN || !Number.isSafeInteger(Number(user?.userId)) || Number(user?.userId) <= 0
+      (
+        getRoleId(user) !== SystemRole.ADMIN &&
+        getRoleId(user) !== SystemRole.OPERATION &&
+        getRoleId(user) !== SystemRole.TRAVEL_EXPERT &&
+        !isLegacyTravelExpertUser(user)
+      ) || !Number.isSafeInteger(Number(user?.userId)) || Number(user?.userId) <= 0
     )) {
-      throw new ForbiddenException('Only an administrator can change a hotspot disclaimer.');
+      throw new ForbiddenException('Only Admin, Operation and Travel Expert can change a hotspot disclaimer.');
     }
   }
 

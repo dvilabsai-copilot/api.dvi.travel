@@ -40,7 +40,7 @@ export function timingBounds(stay: Stay, day: DraftRoadContext['day'], draft: Pi
 }
 
 type Stay = Awaited<ReturnType<typeof prepareStay>>;
-export type ElasticDraftState = Pick<ElasticDraft, 'order' | 'hours' | 'placements' | 'keepAll'> & {
+export type ElasticDraftState = Pick<ElasticDraft, 'order' | 'hours' | 'placements' | 'keepAll' | 'timeline'> & {
   requests: ElasticRequest[]; preference: ElasticPreference; declined: ElasticDecline[]; nextSequence: number;
   confirmed?: number[];
   declinedRetimings?: ElasticSavedVisit[];
@@ -50,7 +50,7 @@ export type ElasticDraftState = Pick<ElasticDraft, 'order' | 'hours' | 'placemen
 type State = ElasticDraftState;
 type DraftRow = Pick<Prisma.dvi_elastic_draftGetPayload<{}>, 'id' | 'version' | 'saved_hash' | 'state'>;
 type Context = { stayKey: string; savedHash: string; routeIds: number[]; allowed: Set<number>;
-  editable?: Map<number, { start: number; deadline: number; earliest: number; latest: number; latestStart?: number }> };
+  editable?: Map<number, { start: number; deadline: number; earliest: number; latest: number; latestStart?: number; lunchRequired?: boolean }> };
 const duration = 7 * 24 * 60 * 60 * 1000;
 const empty: State = { requests: [], preference: 'neutral', declined: [], nextSequence: 1 };
 const expiration = () => new Date(Date.now() + duration);
@@ -90,9 +90,14 @@ export function parseElasticOpen(body: unknown): ElasticOpenInput {
   return body as ElasticOpenInput;
 }
 
+import { validTimelineEdit, mandatoryLunch } from './elastic-timeline';
+
 function isAction(v: unknown): v is ElasticAction {
-  if (!elasticOnly(v, ['type', 'venueId', 'value', 'routeId', 'boundary', 'rowId', 'declined', 'ids', 'start', 'cutoff'])) return false;
+  if (!elasticOnly(v, ['type', 'venueId', 'value', 'routeId', 'boundary', 'rowId', 'declined', 'ids', 'start', 'cutoff', 'ref', 'field'])) return false;
   switch (v.type) {
+    case 'timeline': return elasticOnly(v, ['type', 'routeId', 'ref', 'field', 'value']) &&
+      elasticId(v.routeId) && validTimelineEdit(v.ref, v.field, v.value);
+    case 'timeline-clear': return elasticOnly(v, ['type', 'routeId']) && (v.routeId === null || elasticId(v.routeId));
     case 'keep-all': return elasticOnly(v, ['type', 'value']) && typeof v.value === 'boolean';
     case 'place': return elasticOnly(v, ['type', 'venueId', 'routeId']) && elasticId(v.venueId) &&
       (v.routeId === null || elasticId(v.routeId));
@@ -124,8 +129,8 @@ export function parseElasticDiscard(body: unknown): ElasticDiscardInput {
 }
 
 export function elasticDraftView(row: DraftRow): ElasticDraft {
-  const { requests, preference, declined, declinedRetimings, placements, order, hours, keepAll } = row.state as unknown as State;
-  return { id: row.id, version: row.version, placements, order, hours, requests, preference, declined, declinedRetimings,
+  const { requests, preference, declined, declinedRetimings, placements, order, hours, timeline, keepAll } = row.state as unknown as State;
+  return { id: row.id, version: row.version, placements, order, hours, timeline, requests, preference, declined, declinedRetimings,
     confirmed: (row.state as unknown as State).confirmed ?? [], ...(keepAll && { keepAll }),
     stateHash: approvalHash([ELASTIC_CONTRACT_VERSION, row.id, row.version, row.saved_hash, row.state]) };
 }
@@ -134,7 +139,19 @@ export function advanceElasticState(state: State, actions: ElasticAction[], cont
   limit: number, confirmed: ReadonlySet<number> = new Set()): State {
   const next: State = structuredClone(state);
   for (const action of actions) {
-    if (action.type === 'keep-all') {
+    if (action.type === 'timeline-clear') {
+      if (action.routeId !== null && !context.routeIds.includes(action.routeId)) throw invalid();
+      next.timeline = (next.timeline ?? []).filter(edit => action.routeId !== null && edit.routeId !== action.routeId);
+    } else if (action.type === 'timeline') {
+      if (!context.routeIds.includes(action.routeId) || (context.editable && !context.editable.has(action.routeId)) ||
+          !validTimelineEdit(action.ref, action.field, action.value)) throw invalid();
+      if (action.field === 'lunch' && action.value === 0 && context.editable?.get(action.routeId)?.lunchRequired)
+        throw new BadRequestException('This route requires a protected lunch break.');
+      next.timeline = (next.timeline ?? []).filter(edit =>
+        edit.routeId !== action.routeId || edit.ref !== action.ref || edit.field !== action.field);
+      if (action.value !== null) next.timeline.push({ routeId: action.routeId, ref: action.ref, field: action.field, value: action.value });
+      if (next.timeline.length > 160) throw invalid();
+    } else if (action.type === 'keep-all') {
       next.keepAll = action.value;
     } else if (action.type === 'place') {
       if (!next.requests.some(r => r.venueId === action.venueId) ||
@@ -188,7 +205,7 @@ export function elasticContext(stay: Stay): Context {
   const routeIds = stay.days.map(item => item.day.routeId);
   const stayKey = approvalHash(stay.days.map(({ day }) => [day.routeId, day.date]));
   const editable = new Map(stay.days.filter(s => !s.protectedBy.length).map(({day}) =>
-    [day.routeId, {start:day.start,deadline:day.deadline,...timingBounds(stay,day,{declined:[]})}]));
+    [day.routeId, {start:day.start,deadline:day.deadline,...timingBounds(stay,day,{declined:[]}), lunchRequired: mandatoryLunch(day)}]));
   return { routeIds, editable, stayKey, savedHash: stay.snapshot.baseline,
     allowed: new Set(stay.all.filter(venue => venue.requestable).map(venue => venue.id)) };
 }
@@ -215,6 +232,7 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
       delete state.placements;
       delete state.order;
       delete state.hours;
+      delete state.timeline;
       state.declined = [];
       delete state.declinedRetimings;
       warnings.push(state.requests.length === (prior.state as unknown as State).requests.length

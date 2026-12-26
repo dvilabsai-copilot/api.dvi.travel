@@ -277,6 +277,7 @@ test('requires hotspot creation permission and throttles previews by authenticat
   for (const user of [
     { userId: 8, roleID: 8 }, { userId: 10, roleID: 3, permissionRoleId: 3, staffId: 10 },
     { userId: 11, roleID: 3, permissionRoleId: 30, staffId: 11 }, { userId: 12, roleID: 6 },
+    { userId: 13, roleID: -11 },
   ]) {
     assert.equal((await service.preview(user, input)).status, 'partial');
   }

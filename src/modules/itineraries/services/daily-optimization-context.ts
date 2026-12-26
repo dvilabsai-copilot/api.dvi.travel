@@ -13,7 +13,7 @@ import { approvedVenueRestrictions, type VenueRestrictions } from './destination
 import { excludedSightseeingFixtures, reviewedSightseeingVenue, sightseeingDisplayName } from './sightseeing-venue-identity';
 import { sightseeingOperatingWindows } from './sightseeing-operating-windows';
 import { isSavedCityVia, recoverSavedViaStops } from './saved-via-evidence';
-import { LUNCH_LABEL, LUNCH_START_SECONDS, LUNCH_END_SECONDS } from '../engines/helpers/timeline-lunch-policy';
+import { isFullLunch, LUNCH_LABEL } from '../engines/helpers/timeline-lunch-policy';
 import { savedLunchVenue } from './en-route-lunch';
 import { END, START, venueRef, viaRef, type Candidate, type FixedStop, type ReuseProfile, type RoutePoint, type SavedDay, type SavedStop } from './daily-optimization.types';
 
@@ -377,21 +377,30 @@ export class DailyOptimizationContextService {
     }
     const savedStops: SavedStop[] = [];
     const viaMarkers = new Set<string>();
+    const savedMeal = rows.find(row => row.item_type === 3 && row.allow_break_hours === 1 &&
+      row.via_location_name === LUNCH_LABEL && clock(row.hotspot_start_time) != null && clock(row.hotspot_end_time) != null &&
+      isFullLunch(clock(row.hotspot_start_time) ?? -1, clock(row.hotspot_end_time) ?? -1));
     let lunchStop: RoutePoint | undefined;
-    for (const row of rows) {
+    let lunchTime: SavedDay['lunchTime'] = savedMeal && {
+      start: clock(savedMeal.hotspot_start_time)!, end: clock(savedMeal.hotspot_end_time)!,
+    };
+    for (const [index, row] of rows.entries()) {
       const via = routeVias.find(item => key(item.name) === key(row.via_location_name) && !viaMarkers.has(item.ref));
       if (via && row.allow_via_route === 1) {
         viaMarkers.add(via.ref);
         savedStops.push({ ref: via.ref, name: via.name, kind: 'via', start: clock(row.hotspot_end_time), end: clock(row.hotspot_end_time) });
       }
-      if (!lunchStop && facts.lunch && row.item_type === 3 && row.allow_via_route === 1 && !row.allow_break_hours) {
+      if (!lunchStop && (facts.lunch || savedMeal) && row.item_type === 3 && row.allow_via_route === 1 && !row.allow_break_hours) {
         const venue = savedLunchVenue(row.via_location_name);
-        const start = LUNCH_START_SECONDS / 60, end = LUNCH_END_SECONDS / 60;
-        if (venue && (clock(row.hotspot_end_time) ?? Infinity) <= start &&
-            rows.some(item => item.item_type === 3 && item.allow_break_hours === 1 && item.via_location_name === LUNCH_LABEL &&
-              clock(item.hotspot_start_time) === start && clock(item.hotspot_end_time) === end)) {
+        const following = rows[index + 1];
+        const meal = following?.allow_break_hours === 1 && !following.via_location_name ? rows[index + 2] : following;
+        const start = clock(meal?.hotspot_start_time), end = clock(meal?.hotspot_end_time);
+        if (venue && meal?.item_type === 3 && meal.allow_break_hours === 1 && meal.via_location_name === LUNCH_LABEL &&
+            start != null && end != null && (clock(row.hotspot_end_time) ?? Infinity) <= start &&
+            isFullLunch(start, end) && end <= deadline) {
           lunchStop = venue;
-          points.push(venue);
+          lunchTime = { start, end };
+          points.splice(-1, 0, venue);
           savedStops.push({ ref: venue.ref, name: venue.name, kind: 'lunch', start, end });
         }
       }
@@ -423,10 +432,10 @@ export class DailyOptimizationContextService {
       departureKind, lunch: Boolean(facts.lunch) };
     const day = withVenueRestrictions({ quoteId, routeId: evidence.routeId, day: number, savedDate: facts.date, date,
       route: { from: facts.from, to: facts.to }, start, deadline, departureKind,
-      departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch), vehicle,
+      departure: facts.departureDay ? wallClock(context.departure.time) : null, lunch: Boolean(facts.lunch || savedMeal), lunchRequired: Boolean(facts.lunch), vehicle,
       arrival: number === 1 ? wallClock(context.arrival.time) : null, sightseeingAllowed: !houseboat,
       points, vias: routeVias, fixed, candidates: inventory, approved, blockers, warnings,
-      ...(lunchStop && { lunchStop }),
+      ...(lunchStop && { lunchStop }), ...(lunchTime && { lunchTime }),
       ...(skippedBeforeRouting && {skippedBeforeRouting}),
       saved: { stops: viaEvidence.stops, ...savedDrive(rows), arrival: clock(rows.filter(row => row.item_type === (facts.departureDay ? 7 : 6)).at(-1)
         ?.[facts.departureDay ? 'hotspot_end_time' : 'hotspot_start_time']) } }, restrictions);

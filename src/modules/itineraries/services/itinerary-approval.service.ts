@@ -34,6 +34,7 @@ import { visitsRepeatVenue } from './sightseeing-venue-identity';
 import { proposedRoadShapes, proposedSmartAddRoadShapes, type RoutedLeg } from './trip-advisor-road';
 import { validateMappedFit } from './mapped-sightseeing-fit';
 import { confirmElasticReview, restoreElasticApproval, type ElasticUndoSnapshot } from './elastic-approval';
+import { savedLunchVenue } from './en-route-lunch';
 
 export { validateMappedFit } from './mapped-sightseeing-fit';
 
@@ -134,11 +135,16 @@ export function proposedMapStops(day: ApprovedDay['day'], proposed: ApprovedDay[
     { kind: 'start', name: points.get('start')?.name || day.route.from, point: points.get('start')?.point ?? null,
       hotspotId: null, start: pickupTime, end: pickupTime, incoming: null },
     ...proposed.stops.map(stop => ({
-      kind: stop.kind, name: stop.name, point: points.get(stop.ref)?.point ?? null, hotspotId: stop.id,
+      kind: stop.kind, name: stop.name, point: points.get(stop.ref)?.point ?? proposedLunchPoint(stop), hotspotId: stop.id,
       start: stop.start, end: stop.end,
       incoming: { start: stop.departPrevious, end: stop.arrive, km: Number(stop.km.toFixed(2)) },
     })),
   ];
+}
+
+function proposedLunchPoint(stop: ApprovedDay['proposed']['stops'][number]) {
+  const venue = stop.kind === 'lunch' && savedLunchVenue(stop.name);
+  return venue && venue.ref === stop.ref ? venue.point : null;
 }
 
 export function previewRows(rows: PlannedRebuild, days: (Omit<ApprovedDay, 'proposed'> & { proposed?: ApprovedDay['proposed'] | null; routeOnly: boolean })[], names: Map<number, string>,
@@ -377,7 +383,7 @@ export class ItineraryApprovalService {
       let mappedLegs: RoutedLeg[] | null | undefined;
       if (loaded.manualIds) {
         const points = new Map(roads.day.points.map(p => [p.ref, p.point]));
-        const routePoints = [points.get(START) ?? null, ...fresh.proposed!.stops.map(stop => points.get(stop.ref) ?? null)];
+        const routePoints = [points.get(START) ?? null, ...fresh.proposed!.stops.map(stop => points.get(stop.ref) ?? proposedLunchPoint(stop))];
         mappedLegs = await (loaded.smart ? proposedSmartAddRoadShapes(routePoints, undefined, loaded.smart.stay ? roads.roads?.graph : undefined) : proposedRoadShapes(routePoints));
       }
       const checked = mappedLegs ? validateMappedFit(roads, fresh, mappedLegs, preserve) : fresh;

@@ -1,3 +1,4 @@
+import type { DistanceResult } from "./distance.helper";
 // FILE: src/modules/itineraries/engines/helpers/return-segment.builder.ts
 
 import { Prisma } from "@prisma/client";
@@ -23,6 +24,7 @@ export class ReturnSegmentBuilder {
       travelLocationType: 1 | 2;
       userId: number;
       currentLocationName: string;
+      scheduledRoadLeg?: DistanceResult;
       transportMode?: 'road' | 'train' | 'flight';
  fromHotspotId?: number; // For cache-first
       sourceCoords?: { lat: number; lon: number };
@@ -54,6 +56,7 @@ export class ReturnSegmentBuilder {
       fromHotspotId: opts.fromHotspotId,
       destCoords: opts.destCoords,
       sourceCoords: opts.sourceCoords,
+      scheduledRoadLeg: opts.scheduledRoadLeg,
     });
   }
 }

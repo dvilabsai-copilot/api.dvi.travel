@@ -14,7 +14,7 @@ import { displayVenueSegments, learnVenueNames } from './services/sightseeing-ve
 import { resolveTimelineDistance } from './utils/itinerary-timeline-distance.util';
 import { loadAppliedItineraryDays, matchingAppliedDay } from './services/itinerary-approval-state';
 import { savedLunchVenue } from './services/en-route-lunch';
-import { LUNCH_END_SECONDS, LUNCH_LABEL, LUNCH_START_SECONDS } from './engines/helpers/timeline-lunch-policy';
+import { isFullLunch, LUNCH_END_SECONDS, LUNCH_LABEL, LUNCH_START_SECONDS } from './engines/helpers/timeline-lunch-policy';
 import { ItineraryPricingService, money } from './itinerary-pricing.service';
 import { PrismaService } from '../../prisma.service';
 import type { Prisma } from '@prisma/client';
@@ -2213,11 +2213,9 @@ const foodTypeMap: Record<string, string> = {
     return parts;
   }
 
-  /** Recognise a persisted sightseeing journey split around the fixed lunch. */
+  /** Recognise a persisted sightseeing journey split around lunch. */
   private resolveSightseeingLunchParts(rows: readonly any[]) {
     const parts = new Map<number, { side: 'before-lunch' | 'after-lunch'; venue?: string }>();
-    const lunchStart = LUNCH_START_SECONDS / 60;
-    const lunchEnd = LUNCH_END_SECONDS / 60;
     const minutes = (value: any) => {
       const text = this.formatTime(value ?? null);
       return text ? this.timeToMinutes(text) : -1;
@@ -2229,8 +2227,10 @@ const foodTypeMap: Record<string, string> = {
     const isBreak = (row: any) => Number(row?.item_type) === 3 && Number(row?.allow_break_hours) === 1;
     for (let i = 1; i + 1 < rows.length; i++) {
       const [preceding, lunch, after] = rows.slice(i - 1, i + 2);
+      const lunchStart = minutes(lunch.hotspot_start_time);
+      const lunchEnd = minutes(lunch.hotspot_end_time);
       if (!isBreak(lunch) || String(lunch.via_location_name ?? '').trim() !== LUNCH_LABEL ||
-          minutes(lunch.hotspot_start_time) !== lunchStart || minutes(lunch.hotspot_end_time) !== lunchEnd ||
+          !isFullLunch(lunchStart, lunchEnd) ||
           !toHotspot(after) || minutes(after.hotspot_start_time) !== lunchEnd || minutes(after.hotspot_end_time) <= lunchEnd ||
           !rows.slice(i + 2).some(visit => Number(visit?.item_type) === 4 &&
             Number(visit.hotspot_ID) === Number(after.hotspot_ID) &&
@@ -2241,6 +2241,7 @@ const foodTypeMap: Record<string, string> = {
         minutes(preceding.hotspot_end_time) === lunchStart ? rows[i - 2] : preceding;
       const named = arrival && travel(arrival) && Number(arrival.allow_via_route) === 1 &&
         Number(arrival.hotspot_ID ?? 0) === 0 && savedLunchVenue(arrival.via_location_name);
+      if (!named && (lunchStart !== LUNCH_START_SECONDS / 60 || lunchEnd !== LUNCH_END_SECONDS / 60)) continue;
       const before = named ? arrival : preceding;
       const arrivalTime = minutes(before.hotspot_end_time);
       const expectedArrival = named && arrival !== preceding ? minutes(preceding.hotspot_start_time) : lunchStart;

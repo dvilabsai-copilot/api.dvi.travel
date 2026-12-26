@@ -123,21 +123,40 @@ private toCoords(latValue: any, lonValue: any) {
 
   /** Resolve both directions, retaining the requested direction for road measurements. */
   private async corridor(source: string, destination: string) {
-    const select = { location_ID: true, source_location_lattitude: true,
-      source_location_longitude: true, destination_location_lattitude: true,
-      destination_location_longitude: true } as const;
-    const lookup = (from: string, to: string) => this.prisma.dvi_stored_locations.findFirst({
+    const select = { location_ID: true, source_city_id: true, destination_city_id: true,
+      source_location_lattitude: true, source_location_longitude: true,
+      destination_location_lattitude: true, destination_location_longitude: true } as const;
+    const lookup = (from: string, to: string) => this.prisma.dvi_stored_locations.findMany({
       where: { source_location: from, destination_location: to, status: 1, deleted: 0 },
       orderBy: { location_ID: 'asc' }, select,
     });
-    const direct = await lookup(source, destination);
-    const reverse = source === destination ? null : await lookup(destination, source);
-    const parent = direct ?? (reverse ? { ...reverse,
-      source_location_lattitude: reverse.destination_location_lattitude,
-      source_location_longitude: reverse.destination_location_longitude,
-      destination_location_lattitude: reverse.source_location_lattitude,
-      destination_location_longitude: reverse.source_location_longitude } : null);
-    return { parent, direct, reverse, ids: [direct?.location_ID, reverse?.location_ID].filter((id): id is bigint => id != null) };
+    const directRows = await lookup(source, destination);
+    const reverseRows = source === destination ? [] : await lookup(destination, source);
+    type Route = (typeof directRows)[number];
+    const orient = (row: Route): Route => ({ ...row,
+      source_city_id: row.destination_city_id,
+      destination_city_id: row.source_city_id,
+      source_location_lattitude: row.destination_location_lattitude,
+      source_location_longitude: row.destination_location_longitude,
+      destination_location_lattitude: row.source_location_lattitude,
+      destination_location_longitude: row.source_location_longitude });
+    const direct = directRows[0] ?? null;
+    const reverse = reverseRows[0] ?? null;
+    const parent = direct ?? (reverse ? orient(reverse) : null);
+    const compatible = (row: Route) => {
+      if (!parent) return false;
+      if (row.location_ID === parent.location_ID) return true;
+      const coords = (r: Route) => [r.source_location_lattitude, r.source_location_longitude,
+        r.destination_location_lattitude, r.destination_location_longitude];
+      const base = coords(parent);
+      return row.source_city_id === parent.source_city_id &&
+        row.destination_city_id === parent.destination_city_id &&
+        coords(row).every((v, i) => v.trim() !== '' && base[i].trim() !== '' &&
+          Number.isFinite(Number(v)) && Number(v) === Number(base[i]));
+    };
+    const directIds = directRows.filter(compatible).map(row => row.location_ID);
+    const reverseIds = reverseRows.filter(row => compatible(orient(row))).map(row => row.location_ID);
+    return { parent, directIds, ids: [...directIds, ...reverseIds] };
   }
 
   /** Read-only optimization of selected stops for this exact master corridor. */
@@ -199,7 +218,7 @@ private toCoords(latValue: any, lonValue: any) {
       };
     }
 
-    const { parent: parentRoute, direct, ids: corridorIds } = await this.corridor(source, destination);
+    const { parent: parentRoute, directIds, ids: corridorIds } = await this.corridor(source, destination);
 
     const sourceCoords = this.toCoords(
       parentRoute?.source_location_lattitude,
@@ -307,7 +326,7 @@ private toCoords(latValue: any, lonValue: any) {
     }
 
     let rawTotalKm = cumulative;
-    const usesReverse = !direct || orderedViaRows.some(row => row!.location_id !== direct.location_ID);
+    const usesReverse = orderedViaRows.some(row => !directIds.includes(row!.location_id));
     if (usesReverse) {
       try {
         const measured = await previewViaRoadOrder([
@@ -557,7 +576,6 @@ async getForm(query: any) {
  // -------- 3.1 Find base location row in dvi_stored_locations ----------
  // CRITICAL: This must match EXACTLY how PHP does it
   const corridor = source && destination ? await this.corridor(source, destination) : null;
-  const locationId = corridor?.parent?.location_ID ?? null;
 
  // -------- 3.2 Existing via-route rows for this itinerary -------------
   let viaRowsForSegment:
@@ -622,114 +640,30 @@ async getForm(query: any) {
     viaLocationName: row.itinerary_via_location_name ?? '',
   }));
 
- // -------- 3.3 Options for dropdown: dvi_stored_location_via_routes ----
- // -------- 3.3 Options for dropdown: via routes + matched route details ----
-  let optionsRows: {
-    via_route_location_ID: bigint;
-    via_route_location: string | null;
-  }[] = [];
+  // Include compatible master routes in both directions. Keep saved IDs.
+  const optionsRows = corridor?.ids.length
+    ? await this.prisma.dvi_stored_location_via_routes.findMany({
+        where: { location_id: { in: corridor.ids }, status: 1, deleted: 0 },
+        orderBy: [{ via_route_location: 'asc' }, { via_route_location_ID: 'asc' }],
+        select: { via_route_location_ID: true, via_route_location: true, location_id: true },
+      })
+    : [];
+  const savedIds = new Set(existing.map(item => String(item.viaLocationId)));
+  const priority = (row: (typeof optionsRows)[number]) =>
+    savedIds.has(String(row.via_route_location_ID)) ? 0 :
+    corridor?.directIds.includes(row.location_id) ? 1 : 2;
+  optionsRows.sort((a, b) => priority(a) - priority(b));
+  const seenNames = new Set<string>();
+  const uniqueRows = optionsRows.filter(row => {
+    const name = viaNameKey(row.via_route_location);
+    if (!name) return false;
+    if (seenNames.has(name) && !savedIds.has(String(row.via_route_location_ID))) return false;
+    seenNames.add(name);
+    return true;
+  });
+  uniqueRows.sort((a, b) => (a.via_route_location ?? '').localeCompare(b.via_route_location ?? ''));
 
-  if (locationId != null) {
- console.log('FETCHING VIA ROUTES FOR location_id:', locationId);
-
-    const baseViaRows =
-      await this.prisma.dvi_stored_location_via_routes.findMany({
-        where: {
-          deleted: 0,
-          status: 1,
-          location_id: locationId,
-        },
-        orderBy: {
-          via_route_location: 'asc',
-        },
-        select: {
-          via_route_location_ID: true,
-          via_route_location: true,
-        },
-      });
-
- console.log('BASE VIA ROUTE OPTIONS FOUND:', baseViaRows.length);
-
-    const suggestedDetailRows = await this.prisma.$queryRawUnsafe<
-      Array<{ route_location_name: string | null }>
-    >(
-      `
-      SELECT
-        d.route_location_name
-      FROM dvi_stored_routes r
-      INNER JOIN dvi_stored_route_location_details d
-        ON d.stored_route_id = r.stored_route_ID
-       AND d.deleted = 0
-      WHERE r.deleted = 0
-        AND r.location_id = ?
-      ORDER BY d.stored_route_location_ID ASC
-      `,
-      Number(locationId),
-    );
-
- console.log(
-      'SUGGESTED ROUTE DETAIL ROWS FOUND:',
-      suggestedDetailRows.length,
-    );
-
-    const baseViaMap = new Map<string, (typeof baseViaRows)[number]>();
-
-    for (const row of baseViaRows) {
-      const viaName = String(row.via_route_location ?? '').trim().toLowerCase();
-      if (!viaName) continue;
-      if (!baseViaMap.has(viaName)) {
-        baseViaMap.set(viaName, row);
-      }
-    }
-
-    const mergedRows: typeof baseViaRows = [...baseViaRows];
-    const seenViaIds = new Set(
-      baseViaRows.map((row) => row.via_route_location_ID.toString()),
-    );
-
-    for (const detailRow of suggestedDetailRows) {
-      const detailName = String(detailRow.route_location_name ?? '')
-        .trim()
-        .toLowerCase();
-
-      if (!detailName) continue;
-
-      const matchedViaRow = baseViaMap.get(detailName);
-      if (!matchedViaRow) continue;
-
-      const viaId = matchedViaRow.via_route_location_ID.toString();
-      if (seenViaIds.has(viaId)) continue;
-
-      seenViaIds.add(viaId);
-      mergedRows.push(matchedViaRow);
-    }
-
-    optionsRows = mergedRows;
-
- console.log('FINAL VIA ROUTE OPTIONS AFTER MERGE:', optionsRows.length);
-  } else {
- console.log('CANNOT FETCH VIA ROUTES - locationId is null');
-  }
-
-  // Direct options retain precedence. Add distinct reverse corridor options.
-  if (corridor?.reverse && corridor.reverse.location_ID !== locationId) {
-    const reverseRows = await this.prisma.dvi_stored_location_via_routes.findMany({
-      where: { location_id: corridor.reverse.location_ID, status: 1, deleted: 0 },
-      orderBy: { via_route_location: 'asc' },
-      select: { via_route_location_ID: true, via_route_location: true },
-    });
-    const names = new Set(optionsRows.map(row => viaNameKey(row.via_route_location)));
-    for (const row of reverseRows) {
-      const name = viaNameKey(row.via_route_location);
-      if (!name) continue;
-      // Retain an already-saved reverse ID even if a direct equivalent exists.
-      if (names.has(name) && !existing.some(item => String(item.viaLocationId) === String(row.via_route_location_ID))) continue;
-      optionsRows.push(row);
-      names.add(name);
-    }
-  }
-
-  const options = optionsRows
+  const options = uniqueRows
     .filter((r) => !!r.via_route_location)
     .map((r) => ({
       id: r.via_route_location_ID.toString(),

@@ -1,3 +1,4 @@
+import type { ElasticTimelineEdit } from './elastic-contract';
 import type { PreviewWindow, VisitPreference } from './automatic-hotspot-preview.optimizer';
 import type { ApprovedStop } from './automatic-hotspot-reuse';
 import type { RoadLeg, TripPoint } from './trip-advisor-road';
@@ -46,7 +47,10 @@ export type SavedDay = {
   departureKind: 'flight' | 'train' | 'road' | null;
   departure: number | null;
   lunch: boolean;
+  lunchRequired?: boolean;
+  timelineEdits?: ElasticTimelineEdit[];
   lunchStop?: RoutePoint;
+  lunchTime?: { start: number; end: number };
   vehicle: 'active' | 'standby' | 'own' | 'unavailable';
   sightseeingAllowed: boolean;
   points: RoutePoint[];
@@ -81,7 +85,7 @@ export type ReuseProfile = {
   lunch: boolean;
 };
 export type DraftRoads = { graph?: string; refs: string[]; matrix: (RoadLeg | null)[][] } | null;
-export type DraftRoadContext = { day: SavedDay; roads: DraftRoads; eligible: EligibleStop[];
+export type DraftRoadContext = { day: SavedDay; roads: DraftRoads; eligible: EligibleStop[]; lunchDistanceLimit?: number;
   detour?: { minutes: number; km: number; limitMinutes: number; limitKm: number };
   approval?: { baseline: string; prices: string; preferredIds: number[] };
   ineligible: { id: number; name: string; reason: string; admissionUnconfirmed?: boolean; missingRoadLeg?: true }[] };

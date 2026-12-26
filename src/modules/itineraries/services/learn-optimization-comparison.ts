@@ -35,8 +35,12 @@ function proposedTimeline(proposed: NonNullable<Proposal>, context?: DraftRoadCo
       priority: candidates.get(stop.id ?? 0)?.priority ?? null, fixed: stop.kind === 'fixed',
     }];
   });
-  const lunch = saved.find(stop => /lunch/i.test(stop.name) && stop.kind === 'break');
-  if (lunch && proposed.lunchMinutes > 0) stops.push(lunch);
+  if (!stops.some(stop => stop.kind === 'lunch') && proposed.lunchMinutes > 0) {
+    const lunch = saved.find(stop => /lunch/i.test(stop.name) && stop.kind === 'break');
+    if (proposed.lunch) stops.push({ id: null, name: 'Lunch Break', kind: 'break',
+      ...proposed.lunch, priority: null, fixed: false });
+    else if (lunch) stops.push(lunch);
+  }
   return timeline(stops, proposed.road, context);
 }
 

@@ -90,6 +90,7 @@ import { ItineraryAutomaticOptimizationService } from './services/itinerary-auto
 import { itineraryAutomaticOptimizationEnabled, smartAddEnabled } from './services/itinerary-approval-state';
 import { SystemRole as SavedLegRole, getRoleId as getSavedLegRole, isLegacyTravelExpertUser as isSavedLegLegacyTE } from '../auth/constants/system-role.constants';
 import { isAgentRole } from './utils/itinerary-cost-visibility.util';
+import { canDownloadHotelProfitInvoice } from './services/confirmed-hotel-profit-invoice-data';
 import { HotelBlockingService } from './services/hotel-blocking.service';
 import { parseNightEdit } from './services/elastic-night';
 import { SmartAddService } from './services/smart-add.service';
@@ -518,7 +519,7 @@ const hasSelectedViaHotspots = (dto?.routes || []).some((route: any) =>
   route.via_selected_hotspot_ids !== undefined || route.via_hotspot_selections !== undefined);
 if (hasSelectedViaHotspots) {
   const role = getSavedLegRole(editor);
-  if (role !== SavedLegRole.ADMIN && role !== SavedLegRole.TRAVEL_EXPERT && !isSavedLegLegacyTE(editor)) {
+  if (role !== SavedLegRole.ADMIN && role !== SavedLegRole.OPERATION && role !== SavedLegRole.TRAVEL_EXPERT && !isSavedLegLegacyTE(editor)) {
     throw new ForbiddenException('Selected Via Route hotspots are available only to Super Admin and Travel Expert.');
   }
 }
@@ -2554,6 +2555,52 @@ const clientIp = String(
     return this.svc.getLocationsForFilter(req);
   }
 
+  @Get('confirmed/:confirmedId/booking-invoices')
+  async listBookingInvoices(@Param('confirmedId', ParseIntPipe) id: number, @Req() req: Request) {
+    if (!canDownloadHotelProfitInvoice((req as any).user)) throw new ForbiddenException('Only Admin and Accounts can view booking invoice drafts.');
+    return this.itineraryPdfService.listBookingInvoices(id);
+  }
+
+  @Get('confirmed/:confirmedId/booking-invoices/:code.pdf')
+  async previewBookingInvoice(@Param('confirmedId', ParseIntPipe) id: number, @Param('code') code: string, @Req() req: Request, @Res() res: Response) {
+    if (!canDownloadHotelProfitInvoice((req as any).user)) throw new ForbiddenException('Only Admin and Accounts can view booking invoice drafts.');
+    const pdf = await this.itineraryPdfService.generateBookingInvoiceBundle(id, code);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${code}-${id}.pdf"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(pdf);
+  }
+
+  @Get('confirmed/:confirmedId/booking-invoices.zip')
+  async downloadBookingInvoices(@Param('confirmedId', ParseIntPipe) id: number, @Req() req: Request, @Res() res: Response) {
+    if (!canDownloadHotelProfitInvoice((req as any).user)) throw new ForbiddenException('Only Admin and Accounts can download booking invoice drafts.');
+    const zip = await this.itineraryPdfService.generateBookingInvoiceBundle(id);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="booking-invoices-${id}.zip"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(zip);
+  }
+
+  @Get('confirmed/:confirmedId/hotel-profit-invoice.pdf')
+  @ApiOperation({ summary: 'Download internal itinerary cost and profit invoice (Admin / Accounts only)' })
+  async downloadHotelProfitInvoice(
+    @Param('confirmedId', ParseIntPipe) confirmedId: number,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    // Check the authenticated role before reading any confirmed booking data.
+    const user = (req as any).user;
+    if (!canDownloadHotelProfitInvoice(user)) {
+      throw new ForbiddenException('Only Admin and Accounts can download itinerary profit invoices.');
+    }
+    const pdf = await this.itineraryPdfService.generateHotelProfitInvoice(confirmedId);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="itinerary-invoice-${confirmedId}.pdf"`);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.send(pdf);
+  }
+
   @Get('confirmed/:confirmedId')
   @ApiOperation({
     summary: 'Get confirmed itinerary details by ID',
@@ -2623,6 +2670,17 @@ const clientIp = String(
     await this.itineraryPdfService.downloadVoucherPdf(id, res);
   }
 
+  @Get(':id/agent-hotel-voucher-pdf')
+  @ApiOperation({ summary: 'Download agent-branded hotel voucher PDF' })
+  async downloadAgentHotelVoucherPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @Res() res: Response,
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
+    await this.itineraryPdfService.downloadHotelVoucherPdf(id, res, 'agent');
+  }
+
   @Get(':id/hotel-voucher-pdf')
   @ApiOperation({ summary: 'Download hotel voucher PDF for a confirmed itinerary' })
   async downloadHotelVoucherPdf(
@@ -2632,6 +2690,17 @@ const clientIp = String(
   ) {
     await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
     await this.itineraryPdfService.downloadHotelVoucherPdf(id, res);
+  }
+
+  @Get(':id/agent-vehicle-voucher-pdf')
+  @ApiOperation({ summary: 'Download agent-branded vehicle voucher PDF' })
+  async downloadAgentVehicleVoucherPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @Res() res: Response,
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
+    await this.itineraryPdfService.downloadVehicleVoucherPdf(id, res, 'agent');
   }
 
   @Get(':id/vehicle-voucher-pdf')
@@ -2680,6 +2749,28 @@ async getPluckCardData(
 
   return this.svc.getPluckCardData(id);
 }
+
+  @Get(':id/agent-pluck-card-pdf')
+  @ApiOperation({ summary: 'Download agent-branded pluck card PDF' })
+  async downloadAgentPluckCardPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @Res() res: Response,
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
+    await this.itineraryPdfService.downloadPluckCardPdf(id, res, 'agent');
+  }
+
+  @Get(':id/dvi-pluck-card-pdf')
+  @ApiOperation({ summary: 'Download DVI-branded pluck card PDF' })
+  async downloadDviPluckCardPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @Res() res: Response,
+    @Req() req: Request,
+  ) {
+    await this.itineraryAccessService.assertCanViewPlan(id, (req as any).user);
+    await this.itineraryPdfService.downloadPluckCardPdf(id, res, 'dvi');
+  }
 
 @Get(':id/pluck-card-pdf')
 @ApiOperation({
