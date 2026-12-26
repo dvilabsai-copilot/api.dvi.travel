@@ -28,7 +28,19 @@ export function dailyViolations(routes:readonly DailyRoute[],rows:readonly Daily
     const cents=distanceCents(row.hotspot_travelling_distance);
     // A zero-distance closing/check-in marker is not driving. Other missing road
     // distances cannot be counted as zero to pass the daily limit.
-    if(cents===null){if(zeroTravel(row.hotspot_traveling_time)&&Number(row.allow_via_route)!==1&&[3,5,6,7].includes(Number(row.item_type)))continue;throw new Error('Day '+r.no_of_days+': Cannot verify daily travel kilometres. Recalculate the route.');}
+    if(cents===null){if(zeroTravel(row.hotspot_traveling_time)&&Number(row.allow_via_route)!==1&&[3,5,6,7].includes(Number(row.item_type)))continue;console.error('[DAILY_KM_REJECTED_ROAD]', {
+  day: r.no_of_days,
+  routeId: r.itinerary_route_ID,
+  source: r.location_name,
+  destination: r.next_visiting_location,
+  itemType: row.item_type,
+  hotspotId: row.hotspot_ID,
+  distance: row.hotspot_travelling_distance,
+  travelTime: row.hotspot_traveling_time,
+  viaRoute: row.allow_via_route,
+  breakHours: row.allow_break_hours
+});
+throw new Error('Day '+r.no_of_days+': Cannot verify daily travel kilometres. Recalculate the route.');}
     const day=Number(r.no_of_days), total=totals.get(day)??{cents:0,ids:new Set<number>()};
     total.cents+=cents;total.ids.add(Number(r.itinerary_route_ID));totals.set(day,total);
   }
