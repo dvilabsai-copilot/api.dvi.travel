@@ -12,6 +12,12 @@ test('Operation can use its transport and hotel pages', () => {
   assert.equal(canOperationAccessApi('GET', '/api/v1/vehicle-availability'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/vehicle-availability/assign-vehicle'), true);
   assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/axisrooms'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/states?countryId=101'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/by-state/12'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/by-country?countryId=101'), true);
+  assert.equal(canOperationAccessApi('POST', '/api/v1/cities'), true);
+  assert.equal(canOperationAccessApi('PUT', '/api/v1/cities/12'), true);
+  assert.equal(canOperationAccessApi('DELETE', '/api/v1/cities/12'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/hotel-amenities'), true);
   assert.equal(canOperationAccessApi('GET', '/api/v1/dvi/states'), true);
   assert.equal(canOperationAccessApi('POST', '/api/v1/hotels/tbo-master/bulk/import'), true);
@@ -43,6 +49,7 @@ test('Operation cannot use unrelated administrative APIs', () => {
   assert.equal(canOperationAccessApi('POST', '/api/v1/hotels/sync/all'), false);
   assert.equal(canOperationAccessApi('POST', '/api/v1/itineraries/confirm-quotation'), false);
   assert.equal(canOperationAccessApi('GET', '/api/v1/staff'), false);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/cities/private-admin-report'), false);
   assert.equal(canOperationAccessApi('GET', '/api/v1/agents/full/wallet'), false);
   assert.equal(canOperationAccessApi('POST', '/api/v1/hotels/future-admin-job'), false);
   assert.equal(canOperationAccessApi('POST', '/api/v1/vendors/12/future-admin-job'), false);
@@ -50,4 +57,14 @@ test('Operation cannot use unrelated administrative APIs', () => {
   assert.equal(canOperationAccessApi('GET', '/api/v1/vehicle-availability/vendor-own-chart'), false);
   assert.equal(canOperationAccessApi('POST', '/api/v1/activities/storefront/bookings'), false);
   assert.equal(canOperationAccessApi('POST', '/api/v1/locations/future-admin-job'), false);
+});
+
+
+test('Operation can access Hotel GST metadata', () => {
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/types'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/percentages'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/meta/gst/types'), true);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/hotels/meta/gst/percentages'), true);
+  assert.equal(canOperationAccessApi('POST', '/api/v1/meta/gst/types'), false);
+  assert.equal(canOperationAccessApi('GET', '/api/v1/meta/gst/private'), false);
 });

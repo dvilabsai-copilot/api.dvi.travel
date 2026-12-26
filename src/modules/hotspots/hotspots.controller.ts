@@ -213,11 +213,12 @@ export class HotspotsController {
     if (payload.hotspot_disclaimer !== undefined && (
       (
         getRoleId(user) !== SystemRole.ADMIN &&
+        getRoleId(user) !== SystemRole.OPERATION &&
         getRoleId(user) !== SystemRole.TRAVEL_EXPERT &&
         !isLegacyTravelExpertUser(user)
       ) || !Number.isSafeInteger(Number(user?.userId)) || Number(user?.userId) <= 0
     )) {
-      throw new ForbiddenException('Only Admin and Travel Expert can change a hotspot disclaimer.');
+      throw new ForbiddenException('Only Admin, Operation and Travel Expert can change a hotspot disclaimer.');
     }
   }
 
