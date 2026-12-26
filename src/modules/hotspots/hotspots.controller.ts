@@ -184,8 +184,8 @@ export class HotspotsController {
 
  // Full form payload for edit (master + children) + options
   @Get(':id/form')
-  getForm(@Param('id') id: string) {
-    return this.svc.getForm(Number(id));
+  getForm(@Param('id') id: string, @Query('includeOptions') includeOptions?: string) {
+    return this.svc.getForm(Number(id), includeOptions !== 'false');
   }
 
   @Patch(':id/form')
