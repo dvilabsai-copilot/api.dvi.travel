@@ -20,7 +20,11 @@ function validPoint(point: Point): boolean {
 function matchesPoint(point: Point, lat: unknown, lon: unknown): boolean {
   if (lat == null || lon == null || !String(lat).trim() || !String(lon).trim()) return false;
   const stored = { lat: Number(lat), lon: Number(lon) };
-  return validPoint(stored) && point.lat === stored.lat && point.lon === stored.lon;
+  const coordinateTolerance = 0.000001;
+
+  return validPoint(stored) &&
+    Math.abs(point.lat - stored.lat) <= coordinateTolerance &&
+    Math.abs(point.lon - stored.lon) <= coordinateTolerance;
 }
 
 /** Resolve only the exact selected, active city-to-same-city route.
