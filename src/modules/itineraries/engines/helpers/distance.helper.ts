@@ -299,10 +299,10 @@ export class DistanceHelper {
       // not to a hotel or hotspot that happens to share the city name.
       const matchesSameCityMasterPoints = !sourceDestNamesSame || (
         !!sourceCoords && !!destCoords &&
-        Number(storedRoute?.source_location_lattitude) === Number(sourceCoords.lat) &&
-        Number(storedRoute?.source_location_longitude) === Number(sourceCoords.lon) &&
-        Number(storedRoute?.destination_location_lattitude) === Number(destCoords.lat) &&
-        Number(storedRoute?.destination_location_longitude) === Number(destCoords.lon)
+        Math.abs(Number(storedRoute?.source_location_lattitude) - Number(sourceCoords.lat)) < 0.000001 &&
+        Math.abs(Number(storedRoute?.source_location_longitude) - Number(sourceCoords.lon)) < 0.000001 &&
+        Math.abs(Number(storedRoute?.destination_location_lattitude) - Number(destCoords.lat)) < 0.000001 &&
+        Math.abs(Number(storedRoute?.destination_location_longitude) - Number(destCoords.lon)) < 0.000001
       );
 
       if (storedRouteIsUsable && matchesSameCityMasterPoints) {
