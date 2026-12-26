@@ -705,7 +705,40 @@ export class HotspotsService {
   }
 
  // --------------------- Dynamic dropdowns / options ------------------------
+  private formOptionsCache?: {
+    expiresAt: number;
+    data: Awaited<ReturnType<HotspotsService['loadFormOptions']>>;
+  };
+
+  private formOptionsPending?: ReturnType<HotspotsService['loadFormOptions']>;
+
   async formOptions() {
+    if (this.formOptionsCache &&
+        this.formOptionsCache.expiresAt > Date.now()) {
+      return this.formOptionsCache.data;
+    }
+
+    if (this.formOptionsPending) {
+      return this.formOptionsPending;
+    }
+
+    this.formOptionsPending = this.loadFormOptions();
+
+    try {
+      const data = await this.formOptionsPending;
+
+      this.formOptionsCache = {
+        data,
+        expiresAt: Date.now() + 30_000,
+      };
+
+      return data;
+    } finally {
+      this.formOptionsPending = undefined;
+    }
+  }
+
+  private async loadFormOptions() {
    const [typesRaw, locationsRaw, storedLocationsRaw, vehicleTypesRaw] =
   await Promise.all([
     this.prisma.dvi_hotspot_place.findMany({
@@ -720,14 +753,19 @@ export class HotspotsService {
       select: { hotspot_location: true },
     }),
 
-    this.prisma.dvi_stored_locations.findMany({
-      where: { deleted: 0 },
-      select: {
-        source_location: true,
-        destination_location: true,
-      },
-      distinct: ['source_location', 'destination_location'],
-    }),
+    this.prisma.$queryRaw<Array<{ location_name: string }>>`
+      SELECT DISTINCT BINARY source_location AS location_name
+      FROM dvi_stored_locations
+      WHERE deleted = 0
+      UNION
+      SELECT DISTINCT BINARY destination_location AS location_name
+      FROM dvi_stored_locations
+      WHERE deleted = 0
+    `.then(rows => rows.map(row => ({
+      location_name: Buffer.isBuffer(row.location_name)
+        ? row.location_name.toString('utf8')
+        : String(row.location_name ?? ''),
+    }))),
 
     this.prisma.dvi_vehicle_type.findMany({
       where: { deleted: 0, status: 1 },
@@ -758,8 +796,7 @@ for (const row of locationsRaw) {
 }
 
 for (const row of storedLocationsRaw) {
-  addLocation(row.source_location);
-  addLocation(row.destination_location);
+  addLocation(row.location_name);
 }
 
 const locations = Array.from(locMap.values()).sort(
@@ -780,7 +817,8 @@ const locations = Array.from(locMap.values()).sort(
   }
 
  // --------------------------- Form: Get (edit) -----------------------------
-  async getForm(id: number) {
+  async getForm(id: number, includeOptions = true) {
+
     const hotspot = await this.prisma.dvi_hotspot_place.findUnique({
       where: { hotspot_ID: id },
     });
@@ -817,7 +855,7 @@ const locations = Array.from(locMap.values()).sort(
         },
         orderBy: { vehicle_parking_charge_ID: 'asc' },
       }),
-      this.formOptions(),
+      includeOptions ? this.formOptions() : Promise.resolve(undefined),
     ]);
 
  // Build operatingHours map: day-name keys with slots (UTC-safe times)
@@ -893,6 +931,7 @@ const locations = Array.from(locMap.values()).sort(
           name: g.hotspot_gallery_name,
         })),
     };
+
 
     return { payload, options };
   }
