@@ -7886,8 +7886,8 @@ const finalHotelCoords = automaticHotelPoint ?? (hasValidHotelCoords
   : this.hasUsableCoords(overnightDestinationCoords) ? overnightDestinationCoords
   : hasValidDestinationCityCoords ? {lat:Number(destCityCoords!.lat),lon:Number(destCityCoords!.lon)} : undefined);
 const finalOriginCoords = hasValidCurrentCoords ? {lat:Number(currentCoords!.lat),lon:Number(currentCoords!.lon)} : undefined;
-// Use a same-city master journey only before any actual movement/visit and
-// only for the original city endpoints of a transport-only route.
+// Use a same-city master journey only before any actual movement or visit
+// and only at the original city endpoints.
 const isSameCityMasterJourney =
   sourceCity.trim().toLowerCase() === finalTravelDestinationName.trim().toLowerCase();
 const atOriginalCityEndpoints =
@@ -7939,12 +7939,13 @@ const preferUnselectedHotelSameCityMaster =
 // The timeline starts from the route's selected location_id. Resolve that same
 // active master rather than a potentially newer duplicate with the same names.
 // Distinct city anchor points are valid when both match the exact selected row.
+// A hotel without a usable point qualifies only when both endpoints are the same city point.
 const eligibleSelectedSameCityRoad =
   isSameCityMasterJourney && atOriginalCityEndpoints &&
-  !hasExplicitViaRouteOnCurrentRoute && !hotelInfo && !transportOvernightDestination &&
-  (Number(plan.itinerary_preference) === 2 ||
+  !hasExplicitViaRouteOnCurrentRoute && !transportOvernightDestination &&
+  ((!hotelInfo && Number(plan.itinerary_preference) === 2) ||
     (Number(plan.itinerary_preference) === 3 &&
-      Number((plan as any).selected_hotel_group_type ?? 0) === 0));
+      (hotelInfo ? atUnmovedCityEndpoints : Number((plan as any).selected_hotel_group_type ?? 0) === 0)));
 const selectedSameCityRoad = eligibleSelectedSameCityRoad
   ? await resolveSelectedSameCityRoad(tx, {
       locationId: route.location_id, source: routeSourceCity, destination: routeDestinationCity,
