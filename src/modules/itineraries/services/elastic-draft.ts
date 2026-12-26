@@ -214,8 +214,33 @@ function owner(scope: Scope, context: Context) {
   return { actor_id: scope.actor, baseline: { plan_id: scope.planId, stay_key: context.stayKey } };
 }
 
+// Saved confirmed visits are absent from the requestable catalogue by design.
+export function reconcileElasticRequests(state: ElasticDraftState, allowed: ReadonlySet<number>, saved: ReadonlySet<number>) {
+  const confirmed = new Set((state.confirmed ?? []).filter(id => saved.has(id)));
+  state.requests = state.requests.filter(request => allowed.has(request.venueId) || confirmed.has(request.venueId));
+  if (state.confirmed) state.confirmed = [...confirmed];
+  if (state.savedRequests) state.savedRequests = state.savedRequests.filter(request => confirmed.has(request.venueId));
+}
+
+// Confirmation history is not proof that a visit still exists on the saved itinerary.
+export function removeOrphanedElasticConfirmations(state: ElasticDraftState, saved: ReadonlySet<number>): boolean {
+  const orphaned = new Set((state.confirmed ?? []).filter(id => !saved.has(id)));
+  if (!orphaned.size) return false;
+  state.confirmed = state.confirmed?.filter(id => !orphaned.has(id));
+  state.requests = state.requests.filter(request => !orphaned.has(request.venueId));
+  if (state.savedRequests) state.savedRequests = state.savedRequests.filter(request => !orphaned.has(request.venueId));
+  if (state.order) state.order = state.order.filter(id => !orphaned.has(id));
+  for (const id of orphaned) if (state.placements) delete state.placements[id];
+  return true;
+}
+
 export async function openElasticDraft(db: PrismaService, scope: Scope, stay: Stay, body: ElasticOpenInput) {
   const context = elasticContext(stay);
+  const savedRoutes = new Set(context.routeIds);
+  const savedVenues = new Set(stay.rows?.timeline
+    ? stay.rows.timeline.filter(row => savedRoutes.has(row.itinerary_route_ID) && row.item_type === 4 &&
+        row.status === 1 && row.deleted === 0 && row.hotspot_ID > 0).map(row => venueKey(row.hotspot_ID))
+    : stay.response.beforeDays.flatMap(day => day.controls.map(control => venueKey(control.id))));
   const where = owner(scope, context);
   const now = new Date();
   let row = await db.dvi_elastic_draft.findFirst({
@@ -227,7 +252,8 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
   if (!row || row.saved_hash !== context.savedHash) {
     const prior = row;
     const state = structuredClone(prior ? prior.state as unknown as State : empty);
-    state.requests = state.requests.filter(request => context.allowed.has(request.venueId));
+    removeOrphanedElasticConfirmations(state, savedVenues);
+    reconcileElasticRequests(state, context.allowed, savedVenues);
     if (prior) {
       delete state.placements;
       delete state.order;
@@ -253,8 +279,10 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
     }
     row = await db.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM dvi_elastic_baseline WHERE id = ${baseline.id} FOR UPDATE`;
+      // An apply or undo updates saved_hash without moving the immutable baseline_id.
+      // Never reopen a draft that no longer matches the saved itinerary.
       const latest = await tx.dvi_elastic_draft.findFirst({
-        where: { baseline_id: baseline.id, actor_id: scope.actor, discarded_at: null, expires_at: { gt: now } },
+        where: { baseline_id: baseline.id, saved_hash: context.savedHash, actor_id: scope.actor, discarded_at: null, expires_at: { gt: now } },
         orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       });
       if (latest) return latest;
@@ -263,6 +291,20 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
         state: destinationJson(state), expires_at: expiration(),
       } });
     });
+  }
+  // Repair already-existing matching drafts as well. A versioned compare-and-set
+  // prevents overwriting any concurrent selection or approval.
+  const repaired = structuredClone(row.state as unknown as State);
+  if (removeOrphanedElasticConfirmations(repaired, savedVenues)) {
+    const id = row.id, version = row.version;
+    if (row.saved_hash !== context.savedHash) throw conflict();
+    const result = await db.dvi_elastic_draft.updateMany({
+      where: { id, actor_id: scope.actor, version, saved_hash: context.savedHash, discarded_at: null, expires_at: { gt: new Date() } },
+      data: { state: destinationJson(repaired), version: { increment: 1 } },
+    });
+    if (result.count !== 1) throw conflict();
+    row = await readElasticDraft(db, scope, context, id);
+    if (row.saved_hash !== context.savedHash || row.version !== version + 1) throw conflict();
   }
   const draft = elasticDraftView(row);
   const dayOnly = body.mode === 'day';
