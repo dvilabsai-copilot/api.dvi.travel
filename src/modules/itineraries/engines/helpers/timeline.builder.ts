@@ -7904,16 +7904,16 @@ const atOriginalCityEndpoints =
         (Number(row.allow_break_hours) !== 1 || Number(row.allow_via_route) === 1)))
   ) &&
   !!routeStartCoords && !!finalOriginCoords && !!finalHotelCoords &&
-  routeStartCoords.lat === finalOriginCoords.lat &&
-  routeStartCoords.lon === finalOriginCoords.lon &&
+  Math.abs(routeStartCoords.lat - finalOriginCoords.lat) < 0.000001 &&
+  Math.abs(routeStartCoords.lon - finalOriginCoords.lon) < 0.000001 &&
   !!destCityCoords &&
-  destCityCoords.lat === finalHotelCoords.lat &&
-  destCityCoords.lon === finalHotelCoords.lon;
+  Math.abs(destCityCoords.lat - finalHotelCoords.lat) < 0.000001 &&
+  Math.abs(destCityCoords.lon - finalHotelCoords.lon) < 0.000001;
 const atUnmovedCityEndpoints =
   atOriginalCityEndpoints &&
   !!finalOriginCoords && !!finalHotelCoords &&
-  finalOriginCoords.lat === finalHotelCoords.lat &&
-  finalOriginCoords.lon === finalHotelCoords.lon;
+  Math.abs(finalOriginCoords.lat - finalHotelCoords.lat) < 0.000001 &&
+  Math.abs(finalOriginCoords.lon - finalHotelCoords.lon) < 0.000001;
 const canUseSameCityMaster = atUnmovedCityEndpoints && !hasExplicitViaRouteOnCurrentRoute;
 // A via location is a route waypoint even when no sightseeing visit is selected.
 // Only this proven empty, city-anchor loop may use the complete stored via journey.
