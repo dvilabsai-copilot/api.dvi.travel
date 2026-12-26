@@ -205,3 +205,28 @@ test('verified departure distance above 450 km remains rejected', async () => {
     451,
   );
 });
+
+test('staging Chennai route accepts equivalent rounded city anchors', async () => {
+  const stagingPoint = { lat: 13.084301, lon: 80.270462 };
+  const originalPoint = { lat: 13.0843007, lon: 80.2704622 };
+
+  const { tx } = fixture([{
+    ...exact,
+    location_ID: 238316,
+    source_location_lattitude: String(stagingPoint.lat),
+    source_location_longitude: String(stagingPoint.lon),
+    destination_location_lattitude: String(stagingPoint.lat),
+    destination_location_longitude: String(stagingPoint.lon),
+    distance: 10,
+    duration: '0 hours 24 mins',
+  }]);
+
+  const road = await resolveSelectedSameCityRoad(tx, {
+    ...input,
+    locationId: 238316,
+    origin: originalPoint,
+    destinationPoint: originalPoint,
+  });
+
+  assert.equal(road?.distanceKm, 10);
+});
