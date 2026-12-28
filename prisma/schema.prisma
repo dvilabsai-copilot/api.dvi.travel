@@ -7569,3 +7569,19 @@ model dvi_vehicle_one_way_tariff {
   updatedon DateTime? @db.DateTime(0)
   @@index([vendor_id, vendor_branch_id, vendor_vehicle_type_id, pickup_city_id, drop_city_id, status, deleted], map: "idx_one_way_tariff_scope")
 }
+
+// Standalone checkout intent; separate from normal package and offline workflows.
+model dvi_online_hotel_checkout {
+  id                    Int      @id @default(autoincrement())
+  agent_id              Int
+  intent_hash           String   @db.Char(64)
+  state                 String   @db.VarChar(24)
+  plan_id               Int?     @unique
+  quote_id              String?  @db.VarChar(100)
+  stay_payload          Json
+  confirmed_plan_id     Int?
+  created_at            DateTime @default(now())
+  updated_at            DateTime @updatedAt
+
+  @@unique([agent_id, intent_hash])
+}

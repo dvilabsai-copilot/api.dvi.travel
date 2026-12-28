@@ -1,3 +1,4 @@
+import { OnlineHotelCheckoutService } from './services/online-hotel-checkout.service';
 import { authorizeWalletActor } from '../auth/booking-wallet.policy';
 // FILE: src/itineraries/itineraries.controller.ts
 // Fixes Prisma error by:
@@ -124,6 +125,7 @@ export class ItinerariesController {
 
   constructor(
     private readonly svc: ItinerariesService,
+    private readonly onlineHotelCheckout: OnlineHotelCheckoutService,
     private readonly detailsService: ItineraryDetailsService,
     private readonly hotelDetailsService: ItineraryHotelDetailsService,
     private readonly hotelDetailsTboService: ItineraryHotelDetailsTboService,
@@ -2278,6 +2280,11 @@ async exportToExcel(
     });
   }
 
+@Post('online-hotel-checkout/prepare')
+async prepareOnlineHotelCheckout(@Body() body: any, @Req() req: Request) {
+  return this.onlineHotelCheckout.prepare(body, req);
+}
+
 @Post('confirm-quotation')
 @ApiOperation({
   summary:
@@ -2299,6 +2306,8 @@ async confirmQuotation(
   );
   dto.agent = owner;
   const confirm = () => this.confirmQuotationForRequest(dto, req);
+  const online = await this.onlineHotelCheckout.findByPlan(Number(dto.itinerary_plan_ID));
+  if (online) return this.onlineHotelCheckout.confirm(online, dto, () => this.svc.withSplitVsrConfirmationLock(dto, confirm));
   return dto.hotel_bookings?.some(isTboBatchBooking)
     ? this.svc.withSplitVsrConfirmationLock(dto, confirm)
     : confirm();
@@ -2418,6 +2427,9 @@ const clientIp = String(
       Number(dto.itinerary_plan_ID), (req as any).user, 'confirm', dto.agent,
     );
     dto.agent = owner;
+    if (await this.onlineHotelCheckout.findByPlan(Number(dto.itinerary_plan_ID))) {
+      throw new BadRequestException('Online hotel bookings cannot use manual confirmation.');
+    }
     const groupType = Number((dto as any).selectedGroupType || dto.hotel_group_type || 0);
     return this.hotelBlockingService.withSplitVsrHoldConfirmationLock(Number(dto.itinerary_plan_ID), groupType,
       () => this.confirmHeldQuotation(dto, req, groupType));
