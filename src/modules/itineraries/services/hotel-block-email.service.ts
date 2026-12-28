@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
-import nodemailer, { Transporter } from 'nodemailer';
+import type { Transporter } from 'nodemailer';
+import { createSmtpTransport, smtpRecipientOverride } from '../../../common/utils/smtp-transport';
 import { PrismaService } from '../../../prisma.service';
 import { withGlobalSettingsCc } from '../../../common/utils/default-email-cc.util';
 import { renderHotelBlockEmailHtml, type HotelBlockEmailTemplateInput } from '../templates/hotel-block-email.template';
@@ -48,10 +49,13 @@ export class HotelBlockEmailService {
   }
 
   private demoMode() {
-    return ['1', 'true', 'yes'].includes(String(process.env.DEMO_HOTEL_EMAIL || '').trim().toLowerCase());
+    return Boolean(smtpRecipientOverride()) ||
+      ['1', 'true', 'yes'].includes(String(process.env.DEMO_HOTEL_EMAIL || '').trim().toLowerCase());
   }
 
   deliveryRecipient(originalRecipient: string, lifecycleNotification = false) {
+    const override = smtpRecipientOverride();
+    if (override) return override;
     if (lifecycleNotification) return 'dhisoftai@gmail.com';
     if (!this.demoMode()) return originalRecipient;
     return String(process.env.DEMO_HOTEL_EMAIL_RECIPIENT || 'dvilabs.ai@gmail.com').trim();
@@ -86,7 +90,7 @@ export class HotelBlockEmailService {
     const connection = relayPort
       ? { host: '127.0.0.1', port, requireTLS: true, tls: { servername: host } }
       : { host, port };
-    const transporter = nodemailer.createTransport({
+    const transporter = createSmtpTransport({
       ...connection,
       ...(directLocalTest ? { requireTLS: true } : {}),
       ...(boundedVoucher ? { dnsTimeout: 8000, connectionTimeout: 12000, greetingTimeout: 12000, socketTimeout: 25000 } : {}),
@@ -159,7 +163,7 @@ export class HotelBlockEmailService {
     const delivery = localTest ? {
       options: { ...addressed, to: [localTest], cc: undefined, bcc: undefined, replyTo: undefined, envelope: undefined,
         subject: '[LOCAL TEST] ' + addressed.subject }, demo: true,
-    } : useIntendedRecipients ? { options: addressed, demo: false } : prepareVoucherEmail(addressed);
+    } : prepareVoucherEmail(addressed, routing);
     // Explicit opt-in only: never bypass production routing or redirect a real hotel voucher.
     const directLocalTest = Boolean(localTest && voucherPdf && process.env.NODE_ENV === 'development' &&
       ['1', 'true', 'yes'].includes(String(process.env.OFFLINE_HOTEL_VOUCHER_TEST_DIRECT_SMTP || '').trim().toLowerCase()));
@@ -210,7 +214,7 @@ export class HotelBlockEmailService {
       ...(demoDelivery
         ? [
             lifecycleTestDelivery
-              ? 'TEST NOTICE: This email is being delivered to dhisoftai@gmail.com instead of the hotelier.'
+              ? `TEST NOTICE: This email is being delivered to ${deliveryRecipient} instead of the hotelier.`
               : 'DEMO NOTICE: This email is being delivered to the configured demo inbox instead of the hotelier.',
             `Intended hotelier email: ${recipient}`,
             lifecycleTestDelivery
@@ -342,7 +346,7 @@ export class HotelBlockEmailService {
       ...(demoDelivery
         ? [
             lifecycleTestDelivery
-              ? 'TEST NOTICE: This email is being delivered to dhisoftai@gmail.com instead of the intended recipients.'
+              ? `TEST NOTICE: This email is being delivered to ${deliveryRecipient} instead of the intended recipients.`
               : 'DEMO NOTICE: This email is being delivered to the configured demo inbox instead of the intended recipients.',
             `Intended recipients: ${intendedRecipientLabels.join('; ')}`,
             'The intended recipients have not been contacted while test delivery is enabled.',

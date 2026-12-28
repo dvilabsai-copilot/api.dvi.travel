@@ -1,5 +1,6 @@
 import { isEmail } from 'class-validator';
 import type { SendMailOptions } from 'nodemailer';
+import { smtpRecipientOverride } from '../../../common/utils/smtp-transport';
 
 type VoucherEmail = SendMailOptions & { text: string; html: string };
 
@@ -17,8 +18,9 @@ export function prepareVoucherEmail(
   options: VoucherEmail,
   routing: 'configured' | 'intended-recipients' = 'configured',
 ): { options: VoucherEmail; demo: boolean } {
-  if (routing === 'intended-recipients') return { options, demo: false };
-  const inbox = process.env.VOUCHER_EMAIL_DEMO_RECIPIENT?.trim();
+  const override = smtpRecipientOverride();
+  if (!override && routing === 'intended-recipients') return { options, demo: false };
+  const inbox = override ?? process.env.VOUCHER_EMAIL_DEMO_RECIPIENT?.trim();
   if (!inbox) return { options, demo: false };
   if (!isEmail(inbox)) throw new Error('VOUCHER_EMAIL_DEMO_RECIPIENT must be a single email address.');
 

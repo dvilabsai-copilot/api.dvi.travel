@@ -1,7 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { isEmail } from 'class-validator';
-import nodemailer, { SendMailOptions, Transporter } from 'nodemailer';
+import type { SendMailOptions, Transporter } from 'nodemailer';
+import { createSmtpTransport, smtpRecipientOverride } from '../../../common/utils/smtp-transport';
 import { withGlobalSettingsCc } from '../../../common/utils/default-email-cc.util';
 import PDFDocument from 'pdfkit';
 import { PrismaService } from '../../../prisma.service';
@@ -61,7 +62,7 @@ constructor(
   }
 
   private async sendDailyMomentMail(transporter: Transporter, options: SendMailOptions) {
-    const testInbox = process.env.BOOKING_CONFIRMATION_MAIL_TEST_RECIPIENT?.trim();
+    const testInbox = smtpRecipientOverride() ?? process.env.BOOKING_CONFIRMATION_MAIL_TEST_RECIPIENT?.trim();
     if (testInbox) {
       if (!isEmail(testInbox)) throw new Error('Booking confirmation test inbox must be a single email address.');
       return transporter.sendMail({
@@ -227,7 +228,7 @@ private async resolveSupplierHotelVouchers(itineraryPlanId: number) {
     const connection = useBookingRelay
       ? { host: '127.0.0.1', port, secure: false, requireTLS: true, tls: { servername: host } }
       : { host, port, secure: this.smtpSetting('SECURE', false).trim().toLowerCase() === 'true' };
-    const transporter = nodemailer.createTransport({ ...connection, auth: user && pass ? { user, pass } : undefined });
+    const transporter = createSmtpTransport({ ...connection, auth: user && pass ? { user, pass } : undefined });
     if (useBookingRelay) this.bookingRelayTransporter = transporter;
     else this.transporter = transporter;
     return transporter;

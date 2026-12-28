@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import * as crypto from 'crypto';
-import * as nodemailer from 'nodemailer';
+import { createSmtpTransport } from '../../common/utils/smtp-transport';
 import { PrismaService } from '../../prisma.service';
 
 export type EmailOtpPurpose =
@@ -401,7 +401,7 @@ private tableName(
     }
 
     const transporter =
-      nodemailer.createTransport({
+      createSmtpTransport({
         ...this.getAuthSmtpConnection(host, port),
         secure,
         auth:
@@ -411,7 +411,7 @@ private tableName(
                 pass,
               }
             : undefined,
-      });
+      }, 'account');
 
    
 
@@ -975,11 +975,11 @@ const intro =
       );
     }
 
-    const transporter = nodemailer.createTransport({
+    const transporter = createSmtpTransport({
       ...this.getAuthSmtpConnection(host, port),
       secure,
       auth: user && pass ? { user, pass } : undefined,
-    });
+    }, 'account');
 
     await transporter.sendMail({
       from,

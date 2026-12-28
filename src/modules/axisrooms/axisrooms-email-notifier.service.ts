@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
-import nodemailer, { Transporter } from 'nodemailer';
+import type { Transporter } from 'nodemailer';
+import { createSmtpTransport } from '../../common/utils/smtp-transport';
 import { PrismaService } from '../../prisma.service';
 import { withGlobalSettingsCc } from '../../common/utils/default-email-cc.util';
 
@@ -56,7 +57,7 @@ export class AxisroomsEmailNotifierService {
       return null;
     }
 
-    this.transporter = nodemailer.createTransport({
+    this.transporter = createSmtpTransport({
       host,
       port,
       secure,
