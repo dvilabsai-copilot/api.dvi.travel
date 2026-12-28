@@ -53,6 +53,10 @@ export class HotelBlockEmailService {
       ['1', 'true', 'yes'].includes(String(process.env.DEMO_HOTEL_EMAIL || '').trim().toLowerCase());
   }
 
+  private useLifecycleTestInbox() {
+    return this.demoMode() || process.env.HOTEL_HOLD_USE_INTENDED_RECIPIENTS?.trim().toLowerCase() !== 'true';
+  }
+
   deliveryRecipient(originalRecipient: string, lifecycleNotification = false) {
     const override = smtpRecipientOverride();
     if (override) return override;
@@ -195,7 +199,7 @@ export class HotelBlockEmailService {
   async dispatch(input: { recipient: string; quotationReference: string; request: HoldRequest }) {
     if (!this.enabled()) return { status: 'QUEUED' as const };
     const { recipient, quotationReference, request } = input;
-    const lifecycleTestDelivery = request.emailKind === 'RELEASE'
+    const lifecycleTestDelivery = (request.emailKind === 'RELEASE' && this.useLifecycleTestInbox())
       || (request.emailKind === 'HOLD_NOTICE' && this.demoMode());
     const deliveryRecipient = this.deliveryRecipient(recipient, lifecycleTestDelivery);
     const demoDelivery = this.demoMode() || lifecycleTestDelivery;
@@ -417,8 +421,8 @@ export class HotelBlockEmailService {
     if (!intendedEmails.length) throw new Error('No Agent or Travel Expert email is available for this payment reminder.');
     const recipient = intendedEmails.join(', ');
     const intendedRecipientLabels = recipients.map((item) => `${item.role}: ${item.name}`);
-    const lifecycleTestDelivery = true;
-    const demoDelivery = true;
+    const lifecycleTestDelivery = this.useLifecycleTestInbox();
+    const demoDelivery = lifecycleTestDelivery;
     const deliveryRecipient = this.deliveryRecipient(recipient, lifecycleTestDelivery);
     const subject = `DVi Travel | Hotel Hold Payment Reminder · ${remainingTime} remaining | ${quotationReference}`;
     const text = [
@@ -491,8 +495,8 @@ export class HotelBlockEmailService {
     if (!intendedEmails.length) throw new Error('No Agent or Travel Expert email is available for this expiry notice.');
     const recipient = intendedEmails.join(', ');
     const intendedRecipientLabels = recipients.map((item) => `${item.role}: ${item.name}`);
-    const lifecycleTestDelivery = true;
-    const demoDelivery = true;
+    const lifecycleTestDelivery = this.useLifecycleTestInbox();
+    const demoDelivery = lifecycleTestDelivery;
     const deliveryRecipient = this.deliveryRecipient(recipient, lifecycleTestDelivery);
     const text = [
       'Dear Travel Expert,', '',
