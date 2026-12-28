@@ -81,6 +81,11 @@ import { isEarlyDirectTransportTransfer } from '../../transport-early-arrival';
 import {
   buildIntercityPhaseCandidateQueue,
   shouldAdvanceToPostSourceCandidate,
+  INTERCITY_SOURCE_CUTOFF_SECONDS,
+  automaticIntercityPhaseRank,
+  classifyAutomaticIntercityPhase,
+  fitsIntercitySourceWindow,
+  orderAutomaticIntercityCandidates,
 } from './timeline-intercity-phase.service';
 import { TimelineRouteDirectionService, orderPriorityApproach, orderAdmittedCorridorStops } from './timeline-route-direction.service';
 import type { TimelineOsrmRouteCache } from './timeline-osrm-route-cache';
@@ -1939,7 +1944,11 @@ const getTransportDay1CandidateEndSeconds = (
         sourceCity,
         destinationCity,
         currentRouteViaLocationNames,
-        isEligibleForDestinationReservation: isEligibleForDestinationReservation && !keepDestinationCandidatesBeforeMorningAirport,
+        isEligibleForDestinationReservation: isEligibleForDestinationReservation && !keepDestinationCandidatesBeforeMorningAirport &&
+          (Boolean(options?.scopeToRouteId) || hasExplicitViaRouteOnCurrentRoute ||
+            routeDesiredMovableSet.size > 0 || isEarlyArrivalPrevDayConfirmed ||
+            selectedHotspots.some(h => h.isManualSelection || h.isManual ||
+              Number(h.hotspot_plan_own_way || 0) === 1 || isScopedProtectedHotspot(h.hotspot_ID))),
         isIntercityMovementFirstTransfer,
         allHotspots,
         addedHotspotIds,
@@ -2256,6 +2265,85 @@ if (viaSelectedIds.length > 0) {
 }
 
 // Both the Day-1 priority walk and the multi-pass scheduler use these policies.
+// Ordinary automatic intercity planning: phase membership comes from the
+// current hotspot master, never from a globally sorted priority or stale bucket.
+const useOrderedIntercitySightseeing =
+  !!sourceCity && !!destinationCity &&
+  this.canonicalCityKey(sourceCity) !== this.canonicalCityKey(destinationCity) &&
+  !hasExplicitViaRouteOnCurrentRoute && !viaSelectedIds.length &&
+  !isEarlyArrivalPrevDayConfirmed && !routeDesiredMovableSet.size &&
+  !(options?.scopeToRouteId && options?.preserveExistingHotspots !== false) &&
+  !selectedHotspots.some(h => h.isManualSelection || h.isManual ||
+    Number(h.hotspot_plan_own_way || 0) === 1 || isScopedProtectedHotspot(h.hotspot_ID));
+
+if (useOrderedIntercitySightseeing) {
+  const routeLegs = this.buildRouteLegs(sourceCity, [], destinationCity);
+  selectedHotspots = orderAutomaticIntercityCandidates(selectedHotspots.flatMap(candidate => {
+    const master = hotspotMap.get(Number(candidate.hotspot_ID));
+    if (!master || master.hotspot_latitude == null || master.hotspot_longitude == null ||
+        String(master.hotspot_latitude).trim() === '' || String(master.hotspot_longitude).trim() === '' ||
+        !TimelineRouteDirectionService.usable({ lat: Number(master.hotspot_latitude), lon: Number(master.hotspot_longitude) })) return [];
+    const from = String(master.hotspot_location || '');
+    const to = String(master.hotspot_to_location || from);
+    const phase = classifyAutomaticIntercityPhase({
+      from, to, source: sourceCity, destination: destinationCity,
+      matchesCity: (locations, city) => this.hotspotLocationMatchesCity(locations, city),
+      matchesCorridor: this.routeSpecificHotspotMatchesRouteChain(from, to, routeLegs,
+        Number((master as any).hotspot_allow_reverse_auto_route) === 1).matches,
+      // Explicit Direct Destination must continue skipping pickup-city visits.
+      allowSource: Number((route as any).direct_to_next_visiting_place || 0) !== 1 && !didHotelFirstCheckin,
+    });
+    if (!phase || (didHotelFirstCheckin && phase !== 'destination')) return [];
+    return [{ ...candidate, matched_bucket: phase, __bucket: phase }];
+  }));
+  this.logBookingRule({ rule: 'AUTOMATIC_INTERCITY_PHASE_ORDER', planId,
+    routeId: route.itinerary_route_ID,
+    candidates: selectedHotspots.map(h => ({ id: h.hotspot_ID, phase: h.matched_bucket })) });
+}
+
+let committedIntercityPhase = 0;
+const intercityPhaseAllowed = (candidate: SelectedHotspot) =>
+  !useOrderedIntercitySightseeing ||
+  automaticIntercityPhaseRank(candidate.matched_bucket) >= committedIntercityPhase;
+const commitIntercityPhase = (candidate: SelectedHotspot) => {
+  if (useOrderedIntercitySightseeing) {
+    committedIntercityPhase = Math.max(committedIntercityPhase, automaticIntercityPhaseRank(candidate.matched_bucket));
+  }
+};
+// Preserve the existing measured-road/operating-hours scheduler. This gate
+// only adds the actual hotel/overnight transfer check for ordinary intercity
+// candidates (including arrival day and non-lunch itineraries).
+const canFinishOrderedIntercityTransfer = async (endSeconds: number, location: string,
+  coords: { lat: number; lon: number }): Promise<boolean> => {
+  if (!useOrderedIntercitySightseeing || isLastRoute ||
+      (didHotelFirstCheckin && !shouldHotelLastByDistance)) return true;
+  if (reserveInteriorHotelTravel) return canFinishLunchHotelTransfer(endSeconds, location, coords);
+  const hotel = hotelInfoForRoute ?? await (lunchHotelInfoPromise ??=
+    this.getHotelDetailsForRoute(tx, planId, route.itinerary_route_ID));
+  const city = String(route.next_visiting_location || destinationCity).split('|')[0].trim();
+  const overnight = Number(plan.itinerary_preference || 0) === 2 && isFirstRoute
+    ? String((plan as any).transport_overnight_location_name || '').trim() : '';
+  const separateOvernight = !!overnight && this.normalizePlaceLookupKey(overnight) !== this.normalizePlaceLookupKey(city);
+  const target = overnight || city;
+  const targetCoords = validHotelTransferCoords(hotel?.coords) ??
+    (separateOvernight ? validHotelTransferCoords(await this.resolvePlaceCoords(tx, overnight, 'destination')) :
+      validHotelTransferCoords(destCityCoords));
+  if (!target || !targetCoords || !validHotelTransferCoords(coords)) return false;
+  const from = location.split('|')[0].trim();
+  const transfer = await this.distanceHelper.fromSourceAndDestination(tx, from, target, 2, coords, targetCoords, false);
+  const travel = timeToSeconds(transfer.travelTime);
+  const buffer = timeToSeconds(transfer.bufferTime);
+  const km = Number(transfer.distanceKm);
+  if (![travel, buffer, km].every(Number.isFinite) || travel < 0 || buffer < 0 || km < 0) return false;
+  // A zero result is only valid at the same known point, not a missing road.
+  if ((travel === 0 || km === 0) && (coords.lat !== targetCoords.lat || coords.lon !== targetCoords.lon)) return false;
+  if (reserveLunch) {
+    return planLunchFinalTransfer(endSeconds, lunchHotelDeadline, travel, buffer, km,
+      !isFirstRoute && this.canonicalCityKey(from) !== this.canonicalCityKey(target)) !== null;
+  }
+  return endSeconds + travel + buffer <= routeEndSeconds;
+};
+
 const directionRoads = new TimelineRouteDirectionService(undefined, options?.osrmRouteCache);
 const directionRejectedIds = new Set<number>();
 const priorityApproachIds = new Set<number>();
@@ -2280,6 +2368,19 @@ const directionCoords = (hs: any) => {
   return { lat: Number(master?.hotspot_latitude), lon: Number(master?.hotspot_longitude) };
 };
 const prepareAutomaticApproach = async (queue: SelectedHotspot[], candidates: SelectedHotspot[]) => {
+  if (useOrderedIntercitySightseeing) {
+    const ordered = orderAutomaticIntercityCandidates(queue);
+    // Prefer measured driving distance along the corridor where available.
+    // The deterministic master-coordinate distance order is the fallback.
+    const corridor = ordered.filter(directionIsCorridor);
+    if (!useAutomaticCorridorOrder || corridor.length < 2 || !this.hasUsableCoords(currentCoords)) return ordered;
+    const drivingOrder = await orderAdmittedCorridorStops({
+      queue: corridor, from: currentCoords, coords: directionCoords, roads: directionRoads,
+      group: () => 'current-intercity-corridor',
+    });
+    return [...ordered.filter(h => automaticIntercityPhaseRank(h.matched_bucket) === 0),
+      ...drivingOrder, ...ordered.filter(directionIsDestination)];
+  }
   if (useAutomaticCorridorOrder && this.hasUsableCoords(currentCoords)) {
     queue = await orderAdmittedCorridorStops({ queue, from: currentCoords, coords: directionCoords, roads: directionRoads,
       group: (hs: any) => {
@@ -2346,7 +2447,7 @@ const checkAutomaticCorridorReturn = async (hs: SelectedHotspot) => {
   const hotspotId = Number(hs.hotspot_ID);
   const isSourceReturn = ['source', 'source_fallback'].includes(directionBucket(hs));
   if (directionRejectedIds.has(hotspotId)) return { allowed: false, detour: null };
-  if (!useRouteDirectionPolicy || isScopedProtectedHotspot(hotspotId) ||
+  if (useOrderedIntercitySightseeing || !useRouteDirectionPolicy || isScopedProtectedHotspot(hotspotId) ||
       !(directionIsCorridor(hs) || isSourceReturn) ||
       !hotspotRows.some((row: any) => Number(row.itinerary_route_ID) === Number(route.itinerary_route_ID) &&
         Number(row.item_type) === 4 && selectedHotspots.some(candidate =>
@@ -2394,7 +2495,7 @@ if (skipOptionalSightseeingForTransfer) {
         // Keep the original strict pass intact. Retry only destination fillers
         // when it produced no sightseeing, without enabling legacy gap mutation.
         const allowDay1DestinationFallback =
-          process.env.DVI_DAY1_DESTINATION_FALLBACK === '1' &&
+          !useOrderedIntercitySightseeing && process.env.DVI_DAY1_DESTINATION_FALLBACK === '1' &&
           isFirstRoute && !isLastRoute && isRouteSourceTerminal &&
           isArrivalAfterNoon && !reserveLunch && !forceNoSightseeingOnThisRoute &&
           !skipAutomaticHillStationSightseeing && !options?.scopeToRouteId &&
@@ -2424,6 +2525,7 @@ if (skipOptionalSightseeingForTransfer) {
               routeId: route.itinerary_route_ID,
               candidateIds: destinationFallbackCandidates.map(h => Number(h.hotspot_ID)) });
           }
+          if (!intercityPhaseAllowed(sh)) continue;
           if (automaticVenueConflict(Number(sh.hotspot_ID), sh) !== undefined) continue;
           const returnDecision = await checkAutomaticCorridorReturn(sh);
           if (!returnDecision.allowed) continue;
@@ -2458,6 +2560,7 @@ if (skipOptionalSightseeingForTransfer) {
             isRouteSourceTerminal,
             hasLaterOvernightInSourceCity,
             allowDestinationFallback: destinationFallback,
+            orderedIntercitySightseeing: useOrderedIntercitySightseeing,
             isShoppingHotspot:
               this.isShoppingHotspotType(gateHotspotType),
             isHotspotAlreadyPlanned,
@@ -2476,6 +2579,7 @@ if (skipOptionalSightseeingForTransfer) {
   hotspotMap,
   bucket,
   currentTime,
+  orderedIntercitySightseeing: useOrderedIntercitySightseeing,
   shouldApplySourceHotspotCutoff:
     !preserveScopedHotspot &&
     shouldApplySourceHotspotCutoff &&
@@ -2600,7 +2704,7 @@ if (skipOptionalSightseeingForTransfer) {
             calculateProjectedArrivalToRouteDestination: (...args) => (this.calculateProjectedArrivalToRouteDestination as any)(...args),
             logHotspotCandidateEvaluation: (...args) => (this.logHotspotCandidateEvaluation as any)(...args),
           });
-          if (!travelProjection) continue;
+          if (!travelProjection || (useOrderedIntercitySightseeing && !this.hasUsableCoords(travelProjection.currentCoords))) continue;
           currentCoords = travelProjection.currentCoords;
           distanceCalcCount = travelProjection.distanceCalcCount;
           let {
@@ -2721,6 +2825,15 @@ if (skipOptionalSightseeingForTransfer) {
               ],
             });
               continue;
+          }
+
+          if (useOrderedIntercitySightseeing &&
+              (absoluteVisitEndSeconds > routeEndSeconds || !fitsIntercitySourceWindow(bucket, absoluteVisitEndSeconds) ||
+                !(await canFinishOrderedIntercityTransfer(absoluteVisitEndSeconds, hotspotLocationName, destCoords)))) {
+            this.logBookingRule({ rule: 'AUTOMATIC_INTERCITY_VISIT_TIME_REJECTED', planId,
+              routeId: route.itinerary_route_ID, hotspotId: sh.hotspot_ID, bucket,
+              endSeconds: absoluteVisitEndSeconds, sourceCutoffSeconds: INTERCITY_SOURCE_CUTOFF_SECONDS });
+            continue;
           }
 
           // The fallback may wait for opening hours. Recheck the actual final
@@ -3049,6 +3162,7 @@ if (skipOptionalSightseeingForTransfer) {
             returnDetourKm += returnDecision.detour.extraKm;
             returnDetourSeconds += returnDecision.detour.extraSeconds;
           }
+          commitIntercityPhase(sh);
           markHotspotAsPlanned(sh.hotspot_ID);
           lastAddedHotspotId = sh.hotspot_ID;
           order++;
@@ -3087,7 +3201,7 @@ if (skipOptionalSightseeingForTransfer) {
 
  // Legacy Day-1 prepend gap-fill mutates existing row orders and is disabled by default.
  // Enable only for controlled rollback testing.
-        const enableDay1LegacyPrependGapFill = !reserveLunch && process.env.ENABLE_DAY1_LEGACY_PREPEND_GAP_FILL === '1';
+        const enableDay1LegacyPrependGapFill = !useOrderedIntercitySightseeing && !reserveLunch && process.env.ENABLE_DAY1_LEGACY_PREPEND_GAP_FILL === '1';
 
  // GAP-FILLING: Try to insert skipped hotspots into time gaps before first hotspot
         const skippedHotspots = selectedHotspots.filter(sh => !isHotspotAlreadyPlanned(sh.hotspot_ID) &&
@@ -3490,11 +3604,13 @@ for (const sh of skippedHotspots) {
           return normalized;
         };
 
-        selectedHotspots = normalizeSchedulerBucketsForRoute(selectedHotspots as Array<SelectedHotspot>);
+        if (!useOrderedIntercitySightseeing) {
+          selectedHotspots = normalizeSchedulerBucketsForRoute(selectedHotspots as Array<SelectedHotspot>);
+        }
         const getMasterHotspot = (hotspotId: number): any => {
           return (hotspotMap.get(hotspotId) as any) || {};
         };
-        if (isIntercityDirectRoute) {
+        if (!useOrderedIntercitySightseeing && isIntercityDirectRoute) {
           const destinationCityKeyForDirect = routeDestinationKeyForPhase;
           const explicitViaRouteExistsForThisRoute =
             String((route as any).via_route || '').trim() !== '' ||
@@ -3608,7 +3724,7 @@ selectedHotspots = (
   }
 
   if (
-    isCorridorMasterHotspot(hotspotId) &&
+    !useOrderedIntercitySightseeing && isCorridorMasterHotspot(hotspotId) &&
     !corridorBelongsToCurrentRoute(hotspotId)
   ) {
             this.logBookingRule({
@@ -3838,11 +3954,12 @@ const strictHotspots = (
             ? { time: checked.timeAfterSightseeing, location, coords } : undefined;
         };
         let strictPassHotspots = [...strictHotspots];
-        const sourcePhaseEndSeconds = timeToSeconds('12:00:00');
+        const sourcePhaseEndSeconds = useOrderedIntercitySightseeing
+          ? INTERCITY_SOURCE_CUTOFF_SECONDS : timeToSeconds('12:00:00');
         let priorityDestinationPreemption: SelectedHotspot | null = null;
         // Direct routes also admit matching corridor visits. Keep those visits
         // together before destination sightseeing so approach ordering can run.
-        if (isIntercityNonDirectRoute || (useAutomaticCorridorOrder && isIntercityDirectRoute)) {
+        if (!useOrderedIntercitySightseeing && (isIntercityNonDirectRoute || (useAutomaticCorridorOrder && isIntercityDirectRoute))) {
           const destinationStrict = strictPassHotspots.filter((hs) => {
             const bucket = String((hs as any).matched_bucket || '').toLowerCase();
             return bucket === 'destination' || bucket === 'dest';
@@ -4116,6 +4233,10 @@ if (viaSelectedIds.length > 0) {
   }
 }
 
+if (useOrderedIntercitySightseeing) {
+  strictPassHotspots = orderAutomaticIntercityCandidates(selectedHotspots);
+  fillerHotspots = [];
+}
 const PASS_STRICT = 1;
         
         const PASS_FILLER_PRIMARY = 2;
@@ -4626,7 +4747,7 @@ const PASS_STRICT = 1;
             });
           }
           if (
-            isIntercityNonDirectRoute &&
+            !useOrderedIntercitySightseeing && isIntercityNonDirectRoute &&
             pass === PASS_STRICT &&
             !shouldBypassSourcePhaseForMovementTransfer
           ) {
@@ -4737,7 +4858,7 @@ const PASS_STRICT = 1;
             });
           }
           const sourcePhaseActiveNow =
-            isIntercityNonDirectRoute &&
+            !useOrderedIntercitySightseeing && isIntercityNonDirectRoute &&
             !shouldBypassSourcePhaseForMovementTransfer &&
             timeToSeconds(currentTime) < sourcePhaseEndSeconds;
           if (sourcePhaseActiveNow) {
@@ -4905,6 +5026,7 @@ const PASS_STRICT = 1;
            }
          }
          const sh = hotspotsToTry[hsIdx];
+         if (!intercityPhaseAllowed(sh)) continue;
          const reservedOwner = reservedExplicitViaIdToRoute.get(Number((sh as any).hotspot_ID || 0));
          if (reservedOwner !== undefined && reservedOwner !== Number(route.itinerary_route_ID)) continue;
 
@@ -4940,7 +5062,7 @@ const normalizedBucket = String(
           .filter((id: number) => id > 0 && !isHotspotAlreadyPlanned(id) && !resolvedPositiveCorridorIds.has(id));
        if (
   !preserveScopedHotspot &&
-  isIntercityNonDirectRoute &&
+  !useOrderedIntercitySightseeing && isIntercityNonDirectRoute &&
   isOptionalCorridorCandidate &&
   unresolvedPositiveCorridorIds.length > 0
 ) {
@@ -5045,7 +5167,7 @@ const normalizedBucket = String(
           continue;
         }
 
-        if (isIntercityNonDirectRoute) {
+        if (!useOrderedIntercitySightseeing && isIntercityNonDirectRoute) {
           const currentSecs = timeToSeconds(currentTime);
           let sourcePhaseActive =
             !shouldBypassSourcePhaseForMovementTransfer &&
@@ -5182,7 +5304,7 @@ const normalizedBucket = String(
  // In Nest, currentTime is equivalent to $hotspot_siteseeing_travel_start_time
         {
           const currentSecs = timeToSeconds(currentTime);
- const sourceCutoffSecs = timeToSeconds('12:00:00'); // 43200
+ const sourceCutoffSecs = sourcePhaseEndSeconds;
  const viaCutoffSecs = timeToSeconds('19:00:00'); // 68400
  const destCutoffSecs = timeToSeconds('21:00:00'); // 75600
           let cutoffHit = false;
@@ -5285,7 +5407,7 @@ if (
               hotspotId,
               bucket: normalizedBucket,
               currentTime,
-              cutoff: '12:00:00',
+              cutoff: secondsToTime(sourceCutoffSecs),
               intercityNonDirect: isIntercityNonDirectRoute,
               rejected: true,
             });
@@ -5512,6 +5634,10 @@ if (
 
  // If this is the first hotspot and we don't have starting coords,
  // assume minimal travel time (starting near the first hotspot)
+        if (useOrderedIntercitySightseeing && !this.hasUsableCoords(currentCoords)) {
+          currentCoords = await this.resolvePlaceCoords(tx, currentLocationName, 'source');
+          if (!this.hasUsableCoords(currentCoords)) continue;
+        }
         if (!currentCoords) {
  // Set currentCoords to first hotspot location for subsequent calculations
           currentCoords = destCoords;
@@ -5674,7 +5800,17 @@ if (!sharedFeasibility.feasible) {
           continue;
         }
 
-        if (sharedFeasibility.usedWaitUntilOpen && pass === PASS_STRICT && isStageAPriority) {
+        if (useOrderedIntercitySightseeing &&
+            (sharedFeasibility.endSeconds == null ||
+              !fitsIntercitySourceWindow(normalizedBucket, sharedFeasibility.endSeconds) ||
+              !(await canFinishOrderedIntercityTransfer(sharedFeasibility.endSeconds, hotspotLocationName, destCoords)))) {
+          this.logBookingRule({ rule: 'AUTOMATIC_INTERCITY_VISIT_TIME_REJECTED', planId,
+            routeId: route.itinerary_route_ID, hotspotId, bucket: normalizedBucket,
+            endSeconds: sharedFeasibility.endSeconds, sourceCutoffSeconds: INTERCITY_SOURCE_CUTOFF_SECONDS });
+          continue;
+        }
+
+        if (!useOrderedIntercitySightseeing && sharedFeasibility.usedWaitUntilOpen && pass === PASS_STRICT && isStageAPriority) {
           if (
             enableProtectedStrictSlots &&
             optimizationCycle === 1 &&
@@ -6170,6 +6306,7 @@ if (!sharedFeasibility.feasible) {
         }
 
  // Mark this hotspot as added to prevent duplicates in subsequent routes
+        commitIntercityPhase(sh);
         markHotspotAsPlanned(hotspotId);
         if (carryForwardHotspots.some((h) => Number((h as any).hotspot_ID || 0) === hotspotId)) {
           carryForwardHotspots = carryForwardHotspots.filter((h) => Number((h as any).hotspot_ID || 0) !== hotspotId);
@@ -6254,6 +6391,8 @@ if (!sharedFeasibility.feasible) {
  // End of hotspot scheduling loop
       pass++;
  } // End of pass loop for this optimization cycle
+
+      if (useOrderedIntercitySightseeing) break;
 
       if (enableProtectedStrictSlots && optimizationCycle === 2 && protectedStrictSlots.length > 0) {
         const routeIdNum = Number(route.itinerary_route_ID || 0);
@@ -8229,7 +8368,7 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
  // - only candidates already selected/classified for this route
  // - still respects duplicate guard, operating hours, route end, and
  // final departure/arrival deadline.
-      if (isLastRoute && !isHouseboatDay) {
+      if (isLastRoute && !isHouseboatDay && !useOrderedIntercitySightseeing) {
         const currentRouteId = Number(route.itinerary_route_ID || 0);
 
         const hasAttractionOnCurrentRoute = hotspotRows.some(

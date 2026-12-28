@@ -6,6 +6,7 @@ export interface TimelineDay1CandidateGateInput {
   hasLaterOvernightInSourceCity: boolean;
   isShoppingHotspot?: boolean;
   allowDestinationFallback?: boolean;
+  orderedIntercitySightseeing?: boolean;
   isHotspotAlreadyPlanned: (hotspotId: number) => boolean;
   resolveTimelineBucket: (hotspot: any) => string;
   isRouteMovementBucket: (bucket: string) => boolean;
@@ -42,6 +43,7 @@ export class TimelineDay1CandidateGateService {
       this.isDestinationFallback(hotspot, bucket, isRouteMovementBucket);
 
     if (
+      !input.orderedIntercitySightseeing &&
       !isManualSelection &&
       !isShoppingHotspot &&
       !isRouteMovementBucket &&
@@ -60,6 +62,7 @@ export class TimelineDay1CandidateGateService {
     }
 
     if (
+      !input.orderedIntercitySightseeing &&
       !isManualSelection &&
       !isShoppingHotspot &&
       !isRouteMovementBucket &&
@@ -78,6 +81,7 @@ export class TimelineDay1CandidateGateService {
     }
 
     if (
+      !input.orderedIntercitySightseeing &&
       !isManualSelection &&
       input.isRouteSourceTerminal &&
       input.hasLaterOvernightInSourceCity &&

@@ -418,9 +418,17 @@ if (Number(plan?.itinerary_preference) === 2) {
           .split('|')[0]
           .trim();
 
+        const sameEndpointLocalMapping = isIntercityRouteForBucket && !hasExplicitViaRoutes && (
+          (containsLocation(hotspotFromLocation, targetLocation) && containsLocation(hotspotToLocation, targetLocation)) ||
+          (containsLocation(hotspotFromLocation, nextLocation) && containsLocation(hotspotToLocation, nextLocation))
+        );
         const isRouteSpecificHotspot =
           hotspotFromLocation.toLowerCase() !== hotspotToLocation.toLowerCase() &&
-          !(isLocalDay && includesLocalCity(hotspotFromLocation) && includesLocalCity(hotspotToLocation));
+          !(isLocalDay && includesLocalCity(hotspotFromLocation) && includesLocalCity(hotspotToLocation)) &&
+          (!sameEndpointLocalMapping || this.callbacks.routeSpecificHotspotMatchesRouteChain(
+            hotspotFromLocation, hotspotToLocation, routeLegs,
+            Number(h.hotspot_allow_reverse_auto_route) === 1 && !hasExplicitViaRoutes,
+          ).matches);
 
 const isCheraiKochiLocalRoute =
   isTransportOnlyDay1 &&
@@ -789,7 +797,8 @@ const matchesDestination =
         const explicitDestinationHotspots = allHotspots
           .filter((h: any) => {
             const hotspotId = Number(h.hotspot_ID || 0);
-            if (!hotspotId) return false;
+            if (!hotspotId || excludedHotspotIds.has(hotspotId) ||
+                (allowedHotspotIds && !allowedHotspotIds.has(hotspotId))) return false;
 
             const hotspotFromLocation = String(h.hotspot_location || '');
             const hotspotToLocation = String(h.hotspot_to_location || hotspotFromLocation || '');
