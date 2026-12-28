@@ -1,4 +1,5 @@
 import { timeToSeconds } from './time.helper';
+import { INTERCITY_SOURCE_CUTOFF_SECONDS } from './timeline-intercity-phase.service';
 
 export interface TimelineDay1CutoffMasterInput {
   route: any;
@@ -7,6 +8,7 @@ export interface TimelineDay1CutoffMasterInput {
   bucket: string;
   currentTime: string;
   shouldApplySourceHotspotCutoff: boolean;
+  orderedIntercitySightseeing?: boolean;
   logHotspotCandidateEvaluation: (...args: any[]) => void;
 }
 
@@ -15,7 +17,7 @@ export class TimelineDay1CutoffMasterService {
     const hotspotId = Number(input.hotspot?.hotspot_ID || 0);
     const currentSeconds = timeToSeconds(input.currentTime);
     const cutoffHit =
-      (input.bucket === 'source' && input.shouldApplySourceHotspotCutoff && currentSeconds >= timeToSeconds('12:00:00')) ||
+      ((input.bucket === 'source' || (input.orderedIntercitySightseeing && input.bucket === 'source_fallback')) && input.shouldApplySourceHotspotCutoff && currentSeconds >= (input.orderedIntercitySightseeing ? INTERCITY_SOURCE_CUTOFF_SECONDS : timeToSeconds('12:00:00'))) ||
       (input.bucket === 'via' && currentSeconds >= timeToSeconds('19:00:00')) ||
       (input.bucket === 'destination' && currentSeconds >= timeToSeconds('21:00:00'));
 

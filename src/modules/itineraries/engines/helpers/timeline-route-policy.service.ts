@@ -18,7 +18,9 @@ export class TimelineRoutePolicyService {
     const raw = String(name ?? '').split('|')[0]?.trim() ?? '';
     if (!raw) return '';
     const beforeComma = raw.split(',')[0]?.trim() ?? '';
-    return this.normalizeCityName(beforeComma) || this.normalizeCityName(raw);
+    // Terminal aliases can resolve to another city alias (e.g. airport -> city).
+    // Normalize that result too so source and hotspot master names agree.
+    return this.normalizeCityName(this.normalizeCityName(beforeComma) || this.normalizeCityName(raw));
   }
 
   isSameCity(a: string, b: string): boolean {
