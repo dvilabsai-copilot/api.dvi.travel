@@ -33,6 +33,7 @@ import { ItineraryVehiclesEngine } from './engines/itinerary-vehicles.engine';
 import { PlanEngineService } from './engines/plan-engine.service';
 import { RouteEngineService } from './engines/route-engine.service';
 import { HotspotEngineService } from './engines/hotspot-engine.service';
+import { OnlineHotelCheckoutService } from './services/online-hotel-checkout.service';
 import { TravellersEngineService } from './engines/travellers-engine.service';
 import { VehiclesEngineService } from './engines/vehicles-engine.service';
 import { ViaRoutesEngine } from './engines/via-routes.engine';
@@ -161,6 +162,7 @@ import { TboVoucherRetryScheduler } from './services/tbo-voucher-retry.scheduler
   ],
   controllers: [WholeTripSettingsController, SmartAddController, ManualAiFitController, ItinerariesController, ItineraryHotelApprovalController, HotelBlockingController, HotelBlockingPublicController, OfflineHotelBookingController, HotelVoucherConfirmationController, SupplierVoucherController, ResAvenueTestController, ItineraryScenarioSourceController, TripAdvisorController, DailyOptimizationController, SightseeingTemplatesController, DestinationPlanningController, ItineraryApprovalController],
   providers: [
+    OnlineHotelCheckoutService,
     TripAdvisorContextService,
     TripAdvisorService,
     DailyOptimizationContextService,

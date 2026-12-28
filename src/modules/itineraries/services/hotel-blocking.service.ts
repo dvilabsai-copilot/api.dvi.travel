@@ -469,6 +469,14 @@ export class HotelBlockingService {
     const planId = Number(input.itineraryPlanId);
     const groupType = Number(input.groupType || 0);
     if (!Number.isInteger(planId) || planId <= 0) throw new BadRequestException('A valid itinerary plan is required.');
+    const checkoutRepo = (this.prisma as any).dvi_online_hotel_checkout;
+    if (checkoutRepo) {
+      const onlineCheckout = await checkoutRepo.findUnique({ where: { plan_id: planId } }).catch((error: any) => {
+        if (error?.code === 'P2021' && process.env.ONLINE_HOTEL_CHECKOUT_ENABLED !== 'true') return null;
+        throw error;
+      });
+      if (onlineCheckout) throw new BadRequestException('Online hotel checkout uses direct supplier confirmation, not a hotel hold.');
+    }
     if (!Number.isInteger(groupType) || groupType <= 0) throw new BadRequestException('A valid recommendation group is required.');
     if (!normalizeText(input.guest?.name)) throw new BadRequestException('Primary guest name is required before holding hotels.');
     if (!normalizeText(input.guest?.phone)) throw new BadRequestException('Primary guest contact number is required before holding hotels.');
