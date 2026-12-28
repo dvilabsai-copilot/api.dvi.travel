@@ -115,6 +115,81 @@ test('offline voucher From header includes the configured sender name or the leg
   }
 });
 
+test('hotel-hold release, reminder, and expiry route to intended recipients when enabled', async (t) => {
+  const settings = {
+    HOTEL_BLOCK_EMAIL_ENABLED: 'true',
+    HOTEL_HOLD_USE_INTENDED_RECIPIENTS: undefined,
+    SMTP_RECIPIENT_OVERRIDE: undefined,
+    DEMO_HOTEL_EMAIL: undefined,
+    SMTP_FROM: 'sender@example.com',
+  };
+  for (const [key, value] of Object.entries(settings)) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  const messages: nodemailer.SendMailOptions[] = [];
+  const service = new HotelBlockEmailService({
+    dvi_global_settings: { findFirst: async () => ({ cc_email_id: 'operations@example.com' }) },
+  } as any);
+  t.mock.method(service as any, 'getTransporter', () => ({
+    sendMail: async (message: nodemailer.SendMailOptions) => {
+      messages.push(message);
+      return { messageId: 'test' };
+    },
+  }));
+
+  const request = {
+    hotelName: 'Test Hotel', provider: 'OFFLINE', checkIn: '2026-11-22',
+    checkOut: '2026-11-23', roomType: 'Deluxe', roomCount: 1,
+  };
+  const input = {
+    quotationReference: 'DVI-TEST',
+    request,
+    itineraryUrl: 'https://example.com/itinerary',
+    recipients: [
+      { role: 'Agent' as const, name: 'Selected Agent', email: 'agent@example.com' },
+      { role: 'Travel Expert' as const, name: 'Assigned Expert', email: 'expert@example.com' },
+    ],
+  };
+  const release = () => service.dispatch({
+    recipient: 'hotel@example.com',
+    quotationReference: input.quotationReference,
+    request: { ...request, emailKind: 'RELEASE' },
+  });
+
+  assert.equal((await release()).testDelivery, true);
+  assert.equal(messages[0].to, 'dhisoftai@gmail.com');
+
+  process.env.HOTEL_HOLD_USE_INTENDED_RECIPIENTS = 'true';
+  const results = [
+    await release(),
+    await service.dispatchReminder({ ...input, remainingTime: '2 hours' }),
+    await service.dispatchAgentHoldExpired(input),
+  ];
+  const expected = [
+    'hotel@example.com',
+    'agent@example.com, expert@example.com',
+    'agent@example.com, expert@example.com',
+  ];
+  assert.deepEqual(results.map(({ recipient }) => recipient), expected);
+  for (const [index, message] of messages.slice(1).entries()) {
+    assert.equal(message.to, expected[index]);
+    assert.deepEqual(message.cc, ['operations@example.com']);
+    assert.doesNotMatch(String(message.text), /TEST NOTICE|DEMO NOTICE/);
+    assert.doesNotMatch(String(message.html), /TEST NOTICE|DEMO NOTICE/i);
+    assert.equal(results[index].testDelivery, false);
+  }
+
+  process.env.DEMO_HOTEL_EMAIL = 'true';
+  assert.equal((await release()).testDelivery, true);
+  assert.equal(messages.at(-1)?.to, 'dhisoftai@gmail.com');
+});
+
 test('the shared voucher setting redirects configured delivery and preserves live addressing', async (t) => {
   const previousInbox = process.env.VOUCHER_EMAIL_DEMO_RECIPIENT;
   const previousHotelDemo = process.env.DEMO_HOTEL_EMAIL;
