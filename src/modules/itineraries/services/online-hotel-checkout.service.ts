@@ -52,8 +52,8 @@ export class OnlineHotelCheckoutService {
       const routes=await this.prisma.dvi_itinerary_route_details.findMany({where:{itinerary_plan_ID:planId,deleted:0,status:1},orderBy:{itinerary_route_date:'asc'}});
       const stays=mapStayRoutes(input.stays,routes);
       await selectVerifiedStays(stays,planId,actor,
-        selection=>this.svc.previewHotelIntent(selection),
-        selection=>this.svc.selectHotelIntent(selection));
+        selection=>this.svc.previewHotelIntent(selection, true),
+        selection=>this.svc.selectHotelIntent(selection, true));
       await this.svc.saveHotelRecommendation(planId,1);
       if (!input.draftId) await this.blocking.saveGuestDetails(planId,packageGuestDetails(input.guest),{id:actor,type:'STAFF'});
       const summary=await this.summary(row,u,!input.draftId);

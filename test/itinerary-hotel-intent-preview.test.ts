@@ -1101,6 +1101,16 @@ test('TBO HOTEL intent prices each continuous-stay route from its room-night bre
   assert.deepEqual(result.selections.map((selection: any) => selection.pricePerNight), [30340.52, 31263.10]);
   assert.equal(Math.round(result.selections.reduce((sum: number, selection: any) => sum + selection.totalPrice, 0) * 100) / 100, 61603.62);
 
+  const queen = { ...tboCandidates[0], roomType: 'Executive Room,1 Queen Bed', isRefundable: true };
+  const twin = { ...queen, roomType: 'Executive Twin Room,2 Twin Beds' };
+  const exactRequest = { ...request, roomType: queen.roomType, isRefundable: true };
+  fullStayRates = [twin, { ...queen, isRefundable: false }, queen];
+  const exactPreview = await service.previewHotelIntent(exactRequest, true);
+  assert.equal(exactPreview.status, 'AVAILABLE');
+  assert.deepEqual(exactPreview.selections.map((selection: any) => selection.roomType), [queen.roomType, queen.roomType]);
+  fullStayRates = [twin, { ...queen, isRefundable: false }];
+  await assert.rejects(() => service.selectHotelIntent(exactRequest, true), /no common room type/i);
+
   const breakfastRate = {
     ...tboCandidates[0], hotelName: 'ELA Resort', rating: 3, numberOfNights: 2,
     bookingCode: '1130403!TB!test', pricePerNight: 29335.055, totalPrice: 58670.11,
@@ -1134,7 +1144,7 @@ test('TBO HOTEL intent prices each continuous-stay route from its room-night bre
   assert.deepEqual(explicitBreakfast.selections.map(selection => selection.mealPlan), ['CP', 'CP']);
   assert.deepEqual(explicitBreakfast.selections.map(selection => selection.supplierMealPlan), ['EP', 'EP']);
   assert.deepEqual(explicitBreakfast.selections.map(selection => selection.totalPrice), [32440.52, 33363.10]);
-  assert.deepEqual(requestedPlans, ['CP', 'MAP', 'CP']);
+  assert.deepEqual(requestedPlans, ['CP', 'CP', 'CP', 'MAP', 'CP']);
 });
 
 test('wrong snapshot name cannot override the persisted offline master identity', () => {

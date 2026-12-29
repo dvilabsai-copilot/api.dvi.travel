@@ -2332,7 +2332,7 @@ timingStepStartedAt =
    * meant; the current snapshot and supplier refresh determine the option and
    * price that are persisted.
    */
-  async selectHotelIntent(data: any) {
+  async selectHotelIntent(data: any, requireExactSupplierRoom = false) {
     const groupType = Number(data.groupType || 0);
     if (!Number.isInteger(groupType) || groupType < 1 || groupType > 4) {
       throw new BadRequestException('Hotel selection requires a valid target groupType between 1 and 4');
@@ -2340,7 +2340,7 @@ timingStepStartedAt =
     return this.selectionWorkflowService.withHotelSelectionLock(
       Number(data.planId),
       groupType,
-      () => this.selectHotelIntentUnlocked(data),
+      () => this.selectHotelIntentUnlocked(data, requireExactSupplierRoom),
     );
   }
 
@@ -2349,7 +2349,7 @@ timingStepStartedAt =
    * persisting anything. The selection lock still serializes preview and
    * confirm resolution for the target plan/group.
    */
-  async previewHotelIntent(data: any) {
+  async previewHotelIntent(data: any, requireExactSupplierRoom = false) {
     const groupType = Number(data.groupType || 0);
     if (!Number.isInteger(groupType) || groupType < 1 || groupType > 4) {
       throw new BadRequestException('Hotel selection requires a valid target groupType between 1 and 4');
@@ -2359,7 +2359,7 @@ timingStepStartedAt =
       groupType,
       async () => {
         try {
-          return await this.selectHotelIntentUnlocked({ ...data, previewOnly: true });
+          return await this.selectHotelIntentUnlocked({ ...data, previewOnly: true }, requireExactSupplierRoom);
         } catch (error: any) {
           const response = error?.response;
           const code = String(response?.code || error?.code || '').trim();
@@ -2719,7 +2719,7 @@ timingStepStartedAt =
     } };
   }
 
-  private async selectHotelIntentUnlocked(data: any) {
+  private async selectHotelIntentUnlocked(data: any, requireExactSupplierRoom = false) {
     const intent = String(data.selectionIntent || 'RATE_OPTION').trim().toUpperCase();
     if (!['HOTEL', 'ROOM_TYPE', 'MEAL_PLAN', 'RATE_OPTION'].includes(intent)) {
       throw new BadRequestException('selectionIntent must be HOTEL, ROOM_TYPE, MEAL_PLAN, or RATE_OPTION');
@@ -3305,6 +3305,14 @@ timingStepStartedAt =
         (!childWithoutBedRequired || hasPositiveRate(option.childWithoutBedRate, option.child_without_bed_rate));
     };
     const routeOptions = (routeId: number, routeDate: string) => candidates.filter((option: any) => {
+      // Online checkout selects a supplier room before creating the quote.
+      // Apply that identity before ranking candidates or writing any nights.
+      if (requireExactSupplierRoom && (
+        normalize(option.roomType || option.roomTypeName) !== normalize(requestedRoom) ||
+        normalizeMealPlan(option.supplierMealPlan || option.mealPlan || option.mealPlanCode) !== requestedMealPlan ||
+        (typeof data.isRefundable === 'boolean' &&
+          (option.isRefundable ?? option.IsRefundable) !== data.isRefundable)
+      )) return false;
       const routeMatches = routeIdOf(option) === routeId || (Array.isArray(option.routeIds) && option.routeIds.map(Number).includes(routeId));
       const dateMatches = !dateOf(option) || dateOf(option) === routeDate;
       const candidateGroupType = Number(option.groupType ?? option.group_type ?? 0);
