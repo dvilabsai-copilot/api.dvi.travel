@@ -102,6 +102,8 @@ const CITY_ALIAS_MAP: Record<string, string> = {
   rajahmundry: 'rajamahendravaram',
   gulbarga: 'kalaburagi',
   vizag: 'visakhapatnam',
+  arakuvalley: 'araku',
+  udipi: 'udupi',
   kutralam: 'courtallam',
   kutrallam: 'courtallam',
   coonor: 'coonoor',

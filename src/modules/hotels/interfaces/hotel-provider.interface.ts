@@ -43,6 +43,8 @@ export interface HotelSearchResult {
   hotelCode: string;
   hotelName: string;
   cityCode: string;
+  /** The property's city from the supplier master, independent of the search city code. */
+  supplierHotelCity?: string | null;
   address: string;
   latitude?: number | string | null;
   longitude?: number | string | null;

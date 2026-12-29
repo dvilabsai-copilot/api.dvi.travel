@@ -1967,7 +1967,8 @@ export class HotelRecommendationPackageService {
     const rawStatus = String((candidate as any).distanceStatus || '').trim().toUpperCase();
     const rawReference = String((candidate as any).distanceReference || (candidate as any).distanceSource || '').trim().toUpperCase();
     const reference = ['HOTSPOT', 'DESTINATION_CENTRE', 'ROUTE_DESTINATION'].includes(rawReference) ? rawReference as any : 'UNKNOWN';
-    if (Number.isFinite(rawDistance) && rawDistance > 0) {
+    if (Number.isFinite(rawDistance) && (rawDistance > 0 ||
+      (candidate.distanceKm === 0 && rawStatus === 'WITHIN_RADIUS'))) {
       return { distanceKm: rawDistance, distanceStatus: rawStatus === 'OUTSIDE_RADIUS' ? 'OUTSIDE_RADIUS' : 'WITHIN_RADIUS', distanceReference: reference };
     }
     if (rawStatus === 'OUTSIDE_RADIUS') return { distanceKm: Number.isFinite(rawDistance) ? rawDistance : null, distanceStatus: 'OUTSIDE_RADIUS', distanceReference: reference };
