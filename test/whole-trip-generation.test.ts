@@ -176,10 +176,10 @@ test('preview derives permissions server-side and rejects hidden options or impe
   let permissionChecks = 0;
   const controller = new SmartAddController({capability:() => ({enabled:true})} as any,
     {assertCanEditPlan:async () => { permissionChecks++; }} as any,
-    {enabled:async () => true,preview:async (id: number,options: object) => [id, options]} as any);
+    {enabled:async () => true,preview:async (id: number,options: object, actor: number) => [id, options, actor]} as any);
   assert.deepEqual(await controller.capability(req,4),{enabled:true,wholeTrip:true});
   assert.deepEqual(await controller.wholeTrip(req,4,{requestedId:7,flexible:false}),
-    [4,{requestedId:7,flexible:false,costs:false,admin:false}]);
+    [4,{requestedId:7,flexible:false,costs:false,admin:false},3]);
   assert.equal(permissionChecks,2);
   for (const body of [{requestedId:0},{flexible:1},{admin:true},{generation:true},{allowedDays:[1]}])
     await assert.rejects(controller.wholeTrip(req,4,body as any),/Invalid preview/);
@@ -298,4 +298,22 @@ test('same-day Edit runs deferred generation once after releasing prior hotels a
   assert.deepEqual(result.generationFallback,fallback);
   assert.deepEqual(result.itineraryReviewWarnings,['Prior warning',fallback.message]);
   assert.deepEqual(events,['clear','optimize']);
+});
+
+ test('whole trip apply rejects invalid consent and retained days before saving', async t => {
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = {...env,BASE_URL:'https://staging.dvi.travel',ITINERARY_SMART_ADD_ENABLED:'true'};
+  const req = {user:{userId:3,roleID:4}};
+  let calls = 0;
+  const controller = new SmartAddController({capability:()=>({enabled:true})} as any,
+    {assertCanEditPlan:async()=>{}} as any,
+    {enabled:async()=>true,apply:async()=>{calls++;return {state:'applied'};}} as any);
+  const body = {fingerprint:'a'.repeat(64),proposalHash:'b'.repeat(64),day:1,approvedRemovals:[]};
+  for (const invalid of [{...body,flexible:true},{...body,retainedDays:[2,2]}, {...body,approvedRemovals:[0]}, {...body,proposalHash:'bad'}])
+    await assert.rejects(controller.applyWholeTrip(req,4,invalid),/Review the latest/);
+  assert.equal(calls,0);
+  await assert.rejects(controller.applyWholeTrip({user:{...req.user,isImpersonating:true}},4,body),/Forbidden/);
+  assert.deepEqual(await controller.applyWholeTrip(req,4,body),{state:'applied'});
+  assert.equal(calls,1);
 });

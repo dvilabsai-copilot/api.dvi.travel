@@ -2,7 +2,7 @@ import { previewApprovedRouteParking, restoreApprovedRouteParking, savedRoutePar
 import { arrangementDay, arrangementEvidence, assertBatch, changesPolicy, exactPart } from './smart-arrangement';
 import { recheckStay, type Consent } from './smart-stay-options';
 import { tripDay } from './whole-trip-policy';
-import { captureSelection, persistSelection } from './hotspot-selection-evidence';
+import { captureSelection, persistSelection, type SelectionInput } from './hotspot-selection-evidence';
 import { commitmentConflict, exactAdditions, type SmartSnapshot } from './smart-add-planner';
 import { smartAddEnabled, staySmartAddEnabled } from './itinerary-approval-state';
 import { elasticSmartAddEnabled } from './elastic-draft';
@@ -196,6 +196,70 @@ export class ItineraryApprovalService {
     const enabled = kind === 'smart-add' ? smartAddEnabled()
       : kind === 'manual-fit' ? manualAiFitEnabled() : itineraryApprovalEnabled();
     if (!enabled) throw new NotFoundException();
+  }
+
+  /** Commit a freshly recalculated whole-trip proposal under the itinerary lock. */
+  async applyWholeTrip(input: { quote: string; planId: number; actor: number; fingerprint: string;
+    proposalHash: string; routeIds: number[]; planned: PlannedRebuild; day: number;
+    approvedRemovals: number[]; requestedId?: number;
+    daySummaries: { day: number; added: number[]; movedIn: number[]; movedOut: number[] }[];
+    evidence: SelectionInput }) {
+    const { quote, planId, actor, routeIds, planned } = input;
+    if (!smartAddEnabled() || !routeIds.length || new Set(routeIds).size !== routeIds.length) throw new NotFoundException();
+    return withRebuildTransactionRetry(() => this.db.$transaction(async tx => {
+      await lockItineraryForRebuild(tx, planId);
+      const state = await protectedItineraryState(tx, planId);
+      const plan = assertEditable(state);
+      if (plan.itinerary_quote_ID !== quote) throw stale('The quotation changed. Reopen Optimize Entire Trip.');
+      const allIds = state.routes.map(route => route.itinerary_route_ID);
+      if (routeIds.some(id => !allIds.includes(id))) throw stale('The itinerary days changed. Reopen the preview.');
+      const all = await readApprovedRebuildRows(tx, planId, allIds);
+      if (approvalHash([state.hash, all]) !== input.fingerprint ||
+          approvalHash([routeIds, approvedRowsEvidence(planned)]) !== input.proposalHash)
+        throw stale('The quotation or proposed route changed. Reopen the preview.');
+      const before = selectRebuildRows(all, routeIds, true);
+      const outside = approvalHash(selectRebuildRows(all, routeIds, false));
+      const active = (rows: { timeline: { item_type?: number | null; status?: number | null;
+        deleted?: number | null; hotspot_ID?: number | null }[] }) => rows.timeline.filter(row =>
+        row.item_type === 4 && row.status === 1 && row.deleted === 0 && row.hotspot_ID).map(row => Number(row.hotspot_ID));
+      const remaining = active(planned);
+      const outsideIds = active(selectRebuildRows(all, routeIds, false));
+      const missing = active(before).filter(id => !remaining.includes(id) && !outsideIds.includes(id));
+      const removals = [...new Set(missing)].sort((a,b) => a-b);
+      if (approvalHash(removals) !== approvalHash([...input.approvedRemovals].sort((a,b) => a-b)))
+        throw stale('The removed visits changed. Review the proposed route again.');
+      if (input.requestedId && !remaining.includes(input.requestedId) && !active(all).includes(input.requestedId))
+        throw stale('The requested hotspot is missing from the proposed route.');
+      const rebuildScope = 'whole-trip-rebuild:' + planId;
+      await this.restrictions.assertPersistedPlan(planId, rebuildScope, tx);
+      const priorSelection = await captureSelection(tx, planId, true);
+      const { saved, expectedEntries } = await this.engine.rebuildApprovedHotspots(tx, planId, routeIds, planned);
+      if (approvalHash(approvedRowsEvidence(saved)) !== approvalHash(approvedRowsEvidence({ ...planned, entries: expectedEntries })))
+        throw stale('The saved itinerary differs from the proposed route. The save was rolled back.');
+      await this.restrictions.assertPersistedPlan(planId, rebuildScope, tx);
+      const afterState = await protectedItineraryState(tx, planId);
+      if (afterState.hash !== state.hash) throw stale('Protected quote selections or pricing changed during the rebuild.');
+      if (!await persistSelection(tx, planId, priorSelection, {
+        ...input.evidence, regeneratedDays: input.daySummaries.map(day => day.day),
+      }, input.daySummaries.map(day => day.day)))
+        throw stale('Unable to record the chosen route and its hotspot decisions.');
+      const afterAll = await readApprovedRebuildRows(tx, planId, allIds);
+      if (approvalHash(selectRebuildRows(afterAll, routeIds, false)) !== outside)
+        throw stale('A day outside the proposal changed. The save was rolled back.');
+      const parkingPrices = await syncApprovedRouteParking(tx, planId, routeIds);
+      const protectedHash = parkingPrices.days.length || parkingPrices.vendors.length
+        ? (await protectedItineraryState(tx, planId)).hash : afterState.hash;
+      const revision = await tx.dvi_destination_planning_runs.create({ data: {
+        kind: operation.applied, scope: quote, actor_id: actor, context_hash: input.proposalHash,
+        request: destinationJson({ planId, wholeTrip: true, day: input.day, requestedId: input.requestedId,
+          approvedRemovals: removals, fingerprint: input.fingerprint }),
+        snapshot: destinationJson({ before, after: saved, afterHash: approvalHash(afterAll),
+          protectedHash, routeIds, parkingPrices }),
+        result: destinationJson({ state: 'applied', source: 'whole-trip', routeIds,
+          days: input.daySummaries, apiRequests: 0 }),
+      } });
+      return { state: 'applied' as const, id: revision.id, routeIds };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000, maxWait: 10000 }));
   }
 
   confirmElastic(...args: Parameters<typeof confirmElasticReview> extends [unknown, unknown, ...infer Rest] ? Rest : never) {

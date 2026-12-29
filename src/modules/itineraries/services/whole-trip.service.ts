@@ -1,13 +1,13 @@
 import { skippedDecision } from './sightseeing-skip-evidence';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service';
-import { planApprovedHotspotRebuild, readApprovedRebuildRows, type ApprovedDay, type PlannedRebuild } from '../engines/helpers/approved-hotspot-rebuild';
+import { approvedRowsEvidence, planApprovedHotspotRebuild, readApprovedRebuildRows, type ApprovedDay, type PlannedRebuild } from '../engines/helpers/approved-hotspot-rebuild';
 import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mode';
 import { DailyOptimizationContextService } from './daily-optimization-context';
 import { arrivalPolicy, loadDailyRoadContext } from './daily-optimization-scheduler';
 import { DestinationIntelligenceService } from './destination-intelligence.service';
 import { approvalHash, approvalSmartAddEnabled, protectedItineraryState, itineraryApprovalBaseline, staySmartAddEnabled } from './itinerary-approval-state';
-import { assertApprovalEndpoints, assertEditable, previewRows } from './itinerary-approval.service';
+import { assertApprovalEndpoints, assertEditable, ItineraryApprovalService, markNewManualVisits, previewRows } from './itinerary-approval.service';
 import { savedRouteStops } from './learn-route-map';
 import { validateMappedFit } from './mapped-sightseeing-fit';
 import { TripAdvisorContextService } from './trip-advisor-context';
@@ -20,7 +20,7 @@ import { loadSettings, type TripSettings } from './whole-trip-settings';
 import { protectedSelectionDays, type SelectionInput } from './hotspot-selection-evidence';
 
 type Options = { costs: boolean; admin?: boolean; requestedId?: number; flexible?: boolean;
-  generation?: boolean; allowedDays?: number[]; lockedByDay?: Record<number,number[]> };
+  retainedDays?: number[]; generation?: boolean; allowedDays?: number[]; lockedByDay?: Record<number,number[]> };
 type Summary = ReturnType<typeof previewRows>[number];
 const visible = ({entry, parking, ...rest}: Summary, costs: boolean) => costs ? { ...rest, entry, parking } : rest;
 type Winner = ApprovedDay & { roads: RoutedLeg[]; status: string; meal?: FlexibleMealDay['meal'] };
@@ -139,29 +139,55 @@ export function protectPairs(inputs: WholeTripInput[], trials: FlexibleMealDay[]
 }
 
 function conditionalLunch(summary: Summary, meal: NonNullable<Winner['meal']>) {
-  const i = summary.timeline.findIndex(r => r.kind === 'Break' && r.name === 'Waiting' && r.start <= meal.start && r.end >= meal.end);
-  if (i < 0) throw new ConflictException('The conditional lunch is missing from the timeline.');
-  const row = summary.timeline[i];
-  summary.timeline.splice(i,1,...[
-    {...row,end:meal.start}, {...row,start:meal.start,end:meal.end,name:'Lunch Break at ' + meal.stop + ' (confirm availability)'},
-    {...row,start:meal.end},
-  ].filter(r => r.start < r.end));
+  const row = summary.timeline.find(r => r.kind === 'Break' && /lunch/i.test(r.name) && Math.round(r.start * 60) === Math.round(meal.start * 60) && Math.round(r.end * 60) === Math.round(meal.end * 60));
+    if (!row) {
+    throw new ConflictException('The full conditional lunch is missing from the persistable timeline.');
+  }
+  row.name = 'Lunch Break at ' + meal.stop + ' (confirm availability)';
 }
 
 @Injectable()
 export class WholeTripService {
-  constructor(private readonly db: PrismaService) {}
+  constructor(private readonly db: PrismaService, private readonly approval?: ItineraryApprovalService) {}
 
   async enabled() {
     return approvalSmartAddEnabled() && (await loadSettings(this.db)).settings.showPreview;
   }
 
-  async preview(planId: number, opts: Options) {
+  async preview(planId: number, opts: Options, actor = 0) {
     if (!await this.enabled()) throw new NotFoundException();
-    const {preview} = await this.calculate(planId,{...opts,generation:false},0);
+    const {preview} = await this.calculate(planId,{...opts,generation:false},actor);
     if (preview.fingerprint !== await itineraryApprovalBaseline(this.db,planId))
       throw new ConflictException('The quote changed during planning. Refresh the itinerary.');
     return preview;
+  }
+
+  async apply(planId: number, opts: Options & { day: number; fingerprint: string;
+    proposalHash: string; approvedRemovals: number[]; confirmedFlexible?: boolean }, actor: number) {
+    if (!await this.enabled()) throw new NotFoundException();
+    if (opts.flexible && opts.confirmedFlexible !== true) throw new BadRequestException('Confirm revised departure and lunch availability.');
+    if (!this.approval) throw new ConflictException('Route approval is unavailable.');
+    const { preview, planned, routeIds, evidence } = await this.calculate(planId,
+      { costs: opts.costs, admin: opts.admin, requestedId: opts.requestedId, flexible: opts.flexible, retainedDays: opts.retainedDays, generation: false }, actor);
+    if (preview.fingerprint !== opts.fingerprint || preview.proposalHash !== opts.proposalHash)
+      throw new ConflictException('The route changed. Reopen Optimize Entire Trip.');
+    const selected = preview.days.find(day => day.day === opts.day);
+    const eligible = (day: { status: string }) => day.status === 'verified' || (opts.flexible && day.status === 'provisional');
+    if (preview.days.some(day => opts.retainedDays?.includes(day.day) && day.after))
+      throw new ConflictException('A retained route cannot be overwritten.');
+    if (!preview.canReview || !selected?.after || !eligible(selected) ||
+        preview.days.some(day => day.after && !eligible(day)))
+      throw new ConflictException('Only a fully verified proposed route can be saved.');
+    if (opts.requestedId && !preview.days.some(day => day.added.includes(opts.requestedId!) ||
+        day.movedIn.includes(opts.requestedId!)))
+      throw new ConflictException('The selected hotspot could not be added to the proposed route.');
+    return this.approval.applyWholeTrip({
+      quote: preview.quote, planId, actor, day: opts.day, fingerprint: opts.fingerprint,
+      proposalHash: opts.proposalHash, routeIds, planned, evidence, approvedRemovals: opts.approvedRemovals,
+      requestedId: opts.requestedId,
+      daySummaries: preview.days.filter(day => day.after).map(({day,added,movedIn,movedOut}) =>
+        ({day,added,movedIn,movedOut})),
+    });
   }
 
   // Neither adapter writes. Only the existing explicit save transaction can persist planned rows.
@@ -185,6 +211,9 @@ export class WholeTripService {
     if (!scope.days.size || trip.planId !== planId) throw new ConflictException('The route changed. Refresh the quotation.');
     if (opts.flexible && (!rules.settings.flexibleLunch || opts.generation))
       throw new BadRequestException('Flexible lunch is available only as a conditional preview when enabled.');
+    const retained = new Set(opts.retainedDays ?? []);
+    if ([...retained].some(n => !trip.context.travelDays.some(d => d.day === n)))
+      throw new BadRequestException('A retained day is no longer in this itinerary.');
     const inputs: WholeTripInput[] = [];
     const routeOnly: boolean[] = [];
     const excluded = new Set(state.routes.filter(r => r.status && !r.deleted)
@@ -242,7 +271,7 @@ export class WholeTripService {
         }
         return true;
       });
-      inputs.push({context,lockedIds,protectedReason:reason,maxKm:rules.maxKm,importance,preferenceBonus,preferredTime});
+      inputs.push({context,lockedIds,protectedReason:retained.has(day.day) ? 'Current route selected.' : reason,maxKm:rules.maxKm,importance,preferenceBonus,preferredTime});
     }
 
     const trials: FlexibleMealDay[] = opts.flexible ? optimizeFlexibleMeals(inputs,opts,rules.settings) : optimizeWholeTrip(inputs,opts);
@@ -254,14 +283,20 @@ export class WholeTripService {
       catch (err) { if (!(err instanceof ConflictException)) throw err; trial.reason = err.message; }
     }
     protectPairs(inputs,trials,winners);
+    if ([...winners.values()].some(w => retained.has(w.day.day)))
+      throw new ConflictException('A retained route cannot be overwritten.');
 
     checkTime();
     const routeIds = [...winners.values()].map(w => w.day.routeId);
-    const planned: PlannedRebuild = routeIds.length ? await planApprovedHotspotRebuild(this.db,plan,actor,[...winners.values()],{
+    const planned: PlannedRebuild = routeIds.length ? await planApprovedHotspotRebuild(this.db,plan,actor,[...winners.values()].map(winner => winner.meal ? {
+      ...winner, day: {...winner.day, lunch: true},
+      proposed: {...winner.proposed, lunch: { ...winner.proposed.lunch, start: winner.meal.start, end: winner.meal.end }},
+    } : winner),{
       timeline:all.timeline.filter(r => routeIds.includes(r.itinerary_route_ID)),
       entries:all.entries.filter(r => routeIds.includes(r.itinerary_route_id)),
       parking:all.parking.filter(r => routeIds.includes(r.itinerary_route_ID)),
     }) : {timeline:[],entries:[],parking:[]};
+    if (opts.requestedId && !opts.generation) markNewManualVisits(planned,all,[opts.requestedId]);
 
     const names = new Map(inputs.flatMap(({context}) => context.day.candidates.map(c => [c.id,c.name] as const)));
     const evidence: SelectionInput = {source:'whole-trip',version:'3',actor,days:[]};
@@ -324,6 +359,9 @@ export class WholeTripService {
     }
     if (opts.requestedId && !days.some(d => d.added.includes(opts.requestedId!)))
       warnings.push('The requested stop could not be added while preserving the existing commitments.');
-    return {preview:{quote,fingerprint,canReview:false,warnings,days},evidence,planned,routeIds};
+    const proposalHash = approvalHash([routeIds,approvedRowsEvidence(planned)]);
+    return {preview:{quote,fingerprint,proposalHash,canReview:routeIds.length > 0 &&
+      days.every(day => !day.after || day.status === 'verified' || (opts.flexible && day.status === 'provisional')),warnings,days},
+      evidence,planned,routeIds};
   }
 }

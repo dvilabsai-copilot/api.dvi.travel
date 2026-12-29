@@ -18,6 +18,7 @@ import { parseElasticRecommendation } from './services/elastic-recommend';
 
 type Request = { user?: ItineraryViewer & { userId?: number; isImpersonating?: boolean } };
 const id = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
+const validRetainedDays = (value: unknown) => value === undefined || (Array.isArray(value) && value.length <= 366 && value.every(id) && new Set(value).size === value.length);
 const only = (body: object, keys: string[]) => body && typeof body === 'object' && !Array.isArray(body) &&
   Object.keys(body).every(k => keys.includes(k));
 const roles: number[] = [SystemRole.ADMIN, SystemRole.STAFF, SystemRole.TRAVEL_EXPERT, SystemRole.ACCOUNTS,
@@ -201,13 +202,36 @@ export class SmartAddController {
   @Post('whole-trip/preview')
   @Header('Cache-Control', 'private, no-store')
   async wholeTrip(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
-    @Body() body: { requestedId?: number; flexible?: boolean }) {
+    @Body() body: { requestedId?: number; flexible?: boolean; retainedDays?: number[] }) {
     if (!approvalSmartAddEnabled()) throw new NotFoundException();
     const scope = await this.scope(req, plan);
     if (!this.trips || !await this.trips.enabled()) throw new NotFoundException();
-    if (!only(body, ['requestedId', 'flexible']) || (body.requestedId !== undefined && !id(body.requestedId)) ||
-        (body.flexible !== undefined && typeof body.flexible !== 'boolean')) throw new BadRequestException('Invalid preview options.');
-    return this.trips.preview(plan, { ...body, costs: scope.costs, admin: getRoleId(req.user) === SystemRole.ADMIN });
+    if (!only(body, ['requestedId', 'flexible', 'retainedDays']) || (body.requestedId !== undefined && !id(body.requestedId)) ||
+        (body.flexible !== undefined && typeof body.flexible !== 'boolean') || !validRetainedDays(body.retainedDays)) throw new BadRequestException('Invalid preview options.');
+    return this.trips.preview(plan, { ...body, costs: scope.costs, admin: getRoleId(req.user) === SystemRole.ADMIN }, scope.actor);
+  }
+
+  @Post('whole-trip/apply')
+  @Header('Cache-Control', 'private, no-store')
+  async applyWholeTrip(@Req() req: Request, @Param('planId', ParseIntPipe) plan: number,
+    @Body() body: { fingerprint: string; proposalHash: string; day: number;
+      requestedId?: number; approvedRemovals: number[]; flexible?: boolean; confirmedFlexible?: boolean; retainedDays?: number[] }) {
+    if (!approvalSmartAddEnabled()) throw new NotFoundException();
+    const scope = await this.scope(req, plan);
+    if (!this.trips || !await this.trips.enabled()) throw new NotFoundException();
+    const hash = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+    if (!only(body, ['fingerprint','proposalHash','day','requestedId','approvedRemovals','flexible','confirmedFlexible','retainedDays']) ||
+        !hash(body.fingerprint) || !hash(body.proposalHash) || !id(body.day) || !validRetainedDays(body.retainedDays) ||
+        (body.flexible !== undefined && typeof body.flexible !== 'boolean') ||
+        (body.confirmedFlexible !== undefined && typeof body.confirmedFlexible !== 'boolean') ||
+        (!!body.flexible !== !!body.confirmedFlexible) ||
+        (body.requestedId !== undefined && !id(body.requestedId)) ||
+        !Array.isArray(body.approvedRemovals) || body.approvedRemovals.length > 100 ||
+        body.approvedRemovals.some(value => !id(value)) ||
+        new Set(body.approvedRemovals).size !== body.approvedRemovals.length)
+      throw new BadRequestException('Review the latest proposed route and removals before saving.');
+    return this.trips.apply(plan, { ...body, costs: scope.costs,
+      admin: getRoleId(req.user) === SystemRole.ADMIN }, scope.actor);
   }
 
   @Post('routes/:routeId/smart-add/suggestions')
