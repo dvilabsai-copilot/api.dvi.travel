@@ -18,7 +18,7 @@ test('unmapped or blank destinations never use the unfiltered hotel catalog', as
     dvi_hotel_room_price_book: { findMany: async () => [keralaHotel] },
   } as unknown as PrismaService);
 
-  for (const destination of [kukke, null, '  ']) {
+  for (const destination of [kukke, 'Airport', null, '  ']) {
     assert.deepEqual(await pricing.getHotelsByCategory(1, destination, stayDate), []);
     assert.equal(await pricing.pickHotelByCategory(1, destination), null);
   }
@@ -37,4 +37,43 @@ test('mapped cities still return dated local hotels', async () => {
 
   assert.deepEqual(await pricing.getHotelsByCategory(1, 'Ooty', stayDate), [ootyHotel]);
   assert.deepEqual(await pricing.pickHotelByCategory(1, 'Ooty', stayDate), ootyHotel);
+});
+
+test('an overnight without local inventory is not assigned a hotel in another city', async () => {
+  const tirupatiHotel = { hotel_id: 45077, hotel_city: '266', hotel_state: '2' };
+  const parakulaHotel = { hotel_id: 501, hotel_city: '16595' };
+  const pricing = new HotelPricingService({
+    dvi_cities: { findMany: async () => [
+      { id: 96004, name: 'Araku', state_id: 2 },
+      { id: 16595, name: 'Parakula', state_id: 1117 },
+    ] },
+    dvi_hotel: { findMany: async ({ where }: { where: { hotel_state?: string; hotel_city?: string } }) => {
+      if (where.hotel_state === '2') return [tirupatiHotel];
+      return where.hotel_city === parakulaHotel.hotel_city ? [parakulaHotel] : [];
+    } },
+    dvi_hotel_room_price_book: { findMany: async () => [tirupatiHotel, parakulaHotel] },
+  } as unknown as PrismaService);
+
+  assert.deepEqual(await pricing.getHotelsByCategory(3, 'Araku', stayDate), []);
+  assert.equal(await pricing.pickHotelByCategory(3, 'Araku', stayDate), null);
+});
+
+test('the itinerary can use a qualified destination and alternate local categories with rates', async () => {
+  const hotels = [
+    { hotel_id: 511, hotel_city: '96004' },
+    { hotel_id: 512, hotel_city: '96005' },
+    { hotel_id: 513, hotel_city: '96005' },
+  ];
+  const pricing = new HotelPricingService({
+    dvi_cities: { findMany: async () => [
+      { id: 96005, name: 'Araku Valley' },
+      { id: 96004, name: 'Araku' },
+    ] },
+    dvi_hotel: { findMany: async ({ where }: { where: { hotel_category?: number; hotel_city?: string } }) =>
+      where.hotel_category === undefined ? hotels.filter((hotel) => hotel.hotel_city === where.hotel_city) : [] },
+    dvi_hotel_room_price_book: { findMany: async () => hotels.slice(0, 2) },
+  } as unknown as PrismaService);
+
+  assert.deepEqual(await pricing.getHotelsByCategory(3, 'Araku', stayDate), hotels.slice(0, 2));
+  assert.deepEqual(await pricing.getHotelsByCategory(3, 'Araku', stayDate, 1), hotels.slice(0, 1));
 });
