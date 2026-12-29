@@ -13,6 +13,12 @@ import {
 import { resolveVehicleOriginCoordinates } from '../itineraries/utils/vehicle-origin-coordinates.util';
 import { buildPermitLocationChain } from '../itineraries/engines/route-engine.service';
 import { vehicleAmounts } from '../itineraries/engines/helpers/approved-route-parking';
+import {
+  DEFAULT_SERVICE_MARGIN_CONFIG,
+  validateServiceMarginConfig,
+  type ServiceMarginConfig,
+} from '../settings/global-settings/service-margin-config';
+import { priceSavedVehicleUpgrade } from './vehicle-upgrade-margin';
 import type { DraftVehicleQuoteDto } from './dto/eligible-vehicle-types.dto';
 
 const money = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
@@ -79,6 +85,8 @@ export interface UpgradePriceRow {
     gst: number;
     vendorMargin: number;
     vendorMarginGst: number;
+    dviMargin?: number;
+    dviMarginGst?: number;
   };
 }
 
@@ -151,6 +159,7 @@ export class VehicleUpgradePricingService {
     origin: string,
     routes: Array<{ itinerary_route_ID: number; itinerary_route_date: Date | null; location_name: string | null; next_visiting_location: string | null }>,
     previewContext?: PermitPreviewContext,
+    permitByRoute?: Map<number, number>,
   ): Promise<number> {
     const code = String(registration || '').slice(0, 2).toUpperCase();
     if (!code) return 0;
@@ -211,6 +220,9 @@ export class VehicleUpgradePricingService {
         const amount = numberOf(permit?.permit_cost);
         if (amount > 0) {
           total += amount;
+          if (permitByRoute) {
+            permitByRoute.set(index, (permitByRoute.get(index) ?? 0) + amount);
+          }
           alreadyCharged.set(key, date);
         }
       }
@@ -237,6 +249,7 @@ export class VehicleUpgradePricingService {
     previewContext?: PermitPreviewContext,
     draftQuote = false,
     explicitMode?: Pick<VehicleCalculationContext,'transport_trip_type'|'transport_local_package_hours'|'transport_local_package_km'>,
+    marginConfig?: ServiceMarginConfig,
   ): Promise<Pick<UpgradePriceRow, 'unitPrice' | 'price' | 'breakdown'> | null> {
     // Keep branch-specific vehicle origin data isolated between candidates.
     const cache = sharedCache
@@ -457,23 +470,32 @@ if (process.env.DEBUG_VEHICLE_UPGRADE_PRICES === '1') {
   return null;
 }
     const outstationExtraKm = outstation.length ? Math.max(0, Math.ceil(outstationKm - numberOf(limit?.kms_limit) * outstation.length)) : 0;
-    const extraKm = localExtra + money(outstationExtraKm * numberOf(vehicle.extra_km_charge));
+    const outstationExtraCharge = money(outstationExtraKm * numberOf(vehicle.extra_km_charge));
+    const extraKm = localExtra + outstationExtraCharge;
+    const permitByRoute = new Map<number, number>();
     const permit = await this.previewPermits(
       planId, mapping.vendor_id, vehicle.vendor_branch_id, mapping.vendor_vehicle_type_ID,
-      vehicle.registration_number, originData.origin, routes, previewContext,
+      vehicle.registration_number, originData.origin, routes, previewContext, permitByRoute,
     );
 
     const base = rental + toll + parking + driver + permit + extraKm + earlyLateCharges;
-    const {
-      vehicle_gst_amount: gst, vendor_margin_amount: vendorMargin,
-      vendor_margin_gst_amount: vendorMarginGst, vehicle_grand_total: unitPrice,
-    } = vehicleAmounts(base, {
+    const rates = {
       vehicle_gst_type: branch.vendor_branch_gst_type,
       vehicle_gst_percentage: branch.vendor_branch_gst,
       vendor_margin_percentage: vendor.vendor_margin,
       vendor_margin_gst_type: vendor.vendor_margin_gst_type,
       vendor_margin_gst_percentage: vendor.vendor_margin_gst_percentage,
-    });
+    };
+    // Saved upgrade quotes must use the same service-date margins as the rebuild.
+    // Keep the independent unsaved draft-estimate workflow unchanged.
+    const withDviMargin = marginConfig
+      ? priceSavedVehicleUpgrade(base, rates, marginConfig, routes, days,
+          permitByRoute, outstationExtraCharge, numberOf(limit?.kms_limit))
+      : null;
+    const {
+      vehicle_gst_amount: gst, vendor_margin_amount: vendorMargin,
+      vendor_margin_gst_amount: vendorMarginGst, vehicle_grand_total: unitPrice,
+    } = withDviMargin ?? vehicleAmounts(base, rates);
     if (!(unitPrice > 0) || !Number.isFinite(unitPrice)) return null;
 
     return {
@@ -483,6 +505,10 @@ if (process.env.DEBUG_VEHICLE_UPGRADE_PRICES === '1') {
         rental: money(rental), toll: money(toll), parking: money(parking),
         driver: money(driver), permit, extraKm: money(extraKm),
         earlyLateCharges: money(earlyLateCharges), gst, vendorMargin, vendorMarginGst,
+        ...(withDviMargin ? {
+          dviMargin: withDviMargin.dviMarginAmount,
+          dviMarginGst: withDviMargin.dviMarginGstAmount,
+        } : {}),
       },
     };
   }
@@ -605,6 +631,15 @@ if (process.env.DEBUG_VEHICLE_UPGRADE_PRICES === '1') {
       where: { itinerary_plan_ID: planId }, select: { itinerary_plan_ID: true, transport_trip_type:true, transport_local_package_hours:true, transport_local_package_km:true },
     });
     if (!plan) throw new NotFoundException('Itinerary not found');
+    // Read the same policy once per preview, for both current and alternative vehicles.
+    const marginSettings = await this.prisma.dvi_global_settings.findFirst({
+      where: { deleted: 0 },
+      orderBy: { global_settings_ID: 'asc' },
+      select: { dvi_service_margin_config: true },
+    });
+    const marginConfig = marginSettings?.dvi_service_margin_config == null
+      ? DEFAULT_SERVICE_MARGIN_CONFIG
+      : validateServiceMarginConfig(marginSettings.dvi_service_margin_config);
     const explicitMode: Pick<VehicleCalculationContext,'transport_trip_type'|'transport_local_package_hours'|'transport_local_package_km'> = {
       transport_trip_type: plan.transport_trip_type === 'local' || plan.transport_trip_type === 'transfer' ? plan.transport_trip_type : 'outstation',
       transport_local_package_hours: plan.transport_local_package_hours,
@@ -744,20 +779,22 @@ const routes = await this.prisma.dvi_itinerary_route_details.findMany({
 let parityValidated = false;
 let recalculatedPrice: number | null = null;
 let parityError: string | null = null;
+let recalculatedBreakdown: UpgradePriceRow['breakdown'];
 
 if (selectedMapping && selectedVehicle && selectedVendor && selectedBranch) {
   try {
     const check = await this.quoteVehicle(
       planId, currentVehicleTypeId, vehicleCount,
       selectedMapping, selectedVehicle, selectedVendor, selectedBranch, routes,
-      sharedCache, permitContext, false, explicitMode,
+      sharedCache, permitContext, false, explicitMode, marginConfig,
     );
 
     recalculatedPrice = check?.price ?? null;
+    recalculatedBreakdown = check?.breakdown;
 
     parityValidated = Boolean(
       recalculatedPrice !== null &&
-      Math.abs(toPaise(recalculatedPrice) - toPaise(currentTotal)) <= 1
+      Number.isSafeInteger(vehicleCount) && vehicleCount > 0 && Math.abs(toPaise(recalculatedPrice) - toPaise(currentTotal)) <= vehicleCount
     );
   } catch (error) {
     parityError =
@@ -779,6 +816,7 @@ if (process.env.NODE_ENV !== "production") {
         : money(recalculatedPrice - currentTotal),
     parityValidated,
     parityError,
+    recalculatedBreakdown,
   });
 }
 
@@ -1351,7 +1389,7 @@ for (const vehicle of rebuildableVehicles) {
           const quote = await this.quoteVehicle(
             planId, candidate.typeId, vehicleCount,
             candidate.mapping, candidate.vehicle, candidate.vendor,
-            candidate.branch, routes, sharedCache, permitContext, false, explicitMode,
+            candidate.branch, routes, sharedCache, permitContext, false, explicitMode, marginConfig,
           );
           if (!quote || quote.price === null || !Number.isFinite(quote.price)) {
             diagnostic.rejectedQuotes++;
