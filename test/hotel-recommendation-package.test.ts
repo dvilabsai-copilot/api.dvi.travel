@@ -1056,7 +1056,7 @@ test('only a fresh, compatible VSR quote for every room and night outranks offli
   }
 });
 
-test('split recommendations check the actual hotel location against the requested stay', async () => {
+test('split recommendations keep nearby hotels and exclude properties with conflicting or missing location evidence', async () => {
   const details = Object.assign(Object.create(ItineraryHotelDetailsTboService.prototype), {
     prisma: { dvi_stored_locations: { findMany: async () => [{
       location_ID: 44n, destination_location_city: 'Udupi',
@@ -1066,16 +1066,72 @@ test('split recommendations check the actual hotel location against the requeste
   const local = { provider: 'tbo', tboRoomBatches: [], supplierHotelCity: 'Udipi', latitude: '13.35', longitude: '74.76' };
   const otherCity = { ...local, supplierHotelCity: 'Gulbarga', latitude: '17.32', longitude: '76.82' };
   const otherCityWithoutCoordinates = { ...otherCity, latitude: '', longitude: '' };
+  const localWithoutCoordinates = { ...local, latitude: '', longitude: '' };
+  const unknown = { ...otherCityWithoutCoordinates, supplierHotelCity: '' };
   const offline = { provider: 'offline' };
-  const hotels = new Map([[10, [local, otherCity, otherCityWithoutCoordinates, offline]]]);
-  const result = await details.withSplitVsrRecommendationDistances(hotels, [
+  const hotels = new Map([[10, [local, otherCity, otherCityWithoutCoordinates, localWithoutCoordinates, unknown, offline]]]);
+  const result = await details.withVerifiedTboDestinations(hotels, [
     { itinerary_route_ID: 10, location_id: 44n, next_visiting_location: 'Udupi, Karnataka, India' },
-  ]);
-  const [nearby, farAway, differentCity, offlineRate] = result.get(10);
+  ], 15);
+  const [nearby, sameCity, offlineRate] = result.get(10);
+  assert.equal(result.get(10).length, 3);
   assert.ok(nearby.distanceKm < 15);
-  assert.ok(farAway.distanceKm > 15);
-  assert.equal(differentCity.distanceStatus, 'OUTSIDE_RADIUS');
+  assert.equal(sameCity, localWithoutCoordinates);
   assert.equal(offlineRate, offline);
+});
+
+test('ordinary TBO rates use the property master and route even when the supplier city code matches', async () => {
+  const master = (code: string, city_name: string, hotel_latitude: string, hotel_longitude: string) => ({
+    tbo_hotel_code: code, city_name, hotel_latitude, hotel_longitude, status: 1,
+  });
+  const routeLocation = (location_ID: bigint, destination_location_city: string,
+    destination_location_lattitude: string, destination_location_longitude: string) => ({
+    location_ID, destination_location_city, destination_location_lattitude, destination_location_longitude,
+  });
+  const details = Object.assign(Object.create(ItineraryHotelDetailsTboService.prototype), {
+    prisma: {
+      tbo_hotel_master: { findMany: async () => [
+        master('1532480', 'Hornadu (Horanadu)', '13.27289', '75.34104'),
+        master('1514500', 'Ferokh', '11.18', '75.84'),
+        master('1868596', 'Araku Valley', '18.3393', '82.87658'),
+        master('ARAKU-CENTRE', 'Araku Valley', '18.324218', '82.880173'),
+      ] },
+      dvi_hotel: { findMany: async () => [] },
+      dvi_stored_locations: { findMany: async () => [
+        routeLocation(10n, 'Kanyakumari', '8.0843512', '77.5495019'),
+        routeLocation(11n, 'Kattappana', '9.75', '77.11'),
+        routeLocation(12n, 'Araku Valley', '18.324218', '82.880173'),
+      ] },
+    },
+  });
+  const rate = (hotelName: string, hotelCode: string, cityCode: string) =>
+    option(hotelName, 4000, 'CP', { hotelCode, cityCode });
+  const cases = [
+    { itinerary_route_ID: 1, location_id: 10n, next_visiting_location: 'Kanyakumari' },
+    { itinerary_route_ID: 2, location_id: 11n, next_visiting_location: 'Kattappana' },
+    { itinerary_route_ID: 3, location_id: 12n, next_visiting_location: 'Araku' },
+    { itinerary_route_ID: 4, location_id: 12n, next_visiting_location: 'Kanyakumari' },
+  ];
+  const offers = await details.enrichHotelCategoryMetadata(new Map([
+    [1, [rate('Sri Devi Comforts', '1532480', '123084')]],
+    [2, [rate('Hotel Calicut Gate', '1514500', '122978')]],
+    [3, [rate('Ushodaya Resorts', '1868596', '361147'), rate('Araku Centre', 'ARAKU-CENTRE', '361147')]],
+    [4, [rate('Ushodaya Resorts', '1868596', '361147')]],
+  ]));
+  const verified = await details.withVerifiedTboDestinations(offers, cases, 15);
+  assert.deepEqual(verified.get(1), []);
+  assert.deepEqual(verified.get(2), []);
+  assert.deepEqual(verified.get(4), []);
+  assert.equal(verified.get(3)[0].hotelName, 'Ushodaya Resorts');
+  assert.ok(verified.get(3)[0].distanceKm < 2);
+  assert.equal(verified.get(3)[1].distanceKm, 0);
+  const strictRecommendation = service().generate({
+    routes: oneRoute('Araku').map(route => ({ ...route, itinerary_route_ID: 3 })),
+    hotelsByRoute: new Map([[3, [verified.get(3)[1]]]]),
+    noOfNights: 1,
+    preferredMealPlanCode: 'CP', preferredCategories: [3], requireKnownDistance: true,
+  });
+  assert.equal(strictRecommendation[0].hotels[0]?.hotelName, 'Araku Centre');
 });
 
 test('VSR complete fare remains live when occupancy supplements are requested', () => {

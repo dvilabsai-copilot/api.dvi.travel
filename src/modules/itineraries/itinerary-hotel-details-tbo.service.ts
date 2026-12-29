@@ -26,6 +26,8 @@ import {
   ItineraryHotelRoomDto,
 } from './itinerary-hotel-details.service';
 import { haversineKm } from './utils/distance-utils';
+import { normalizeCityName } from './utils/city-normalization.util';
+import { tripPoint } from './services/trip-advisor-road';
 import { isHouseboatCategory, normalizeHotelCategory, normalizeHotelStarRating } from './utils/hotel-category.util';
 import { getHouseboatCityRouteIds, loadHouseboatCities, sameHouseboatPreference } from './utils/houseboat-city-policy.util';
 import {
@@ -1501,10 +1503,12 @@ if (hotelMasterId) {
               hotelCategoryId: categoryId,
               hotelCategoryName: category?.name || null,
               hotelCategoryCode: category?.code || null,
-              ...(Array.isArray(row.tboRoomBatches) && tbo ? {
+              ...(tbo?.status === 1 ? {
                 supplierHotelCity: tbo.city_name,
-                latitude: tbo.hotel_latitude || row.latitude,
-                longitude: tbo.hotel_longitude || row.longitude,
+                ...(tripPoint(tbo.hotel_latitude, tbo.hotel_longitude) ? {
+                  latitude: tbo.hotel_latitude,
+                  longitude: tbo.hotel_longitude,
+                } : {}),
               } : {}),
               isHouseboat,
               category: isHouseboat ? 'Houseboat' : row.category,
@@ -1514,43 +1518,56 @@ if (hotelMasterId) {
     ]));
   }
 
-  private async withSplitVsrRecommendationDistances(
+  private async withVerifiedTboDestinations(
     hotelsByRoute: Map<number, HotelSearchResult[] | null>,
     routes: Array<{ itinerary_route_ID: number; location_id: bigint; next_visiting_location: string | null }>,
+    maxDistanceKm: number,
   ): Promise<Map<number, HotelSearchResult[] | null>> {
-    const splitRoutes = routes.filter(route => hotelsByRoute.get(route.itinerary_route_ID)
-      ?.some(row => Array.isArray((row as any).tboRoomBatches)));
-    if (!splitRoutes.length) return hotelsByRoute;
-    const locations = await this.prisma.dvi_stored_locations.findMany({
-      where: { location_ID: { in: [...new Set(splitRoutes.map(route => route.location_id))] }, deleted: 0 },
-      select: { location_ID: true, destination_location_city: true, destination_location_lattitude: true, destination_location_longitude: true },
-    });
+    const isTbo = (row: HotelSearchResult) => ['tbo', 'vsr'].includes(String(row.provider || '').trim().toLowerCase());
+    const tboRoutes = routes.filter(route => hotelsByRoute.get(route.itinerary_route_ID)?.some(isTbo));
+    if (!tboRoutes.length) return hotelsByRoute;
+    const locationIds = [...new Set(tboRoutes.map(route => route.location_id).filter(id => id > 0n))];
+    const locations = locationIds.length > 0 ? await this.prisma.dvi_stored_locations.findMany({
+      where: { location_ID: { in: locationIds }, status: 1, deleted: 0 },
+      select: {
+        location_ID: true,
+        destination_location: true,
+        destination_location_city: true,
+        destination_location_lattitude: true,
+        destination_location_longitude: true,
+      },
+    }) : [];
     const locationsById = new Map(locations.map(location => [location.location_ID, location]));
-    const cityToken = (city: string) => this.normalizeCityToken(city).replace(/^mangaluru$/, 'mangalore').replace(/^udipi$/, 'udupi');
-    const validCoordinates = (lat: number, lon: number) =>
-      Number.isFinite(lat) && lat !== 0 && Math.abs(lat) <= 90 &&
-      Number.isFinite(lon) && lon !== 0 && Math.abs(lon) <= 180;
-    const recommendations = new Map(hotelsByRoute);
-    for (const route of splitRoutes) {
+    const cityToken = (city?: string | null) => normalizeCityName(city?.split(',')[0]);
+    const verifiedHotels = new Map(hotelsByRoute);
+    for (const route of tboRoutes) {
       const location = locationsById.get(route.location_id);
-      const routeLat = Number(location?.destination_location_lattitude);
-      const routeLon = Number(location?.destination_location_longitude);
-      const destination = cityToken(location?.destination_location_city || route.next_visiting_location || '');
+      const requestedCity = cityToken(route.next_visiting_location);
+      const masterCity = cityToken(location?.destination_location_city);
+      const matchesRoute = requestedCity &&
+        (requestedCity === masterCity || requestedCity === cityToken(location?.destination_location));
+      const routePoint = matchesRoute
+        ? tripPoint(location?.destination_location_lattitude, location?.destination_location_longitude)
+        : null;
+      const destination = matchesRoute && masterCity ? masterCity : requestedCity;
       const offers = hotelsByRoute.get(route.itinerary_route_ID) || [];
-      recommendations.set(route.itinerary_route_ID, offers.map((row: any) => {
-        if (!Array.isArray(row.tboRoomBatches)) return row;
-        const lat = Number(row.latitude);
-        const lon = Number(row.longitude);
-        if (validCoordinates(routeLat, routeLon) && validCoordinates(lat, lon)) {
-          return { ...row, distanceKm: haversineKm(routeLat, routeLon, lat, lon), distanceReference: 'ROUTE_DESTINATION' };
+      verifiedHotels.set(route.itinerary_route_ID, offers.flatMap((row): HotelSearchResult[] => {
+        if (!isTbo(row)) return [row];
+        const hotelPoint = tripPoint(row.latitude, row.longitude);
+        if (routePoint && hotelPoint) {
+          const distanceKm = haversineKm(routePoint.lat, routePoint.lon, hotelPoint.lat, hotelPoint.lon);
+          return distanceKm <= maxDistanceKm
+            ? [{ ...row, distanceKm, distanceStatus: 'WITHIN_RADIUS', distanceReference: 'ROUTE_DESTINATION' }]
+            : [];
         }
-        const supplierCity = cityToken(row.supplierHotelCity || '');
-        return destination && supplierCity && supplierCity !== destination
-          ? { ...row, distanceStatus: 'OUTSIDE_RADIUS', distanceReference: 'ROUTE_DESTINATION' }
-          : row;
+        // Supplier city codes can cover an entire region. Use the property's
+        // actual master city when one of the coordinate pairs is missing.
+        return destination && destination === cityToken(row.supplierHotelCity) &&
+          row.distanceStatus !== 'OUTSIDE_RADIUS' && Number(row.distanceKm || 0) <= maxDistanceKm
+          ? [row] : [];
       }));
     }
-    return recommendations;
+    return verifiedHotels;
   }
 
   /** Fetch the latest supplier options for one hotel or a batch of VSR cards. */
@@ -2797,6 +2814,9 @@ this.logger.log(
     ]),
   );
   completeHotelsByRoute = await this.enrichHotelCategoryMetadata(completeHotelsByRoute);
+  const configuredDistanceKm = Number(process.env.MAX_RECOMMENDED_HOTEL_DISTANCE_KM || 15);
+  const maxDistanceKm = Number.isFinite(configuredDistanceKm) && configuredDistanceKm > 0 ? configuredDistanceKm : 15;
+  completeHotelsByRoute = await this.withVerifiedTboDestinations(completeHotelsByRoute, routes, maxDistanceKm);
   this.applyHouseboatAvailability(
     completeHotelsByRoute,
     houseboatRouteIds,
@@ -2869,10 +2889,7 @@ this.logger.log(
         ));
       }
     }
-    const recommendationHotelsByRoute = planRoomCount > 6
-      ? await this.withSplitVsrRecommendationDistances(completeHotelsByRoute, routes)
-      : completeHotelsByRoute;
-    const marginContext = await this.loadHotelMarginContext(recommendationHotelsByRoute);
+    const marginContext = await this.loadHotelMarginContext(completeHotelsByRoute);
     const packages = this.generateHotelRecommendations({
       routes: hotelSearchRoutes as any,
       // Recommendation eligibility must use the same current, complete,
@@ -2880,7 +2897,7 @@ this.logger.log(
       // preference-filtered map is a presentation/recommendation projection;
       // using it here can discard a usable route before the authoritative
       // group candidate is created.
-      hotelsByRoute: recommendationHotelsByRoute,
+      hotelsByRoute: completeHotelsByRoute,
       noOfNights,
       preferredMealPlanCode,
       preferredCategories,
@@ -2897,7 +2914,7 @@ this.logger.log(
         childWithBedCount: Number((plan as any).total_child_with_bed || 0),
         childWithoutBedCount: Number((plan as any).total_child_without_bed || 0),
       },
-      maxDistanceKm: Number(process.env.MAX_RECOMMENDED_HOTEL_DISTANCE_KM || 15),
+      maxDistanceKm,
       requireKnownDistance: String(process.env.HOTEL_RECOMMENDATION_REQUIRE_DISTANCE || '').trim() === 'true',
     }, marginContext);
 

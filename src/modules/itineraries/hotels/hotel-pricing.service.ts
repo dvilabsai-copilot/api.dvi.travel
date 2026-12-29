@@ -1,6 +1,7 @@
 // FILE: src/modules/itineraries/services/hotel-pricing.service.ts
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../../../prisma.service";
+import { normalizeCityName } from "../utils/city-normalization.util";
 import {
   DEFAULT_SERVICE_MARGIN_CONFIG,
   validateServiceMarginConfig,
@@ -312,9 +313,9 @@ export class HotelPricingService {
     const whereBase = { hotel_category: hotelCategory, deleted: false, status: 1 };
 
     const candidates = await this.resolveCityCandidates(cityTrim);
-    const allHotels = [];
 
     for (const criteria of [whereBase, { deleted: false, status: 1 }]) {
+      const hotelsInCategory = [];
       for (const c of candidates) {
         const hotels = await this.prisma.dvi_hotel.findMany({
           where: { ...criteria, hotel_city: c },
@@ -330,12 +331,12 @@ export class HotelPricingService {
           },
         });
 
-        allHotels.push(...hotels);
+        hotelsInCategory.push(...hotels);
       }
-      if (allHotels.length > 0) break;
+      const availableHotels = await this.filterHotelsWithValidRates(hotelsInCategory, onDate);
+      if (availableHotels.length > 0) return availableHotels.slice(0, limit);
     }
-    const availableHotels = await this.filterHotelsWithValidRates(allHotels, onDate);
-    return availableHotels.slice(0, limit);
+    return [];
   }
 
  /**
@@ -399,9 +400,8 @@ export class HotelPricingService {
       'Guruvayoor': 'Guruvayur',
     };
 
-    if (aliases[cleanCity]) {
-      cleanCity = aliases[cleanCity];
-    }
+    const canonicalCity = aliases[cleanCity] || normalizeCityName(cleanCity);
+    if (canonicalCity && canonicalCity.toLowerCase() !== cleanCity.toLowerCase()) cleanCity = canonicalCity;
 
  // 3. Search in dvi_cities
     const cityRecords = await this.prisma.dvi_cities.findMany({

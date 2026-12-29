@@ -77,3 +77,22 @@ test('the itinerary can use a qualified destination and alternate local categori
   assert.deepEqual(await pricing.getHotelsByCategory(3, 'Araku', stayDate), hotels.slice(0, 2));
   assert.deepEqual(await pricing.getHotelsByCategory(3, 'Araku', stayDate, 1), hotels.slice(0, 1));
 });
+
+test('Vizag maps to Visakhapatnam and unrated preferred hotels do not suppress a priced local alternative', async () => {
+  const unpricedPreferred = { hotel_id: 45103, hotel_city: '287', hotel_category: 3 };
+  const pricedAlternate = { hotel_id: 45156, hotel_city: '287', hotel_category: 2 };
+  const pricing = new HotelPricingService({
+    dvi_cities: { findMany: async ({ where }: any) => {
+      assert.ok(where.OR.some((condition: any) => condition.name.contains === 'visakhapatnam'));
+      return [{ id: 287, name: 'Visakhapatnam' }];
+    } },
+    dvi_hotel: { findMany: async ({ where }: { where: { hotel_category?: number; hotel_city?: string } }) =>
+      [unpricedPreferred, pricedAlternate].filter(hotel => hotel.hotel_city === where.hotel_city &&
+        (!where.hotel_category || hotel.hotel_category === where.hotel_category)) },
+    dvi_hotel_room_price_book: { findMany: async ({ where }: { where: { hotel_id: { in: number[] } } }) =>
+      where.hotel_id.in.includes(pricedAlternate.hotel_id) ? [pricedAlternate] : [] },
+  } as unknown as PrismaService);
+
+  assert.deepEqual(await pricing.getHotelsByCategory(3, 'Vizag, Andhra Pradesh, India', stayDate), [pricedAlternate]);
+  assert.deepEqual(await pricing.getHotelsByCategory(3, 'Vizag, Andhra Pradesh, India'), [unpricedPreferred]);
+});
