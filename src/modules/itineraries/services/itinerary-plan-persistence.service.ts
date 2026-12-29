@@ -336,11 +336,11 @@ export async function retimedGenerationDays(tx: Prisma.TransactionClient, planId
 }
 
 export function editableGenerationDays(routes: readonly GenerationRoute[], affected: number[],
-  before: SelectionSnapshot | null, pickupWarnings: ReadonlySet<number>) {
+  before: SelectionSnapshot | null, pickupRoutes: ReadonlySet<number>) {
   return affected.filter(day => {
     const route = routes[day-1];
     return route && route.vehicle_usage !== 'STANDBY' && !route.prefer_houseboats &&
-      !pickupWarnings.has(route.itinerary_route_ID) &&
+      !pickupRoutes.has(route.itinerary_route_ID) &&
       !normaliseViaSelectedHotspotIds(route.via_selected_hotspot_ids).length &&
       !before?.days.find(d => d.day === day)?.stops.some(stop => stop.manual);
   });
@@ -2280,6 +2280,10 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       const rebuildScopes = scopedIds ?? [undefined];
       let airportPickupWarnings: string[] = [];
       const pickupRoutes = new Set<number>();
+      // When availability will replace provisional hotels, the verified retry
+      // adjusts the pickup using the final selected property before responding.
+      const refreshHotelSelectionAfterSave = hotelGeneration && hotelsRequired && Number(dto.plan.no_of_nights) > 0 &&
+        (!isPlanUpdate || reasons.length > 0 || houseboatPreferenceRouteIds.length > 0);
       let generationFallback: GenerationFallback | undefined;
       if (shouldRebuildTimeline && Number(dto.plan.itinerary_preference) !== 1) {
         hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
@@ -2297,6 +2301,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
               acceptedVisits,
               scopeToRouteId,
               allowAirportPickupWarnings: true,
+              adjustLateAirportPickup: !refreshHotelSelectionAfterSave,
               ...(freshExplore || rerunDepartureAutoAdd ? { preserveExistingHotspots: false } : {}),
               ...(rerunDepartureAutoAdd ? { allowScopedSameCityFallback: true } : {}),
             },
@@ -2314,6 +2319,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
             existingHotspotsWithDates = (await loadBasicInfoHotspotSnapshot(tx, planId, preserveManualRouteIds))
               .map(row => ({ ...row, route_date: oldRouteDateMap.get(row.itinerary_route_ID) }));
           }
+          if (rebuild.adjustedAirportPickupRouteId) pickupRoutes.add(rebuild.adjustedAirportPickupRouteId);
           for (const warning of rebuild.warnings) {
             if (warning.code !== 'AIRPORT_PICKUP_WARNING') continue;
             airportPickupWarnings.push(warning.message);

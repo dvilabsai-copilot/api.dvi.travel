@@ -3,6 +3,7 @@ import type { HotspotEngineService } from '../engines/hotspot-engine.service';
 import type { Prisma } from '@prisma/client';
 import { isPlanAirportDepartureRoute, readMorningRouteClock } from '../engines/helpers/timeline-arrival-hotel-decision.service';
 import { normaliseViaSelectedHotspotIds } from '../utils/via-selected-hotspot-mode';
+import { isStandaloneDirectAirportTransfer } from '../utils/departure-fit-here-policy.util';
 import { refreshFinalHotelArrival } from './hotel-arrival-reconciliation';
 
 // Run inside the hotel write so the engine reads the new pickup and a failed
@@ -34,19 +35,21 @@ export async function refreshAirportPickupAfterHotelEdit(
   const rows = await tx.dvi_itinerary_route_hotspot_details.findMany({
     where, orderBy: { hotspot_order: 'asc' }, take: 3,
     select: { item_type: true, hotspot_plan_own_way: true, allow_break_hours: true,
-      via_location_name: true, is_conflict: true, conflict_reason: true },
+      via_location_name: true, is_conflict: true, conflict_reason: true,
+      hotspot_traveling_time: true, itinerary_travel_type_buffer_time: true },
   });
-  // Accept only a generated leisure interval + transfer or a standalone pickup
-  // estimate. Never replace manual items, sightseeing or a via itinerary.
+  // An adjusted pickup can leave a direct transfer without a leisure interval.
   const transfer = rows[rows.length - 1];
   if (transfer?.item_type !== 7 || rows.some(row => row.hotspot_plan_own_way)) return;
   const generated = rows.length === 2 && rows[0].item_type === 3 && rows[0].allow_break_hours === 1 &&
     rows[0].via_location_name === 'Leisure / Shopping Time';
   const estimate = rows.length === 1 && transfer.is_conflict && /pickup/i.test(transfer.conflict_reason ?? '');
-  if ((!generated && !estimate) || await tx.dvi_itinerary_via_route_details.count({ where })) return;
+  const direct = !transfer.is_conflict && isStandaloneDirectAirportTransfer(rows);
+  if ((!generated && !estimate && !direct) || await tx.dvi_itinerary_via_route_details.count({ where })) return;
 
   await engine.rebuildRouteHotspots(tx, planId, undefined, {
     scopeToRouteId: routeId, preserveExistingHotspots: false, requireVerifiedAirportPickup: true,
+    adjustLateAirportPickup: true,
   });
   await refreshFinalHotelArrival(tx, planId, night);
   return routeId;
@@ -92,6 +95,7 @@ export async function retryAirportPickupAfterHotelSelection(
       await guard?.assertCurrent(tx);
       await engine.rebuildRouteHotspots(tx, planId, undefined, {
         scopeToRouteId: routeId, preserveExistingHotspots: false, requireVerifiedAirportPickup: true,
+        adjustLateAirportPickup: true,
       });
       const verified = await tx.dvi_itinerary_route_hotspot_details.findFirst({
         where: { ...where, item_type: 7, is_conflict: 0 },

@@ -431,6 +431,7 @@ export class TimelineBuilder {
   allowScopedSameCityFallback?: boolean;
   prepareAirportSightseeingWindow?: boolean;
   allowAirportPickupWarnings?: boolean;
+  adjustLateAirportPickup?: boolean;
   /** Internal bounded retry; never change saved Via checkbox selections. */
   suppressOptionalSightseeingRouteIds?: readonly number[];
   /** Internal retry exclusions; never change persisted checkbox selections. */
@@ -457,6 +458,7 @@ export class TimelineBuilder {
     sameCityPriorityDecisions: Map<number, SameCityPriorityDecision | null>;
     fallbackHotspotByRoute: Map<number, number>;
     verifiedAirportRouteId?: number;
+    adjustedAirportPickup?: { routeId: number; time: Date };
   }> {
     this.rejectionPolicyService.clear();
     const sameCityPriorityDecisions = new Map<number, SameCityPriorityDecision | null>();
@@ -673,6 +675,7 @@ const reservedSameCityHotspotIdsByRoute =
 
     const hotspotRows: HotspotDetailRow[] = [];
     let verifiedAirportRouteId: number | undefined;
+    let adjustedAirportPickup: { routeId: number; time: Date } | undefined;
     const parkingRows: ParkingChargeRow[] = [];
     const viaSelectedPreflightFailures = new Map<number, string[]>();
     const lunchRouteIds = new Set<number>();
@@ -9017,13 +9020,16 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
           const supplierPickup = !hasVia && verifiedHotelTransferOnly && !pickupHotel?.hotelId
             ? await this.verifiedRouteHotelPoint(tx, planId, previousRoute.itinerary_route_ID, sourceCity) : undefined;
           if (pickupHotel?.hotelId || supplierPickup) {
-            const transfer = await buildDirectAirportTransfer(tx, {
+            const { adjustedAirportPickupTime, ...transfer } = await buildDirectAirportTransfer(tx, {
               planId,
               routeId: route.itinerary_route_ID,
               locationId: route.location_id,
               hotelId: pickupHotel?.hotelId ?? null,
               verifiedSupplierPickup: supplierPickup,
               allowAirportPickupWarnings: options?.allowAirportPickupWarnings,
+              earliestAdjustedPickupSeconds: options?.adjustLateAirportPickup
+                ? Math.max(0, ...finalRouteRows.map(row => timeToSeconds(TimeConverter.toTimeString(row.hotspot_end_time))))
+                : undefined,
               reserveLeisure: verifiedHotelTransferOnly,
               minimumReportingMarginSeconds: verifiedHotelTransferOnly ? timeToSeconds(await this.distanceHelper.getBufferTime(tx, 2)) : undefined,
               source: sourceCity,
@@ -9033,6 +9039,9 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
               order,
               userId: createdByUserId,
             });
+            if (adjustedAirportPickupTime) {
+              adjustedAirportPickup = { routeId: route.itinerary_route_ID, time: adjustedAirportPickupTime };
+            }
             const transferStart = timeToSeconds(TimeConverter.toTimeString(transfer.hotspot_start_time));
             if (verifiedHotelTransferOnly && !transfer.airportPickupWarning) {
               verifiedAirportRouteId = Number(route.itinerary_route_ID);
@@ -9548,7 +9557,7 @@ if (
         });
       }
     }
-    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions, fallbackHotspotByRoute, verifiedAirportRouteId };
+    return { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions, fallbackHotspotByRoute, verifiedAirportRouteId, adjustedAirportPickup };
   }
 
  /**

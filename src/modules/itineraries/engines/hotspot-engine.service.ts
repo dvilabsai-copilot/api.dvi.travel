@@ -74,6 +74,7 @@ export class HotspotEngineService {
       allowScopedSameCityFallback?: boolean;
       prepareAirportSightseeingWindow?: boolean;
       allowAirportPickupWarnings?: boolean;
+      adjustLateAirportPickup?: boolean;
       /** A generic return leg is not proof of a verified hotel pickup. */
       requireVerifiedAirportPickup?: boolean;
  /** Skip parking charge rebuild (safe for preview since it rolls back). */
@@ -85,6 +86,7 @@ export class HotspotEngineService {
     rebuildSummary: RebuildSummary;
     warnings: RebuildWarning[];
     routeRejectionSummaryByRoute: Record<number, RouteRejectionSummary>;
+    adjustedAirportPickupRouteId?: number;
   }> {
     await lockItineraryForRebuild(tx, planId);
     // Source of truth: server-side master route and configured hard ceiling, never the browser's submitted KM.
@@ -354,6 +356,7 @@ const manualHotspots = existingHotspots.filter((h: any) => {
           !options.skipParking && !options.protectedRouteHotspotIds?.length,
         prepareAirportSightseeingWindow: options?.prepareAirportSightseeingWindow,
         allowAirportPickupWarnings: options?.allowAirportPickupWarnings,
+        adjustLateAirportPickup: options?.adjustLateAirportPickup,
         preserveExistingHotspots: options?.preserveExistingHotspots !== false,
         protectedHotspotIds: options?.protectedHotspotIds || [],
         suppressOptionalSightseeingRouteIds,
@@ -418,7 +421,7 @@ const manualHotspots = existingHotspots.filter((h: any) => {
       if(built.result.hotspotRows.some(r=>Number(r.item_type)===4&&omittedKmVisits.get(Number(r.itinerary_route_ID))?.has(Number(r.hotspot_ID)))) throw new BadRequestException('Daily Travel Limit Exceeded. Optional sightseeing could not be safely removed. Adjust the affected route.');
     }
     const {result:rebuiltTimeline,suppressedRouteIds}=built;
-    const { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions } = rebuiltTimeline;
+    const { hotspotRows, parkingRows, routeRejectionSummaryByRoute, sameCityPriorityDecisions, adjustedAirportPickup } = rebuiltTimeline;
     // No persisted manual/selected visit may be force-restored for a suppressed day.
     if (hotspotRows.some(row => suppressedRouteIds.includes(Number(row.itinerary_route_ID)) && Number(row.item_type) === 4) ||
         parkingRows.some(row => suppressedRouteIds.includes(Number(row.itinerary_route_ID)))) {
@@ -2683,6 +2686,13 @@ if (missingTravelLegRows.length > 0) {
       });
     }
 
+    if (adjustedAirportPickup) {
+      await tx.dvi_itinerary_route_details.update({
+        where: { itinerary_route_ID: adjustedAirportPickup.routeId },
+        data: { route_start_time: adjustedAirportPickup.time, updatedon: new Date() },
+      });
+    }
+
     const attemptedHotspotRows = (hotspotRows as any[]).filter(
       (row: any) => Number((row as any).item_type || 0) === 4,
     );
@@ -2704,6 +2714,7 @@ if (missingTravelLegRows.length > 0) {
       rebuildSummary,
       warnings: [...warnings, ...airportPickupWarnings],
       routeRejectionSummaryByRoute,
+      ...(adjustedAirportPickup ? { adjustedAirportPickupRouteId: adjustedAirportPickup.routeId } : {}),
     };
   }
 

@@ -1,5 +1,4 @@
-import { bufferedRoadMinutes } from '../services/arrival-time-policy';
-import { airportClockMinutes, isEmptyDepartureLeisureTimeline } from './departure-fit-here-policy.util';
+import { isEmptyDepartureLeisureTimeline, isStandaloneDirectAirportTransfer } from './departure-fit-here-policy.util';
 import { normalizeHotelDisplayName } from './hotel-selection-identity.util';
 
 /** A departure transfer is already visible; do not invent a breakfast gap. */
@@ -27,15 +26,5 @@ export function resolveDirectAirportHotelPickup(
 ): string | null {
   const pickup = normalizeHotelDisplayName(hotelName);
   if (isEstimatedPickup || !pickup) return null;
-  if (isEmptyDepartureLeisureTimeline(rows)) return pickup;
-
-  const [transfer] = rows;
-  if (rows.length !== 1 || Number(transfer.item_type) !== 7) return null;
-
-  // A direct transfer without leisure still stores its road time and airport buffer.
-  const roadMinutes = airportClockMinutes(transfer.hotspot_traveling_time);
-  const bufferMinutes = airportClockMinutes(transfer.itinerary_travel_type_buffer_time);
-  return roadMinutes !== null && roadMinutes > 0 &&
-    bufferMinutes === bufferedRoadMinutes(roadMinutes, true) - roadMinutes
-    ? pickup : null;
+  return isEmptyDepartureLeisureTimeline(rows) || isStandaloneDirectAirportTransfer(rows) ? pickup : null;
 }
