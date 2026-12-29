@@ -341,6 +341,7 @@ export class HotelEngineService {
       })
     );
 
+    const categoryByHotelId = new Map<number, number>();
  // Insert all room records for all hotels
     for (const result of hotelResults) {
       const routeForInsert = routes.find((r: any) => r.itinerary_route_ID === result.routeId);
@@ -395,6 +396,7 @@ export class HotelEngineService {
         // the one used for ranking.  It also made malformed provider data
         // capable of crashing itinerary creation while reading mealPrices.
         const selectedRoomPrice = hotelDetail.roomPrice ?? { room_id: 0, rate: 0 };
+        categoryByHotelId.set(hotelId, Number(hotelDetail.hotel.hotel_category ?? preferredCategory));
         const roomRate = Number(selectedRoomPrice.rate || 0);
         const roomId = Number(selectedRoomPrice.room_id || 0);
         const roomTypeId = Number(hotelDetail.roomTypeId || 0);
@@ -532,7 +534,7 @@ export class HotelEngineService {
                 group_type: groupType,
 
                 hotel_required: 1,
-                hotel_category_id: preferredCategory,
+                hotel_category_id: categoryByHotelId.get(hotelId) ?? preferredCategory,
                 hotel_id: hotelId,
 
               hotel_margin_percentage: effectiveMargin.percentage,
