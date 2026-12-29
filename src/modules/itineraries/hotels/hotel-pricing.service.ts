@@ -258,21 +258,16 @@ export class HotelPricingService {
  /**
    * Hotel picker:
    * - Filters by category
-   * - Tries exact city match (case insensitive) if provided
-   * - Falls back to the resolved city's state when available
+   * - Searches the destination city and its aliases
    * - NOW: Only picks hotels with valid (non-zero) rates for the date
  */
   async pickHotelByCategory(hotel_category: number, city?: string | null, onDate?: Date) {
     const hotelCategory = Number(hotel_category) || 0;
     const cityTrim = (city ?? "").trim();
-    const whereBase: any = { hotel_category: hotelCategory, deleted: false, status: 1 };
-
-    let targetStateId: string | null = null;
+    const whereBase = { hotel_category: hotelCategory, deleted: false, status: 1 };
 
     if (cityTrim) {
- // 1. Try to resolve city name to ID
-      const { candidates, stateId } = await this.resolveCityCandidates(cityTrim);
-      targetStateId = stateId;
+      const candidates = await this.resolveCityCandidates(cityTrim);
 
       for (const c of candidates) {
         const hotels = await this.prisma.dvi_hotel.findMany({
@@ -303,59 +298,26 @@ export class HotelPricingService {
       }
     }
 
- // 2. Fallback: Try hotels in the same STATE (if city search failed but we have a state)
-    if (targetStateId) {
-      const stateHotels = await this.prisma.dvi_hotel.findMany({
-        where: { ...whereBase, hotel_state: targetStateId },
-        select: {
-          hotel_id: true,
-          hotel_margin: true,
-          hotel_margin_gst_type: true,
-          hotel_margin_gst_percentage: true,
-          hotel_hotspot_status: true,
-          hotel_city: true,
-          hotel_state: true,
-        },
-      });
-
-      if (stateHotels.length > 0) {
-        const validStateHotels = await this.filterHotelsWithValidRates(stateHotels, onDate);
-        if (validStateHotels.length > 0) {
-          return validStateHotels[Math.floor(Math.random() * validStateHotels.length)];
-        }
-
-        if (!onDate) {
-          return stateHotels[Math.floor(Math.random() * stateHotels.length)];
-        }
-      }
-    }
-
     return null;
   }
 
  /**
-   * Get MULTIPLE hotels by category (for user selection)
-   * - Filters by category
-   * - Returns all hotels matching the city (or state fallback)
-   * - Sorted by lowest price first
-   * - Max 10 results
+   * Look up hotels for the itinerary destination. A missing local hotel leaves
+   * the overnight unassigned so it doesn't change the itinerary's transfer endpoint.
  */
   async getHotelsByCategory(hotel_category: number, city?: string | null, onDate?: Date, limit: number = 10) {
     const hotelCategory = Number(hotel_category) || 0;
     const cityTrim = (city ?? "").trim();
-    const whereBase: any = { hotel_category: hotelCategory, deleted: false, status: 1 };
+    if (!cityTrim) return [];
+    const whereBase = { hotel_category: hotelCategory, deleted: false, status: 1 };
 
-    let targetStateId: string | null = null;
-    let allHotels: any[] = [];
+    const candidates = await this.resolveCityCandidates(cityTrim);
+    const allHotels = [];
 
-    if (cityTrim) {
- // 1. Try to resolve city name to ID
-      const { candidates, stateId } = await this.resolveCityCandidates(cityTrim);
-      targetStateId = stateId;
-
+    for (const criteria of [whereBase, { deleted: false, status: 1 }]) {
       for (const c of candidates) {
         const hotels = await this.prisma.dvi_hotel.findMany({
-          where: { ...whereBase, hotel_city: c },
+          where: { ...criteria, hotel_city: c },
           select: {
             hotel_id: true,
             hotel_name: true,
@@ -368,58 +330,12 @@ export class HotelPricingService {
           },
         });
 
-        if (hotels.length > 0) {
-          allHotels = allHotels.concat(hotels);
-        }
+        allHotels.push(...hotels);
       }
+      if (allHotels.length > 0) break;
     }
-
- // 2. If no city match, try state fallback
- // 1b. If no hotels found with preferred category in city, try ANY category in city
-    if (allHotels.length === 0 && cityTrim) {
-      const { candidates: candidatesAny } = await this.resolveCityCandidates(cityTrim);
-      const whereAny: any = { deleted: false, status: 1 };
-      for (const c of candidatesAny) {
-        const hotels = await this.prisma.dvi_hotel.findMany({
-          where: { ...whereAny, hotel_city: c },
-          select: {
-            hotel_id: true,
-            hotel_name: true,
-            hotel_margin: true,
-            hotel_margin_gst_type: true,
-            hotel_margin_gst_percentage: true,
-            hotel_hotspot_status: true,
-            hotel_city: true,
-            hotel_state: true,
-          },
-        });
-        if (hotels.length > 0) {
-          allHotels = allHotels.concat(hotels);
-        }
-      }
-    }
-
- // 2. If no city match, try state fallback
-    if (allHotels.length === 0 && targetStateId) {
-      const stateHotels = await this.prisma.dvi_hotel.findMany({
-        where: { ...whereBase, hotel_state: targetStateId },
-        select: {
-          hotel_id: true,
-          hotel_name: true,
-          hotel_margin: true,
-          hotel_margin_gst_type: true,
-          hotel_margin_gst_percentage: true,
-          hotel_hotspot_status: true,
-          hotel_city: true,
-          hotel_state: true,
-        },
-      });
-      allHotels = stateHotels;
-    }
-
-    allHotels = await this.filterHotelsWithValidRates(allHotels, onDate);
-
-    return allHotels.slice(0, limit);
+    const availableHotels = await this.filterHotelsWithValidRates(allHotels, onDate);
+    return availableHotels.slice(0, limit);
   }
 
  /**
@@ -449,10 +365,8 @@ export class HotelPricingService {
     return mapped;
   }
 
-  private async resolveCityCandidates(cityStr: string): Promise<{ candidates: string[], stateId: string | null }> {
+  private async resolveCityCandidates(cityStr: string): Promise<string[]> {
     const candidates: string[] = [];
-    let stateId: string | null = null;
-    if (!cityStr) return { candidates, stateId };
 
     const cityTrim = cityStr.trim();
 
@@ -494,17 +408,26 @@ export class HotelPricingService {
       where: {
         OR: [
           { name: { equals: cityName } },
-          { name: { equals: cleanCity } },
-          { name: { contains: cleanCity } },
+          ...(cleanCity ? [{ name: { contains: cleanCity } }] : []),
         ],
         deleted: 0,
       },
-      select: { id: true, name: true, state_id: true },
+      select: { id: true, name: true },
     });
 
-    if (cityRecords.length > 0) {
+    // A qualified name such as Araku Valley can match Araku. A substring of
+    // another city's name, such as Parakula, cannot identify the overnight.
+    const cityWords = (name: string) => name.toLowerCase().normalize('NFKD')
+      .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const destinationNames = [cityWords(cityName), cityWords(cleanCity)].filter(Boolean);
+    const matchingCities = cityRecords.filter(({ name }) => {
+      const nameWords = ` ${cityWords(name)} `;
+      return destinationNames.some((destination) => nameWords.includes(` ${destination} `));
+    });
+
+    if (matchingCities.length > 0) {
  // Sort by exact match first
-      cityRecords.sort((a, b) => {
+      matchingCities.sort((a, b) => {
         const aName = a.name.toLowerCase();
         const bName = b.name.toLowerCase();
         const targetName = cityName.toLowerCase();
@@ -517,8 +440,7 @@ export class HotelPricingService {
         return 0;
       });
 
-      cityRecords.forEach((r) => candidates.push(String(r.id)));
-      stateId = String(cityRecords[0].state_id);
+      matchingCities.forEach((r) => candidates.push(String(r.id)));
     }
 
  // Always include the strings as fallback
@@ -526,7 +448,7 @@ export class HotelPricingService {
     candidates.push(cityName);
     if (cleanCity !== cityName) candidates.push(cleanCity);
 
-    return { candidates: [...new Set(candidates)], stateId };
+    return [...new Set(candidates.filter(Boolean))];
   }
 
  /**
