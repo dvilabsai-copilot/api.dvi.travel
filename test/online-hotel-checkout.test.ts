@@ -67,8 +67,8 @@ test('multiple hotels share a hotel-only quote with exact consecutive overnight 
   assert.deepEqual(saved.map(s=>s.routeIds),[[1,2],[3,4]]);
   assert.notEqual(multi.hash,intent.hash);
 });
-test('rejects gaps, overlaps, same-city adjacent stays and differing occupancy or meal',()=>{
-  for(const change of [{checkIn:'2027-01-01'},{checkIn:'2026-12-30'},{city:'Chennai'},{adults:1},{mealPlan:'EP'}]) {
+test('rejects overlaps, same-city adjacent stays and differing occupancy or meal',()=>{
+  for(const change of [{checkIn:'2026-12-30'},{city:'Chennai'},{adults:1},{mealPlan:'EP'}]) {
     assert.throws(()=>prepareIntent({...multiBody,stays:[multiBody.stays[0],{...multiBody.stays[1],...change}]},'2026-12-28'));
   }
   assert.throws(()=>mapStayRoutes(multi.stays,[{itinerary_route_ID:1,itinerary_route_date:new Date('2026-12-29')}]));
@@ -185,4 +185,14 @@ test('shared package lead-only entry matches verified double occupancy without i
   assert.throws(()=>run({roomType:'Other'}),/room type or meal plan/);
   assert.throws(()=>run({mealPlan:'EP'}),/room type or meal plan/);
   assert.throws(()=>run({isVoucherBooking:false}),/verified VSR voucher/);
+});
+
+test('independent hotel dates preserve selected nights and exclude gap dates',()=>{
+  const input=prepareIntent({...multiBody,stays:[multiBody.stays[0],{...multiBody.stays[1],checkIn:'2027-01-05',checkOut:'2027-01-06'}]},'2026-12-28');
+  const payload=planPayload(input,1);
+  assert.equal(payload.plan.no_of_nights,3);
+  assert.equal(payload.routes.length,4);
+  assert.deepEqual(payload.routes.map(r=>r.itinerary_route_date.slice(0,10)),['2026-12-29','2026-12-30','2027-01-05','2027-01-06']);
+  assert.deepEqual(mapStayRoutes(input.stays,payload.routes.map((r,j)=>({itinerary_route_ID:j+1,itinerary_route_date:new Date(r.itinerary_route_date)}))).map(s=>s.routeIds),[[1,2],[3]]);
+  assert.equal(payload.vehicles.length,0);
 });

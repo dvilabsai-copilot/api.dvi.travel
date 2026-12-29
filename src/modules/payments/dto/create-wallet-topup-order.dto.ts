@@ -12,4 +12,9 @@ export class CreateWalletTopupOrderDto {
   @IsNumber()
   @Min(1)
   agentId?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  planId?: number;
 }

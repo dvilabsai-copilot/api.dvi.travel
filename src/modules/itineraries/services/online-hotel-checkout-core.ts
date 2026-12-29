@@ -31,8 +31,8 @@ export function prepareIntent(body:any,today:string) {
   // Do not sort silently: order must match the selected search sections.
   for (let j = 1; j < stays.length; j++) {
     const previous = stays[j-1], current = stays[j];
-    if (previous.checkOut !== current.checkIn) fail('Hotel dates must be consecutive without gaps or overlaps.');
-    if (upper(previous.city) === upper(current.city)) fail('Combine consecutive nights in the same city into one hotel search.');
+    if (previous.checkOut > current.checkIn) fail('Hotel stays must be in chronological order without overlapping dates.');
+    if (previous.checkOut === current.checkIn && upper(previous.city) === upper(current.city)) fail('Combine consecutive nights in the same city into one hotel search.');
     if (current.adults !== stays[0].adults || current.meal !== stays[0].meal) fail('Use the same adult occupancy and meal plan for all stays in this hotel-only itinerary.');
   }
   const nights = stays.reduce((sum,s) => sum + s.nights, 0);
@@ -62,10 +62,10 @@ export function planPayload(i:Intent,nationality:number) {
   const categoryIds = [...new Set(i.stays.flatMap(s => s.categoryIds))];
   // Each overnight route belongs to its selected destination. The final
   // departure route is not an accommodation night.
-  const destinations = i.stays.flatMap(s => Array.from({length:s.nights},()=>s.city));
-  const routes = [...destinations,last.city].map((city,j)=>({
-    location_name: j === 0 ? first.city : destinations[j-1], next_visiting_location:city,
-    itinerary_route_date:plus(first.checkIn,j)+'T00:00:00.000Z',no_of_days:j+1,no_of_km:'',direct_to_next_visiting_place:1,via_route:'',route_start_time:'09:00:00',route_end_time:'18:00:00'
+  const overnight = i.stays.flatMap(s => Array.from({length:s.nights},(_,j)=>({city:s.city,date:plus(s.checkIn,j)})));
+  const routes = [...overnight,{city:last.city,date:last.checkOut}].map(({city,date},j)=>({
+    location_name: j === 0 ? first.city : overnight[j-1].city, next_visiting_location:city,
+    itinerary_route_date:date+'T00:00:00.000Z',no_of_days:j+1,no_of_km:'',direct_to_next_visiting_place:1,via_route:'',route_start_time:'09:00:00',route_end_time:'18:00:00'
   }));
   return {plan:{agent_id:i.agentId,staff_id:0,location_id:0,arrival_point:first.city,departure_point:last.city,itinerary_preference:1,itinerary_type:2,preferred_hotel_category:categoryIds,hotel_facilities:[],trip_start_date:first.checkIn+'T14:00:00+05:30',trip_end_date:last.checkOut+'T11:00:00+05:30',pick_up_date_and_time:first.checkIn+'T14:00:00+05:30',arrival_type:0,departure_type:0,no_of_nights:i.nights,no_of_days:i.nights+1,budget:0,entry_ticket_required:0,guide_for_itinerary:0,nationality,food_type:0,meal_plan_code:first.meal,meal_plan_breakfast:first.meal==='EP'?0:1,meal_plan_lunch:first.meal==='AP'?1:0,meal_plan_dinner:['MAP','AP'].includes(first.meal)?1:0,adult_count:first.adults,child_count:0,infant_count:0,total_extra_bed:0,special_instructions:g.requests},
     routes,vehicles:[],travellers:Array.from({length:first.adults},()=>({room_id:1,traveller_type:1,traveller_age:'',child_bed_type:0}))};
@@ -83,6 +83,7 @@ export function mapStayRoutes(stays: CheckoutStay[], routes: {itinerary_route_ID
 }
 export function verifiedSelection(result:any,s:CheckoutStay,routeIds:number[]) {
   const rows=result?.selections;
+
   if(result?.status!=='AVAILABLE'||result?.success!==true||!Array.isArray(rows)||rows.length!==s.nights||result.logicalStay?.checkInDate!==s.checkIn||result.logicalStay?.checkOutDate!==s.checkOut||new Set(rows.map((x:any)=>Number(x.routeId))).size!==routeIds.length||rows.some((x:any)=>!routeIds.includes(Number(x.routeId))||upper(x.provider)!=='TBO'||String(x.providerHotelCode||x.hotelCode)!==s.hotelCode||upper(x.roomType)!==upper(s.roomType)||upper(x.supplierMealPlan||x.mealPlan)!==s.meal||upper(x.currency)!=='INR'||(s.refundable!==null&&(x.isRefundable??x.IsRefundable)!==s.refundable)||!Number.isFinite(Number(x.totalPrice))||Number(x.totalPrice)<=0||!(String(x.bookingCode||x.supplierBookingCode||'').includes('!TB!')||(Array.isArray(x.tboMultiBatchStay?.batches)&&x.tboMultiBatchStay.batches.length>0&&x.tboMultiBatchStay.batches.every((b:any)=>String(b.bookingCode||b.supplierBookingCode||'').includes('!TB!')))))) fail('Exact selected supplier room or rate could not be verified for the complete stay. Search again.');
 }
 export async function selectVerifiedStays(
