@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../src/prisma.service';
+import { HotelEngineService } from '../src/modules/itineraries/engines/hotel-engine.service';
 import { HotelPricingService } from '../src/modules/itineraries/hotels/hotel-pricing.service';
 
 const stayDate = new Date('2026-12-22T12:00:00Z');
@@ -86,13 +88,51 @@ test('Vizag maps to Visakhapatnam and unrated preferred hotels do not suppress a
       assert.ok(where.OR.some((condition: any) => condition.name.contains === 'visakhapatnam'));
       return [{ id: 287, name: 'Visakhapatnam' }];
     } },
-    dvi_hotel: { findMany: async ({ where }: { where: { hotel_category?: number; hotel_city?: string } }) =>
-      [unpricedPreferred, pricedAlternate].filter(hotel => hotel.hotel_city === where.hotel_city &&
-        (!where.hotel_category || hotel.hotel_category === where.hotel_category)) },
+    dvi_hotel: { findMany: async ({ where, select }: {
+      where: { hotel_category?: number; hotel_city?: string }; select: { hotel_category?: boolean };
+    }) => {
+      assert.equal(select.hotel_category, true);
+      return [unpricedPreferred, pricedAlternate].filter(hotel => hotel.hotel_city === where.hotel_city &&
+        (!where.hotel_category || hotel.hotel_category === where.hotel_category));
+    } },
     dvi_hotel_room_price_book: { findMany: async ({ where }: { where: { hotel_id: { in: number[] } } }) =>
       where.hotel_id.in.includes(pricedAlternate.hotel_id) ? [pricedAlternate] : [] },
   } as unknown as PrismaService);
 
   assert.deepEqual(await pricing.getHotelsByCategory(3, 'Vizag, Andhra Pradesh, India', stayDate), [pricedAlternate]);
   assert.deepEqual(await pricing.getHotelsByCategory(3, 'Vizag, Andhra Pradesh, India'), [unpricedPreferred]);
+});
+
+test('the overnight hotel header records the actual category of an offline alternative', async () => {
+  const hotel = { hotel_id: 45156, hotel_category: 2 };
+  const pricing = Object.assign(new HotelPricingService({} as PrismaService), {
+    getHotelsByCategory: async () => [hotel],
+    getRoomPrices: async () => [{ room_id: 1, rate: 3000 }],
+    getMealPrice: async () => ({}),
+  });
+  const headers: Array<{ hotel_id: number; hotel_category_id: number }> = [];
+  const tx = {
+    dvi_global_settings: { findFirst: async () => null },
+    dvi_itinerary_plan_details: { findUnique: async () => ({ preferred_hotel_category: '3', no_of_nights: 1 }) },
+    dvi_itinerary_route_details: { findMany: async () => [{
+      itinerary_route_ID: 1, itinerary_route_date: stayDate, next_visiting_location: 'Vizag',
+    }] },
+    dvi_hotel_rooms: { findFirst: async () => ({ room_type_id: 1 }) },
+    dvi_itinerary_plan_hotel_room_amenities: { deleteMany: async () => ({}) },
+    dvi_itinerary_plan_hotel_room_details: {
+      deleteMany: async () => ({}), create: async () => ({}), updateMany: async () => ({}),
+      findMany: async ({ where }: { where: { group_type?: number } }) => where.group_type === 1 ? [hotel] : [],
+      aggregate: async () => ({ _sum: { room_qty: 1, total_room_cost: 3000, total_breafast_cost: 0 } }),
+    },
+    dvi_itinerary_plan_hotel_details: {
+      deleteMany: async () => ({}),
+      create: async ({ data }: { data: typeof headers[number] }) => {
+        headers.push({ hotel_id: data.hotel_id, hotel_category_id: data.hotel_category_id });
+        return { itinerary_plan_hotel_details_ID: 1 };
+      },
+    },
+  } as unknown as Prisma.TransactionClient;
+
+  await new HotelEngineService(pricing).rebuildPlanHotels(1, tx, 1);
+  assert.deepEqual(headers, [{ hotel_id: hotel.hotel_id, hotel_category_id: 2 }]);
 });

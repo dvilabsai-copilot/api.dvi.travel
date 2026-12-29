@@ -322,6 +322,7 @@ export class HotelPricingService {
           select: {
             hotel_id: true,
             hotel_name: true,
+            hotel_category: true,
             hotel_margin: true,
             hotel_margin_gst_type: true,
             hotel_margin_gst_percentage: true,
