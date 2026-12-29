@@ -21,6 +21,8 @@ export async function buildDirectAirportTransfer(
     allowStoredSource?: boolean;
     reserveLeisure?: boolean;
     allowAirportPickupWarnings?: boolean;
+    /** Enable an earlier pickup while respecting any scheduled blocks before it. */
+    earliestAdjustedPickupSeconds?: number;
     minimumReportingMarginSeconds?: number;
     verifiedSupplierPickup?: { lat: number; lon: number } | null;
     source: string;
@@ -31,7 +33,7 @@ export async function buildDirectAirportTransfer(
     userId: number;
   },
   readRoads = tripAdvisorRoadTable,
-): Promise<HotspotDetailRow> {
+): Promise<HotspotDetailRow & { adjustedAirportPickupTime?: Date }> {
   const { planId, routeId, locationId, hotelId, source, destination, pickupSeconds, reportDeadlineSeconds, order, userId } = input;
   const [hotelPickup, stored] = await Promise.all([
     hotelId ? matchingHotelPoint(tx, hotelId, source) : Promise.resolve(null),
@@ -67,16 +69,25 @@ export async function buildDirectAirportTransfer(
   const margin = Math.max(arrivalMarginMinutes(/\bdomestic\b/i.test(destination) ? 'domestic' : 'international'),
     Math.ceil((input.minimumReportingMarginSeconds ?? 0) / 60));
   const arrivalTarget = reportDeadlineSeconds - margin * 60;
-  const slot = verifiedRoad ? airportTransferSlot({ pickup: pickupSeconds, deadline: reportDeadlineSeconds,
+  const window = { deadline: reportDeadlineSeconds,
     travel: roadMinutes * 60, buffer: (tripMinutes - roadMinutes) * 60, margin: margin * 60,
-    reserveLeisure: input.reserveLeisure === true }) : null;
+    reserveLeisure: input.reserveLeisure === true };
+  let slot = verifiedRoad ? airportTransferSlot({ ...window, pickup: pickupSeconds }) : null;
+  const latestPickup = arrivalTarget - tripMinutes * 60;
+  let adjustedAirportPickupTime: Date | undefined;
+  if (verifiedRoad && !slot && sameDayPickup && reportDeadlineSeconds > pickupSeconds &&
+      input.earliestAdjustedPickupSeconds !== undefined &&
+      latestPickup >= input.earliestAdjustedPickupSeconds && latestPickup < pickupSeconds) {
+    slot = airportTransferSlot({ ...window, pickup: latestPickup });
+    if (slot) adjustedAirportPickupTime = TimeConverter.secondsToDate(latestPickup);
+  }
+
   let airportPickupWarning: string | undefined;
   if (!verifiedRoad) {
     airportPickupWarning = 'The hotel pickup to ' + destination + ' could not be verified. ' +
       (canUseEstimate ? 'The timeline uses the saved city-to-airport estimate.' : 'The airport transfer is unscheduled.') +
       ' Review the pickup and transfer in Itinerary Details before travel.';
   } else if (!slot) {
-    const latestPickup = arrivalTarget - tripMinutes * 60;
     const clock = (seconds: number) => secondsToTime(seconds).slice(0, 5);
     const pickupAdvice = latestPickup >= 0 ? ' Pick up by ' + clock(latestPickup) + '.' : '';
     const canSaveLateTransfer = input.allowAirportPickupWarnings &&
@@ -103,6 +114,7 @@ export async function buildDirectAirportTransfer(
     hotspot_traveling_time: TimeConverter.toDate(secondsToTime(roadMinutes * 60)),
     itinerary_travel_type_buffer_time: TimeConverter.toDate(secondsToTime((tripMinutes - roadMinutes) * 60)),
     hotspot_travelling_distance: km === null ? null : String(km),
+    ...(adjustedAirportPickupTime ? { adjustedAirportPickupTime } : {}),
     ...(airportPickupWarning ? { isConflict: true, conflictReason: airportPickupWarning, airportPickupWarning } : {}),
     createdby: userId,
     status: 1,

@@ -66,6 +66,49 @@ test('itinerary save keeps the booked pickup and the full late airport transfer 
   assert.match(transfer.airportPickupWarning ?? '', /08:00.*Madurai Airport.*12:02.*11:00.*06:58/);
 });
 
+test('save and strict hotel rebuild bring a verified late Chennai airport pickup forward to 07:40', async () => {
+  const airport = 'Chennai International Airport';
+  const input = { ...base, source: 'Pondicherry', destination: airport,
+    reserveLeisure: true, minimumReportingMarginSeconds: 3600, earliestAdjustedPickupSeconds: 0 };
+  const chennaiRoad = async (): Promise<(RoadLeg | null)[][]> => [[null, [137, 151]], [null, null]];
+  for (const allowAirportPickupWarnings of [true, false]) {
+    const transfer = await buildDirectAirportTransfer(db(airport), {
+      ...input, pickupSeconds: 8 * 3600, allowAirportPickupWarnings,
+    }, chennaiRoad);
+    assert.equal(TimeConverter.toTimeString(transfer.adjustedAirportPickupTime), '07:40:00');
+    assert.equal(TimeConverter.toTimeString(transfer.hotspot_start_time), '07:40:00');
+    assert.equal(TimeConverter.toTimeString(transfer.hotspot_end_time), '11:00:00');
+    assert.equal(transfer.airportPickupWarning, undefined);
+    assert.equal(transfer.isConflict, undefined);
+
+    const repeated = await buildDirectAirportTransfer(db(airport), {
+      ...input, pickupSeconds: 7 * 3600 + 40 * 60, allowAirportPickupWarnings,
+    }, chennaiRoad);
+    assert.equal(repeated.adjustedAirportPickupTime, undefined);
+    assert.deepEqual(repeated.hotspot_start_time, transfer.hotspot_start_time);
+  }
+
+  const onTime = await buildDirectAirportTransfer(db(airport), {
+    ...input, pickupSeconds: 7 * 3600,
+  }, chennaiRoad);
+  assert.equal(onTime.adjustedAirportPickupTime, undefined);
+  assert.equal(TimeConverter.toTimeString(onTime.hotspot_start_time), '07:40:00');
+});
+
+test('late pickup stays subject to existing warnings if it cannot be moved earlier that day', async () => {
+  const input = { ...base, pickupSeconds: 8 * 3600, earliestAdjustedPickupSeconds: 8 * 3600 };
+  await assert.rejects(buildDirectAirportTransfer(db(), input, road), /misses the required/);
+  const conflict = await buildDirectAirportTransfer(db(), { ...input, allowAirportPickupWarnings: true }, road);
+  assert.equal(conflict.adjustedAirportPickupTime, undefined);
+  assert.match(conflict.airportPickupWarning ?? '', /after the .* reporting cutoff/);
+
+  const missingRoad = await buildDirectAirportTransfer(db(), {
+    ...input, earliestAdjustedPickupSeconds: 0, allowAirportPickupWarnings: true,
+  }, async () => null);
+  assert.equal(missingRoad.adjustedAirportPickupTime, undefined);
+  assert.match(missingRoad.airportPickupWarning ?? '', /could not be verified/);
+});
+
 test('an unverified endpoint or missing road leg cannot produce a confirmed transfer', async () => {
   await assert.rejects(buildDirectAirportTransfer(db('Kochi'), { ...base, pickupSeconds: 7.5 * 3600 }, async () => {
     throw new Error('A mismatched airport should not be routed');

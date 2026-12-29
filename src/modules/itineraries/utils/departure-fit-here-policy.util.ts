@@ -1,6 +1,7 @@
 // Narrow Fit Here policy for a same-day, final airport transfer.
 import { ConflictException } from '@nestjs/common';
 import { TimelineRouteDirectionService, type RoadPoint } from '../engines/helpers/timeline-route-direction.service';
+import { bufferedRoadMinutes } from '../services/arrival-time-policy';
 
 export const isTerminalReturn = (row: any): boolean =>
   Number(row?.item_type ?? row?.itemType) === 7 || String(row?.type || '').toLowerCase() === 'return' || row?.isDepartureTerminalTransfer === true;
@@ -36,6 +37,20 @@ export function airportClockMinutes(value: unknown): number | null {
     return airportClockMinutes(new Date(text));
   }
   return null;
+}
+
+/** A direct transfer without leisure stores its measured drive and airport buffer. */
+export function isStandaloneDirectAirportTransfer(rows: readonly {
+  item_type?: number | string | null;
+  hotspot_traveling_time?: Date | string | null;
+  itinerary_travel_type_buffer_time?: Date | string | null;
+}[]): boolean {
+  const [transfer] = rows;
+  if (rows.length !== 1 || Number(transfer.item_type) !== 7) return false;
+  const roadMinutes = airportClockMinutes(transfer.hotspot_traveling_time);
+  const bufferMinutes = airportClockMinutes(transfer.itinerary_travel_type_buffer_time);
+  return roadMinutes !== null && roadMinutes > 0 &&
+    bufferMinutes === bufferedRoadMinutes(roadMinutes, true) - roadMinutes;
 }
 
 export function airportRowMinutes(row: any, end = false): number | null {
