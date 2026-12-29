@@ -642,6 +642,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
       groupTypeNum,
       (req as any)?.user?.role,
     );
+    const onlineHotelCheckout = await this.onlineHotelCheckout.capabilities(Number(details.planId));
     if (details.quoteRevision) {
       const entries = await Promise.all(details.quoteRevision.entries.map(async (entry) => {
         const visible = entry.quoteId === quoteId || (await this.itineraryAccessService.getQuoteAccessDecision(
@@ -656,11 +657,11 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
         !user?.isImpersonating && [1, 3, 6, 8].includes(Number(getSavedLegRole(user)))) {
         const undo = await this.smartAddService.nightUndoReceipt(details.planId, Number(user?.userId));
         if (undo && details.quoteRevision.entries.some(entry => entry.quoteId === undo.quote)) {
-          return { ...details, quoteRevision: { ...details.quoteRevision, extraNightUndo: undo }, automaticOptimization };
+          return { ...details, quoteRevision: { ...details.quoteRevision, extraNightUndo: undo }, automaticOptimization, onlineHotelCheckout };
         }
       }
     }
-    return { ...details, automaticOptimization };
+    return { ...details, automaticOptimization, onlineHotelCheckout };
   }
 
   @Patch(':id/hotel-recommendation')
@@ -2427,12 +2428,11 @@ const clientIp = String(
       Number(dto.itinerary_plan_ID), (req as any).user, 'confirm', dto.agent,
     );
     dto.agent = owner;
-    if (await this.onlineHotelCheckout.findByPlan(Number(dto.itinerary_plan_ID))) {
-      throw new BadRequestException('Online hotel bookings cannot use manual confirmation.');
-    }
+    const online = await this.onlineHotelCheckout.findByPlan(Number(dto.itinerary_plan_ID));
     const groupType = Number((dto as any).selectedGroupType || dto.hotel_group_type || 0);
-    return this.hotelBlockingService.withSplitVsrHoldConfirmationLock(Number(dto.itinerary_plan_ID), groupType,
+    const confirm = () => this.hotelBlockingService.withSplitVsrHoldConfirmationLock(Number(dto.itinerary_plan_ID), groupType,
       () => this.confirmHeldQuotation(dto, req, groupType));
+    return online ? this.onlineHotelCheckout.confirm(online, dto, confirm, true) : confirm();
   }
 
   private async confirmHeldQuotation(dto: ConfirmQuotationDto, req: Request, groupType: number) {
