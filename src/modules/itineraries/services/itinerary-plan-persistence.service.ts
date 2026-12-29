@@ -2281,7 +2281,7 @@ if (!shouldRebuildRouteData && itineraryEndTimeChanged) {
       let airportPickupWarnings: string[] = [];
       const pickupRoutes = new Set<number>();
       let generationFallback: GenerationFallback | undefined;
-      if (shouldRebuildTimeline) {
+      if (shouldRebuildTimeline && Number(dto.plan.itinerary_preference) !== 1) {
         hotspotBuild.osrmRouteCache = new TimelineOsrmRouteCache(tx.dvi_osrm_route_cache);
         for (const scopeToRouteId of rebuildScopes) {
           const freshExplore = scopeToRouteId !== undefined && exploreRouteIds.has(scopeToRouteId);

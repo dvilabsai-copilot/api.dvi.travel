@@ -850,7 +850,22 @@ const finalKm = pairChanged
 
  // itinerary_route_date = trip_start_date + dayOffset (one day per leg)
       const routeDate = new Date(baseDate.getTime());
-      routeDate.setUTCDate(routeDate.getUTCDate() + dayOffset);
+
+      if (Number(plan.itinerary_preference) === 1 && r.itinerary_route_date) {
+        const requestedDate = String(r.itinerary_route_date).slice(0, 10);
+        const parsedDate = new Date(`${requestedDate}T00:00:00.000Z`);
+
+        if (
+          !Number.isFinite(parsedDate.getTime()) ||
+          parsedDate.toISOString().slice(0, 10) !== requestedDate
+        ) {
+          throw new BadRequestException("Invalid hotel stay route date.");
+        }
+
+        routeDate.setTime(parsedDate.getTime());
+      } else {
+        routeDate.setUTCDate(routeDate.getUTCDate() + dayOffset);
+      }
  dayOffset += 1; // PHP's $selected_NO_OF_DAYS = 1;
 
  // Start time defaults

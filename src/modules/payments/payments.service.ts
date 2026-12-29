@@ -6,6 +6,9 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service';
 import Razorpay from 'razorpay';
+import { ForbiddenException } from '@nestjs/common';
+import { SystemRole, getRoleId } from '../auth/constants/system-role.constants';
+import { ItineraryAccessService } from '../itineraries/services/itinerary-access.service';
 import * as crypto from 'crypto';
 import { CreateWalletTopupOrderDto } from './dto/create-wallet-topup-order.dto';
 import { CreateSubscriptionRenewalOrderDto } from './dto/create-subscription-renewal-order.dto';
@@ -24,7 +27,10 @@ export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
   private readonly razorpay: Razorpay;
 
-  constructor(private readonly prisma: PrismaService) {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly itineraryAccess: ItineraryAccessService,
+  ) {
     this.razorpay = new Razorpay({
       key_id: process.env.RAZORPAY_KEY_ID,
       key_secret: process.env.RAZORPAY_KEY_SECRET,
@@ -143,7 +149,99 @@ export class PaymentsService {
   }
 
   async createWalletTopupOrder(dto: CreateWalletTopupOrderDto, userId: number, reqUser: any) {
-    const agentId = this.resolveAgentId(reqUser, dto.agentId);
+    if (reqUser?.isImpersonating || reqUser?.impersonation) {
+      throw new ForbiddenException(
+        'Wallet recharge is not available during impersonation.',
+      );
+    }
+
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      throw new ForbiddenException('Invalid wallet recharge user.');
+    }
+
+    const role = getRoleId(reqUser);
+    let agentId: number;
+
+    if (dto.planId !== undefined) {
+      const planId = Number(dto.planId);
+
+      if (!Number.isSafeInteger(planId) || planId <= 0) {
+        throw new BadRequestException('Invalid quotation plan ID.');
+      }
+
+      const checkout = await (this.prisma as any)
+        .dvi_online_hotel_checkout.findUnique({
+          where: { plan_id: planId },
+        });
+
+      if (!checkout || checkout.state !== 'READY') {
+        throw new BadRequestException(
+          'Online hotel quotation is not ready for recharge.',
+        );
+      }
+
+      const owner = Number(checkout.agent_id);
+
+      if (
+        dto.agentId !== undefined &&
+        Number(dto.agentId) !== owner
+      ) {
+        throw new ForbiddenException(
+          'Selected wallet does not match the quotation.',
+        );
+      }
+
+      const booking = await this.itineraryAccess.authorizeBooking(
+        planId,
+        reqUser,
+        'confirm',
+        owner,
+      );
+
+      const plan = await this.itineraryAccess.getPlanSnapshot(planId);
+
+      if (
+        !plan ||
+        Number(plan.itinerary_preference) !== 1 ||
+        Number(plan.quotation_status) === 1
+      ) {
+        throw new BadRequestException(
+          'Recharge requires an unconfirmed Hotel Only quotation.',
+        );
+      }
+
+      agentId = booking.owner;
+    } else {
+      agentId = this.resolveAgentId(reqUser, dto.agentId);
+
+      if (
+        role !== SystemRole.ADMIN &&
+        (
+          role !== SystemRole.AGENT ||
+          Number(reqUser?.agentId ?? reqUser?.agent_id) !== agentId
+        )
+      ) {
+        throw new ForbiddenException(
+          'Wallet recharge is not authorized.',
+        );
+      }
+    }
+
+    const agent = await this.prisma.dvi_agent.findFirst({
+      where: {
+        agent_ID: agentId,
+        deleted: 0,
+      },
+      select: {
+        agent_ID: true,
+      },
+    });
+
+    if (!agent) {
+      throw new BadRequestException(
+        'Selected wallet agent was not found.',
+      );
+    }
     const amountPaise = this.inrToPaise(dto.amountInInr);
 
     return this.createGatewayOrder({
@@ -151,7 +249,12 @@ export class PaymentsService {
       flow: PAYMENT_FLOW.WALLET_TOPUP,
       entityId: agentId,
       createdBy: userId,
-      metadata: { source: 'wallet_topup' },
+      metadata: {
+        source: 'wallet_topup',
+        ...(dto.planId !== undefined
+          ? { quotationPlanId: Number(dto.planId) }
+          : {}),
+      },
     });
   }
 private async applyFreeSubscriptionRenewal(

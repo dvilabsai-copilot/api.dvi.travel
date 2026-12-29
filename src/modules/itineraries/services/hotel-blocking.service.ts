@@ -6,6 +6,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
+import { assertSavedHotelOnlyPlan, checkoutStays, claimOnlineHold } from './online-hotel-checkout-core';
 import { PrismaService } from '../../../prisma.service';
 import { HotelBlockEmailService } from './hotel-block-email.service';
 import { TboHotelBookingService } from './tbo-hotel-booking.service';
@@ -457,7 +458,29 @@ export class HotelBlockingService {
     return now;
   }
 
-  async holdGroup(input: {
+  async holdGroup(input: Parameters<HotelBlockingService['holdGroupInternal']>[0]) {
+    const planId=Number(input.itineraryPlanId);
+    const repo=(this.prisma as any).dvi_online_hotel_checkout;
+    const online=repo && Number.isSafeInteger(planId) && planId>0
+      ? await repo.findUnique({where:{plan_id:planId}}).catch((error:any)=>{
+          if(error?.code==='P2021' && process.env.ONLINE_HOTEL_CHECKOUT_ENABLED!=='true') return null;
+          throw error;
+        }) : null;
+    if (!online) return this.holdGroupInternal(input);
+    if(Number(input.groupType)!==1) throw new BadRequestException('Use the verified hotel group.');
+    if (!normalizeText(input.guest?.name) || !normalizeText(input.guest?.phone) || !firstEmail(input.guest?.email)) {
+      throw new BadRequestException('Enter the primary guest name, phone and email before holding hotels.');
+    }
+    return claimOnlineHold(repo,online,process.env.ONLINE_HOTEL_CHECKOUT_ENABLED==='true' &&
+      process.env.ONLINE_HOTEL_CHECKOUT_PAYMENT_ENABLED==='true',()=>this.holdGroupInternal(input),async()=>{
+      const rows=await assertSavedHotelOnlyPlan(this.prisma,online,checkoutStays(online));
+      if (input.hotelDetailsIds?.some(id=>!rows.some(row=>row.itinerary_plan_hotel_details_ID===id))) {
+        throw new BadRequestException('Hold must match the selected hotel stays.');
+      }
+    });
+  }
+
+  private async holdGroupInternal(input: {
     itineraryPlanId: number;
     groupType: number;
     actor?: Actor;
@@ -469,14 +492,6 @@ export class HotelBlockingService {
     const planId = Number(input.itineraryPlanId);
     const groupType = Number(input.groupType || 0);
     if (!Number.isInteger(planId) || planId <= 0) throw new BadRequestException('A valid itinerary plan is required.');
-    const checkoutRepo = (this.prisma as any).dvi_online_hotel_checkout;
-    if (checkoutRepo) {
-      const onlineCheckout = await checkoutRepo.findUnique({ where: { plan_id: planId } }).catch((error: any) => {
-        if (error?.code === 'P2021' && process.env.ONLINE_HOTEL_CHECKOUT_ENABLED !== 'true') return null;
-        throw error;
-      });
-      if (onlineCheckout) throw new BadRequestException('Online hotel checkout uses direct supplier confirmation, not a hotel hold.');
-    }
     if (!Number.isInteger(groupType) || groupType <= 0) throw new BadRequestException('A valid recommendation group is required.');
     if (!normalizeText(input.guest?.name)) throw new BadRequestException('Primary guest name is required before holding hotels.');
     if (!normalizeText(input.guest?.phone)) throw new BadRequestException('Primary guest contact number is required before holding hotels.');
