@@ -328,7 +328,12 @@ test('reconciliation check forwards the preview flag without applying changes', 
           hotels: [], hotelTabs: [{ groupType: 2 }], hotelSelectionState: [],
           hotelAvailability: {
             inventorySearchRunId: 'test-run',
-            sharedHotelInventory: [{ routeId: 10, groupType: 0, hotelName: 'Fortune Plaza Hotel', provider: 'tbo' }],
+            sharedHotelInventory: [
+              { routeId: 10, groupType: 0, hotelName: 'Fortune Plaza Hotel', provider: 'tbo',
+                hotelStayCompleteStayBookable: true, completeStayBookable: false },
+              { routeId: 10, groupType: 0, hotelName: 'Partial Stay Hotel', provider: 'offline',
+                hotelStayCompleteStayBookable: false },
+            ],
           },
         },
         changeSummary: { hasChanges: true, totalChanges: 1, changes: [] },
@@ -353,7 +358,9 @@ test('reconciliation check forwards the preview flag without applying changes', 
   assert.equal(response.hotelDetails.hotelAvailability.sharedHotelInventory, undefined);
   assert.equal(response.hotelDetails.hotelAvailability.inventorySearchRunId, 'test-run');
   assert.equal(response.hotelDetails.hotelIndex[0].hotelName, 'Fortune Plaza Hotel');
-  assert.equal(response.hotelDetails.routePagination['2-10'].total, 1);
+  assert.equal(response.hotelDetails.hotelIndex[0].hotelDropdownBookable, true);
+  assert.equal(response.hotelDetails.hotelIndex[1].hotelDropdownBookable, false);
+  assert.equal(response.hotelDetails.routePagination['2-10'].total, 2);
   if (previousFlag === undefined) delete process.env.HOTEL_RECONCILE;
   else process.env.HOTEL_RECONCILE = previousFlag;
 });

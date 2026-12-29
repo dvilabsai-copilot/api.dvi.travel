@@ -44,6 +44,7 @@ import {
 } from '../utils/hotel-selection-identity.util';
 import { getFrozenRevisionHotels } from './itinerary-revision.service';
 import { normalizeHotelStarRating } from '../utils/hotel-category.util';
+import { isHotelDropdownBookable } from '../utils/hotel-dropdown-bookability.util';
 import { normalizeCityName } from '../utils/city-normalization.util';
 import { toDatabaseBusinessDate } from '../utils/itinerary.utils';
 import { verifyTboAvailabilityFallbackCode } from '../../hotels/utils/tbo-availability-fallback-codes.util';
@@ -614,35 +615,47 @@ export class HotelAvailabilitySnapshotService {
     const vsrHotelCardLimit = await this.getVsrHotelCardLimit();
     // The unfiltered page-read is intentionally compact, but it still needs
     // enough identity metadata for the hotel row editor and its load-more
-    // action.  The complete supplier rows live in the search cache; read only
-    // scalar cache columns here so refresh never rehydrates the large payload.
+    // action. Project availability in SQL so refresh never rehydrates the large
+    // supplier payload to build this directory.
     // Controllers pass page=1 for the unfiltered read as a default, so page
     // alone cannot distinguish a complete snapshot from a paginated request.
     // pageSize=0 is the explicit complete-read contract and must still build
-    // the identity-only hotel directory from scalar cache columns.
+    // the compact hotel directory.
     const isCompleteSnapshotRead = options.pageSize === 0 &&
       !options.groupType &&
       !options.itineraryRouteId;
     if (isCompleteSnapshotRead) {
-      const cacheModel = (this.prisma as any).dvi_itinerary_hotel_search_cache;
-      const cachedRows = await cacheModel?.findMany?.({
-        where: {
-          quote_id: String(quoteId).trim(),
-          plan_id: Number(plan?.itinerary_plan_ID || 0),
-          status: 1,
-          deleted: 0,
-        },
-        select: {
-          route_id: true,
-          group_type: true,
-          hotel_code: true,
-          provider: true,
-          hotel_name: true,
-          rating: true,
-          check_in_date: true,
-        },
-        orderBy: [{ sort_rank: 'asc' }, { id: 'asc' }],
-      }) || [];
+      const cachedRows = await this.prisma.$queryRaw<Array<{
+        route_id: number;
+        group_type: number;
+        hotel_code: string;
+        provider: string;
+        hotel_name: string;
+        rating: number;
+        check_in_date: Date;
+        hotelStayCompleteStayBookable: string | null;
+        hotelStayIsSelectable: string | null;
+        completeStayBookable: string | null;
+        isSelectable: string | null;
+        isBookable: string | null;
+      }>>`
+        SELECT c.route_id, c.group_type, c.hotel_code, c.provider, c.hotel_name,
+               c.rating, c.check_in_date, availability.*
+        FROM dvi_itinerary_hotel_search_cache c
+        JOIN JSON_TABLE(
+          CASE WHEN JSON_VALID(c.full_payload) THEN c.full_payload ELSE '{}' END,
+          '$' COLUMNS (
+            hotelStayCompleteStayBookable VARCHAR(5) PATH '$.hotelStayCompleteStayBookable',
+            hotelStayIsSelectable VARCHAR(5) PATH '$.hotelStayIsSelectable',
+            completeStayBookable VARCHAR(5) PATH '$.completeStayBookable',
+            isSelectable VARCHAR(5) PATH '$.isSelectable',
+            isBookable VARCHAR(5) PATH '$.isBookable'
+          )
+        ) availability ON TRUE
+        WHERE c.quote_id = ${String(quoteId).trim()} AND c.plan_id = ${Number(plan?.itinerary_plan_ID || 0)}
+          AND c.status = 1 AND c.deleted = 0
+        ORDER BY c.sort_rank, c.id
+      `;
       const priorityCodes = new Set<string>();
       const tboMasterByCode = new Map<string, any>();
       const masterCodes = Array.from(new Set(
@@ -704,6 +717,7 @@ export class HotelAvailabilitySnapshotService {
           providerHotelCode: hotelCode || undefined,
           hotelName,
           category,
+          hotelDropdownBookable: isHotelDropdownBookable(row),
           groupType,
           routeId,
           date: row?.check_in_date,
@@ -732,6 +746,7 @@ export class HotelAvailabilitySnapshotService {
             hotelCode: hotelCode || undefined,
             hotelName,
             category: row?.category,
+            hotelDropdownBookable: row.hotelDropdownBookable === true,
             images: row?.images,
             primaryImageUrl: row?.primaryImageUrl,
             groupType,

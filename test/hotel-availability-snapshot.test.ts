@@ -96,6 +96,7 @@ function makePrisma() {
     findMany: async () => [persistedRow],
   };
   return {
+    $queryRaw: async () => [],
     dvi_global_settings: {
       findFirst: async () => ({ show_ep_hotels: 0, tbo_map_fallback_enabled: 1 }),
     },
@@ -1604,6 +1605,13 @@ test('persisted-first read does not infer unavailable before fresh validation', 
 test('explicit persisted fallback is authoritative and is not merged with old inventory', async () => {
   const syncedAt = new Date('2026-07-27T10:00:00.000Z');
   const prisma = makePrisma();
+  prisma.$queryRaw = async () => [
+    { route_id: 11, group_type: 1, hotel_code: 'H-3', provider: 'offline',
+      hotel_name: 'Partial Stay Hotel', check_in_date: '2026-07-29', hotelStayCompleteStayBookable: 'false' },
+    { route_id: 11, group_type: 1, hotel_code: 'H-4', provider: 'tbo',
+      hotel_name: 'Complete Stay Hotel', check_in_date: '2026-07-29', hotelStayCompleteStayBookable: 'true',
+      hotelStayIsSelectable: 'true', completeStayBookable: 'false' },
+  ];
   prisma.dvi_itinerary_hotel_search_cache.findFirst = async () => ({
     synced_at: syncedAt,
     full_payload: JSON.stringify({ searchRunId: 'hotel-run-partial' }),
@@ -1675,6 +1683,9 @@ test('explicit persisted fallback is authoritative and is not merged with old in
   assert.deepEqual(response.hotels.map((row: any) => row.itineraryRouteId), [11]);
   assert.equal((response.hotels[0] as any).selectionStatus, undefined);
   assert.equal((response.hotelAvailability as any)?.availabilityState, 'NOT_CHECKED');
+  const dropdowns = new Map((response as any).hotelIndex.map((row: any) => [row.hotelName, row.hotelDropdownBookable]));
+  assert.equal(dropdowns.get('Partial Stay Hotel'), false);
+  assert.equal(dropdowns.get('Complete Stay Hotel'), true);
 });
 
 test('ambiguous legacy selection does not fabricate a placeholder hotel identity', async () => {
