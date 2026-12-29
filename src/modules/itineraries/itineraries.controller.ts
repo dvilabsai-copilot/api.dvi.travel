@@ -91,6 +91,7 @@ import { ItineraryAutomaticOptimizationService } from './services/itinerary-auto
 import { itineraryAutomaticOptimizationEnabled, smartAddEnabled } from './services/itinerary-approval-state';
 import { SystemRole as SavedLegRole, getRoleId as getSavedLegRole, isLegacyTravelExpertUser as isSavedLegLegacyTE } from '../auth/constants/system-role.constants';
 import { isAgentRole } from './utils/itinerary-cost-visibility.util';
+import { isHotelDropdownBookable } from './utils/hotel-dropdown-bookability.util';
 import { canDownloadHotelProfitInvoice } from './services/confirmed-hotel-profit-invoice-data';
 import { HotelBlockingService } from './services/hotel-blocking.service';
 import { parseNightEdit } from './services/elastic-night';
@@ -1236,6 +1237,7 @@ if (!access.exists || !access.allowed) return this.denyItineraryAccess(access.re
             hotelCode: hotelCode || undefined,
             hotelName,
             category: row?.category,
+            hotelDropdownBookable: isHotelDropdownBookable(row),
             groupType,
             routeId,
             date: row?.date || row?.checkInDate,
