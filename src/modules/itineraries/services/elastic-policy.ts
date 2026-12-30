@@ -24,18 +24,22 @@ export function permittedElasticBounds(day: SavedDay, pickupHotel: boolean, over
   previousArrival: number | null, nextDeparture: number | null): ElasticBounds {
   const bounds: ElasticBounds = { earliest: day.start, latest: day.deadline };
   // Without verified hotel locations and rest-period evidence the saved hours are the bounds.
-  if (day.day <= 1 || day.arrival !== null || day.departureKind || !day.sightseeingAllowed ||
-      day.vehicle !== 'active' || day.blockers.length || !pickupHotel || !overnightHotel) return bounds;
+  if (day.departureKind || !day.sightseeingAllowed ||
+      day.vehicle !== 'active' || day.blockers.length || !overnightHotel) return bounds;
+  const arrivalDay = day.day <= 1 || day.arrival !== null;
+  if (!arrivalDay && !pickupHotel) return bounds;
   const rest = operatorMinutes('ELASTIC_HOTEL_MIN_REST_MINUTES', 480, 900);
   const floor = operatorMinutes('ELASTIC_HOTEL_EARLIEST_MINUTE', 300, 720);
   const ceiling = operatorMinutes('ELASTIC_HOTEL_LATEST_CUTOFF_MINUTE', 720, 1439);
   if (!rest) return bounds;
-  if (floor !== undefined && previousArrival !== null) {
+  if (!arrivalDay && floor !== undefined && previousArrival !== null) {
     const rested = Math.max(floor, previousArrival - 1440 + rest);
     bounds.earliest = Math.min(day.start, rested);
     // A user may shorten an eligible hotel day. The full schedule still needs to fit.
     if (rested <= day.start) bounds.latestStart = Math.max(day.start, arrivalPolicy(day).target - 1);
   }
+  // Arrival-day departure remains fixed; only extend the verified hotel cutoff
+  // when the following departure and configured minimum rest permit it.
   if (ceiling !== undefined && nextDeparture !== null) {
     bounds.latest = Math.max(day.deadline, Math.min(ceiling, nextDeparture + 1440 - rest));
   }

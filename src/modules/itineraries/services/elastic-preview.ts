@@ -21,7 +21,6 @@ import { tripDay } from './whole-trip-policy';
 import { capacityBlocker, fixedOpeningGapReason, omissionReasons } from './elastic-option-evidence';
 import type { SavedDay } from './daily-optimization.types';
 import { explainElasticDetour, explainLegacyGroup, type StoredElasticDetour } from './elastic-detour';
-import { canCheckRetainedLunch, retainedLunch } from './elastic-retained-lunch';
 
 type Stay = Awaited<ReturnType<typeof prepareStay>>;
 type InitialDay = { routeId: number; start: number; deadline: number };
@@ -33,13 +32,11 @@ export const elasticPreviewKind = 'elastic-preview';
 export const elasticStale = () => new ConflictException('The saved route or Smart Add draft changed. Check the selection again.');
 export const elasticHash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 export function parseElasticPreview(body: unknown): ElasticPreviewInput {
-  if (!elasticOnly(body, ['version', 'stateHash', 'mode', 'alternatives', 'deeper', 'lunchOnly']) ||
+  if (!elasticOnly(body, ['version', 'stateHash', 'mode', 'alternatives', 'deeper']) ||
       !Number.isSafeInteger(body.version) || Number(body.version) < 0 || !elasticHash(body.stateHash) ||
       (body.mode !== 'stay' && body.mode !== 'day') ||
       (body.alternatives !== undefined && typeof body.alternatives !== 'boolean') ||
-      (body.deeper !== undefined && typeof body.deeper !== 'boolean') ||
-      (body.lunchOnly !== undefined && typeof body.lunchOnly !== 'boolean') ||
-      (body.lunchOnly === true && body.mode !== 'day')) throw new BadRequestException('Invalid Smart Add preview request.');
+      (body.deeper !== undefined && typeof body.deeper !== 'boolean')) throw new BadRequestException('Invalid Smart Add preview request.');
   return body as ElasticPreviewInput;
 }
 
@@ -109,7 +106,7 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
   const legacy = retiming && retiming.routeId === scope.routeId
     ? retimableLegacyVisits(stay, scope.routeId).find(item => item.rowId === retiming.rowId)
     : undefined;
-  if (retiming && !legacy) throw elasticStale();
+  if (retiming && !legacy) { console.warn('[SMART_ADD_PREVIEW_CONFLICT] source line 109'); throw elasticStale(); }
   const scoped = stay.days.filter(({ day, protectedBy }) =>
     !protectedBy.length && ((!legacy && input.mode === 'stay') || day.routeId === scope.routeId));
   const wanted = new Set(draft.requests.map(item => item.venueId));
@@ -144,14 +141,14 @@ export async function prepareElasticSchedule(contexts: DailyOptimizationContextS
     const corridor = stay.snapshot.corridors.find(value => value.route === original.routeId)?.ids;
     const loaded = await contexts.load(quote, original.day, undefined, preferred, undefined, undefined, true,
       stay.trip, preferred, undefined, corridor);
-    if (loaded.planId !== scope.planId || loaded.day.routeId !== original.routeId || loaded.day.date !== original.date) throw elasticStale();
+    if (loaded.planId !== scope.planId || loaded.day.routeId !== original.routeId || loaded.day.date !== original.date) { console.warn('[SMART_ADD_PREVIEW_CONFLICT] source line 144'); throw elasticStale(); }
     const raw = tripDay(loaded.day, stay.policy.rules);
     const timelineEdits = draft.timeline?.filter(edit => edit.routeId === raw.routeId);
     const base = timelineEdits?.length ? { ...raw, timelineEdits } : raw;
     const legacyStop = legacy && base.saved.stops.find(stop => stop.kind === 'visit' && stop.ref === venueRef(legacy.id));
     if (legacy && (!legacyStop || legacyStop.start === null || legacyStop.end === null || legacyStop.end <= legacyStop.start ||
         base.fixed.some(item => item.id === legacy.id) || !base.candidates.some(item => item.id === legacy.id &&
-          !item.bookedAdmission && !item.routingHold))) throw elasticStale();
+          !item.bookedAdmission && !item.routingHold))) { console.warn('[SMART_ADD_PREVIEW_CONFLICT] source line 151'); throw elasticStale(); }
     if (legacy && legacyStop?.start != null && legacyStop.end != null) {
       const duration = legacyStop.end - legacyStop.start;
       base.candidates = base.candidates.map(item => item.id === legacy.id ? { ...item, duration } : item);
@@ -388,7 +385,7 @@ export async function quickPickElastic(db: Prisma.TransactionClient, contexts: D
   const row = await readElasticDraft(db, scope, context, draftId);
   const draft = elasticDraftView(row);
   if (row.discarded_at || row.expires_at <= new Date() || row.saved_hash !== context.savedHash ||
-      draft.version !== input.version || draft.stateHash !== input.stateHash) throw elasticStale();
+      draft.version !== input.version || draft.stateHash !== input.stateHash) { console.warn('[SMART_ADD_PREVIEW_CONFLICT] source line 388'); throw elasticStale(); }
   const reply = { version: draft.version, stateHash: draft.stateHash };
   const selected = new Set(draft.requests.map(item => item.venueId));
   const search = input.search?.trim().toLowerCase() ?? '';
@@ -422,7 +419,7 @@ export async function quickPickElastic(db: Prisma.TransactionClient, contexts: D
     }
   }
   const latest = await readElasticDraft(db, scope, context, draftId);
-  if (latest.version !== draft.version || latest.discarded_at) throw elasticStale();
+  if (latest.version !== draft.version || latest.discarded_at) { console.warn('[SMART_ADD_PREVIEW_CONFLICT] source line 422'); throw elasticStale(); }
   return { ...reply, venueIds: kept.map(item => item.venueId),
     ...(kept.length < input.count && { reason: kept.length
       ? 'Only this smaller group could be verified in the bounded check. You can still request other places manually.'
@@ -435,35 +432,15 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
   const row = await readElasticDraft(db, scope, context, draftId);
   const draft = elasticDraftView(row);
   if (row.discarded_at || row.expires_at <= new Date() || row.saved_hash !== context.savedHash ||
-      draft.version !== input.version || draft.stateHash !== input.stateHash) throw elasticStale();
-  async function savePreview(response: PreviewResponse, options: StoredOption[], detours: StoredElasticDetour[] = []) {
-    const snapshot: PreviewSnapshot = { response, savedHash: row.saved_hash, contextHash: elasticContextHash(stay),
-      planId: scope.planId, anchorRouteId: scope.routeId, options, ...(detours.length && { detours }) };
-    const latest = await readElasticDraft(db, scope, context, draftId);
-    if (latest.version !== draft.version || latest.discarded_at) throw elasticStale();
-    await db.dvi_destination_planning_runs.create({ data: {
-      kind: elasticPreviewKind, scope: quote, actor_id: scope.actor, context_hash: approvalHash(response.previewId),
-      snapshot: destinationJson(snapshot),
-    } });
-    return response;
-  }
-  if (input.lunchOnly) {
-    if (!canCheckRetainedLunch(draft, input, scope.routeId)) throw new BadRequestException('Clear pending Smart Add edits before checking flexible lunch.');
-    const proposal = await retainedLunch(stay, scope.routeId);
-    const options: StoredOption[] = proposal && respectsRest([proposal.part], stay.days.map(({ day }) => day)) ? [{
-      option: { optionId: randomUUID(), status: 'verified', included: [], omitted: [], removed: [], moves: [],
-        timeChanges: [], evidenceCodes: ['FLEXIBLE_LUNCH'], days: [showElasticDay(proposal.part)] },
-      parts: [proposal.part],
-    }] : [];
-    const response: PreviewResponse = {
-      ...input, draftId, previewId: randomUUID(), requestedIds: draft.requests.map(visit => visit.venueId),
-      source: 'rules', coverage: 'complete', options: options.map(option => option.option),
-      recommendedOptionId: options[0]?.option.optionId ?? null, expiresAt: new Date(Date.now() + duration).toISOString(),
-      reasons: [], checks: { states: 1, evaluated: 1, cached: 0 },
-    };
-    response.comparisonCards = elasticComparisonCards(response);
-    return savePreview(response, options);
-  }
+      draft.version !== input.version || draft.stateHash !== input.stateHash) { console.warn('[SMART_ADD_ROOT_CAUSE]', JSON.stringify({
+  discarded: Boolean(row.discarded_at),
+  expired: row.expires_at <= new Date(),
+  savedHashMismatch: row.saved_hash !== context.savedHash,
+  versionMismatch: draft.version !== input.version,
+  stateHashMismatch: draft.stateHash !== input.stateHash,
+  serverVersion: draft.version,
+  requestVersion: input.version
+})); throw elasticStale(); }
   const deadline = Date.now() + (input.deeper ? 19_000 : 8_000);
   const baseline = elasticInitialDays(row.baseline.snapshot);
   const ledger = row.state as unknown as ElasticDraftState;
@@ -733,7 +710,7 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
       const reason = !slot.requestable ? slot.reason :
         roadEvidence?.missingRoadLeg || roadEvidence?.admissionUnconfirmed ? roadEvidence.reason :
         target && fixedOpeningGapReason(target.context.day, target.bounds, slot);
-      return reason ? [slot.date + ' Â· ' + reason] : [];
+      return reason ? [slot.date + ' · ' + reason] : [];
     }) ?? [];
     const explanation = explanations.length ? explanations.join(' ') : undefined;
     if (result.coverage === 'limited') return [{ venueId: visit.venueId, code: 'LIMITED', reason: 'The search budget ran out before the full result could be determined.' }];
@@ -774,5 +751,13 @@ export async function createElasticPreview(db: Prisma.TransactionClient, context
     ...(detourDays.length && { detourDays }), checks: result.checks };
   response.comparisonCards = elasticComparisonCards(response,
     canExtend ? undefined : 'The saved arrival, departure or driver-rest limits leave no permitted earlier start or later return.');
-  return savePreview(response, options, detours);
+  const snapshot: PreviewSnapshot = { response, savedHash: row.saved_hash, contextHash: elasticContextHash(stay),
+    planId: scope.planId, anchorRouteId: scope.routeId, options, ...(detours.length && { detours }) };
+  const latest = await readElasticDraft(db, scope, context, draftId);
+  if (latest.version !== draft.version || latest.discarded_at) { console.warn('[SMART_ADD_PREVIEW_CONFLICT] source line 749'); throw elasticStale(); }
+  await db.dvi_destination_planning_runs.create({ data: {
+    kind: elasticPreviewKind, scope: quote, actor_id: scope.actor, context_hash: approvalHash(previewId),
+    snapshot: destinationJson(snapshot),
+  } });
+  return response;
 }

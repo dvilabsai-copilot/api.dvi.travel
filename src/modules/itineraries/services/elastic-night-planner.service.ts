@@ -9,10 +9,11 @@ import { DailyOptimizationContextService } from './daily-optimization-context';
 import type { ElasticDraft } from './elastic-contract';
 import { NightHotelRouteConflict, NightPlanner, type NightEvaluation } from './elastic-night';
 import {
-  canMovePlanningDeparture, chooseNightRoutes, measureNightDay, measureSavedNightEndpoints, nightRouteCandidate,
+  canMovePlanningDeparture, chooseNightRoutes, makeExtraHotelDay, measureNightDay, measureSavedNightEndpoints, nightRouteCandidate,
   nextNightDate, nightDate, nightPendingAdmissions, planSavedNightEndpoints, redistributeLastHotelVisits,
   revisedAirportPickupFloor, savedNightDay,
 } from './elastic-night-schedule';
+import { selectedNightInsertion } from './elastic-night-insertion';
 import { END, START } from './daily-optimization.types';
 import { showElasticDay } from './elastic-preview';
 import { proposedSmartAddRoadShapes } from './trip-advisor-road';
@@ -58,26 +59,20 @@ export class ElasticNightPlannerService extends NightPlanner {
     const newEnd = nextNightDate(plan.trip_end_date_and_time);
     const routes = state.routes.filter(row => row.status === 1 && !row.deleted)
       .sort((a, b) => (a.itinerary_route_date?.getTime() ?? 0) - (b.itinerary_route_date?.getTime() ?? 0));
-    const departure = routes.at(-1);
-    const lastHotel = routes.at(-2);
-    const selected = routes.find(row => row.itinerary_route_ID === routeId);
-    if (!departure || !lastHotel || !selected ||
-        routes.length !== plan.no_of_nights + 1 || routes.length !== plan.no_of_days ||
-        routes.some((row, index) => !row.itinerary_route_date || row.no_of_days !== index + 1 ||
-          nightDate(row.itinerary_route_date) !== nightDate(new Date(Date.parse(from) + index * 86_400_000))) ||
-        nightDate(departure.itinerary_route_date!) !== oldEnd) throw blocked('The quote needs consecutive saved days and a departure date.');
-    const city = lastHotel.next_visiting_location ?? '';
-    if (!cityKey(city) || cityKey(selected.next_visiting_location ?? '') !== cityKey(city) ||
-        cityKey(departure.location_name ?? '') !== cityKey(city)) {
-      throw blocked('Open Smart Add on the final hotel stay. Extending an earlier stay would change later hotel and transfer dates.');
-    }
-    if (!canMovePlanningDeparture(plan.departure_type, plan.departure_location, departure.next_visiting_location)) {
+    const terminal = routes.at(-1);
+    const insertion = selectedNightInsertion(plan, routes, routeId, cityKey);
+    if (!terminal || !insertion) throw blocked('The selected stay needs consecutive saved days and matching hotel and onward locations.');
+    const { index: insertionIndex, city, date: addedDate, terminal: terminalStay } = insertion;
+    const departure = routes[insertionIndex];
+    const lastHotel = routes[insertionIndex - 1];
+    const shifted = routes.slice(insertionIndex);
+    if (!canMovePlanningDeparture(plan.departure_type, plan.departure_location, terminal.next_visiting_location)) {
       throw blocked('The saved terminal transfer needs a revised departure date before adding a night.');
     }
     const rest = Number(process.env.ELASTIC_HOTEL_MIN_REST_MINUTES);
     if (!Number.isInteger(rest) || rest < 480 || rest > 900) throw blocked('The operator has not configured overnight driver rest for a revised trip.');
     const overnightWhere = { itinerary_plan_id: planId, ...active };
-    const departureWhere = { itinerary_plan_ID: planId, itinerary_route_ID: departure.itinerary_route_ID, ...active };
+    const departureWhere = { itinerary_plan_ID: planId, itinerary_route_ID: { in: shifted.map(row => row.itinerary_route_ID) }, ...active };
     const [bookings, tboBookings, blocks, activities, guides, vias, hotelRows, baseRows] = await Promise.all([
       tx.dvi_itinerary_offline_hotel_booking.count({ where: { itinerary_plan_id: planId } }),
       tx.tbo_hotel_booking_confirmation.count({ where: { itinerary_plan_ID: planId, ...active } }),
@@ -96,8 +91,10 @@ export class ElasticNightPlannerService extends NightPlanner {
     }
     const departureVisits = baseRows.timeline.filter(row => row.itinerary_route_ID === departure.itinerary_route_ID &&
       row.status === 1 && !row.deleted && row.item_type === 4);
-    if (departure.own_transport_confirmed || activities || guides || vias || departureVisits.some(row => row.hotspot_plan_own_way === 1)) {
-      throw blocked('A saved departure-day visit, transfer, guide or activity needs rebooking before the date can move.');
+    if (shifted.some(row => row.own_transport_confirmed) || activities || guides || vias || departureVisits.some(row => row.hotspot_plan_own_way === 1) ||
+        (!terminalStay && baseRows.timeline.some(row => shifted.some(route => route.itinerary_route_ID === row.itinerary_route_ID) &&
+          row.status === 1 && !row.deleted && row.item_type === 4 && row.hotspot_plan_own_way === 1))) {
+      throw blocked('A saved visit, via route, transfer, guide or activity needs rebooking before the affected dates can move.');
     }
     const advisor = new TripAdvisorContextService(tx);
     const contexts = new DailyOptimizationContextService(tx, advisor);
@@ -111,9 +108,10 @@ export class ElasticNightPlannerService extends NightPlanner {
     }
     const load = (number: number, date?: string, ids: number[] = [], moving: number[] = []) =>
       contexts.load(quote, number, date, ids, undefined, undefined, true, trip, moving);
-    const [unchanged, last] = await Promise.all([
-      Promise.all(routes.slice(0, -1).map((_, index) => load(index + 1))),
-      load(routes.length, nightDate(newEnd), request),
+    const [unchanged, last, later] = await Promise.all([
+      Promise.all(routes.slice(0, insertionIndex).map((_, index) => load(index + 1))),
+      load(insertionIndex + 1, nightDate(nextNightDate(departure.itinerary_route_date!)), request),
+      Promise.all(shifted.slice(1).map(route => load(route.no_of_days, nightDate(nextNightDate(route.itinerary_route_date!))))),
     ]);
     const previous = unchanged.map(({ day }) => savedNightDay(day, baseRows));
     if (previous.some(day => day === null)) {
@@ -136,11 +134,120 @@ export class ElasticNightPlannerService extends NightPlanner {
     const movable = canRedistribute && !(await tx.dvi_itinerary_route_activity_details.count({ where: sourceCommitments })) &&
       !(await tx.dvi_itinerary_route_guide_details.count({ where: sourceCommitments })) ? sourceOrder : [];
     const dayTripIds = new Set(request.flatMap(id => nightRouteCandidate(last.day, id)?.id ?? []));
-    const extra = await contexts.load(quote, routes.length - 1, oldEnd,
+    // Retain saved visits on their original calendar date if the shifted day is closed.
+    // Load their original route so even an en-route attraction has date-specific
+    // hours and a map pin. Never carry over its original road measurements.
+    const retained = terminalStay ? [] : departureOrder.filter(id =>
+      last.day.candidates.some(place => place.id === id && place.hours === 'closed'));
+    const originalOnward = !terminalStay && departureOrder.length
+      ? (await load(insertionIndex + 1, addedDate, departureOrder)).day : undefined;
+    const mandatory = retained.slice();
+    const flexible = departureOrder.filter(id => {
+      if (!originalOnward || mandatory.includes(id)) return false;
+      const candidate = originalOnward.candidates.find(place => place.id === id);
+      return candidate && candidate.hours !== 'unknown' && candidate.hours !== 'closed' && candidate.duration &&
+        !candidate.routingHold && !candidate.bookedAdmission && candidate.admissionStart === undefined &&
+        originalOnward.points.some(point => point.ref === 'h' + id && point.point) &&
+        !originalOnward.fixed.some(stop => stop.id === id) &&
+        !departureVisits.some(row => row.hotspot_ID === id && row.selection_locked) &&
+        baseRows.timeline.filter(row => row.status === 1 && !row.deleted && row.item_type === 4 &&
+          venueKey(row.hotspot_ID) === venueKey(id)).length === 1;
+    });
+    const eligible = [...mandatory, ...flexible];
+    const retainedNames = retained.map(id => last.day.candidates.find(place => place.id === id)!.name).join(', ');
+    const loadedExtra = await contexts.load(quote, insertionIndex, addedDate,
       [...new Set([...request, ...dayTripIds, ...departureOrder, ...movable])], undefined, undefined, true,
       trip, departureOrder, undefined, undefined, dayTripIds);
-    const measured = await chooseNightRoutes(extra.day, last.day, departureOrder, request, city,
-      Date.now() + 9000, undefined, { dayTripIds, restMinutes: rest });
+    const extra = { ...loadedExtra, day: { ...loadedExtra.day } };
+    if (originalOnward) {
+      const candidates = originalOnward.candidates.filter(place => eligible.includes(place.id));
+      const refs = new Set(eligible.map(id => 'h' + id));
+      const pins = originalOnward.points.filter(point => refs.has(point.ref));
+      if (originalOnward.fixed.some(stop => eligible.includes(stop.id)) ||
+          candidates.length !== eligible.length || pins.length !== eligible.length || pins.some(pin => !pin.point) ||
+          candidates.some(place => place.hours === 'closed' || place.hours === 'unknown' || place.bookedAdmission ||
+            place.admissionStart !== undefined || place.routingHold || !place.duration) ||
+          departureVisits.some(row => eligible.includes(row.hotspot_ID) && row.selection_locked) ||
+          eligible.some(id => baseRows.timeline.filter(row => row.status === 1 && !row.deleted && row.item_type === 4 &&
+            venueKey(row.hotspot_ID) === venueKey(id)).length !== 1)) {
+        throw blocked(retainedNames + ' is closed on ' + last.day.date + '. Its original visit on ' + addedDate +
+          ' cannot be safely rescheduled. Check admission, hours, location and locked visits.');
+      }
+      extra.day.candidates = [...extra.day.candidates.filter(place => !eligible.includes(place.id)), ...candidates];
+      extra.day.points = [...extra.day.points.filter(point => !refs.has(point.ref) && point.ref !== END), ...pins,
+        ...extra.day.points.filter(point => point.ref === END)];
+    }
+    const until = Date.now() + 9000;
+    const measureMiddle = async (): Promise<Awaited<ReturnType<typeof chooseNightRoutes>>> => {
+      // Keep the onward route and every existing visit in its original order.
+      // A request on the added sightseeing day must have date-specific evidence.
+      const ids = request.map(id => nightRouteCandidate(extra.day, id)?.id);
+      if (ids.some(id => id === undefined)) return { reason: 'A requested place needs verified location or admission details on the added hotel day.' };
+      const localIds = ids as number[];
+      if (last.day.fixed.length || last.day.candidates.some(place => departureOrder.includes(place.id) && place.bookedAdmission)) {
+        return { reason: 'A booked visit prevents shifting the following route.' };
+      }
+      let firstFailure: string | undefined;
+      let reason = 'Route check timed out. Try again.';
+      const choices: number[][] = [[]];
+      for (const id of flexible) choices.push([id]);
+      for (let i = 0; i < flexible.length && choices.length < 32; i++) {
+        for (let j = i+1; j < flexible.length && choices.length < 32; j++) choices.push([flexible[i], flexible[j]]);
+      }
+      for (const keep of choices) {
+        if (Date.now() >= until) break;
+        retained.splice(0, retained.length, ...departureOrder.filter(id => mandatory.includes(id) || keep.includes(id)));
+        const remaining = departureOrder.filter(id => !retained.includes(id));
+        const onward = { ...last.day, day: last.day.day + 1 };
+        if (retained.length) {
+          const removed = new Set(retained.map(id => 'h' + id));
+          onward.saved = { ...onward.saved, stops: onward.saved.stops.filter(stop => !removed.has(stop.ref)) };
+          onward.candidates = onward.candidates.filter(place => !retained.includes(place.id));
+          onward.points = onward.points.filter(point => !removed.has(point.ref));
+        }
+        // Interleave the two ordered lists. Check both museum orders without
+        // assuming either attraction can be reached before its last entry.
+        const orders: number[][] = [];
+        function merge(i: number, j: number, order: number[]) {
+          if (orders.length >= 24) return;
+          if (i === localIds.length || j === retained.length) {
+            orders.push([...order, ...localIds.slice(i), ...retained.slice(j)]);
+            return;
+          }
+          merge(i + 1, j, [...order, localIds[i]]);
+          merge(i, j + 1, [...order, retained[j]]);
+        }
+        merge(0, 0, []);
+        const mayReorder = !departureVisits.some(row => row.selection_locked) &&
+          !onward.candidates.some(place => remaining.includes(place.id) && (place.admissionStart !== undefined || place.bookedAdmission));
+        const final = await measureNightDay(onward, remaining, until, undefined, onward.start, mayReorder);
+        if ('reason' in final) {
+          firstFailure ??= 'Following route ' + last.day.date + ' · ' + final.reason;
+          continue;
+        }
+
+        for (const order of orders) {
+          if (Date.now() >= until) break;
+          const added = makeExtraHotelDay(extra.day, departure.itinerary_route_ID, addedDate, city, order);
+          if (!added || added.vehicle !== 'active') return { reason: 'The selected hotel and active vehicle need verified travel evidence on the added day.' };
+          const local = await measureNightDay(added, order, until, undefined, added.start, true);
+          if ('reason' in local) { reason = local.reason; continue; }
+          if (1440 + final.context.day.start - local.validation.proposed!.arrival < rest) {
+            reason = 'The proposed route leaves too little overnight driver rest.';
+            continue;
+          }
+          if (final.actual.join() !== remaining.join()) {
+            final.validation.warnings = [...(final.validation.warnings ?? []), 'Visit order changed to preserve the arrival margin.'];
+          }
+          return { local, final };
+        }
+      }
+      if (firstFailure) return { reason: firstFailure + ' No verified alternative was found within the search budget.' };
+      return { reason: (mandatory.length ? retainedNames + ' is closed on ' + last.day.date + '. ' : '') +
+        'Added hotel day ' + addedDate + ' · ' + reason };
+    };
+    const measured = terminalStay ? await chooseNightRoutes(extra.day, last.day, departureOrder, request, city,
+      until, undefined, { dayTripIds, restMinutes: rest }) : await measureMiddle();
     if ('reason' in measured) throw blocked(measured.reason);
     const proposal = movable.length
       ? await redistributeLastHotelVisits(source, extra.day, measured.local, sourceOrder, movable, Date.now() + 9000)
@@ -154,15 +261,40 @@ export class ElasticNightPlannerService extends NightPlanner {
     const revisedSource = redistributed && showElasticDay(redistributed.prior);
     if (revisedSource) previous[previous.length - 1] = revisedSource;
     const localDay = showElasticDay(local);
+    if (retained.length) {
+      const names = retained.map(id => originalOnward!.candidates.find(place => place.id === id)!.name);
+      localDay.warnings = [...(localDay.warnings ?? []), 'Kept on ' + addedDate + ' with a return to ' + city +
+        ' to respect opening hours and arrival margins: ' + names.join(', ') + '.'];
+    }
     const finalDay = showElasticDay(final);
     const plannedParts = [...(redistributed ? [redistributed.prior] : []), local, final];
+    // Every later route has a different weekday/date. Do not reuse its old opening-hours verification.
+    const laterParts = await Promise.all(later.map(async ({ day }) => {
+      const ids = baseRows.timeline.filter(row => row.itinerary_route_ID === day.routeId && row.status === 1 &&
+        !row.deleted && row.item_type === 4).sort((a,b) => a.hotspot_order - b.hotspot_order).map(row => row.hotspot_ID);
+      if (day.fixed.length || day.candidates.some(place => ids.includes(place.id) && place.bookedAdmission) ||
+          ids.length !== new Set(ids).size) throw blocked('Day ' + day.day + ' has a booked or ambiguous saved visit.');
+      const mayReorder = !baseRows.timeline.some(row => row.itinerary_route_ID === day.routeId &&
+        row.status === 1 && !row.deleted && row.item_type === 4 && row.selection_locked) &&
+        !day.candidates.some(place => ids.includes(place.id) && place.admissionStart !== undefined);
+      const result = await measureNightDay({ ...day, day: day.day + 1 }, ids, Date.now() + 12000,
+        undefined, day.start, mayReorder);
+      if ('reason' in result) throw blocked('Shifted day ' + (day.day + 1) + ' (' + day.date + ') · ' + result.reason);
+      return result;
+    }));
+    const shiftedDays = laterParts.map(part => showElasticDay(part));
+    plannedParts.push(...laterParts);
     const pendingAdmissions = plannedParts.flatMap(part => nightPendingAdmissions(part.context.day, part.actual));
-    const departurePickupFloor = revisedAirportPickupFloor(final.context.day, localDay.arrival, rest);
+    const departurePickupFloor = terminalStay ? revisedAirportPickupFloor(final.context.day, localDay.arrival, rest) : undefined;
+    const revisedDays = [localDay, finalDay, ...shiftedDays];
+    for (let i = 1; i < revisedDays.length; i++) {
+      if (!restFits(revisedDays[i-1].arrival, revisedDays[i].start)) throw blocked('Shifted day ' + revisedDays[i].day + ' does not leave the required overnight rest.');
+    }
     if (!restFits(previous.at(-1)!.arrival, localDay.start) || !restFits(localDay.arrival, finalDay.start)) {
       throw blocked('The revised dates do not leave the required rest before pickup or departure.');
     }
     const loadMaps = async () => {
-      const parts = redistributed ? [redistributed.prior, local, final] : [local, final];
+      const parts = [...(redistributed ? [redistributed.prior, local, final] : [local, final]), ...laterParts];
       const routeMaps = await Promise.all(parts.map(async ({ context: { day, roads }, validation }) => {
         const points = new Map(day.points.map(item => [item.ref, item.point]));
         const stops = validation.proposed!.stops;
@@ -185,6 +317,67 @@ export class ElasticNightPlannerService extends NightPlanner {
         trip_end_date_and_time: newEnd, no_of_days: routes.length + 1, no_of_nights: plan.no_of_nights + 1,
         no_of_routes: routes.length + 1, selected_hotel_group_type: null,
       } });
+      if (!terminalStay) {
+        // Preserve the route IDs of every shifted day, including linked hotel
+        // removal/own-stay markers in the child revision. Create only the new day.
+        const added = await db.dvi_itinerary_route_details.create({ data: {
+          ...active, itinerary_plan_ID: child.planId, itinerary_route_date: new Date(addedDate + 'T00:00:00Z'),
+          no_of_days: insertionIndex + 1, location_id: 0, location_name: city, next_visiting_location: city,
+          route_start_time: time(localDay.start), route_end_time: time(localDay.cutoff), no_of_km: localDay.roadKm.toFixed(2),
+          vehicle_usage: lastHotel.vehicle_usage, excluded_hotspot_ids: [], createdby: actor, createdon: new Date(),
+        } });
+        const parts = [local, final, ...laterParts];
+        const touched = [added.itinerary_route_ID];
+        for (const [i, route] of shifted.entries()) {
+          const id = child.routeIds.get(route.itinerary_route_ID);
+          if (!id) throw blocked('A shifted route changed while preparing the revision.');
+          const day = revisedDays[i+1];
+          await db.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: id }, data: {
+            itinerary_route_date: nextNightDate(route.itinerary_route_date!), no_of_days: route.no_of_days + 1,
+            no_of_km: day.roadKm.toFixed(2), route_start_time: time(day.start), route_end_time: time(day.cutoff),
+          } });
+          const hotelMarkers = await db.dvi_itinerary_plan_hotel_details.findMany({ where: {
+            itinerary_plan_id: child.planId, itinerary_route_id: id,
+          } });
+          for (const marker of hotelMarkers) {
+            await db.dvi_itinerary_plan_hotel_details.update({
+              where: { itinerary_plan_hotel_details_ID: marker.itinerary_plan_hotel_details_ID }, data: {
+                itinerary_route_date: marker.itinerary_route_date && nextNightDate(marker.itinerary_route_date),
+                hotel_check_in_date: marker.hotel_check_in_date && nextNightDate(marker.hotel_check_in_date),
+                hotel_check_out_date: marker.hotel_check_out_date && nextNightDate(marker.hotel_check_out_date),
+              },
+            });
+          }
+          touched.push(id);
+        }
+        if (redistributed && revisedSource) {
+          const id = child.routeIds.get(source.routeId);
+          if (!id) throw blocked('The selected stay changed while preparing the revision.');
+          await db.dvi_itinerary_route_details.update({ where: { itinerary_route_ID: id }, data: { no_of_km: revisedSource.roadKm.toFixed(2) } });
+          touched.unshift(id);
+          parts.unshift(redistributed.prior);
+        }
+        const planRow = await db.dvi_itinerary_plan_details.findUniqueOrThrow({ where: { itinerary_plan_ID: child.planId } });
+        const rows = await readApprovedRebuildRows(db, child.planId, touched);
+        const schedule = parts.map(({ context, validation }, index) => ({ day: { ...context.day, routeId: touched[index] },
+          proposed: validation.proposed!, policy: validation.policy, warnings: validation.warnings }));
+        const rebuilt = await planApprovedHotspotRebuild(db, planRow, actor, schedule, rows);
+        for (const item of rebuilt.timeline.filter(row => row.item_type === 4 && row.status === 1 && !row.deleted)) {
+          if (request.includes(venueKey(item.hotspot_ID))) continue;
+          const originalId = item.itinerary_route_ID === added.itinerary_route_ID
+            ? (retained.includes(item.hotspot_ID) ? departure.itinerary_route_ID : source.routeId) :
+            [...child.routeIds.entries()].find(([, id]) => id === item.itinerary_route_ID)?.[0];
+          const original = baseRows.timeline.find(row => row.itinerary_route_ID === originalId &&
+            row.item_type === 4 && row.status === 1 && !row.deleted && row.hotspot_ID === item.hotspot_ID);
+          if (!original) throw blocked('A saved visit could not be matched on the shifted route.');
+          item.hotspot_plan_own_way = original.hotspot_plan_own_way;
+          item.selection_source = original.selection_source;
+          item.selection_reason = original.selection_reason;
+          item.selection_evidence = original.selection_evidence;
+        }
+        await persistApprovedHotspotRebuild(db, child.planId, touched, rebuilt);
+        return added.itinerary_route_ID;
+      }
       await db.dvi_itinerary_route_details.update({ where: overnight, data: {
         location_id: 0, location_name: city, next_visiting_location: city, route_start_time: time(localDay.start),
         route_end_time: time(localDay.cutoff), no_of_km: localDay.roadKm.toFixed(2), direct_to_next_visiting_place: 0,
@@ -231,7 +424,7 @@ export class ElasticNightPlannerService extends NightPlanner {
       const childAdvisor = new TripAdvisorContextService(db);
       const childContexts = new DailyOptimizationContextService(db, childAdvisor);
       const childTrip = await childAdvisor.load(child.quoteId, child.planId, true);
-      const expected = [...unchanged.map(entry => entry.day), local.context.day, final.context.day];
+      const expected = [...unchanged.map(entry => entry.day), local.context.day, final.context.day, ...laterParts.map(part => part.context.day)];
       const loaded = await Promise.all(expected.map((_, i) =>
         childContexts.load(child.quoteId, i + 1, undefined, [], undefined, undefined, true, childTrip)));
       const routeIds = loaded.map(({ day }) => day.routeId);
@@ -321,7 +514,7 @@ export class ElasticNightPlannerService extends NightPlanner {
       const requestedIds = [...local.selected, ...final.selected].filter(id => request.includes(venueKey(id)));
       if (requestedIds.length) {
         const marked = await db.dvi_itinerary_route_hotspot_details.updateMany({
-          where: { itinerary_plan_ID: child.planId, itinerary_route_ID: { in: routeIds.slice(-2) },
+          where: { itinerary_plan_ID: child.planId, itinerary_route_ID: { in: routeIds.slice(insertionIndex, insertionIndex + 2) },
             hotspot_ID: { in: requestedIds }, item_type: 4, ...active },
           data: { hotspot_plan_own_way: 1, selection_source: 'elastic-manual',
             selection_reason: 'Requested visit verified on the revised itinerary.' },
@@ -363,7 +556,7 @@ export class ElasticNightPlannerService extends NightPlanner {
     return {
       stage, reconcile, loadMaps, unchangedDays: previous.length - Number(!!redistributed),
       offer: { nights: plan.no_of_nights + 1, from, oldEnd, newEnd: nightDate(newEnd),
-        expiresAt: expiresAt.toISOString(), days: [...previous.map(day => day!), localDay, finalDay],
+        expiresAt: expiresAt.toISOString(), days: [...previous.map(day => day!), ...revisedDays],
        ...(pendingAdmissions.length && { pendingAdmissions }),
        ...(departurePickupFloor !== undefined && { departurePickupFloor }),
        ...(redistributed && {
