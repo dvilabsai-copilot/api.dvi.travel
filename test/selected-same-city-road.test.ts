@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { resolveSelectedSameCityRoad } from '../src/modules/itineraries/engines/helpers/selected-same-city-road.helper';
 import { dailyViolations } from '../src/modules/itineraries/engines/helpers/strict-daily-km.helper';
 import { HotelTravelBuilder } from '../src/modules/itineraries/engines/helpers/hotel-travel.builder';
+import { ReturnSegmentBuilder } from '../src/modules/itineraries/engines/helpers/return-segment.builder';
 
 const origin = { lat: 13.0827, lon: 80.2707 };
 const end = { lat: 13.0900, lon: 80.2707 };
@@ -53,6 +54,51 @@ test('same-city route with distinct original anchors uses its matching stored ro
   assert.equal((await resolveSelectedSameCityRoad(tx,{...input,destinationPoint:end}))?.distanceKm,27);
 });
 
+test('Lambasingi stationary route is persisted as verified zero for hotel and departure transfers', async () => {
+  const city = 'Lambasingi, Andhra Pradesh, India';
+  const point = { lat: 17.818596, lon: 82.4921961 };
+  const { tx } = fixture([{
+    ...exact,
+    location_ID: 143845,
+    source_location: city,
+    destination_location: city,
+    source_location_lattitude: String(point.lat),
+    source_location_longitude: String(point.lon),
+    destination_location_lattitude: String(point.lat),
+    destination_location_longitude: String(point.lon),
+    distance: 0,
+    duration: '0 mins',
+  }]);
+  const road = await resolveSelectedSameCityRoad(tx, {
+    ...input, locationId: 143845, source: city, destination: city,
+    origin: point, destinationPoint: point,
+  });
+  assert.deepEqual(road, { distanceKm: 0, travelTime: '00:00:00', bufferTime: '00:00:00' });
+  const transfer = {
+    planId: 1, routeId: 2, order: 1, startTime: '09:00:00', travelLocationType: 2 as const,
+    userId: 1, sourceCoords: point, destCoords: point, scheduledRoadLeg: road!,
+  };
+  const hotel = await new HotelTravelBuilder().buildToHotel(tx as any, {
+    ...transfer, sourceLocationName: city, destinationLocationName: city,
+  });
+  const db = { ...tx, dvi_itinerary_plan_details: { findFirst: async () => ({ departure_location: city }) } };
+  const departure = await new ReturnSegmentBuilder().buildReturnToDeparture(db as any, {
+    ...transfer, currentLocationName: city,
+  });
+  for (const built of [hotel, departure]) {
+    assert.equal(built.row.hotspot_travelling_distance, '0.00');
+    assert.equal(built.nextTime, '09:00:00');
+  }
+  assert.deepEqual(dailyViolations([{ itinerary_route_ID: 2, no_of_days: 6 }], [hotel.row, departure.row], 450), []);
+});
+
+test('zero distance cannot verify a transfer between two distinct stored anchors', async () => {
+  const { tx } = fixture([{
+    ...exact, destination_location_lattitude: String(end.lat), distance: 0, duration: '0 mins',
+  }]);
+  assert.equal(await resolveSelectedSameCityRoad(tx, { ...input, destinationPoint: end }), null);
+});
+
 test('all same-city names use the same role-independent resolver', async () => {
   for (const name of ['Madurai','Tirupathi','Bengaluru','Kochi']) {
     const {tx}=fixture([{...exact, source_location:name, destination_location:name}]);
@@ -77,6 +123,9 @@ for(const [name,row] of Object.entries({
   mismatchedAnchor:{...exact,source_location_longitude:'81'},
   emptyCoordinate:{...exact,destination_location_longitude:''},
   missingDistance:{...exact,distance:null}, zeroDistance:{...exact,distance:0},
+  zeroDistanceWithMissingDuration:{...exact,distance:0,duration:''},
+  zeroDistanceWithFractionalDuration:{...exact,distance:0,duration:'0.5'},
+  positiveDistanceWithZeroDuration:{...exact,duration:'0 mins'},
   invalidDistance:{...exact,distance:'not a number'}, missingDuration:{...exact,duration:''},
   invalidDuration:{...exact,duration:'garbage 1 hour'}, suspiciousMetric:{...exact,distance:0.1,duration:'3 hours'},
 })) {
@@ -98,8 +147,6 @@ test('a different actual endpoint cannot inherit the city master',async()=>{
   assert.equal(await resolveSelectedSameCityRoad(tx,{...input,destinationPoint:end}),null);
 });
 
-
-import { ReturnSegmentBuilder } from '../src/modules/itineraries/engines/helpers/return-segment.builder';
 
 for (const terminal of [
   'Chennai International Airport',

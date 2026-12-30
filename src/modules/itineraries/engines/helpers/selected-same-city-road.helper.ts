@@ -68,10 +68,21 @@ export async function resolveSelectedSameCityRoad(
   const durationValid = /^(?:\d+(?:\.\d+)?|(?=\d)(?:\d+\s*days?\s*)?(?:\d+\s*hours?\s*)?(?:\d+\s*mins?\s*)?)$/.test(durationText);
   const minutes = durationValid ? parseDurationToMinutes(master.duration) : null;
   if (!/^\d+(?:\.\d+)?$/.test(distanceText) ||
-      !Number.isFinite(distanceKm) || distanceKm <= 0 ||
       !Number.isSafeInteger(Math.round(distanceKm * 100)) ||
-      minutes == null || !Number.isSafeInteger(minutes) || minutes <= 0 || minutes >= 1440 ||
+      minutes == null || !Number.isSafeInteger(minutes) || minutes >= 1440 ||
       (distanceKm <= 0.5 && minutes > 30)) return null;
+
+  if (distanceKm === 0) {
+    const sameStoredEndpoint =
+      Number(master.source_location_lattitude) === Number(master.destination_location_lattitude) &&
+      Number(master.source_location_longitude) === Number(master.destination_location_longitude);
+    // A verified stationary leg has no travel or road buffer. The duration
+    // parser rounds numeric minutes down, so also require an explicit zero.
+    if (!sameStoredEndpoint || minutes !== 0 || /[1-9]/.test(durationText)) return null;
+    return { distanceKm: 0, travelTime: '00:00:00', bufferTime: '00:00:00' };
+  }
+
+  if (minutes === 0) return null;
 
   return {
     distanceKm,
