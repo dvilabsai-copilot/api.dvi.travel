@@ -68,12 +68,12 @@ export class ItineraryInvoiceReadService {
       return labels[code] || '';
     }
 
-    async getPluckCardData(itineraryPlanId: number) {
+    async getPluckCardData(itineraryPlanId: number, draft?: { plan: any; customer: any }) {
       const [plan, customer, settings] = await Promise.all([
-        this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
+        draft ? Promise.resolve(draft.plan) : this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
           where: { itinerary_plan_ID: itineraryPlanId, deleted: 0 },
         }),
-        this.prisma.dvi_confirmed_itinerary_customer_details.findFirst({
+        draft ? Promise.resolve(draft.customer) : this.prisma.dvi_confirmed_itinerary_customer_details.findFirst({
           where: { itinerary_plan_ID: itineraryPlanId, primary_customer: 1, deleted: 0 },
         }),
         this.prisma.dvi_global_settings.findFirst({

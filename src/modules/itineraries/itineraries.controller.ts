@@ -2684,6 +2684,28 @@ const clientIp = String(
     await this.itineraryPdfService.downloadVoucherPdf(id, res);
   }
 
+  @Get(':id/provisional-all-voucher-pdf/:groupType/:branding')
+  @ApiOperation({ summary: 'Download provisional itinerary vouchers before confirmation' })
+  async downloadProvisionalAllVoucherPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @Param('groupType', ParseIntPipe) groupType: number,
+    @Param('branding') branding: string,
+    @Res() res: Response,
+    @Req() req: Request,
+  ) {
+    const user = (req as any).user;
+    const role = getSavedLegRole(user);
+    if (role !== SavedLegRole.ADMIN && role !== SavedLegRole.TRAVEL_EXPERT && !isSavedLegLegacyTE(user)) {
+      throw new ForbiddenException('Offline booking is available to Travel Experts and Super Admins.');
+    }
+    this.itineraryAccessService.assertVehicleAgentHotelMutation(user);
+    await this.itineraryAccessService.assertCanViewPlan(id, user);
+    if (branding !== 'agent' && branding !== 'dvi') {
+      throw new BadRequestException('Invalid voucher branding.');
+    }
+    await this.itineraryPdfService.downloadProvisionalAllVoucherPdf(id, groupType, branding, res);
+  }
+
   @Get(':id/agent-hotel-voucher-pdf')
   @ApiOperation({ summary: 'Download agent-branded hotel voucher PDF' })
   async downloadAgentHotelVoucherPdf(

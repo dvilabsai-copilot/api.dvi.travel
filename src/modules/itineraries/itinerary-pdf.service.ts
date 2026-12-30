@@ -27,7 +27,7 @@ import { renderOfflineHotelVoucher } from './templates/offline-hotel-voucher.tem
 import { renderOfflineVoucherPdf } from './services/offline-voucher-pdf';
 
 import { loadOfflineHotelVoucherContext, type OfflineHotelVoucherContext } from './services/offline-hotel-voucher-context';
-import { loadConfirmedAgentVoucherBrand, type AgentVoucherBrand } from './services/confirmed-voucher-brand';
+import { loadConfirmedAgentVoucherBrand, loadAgentVoucherBrandById, type AgentVoucherBrand } from './services/confirmed-voucher-brand';
 
 import { loadOfflineHotelAddresses } from './services/offline-hotel-contacts';
 
@@ -49,6 +49,50 @@ constructor(
 ) {}
 
   async listBookingInvoices(id: number) { return listBookingInvoices(this.prisma, id); }
+
+  async downloadProvisionalAllVoucherPdf(
+    planId: number, groupType: number, branding: 'agent' | 'dvi', res: Response,
+  ) {
+    const plan = await this.prisma.dvi_itinerary_plan_details.findFirst({ where: { itinerary_plan_ID: planId, deleted: 0 } });
+    if (!plan || ![1, 3].includes(plan.itinerary_preference) || !Number.isSafeInteger(groupType) || groupType <= 0) throw new NotFoundException('Invalid itinerary or hotel group.');
+    const assertUnconfirmed = async () => {
+      if (await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({ where: { itinerary_plan_ID: planId, deleted: 0 } })) throw new ConflictException('Use Confirmed Itinerary to download final vouchers.');
+    };
+    await assertUnconfirmed();
+    const guest = await this.hotelBlocking.getLeadGuest(planId, null);
+    const customer = { customer_name: guest.name, customer_salutation: guest.salutation };
+    const draft = { plan, customer };
+    const combined = await PDFMerger.create();
+    const append = async (render: (response: Response) => Promise<unknown>) => {
+      const stream = new PassThrough();
+      (stream as any).setHeader = () => stream;
+      const chunks: Buffer[] = [];
+      const done = new Promise<Buffer>((resolve, reject) => {
+        stream.on('data', chunk => chunks.push(Buffer.from(chunk)));
+        stream.once('end', () => resolve(Buffer.concat(chunks)));
+        stream.once('error', reject);
+      });
+      void done.catch(() => undefined);
+      try {
+        await render(stream as unknown as Response);
+        const pdf = await PDFMerger.load(await done);
+        for (const page of await combined.copyPages(pdf, pdf.getPageIndices())) combined.addPage(page);
+      } finally { stream.destroy(); }
+    };
+    await append(response => this.downloadPluckCardPdf(planId, response, branding, draft));
+    if (plan.itinerary_preference === 3) {
+      await append(response => branding === 'agent' ? this.downloadVehicleVoucherPdf(planId, response, 'agent', draft) : this.downloadDviVehicleVoucherPdf(planId, response, draft));
+    }
+    await append(response => this.downloadHotelVoucherPdf(planId, response, branding === 'agent' ? 'agent' : undefined, groupType));
+    await assertUnconfirmed();
+    const buffer = Buffer.from(await combined.save());
+    const fileName = this.sanitizeFileName(`${branding}-provisional-voucher-${plan.itinerary_quote_ID || planId}.pdf`);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Content-Length', buffer.length);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.end(buffer);
+  }
 
   async generateBookingInvoiceBundle(id: number, code?: string): Promise<Buffer> {
     return generateBookingInvoiceBundle(this.prisma, id, code);
@@ -347,8 +391,8 @@ private resolveLogoPath(raw?: string | null): string | null {
     return doc;
   }
 
-  private async requireAgentVoucherBrand(planId: number): Promise<AgentVoucherBrand> {
-    const brand = await loadConfirmedAgentVoucherBrand(this.prisma, planId, this.resolveBackendRoot());
+  private async requireAgentVoucherBrand(planId: number, draftAgentId?: number): Promise<AgentVoucherBrand> {
+    const brand = draftAgentId === undefined ? await loadConfirmedAgentVoucherBrand(this.prisma, planId, this.resolveBackendRoot()) : await loadAgentVoucherBrandById(this.prisma, draftAgentId, this.resolveBackendRoot());
     if (!brand) {
       throw new NotFoundException('No agent is assigned to this confirmed itinerary. Please download the DVI voucher instead.');
     }
@@ -424,13 +468,14 @@ async downloadPluckCardPdf(
   itineraryPlanId: number,
   res: Response,
   branding?: 'agent' | 'dvi',
+  draft?: { plan: any; customer: any },
 ) {
   const agentBrand = branding === 'agent'
-    ? await this.requireAgentVoucherBrand(itineraryPlanId)
+    ? await this.requireAgentVoucherBrand(itineraryPlanId, draft ? Number(draft.plan.agent_id || 0) : undefined)
     : undefined;
   const data: any =
     await this.itinerariesService.getPluckCardData(
-      itineraryPlanId,
+      itineraryPlanId, draft,
     );
 
   const safeName = this.sanitizeFileName(
@@ -638,16 +683,40 @@ doc
     }
   }
 
+ private async loadSavedVoucherHotelRows(planId: number, groupType: number) {
+   const hotels = await this.prisma.dvi_itinerary_plan_hotel_details.findMany({ where: { itinerary_plan_id: planId, group_type: groupType, deleted: 0, status: 1, hotel_required: 1, hotel_cancellation_status: 0 } });
+   if (!hotels.length) throw new NotFoundException('No saved hotels in this group.');
+   const rooms = await this.prisma.dvi_itinerary_plan_hotel_room_details.findMany({ where: { itinerary_plan_id: planId, group_type: groupType, deleted: 0, status: 1, itinerary_plan_hotel_details_id: { in: hotels.map(h => h.itinerary_plan_hotel_details_ID) } } });
+   const masters = await this.prisma.dvi_hotel.findMany({ where: { hotel_id: { in: hotels.map(h => Number(h.hotel_id || 0)) }, deleted: false } });
+   const types = await this.prisma.dvi_hotel_roomtype.findMany({ where: { room_type_id: { in: rooms.map(r => r.room_type_id) }, deleted: 0 } });
+   return hotels.flatMap(h => {
+     let snapshot: any = {};
+     try { snapshot = JSON.parse(h.selected_price_snapshot || '{}') || {}; } catch { /* missing snapshot */ }
+     const selected = rooms.filter(r => r.itinerary_plan_hotel_details_id === h.itinerary_plan_hotel_details_ID);
+     return (selected.length ? selected : [null]).map(r => ({
+       groupType, provider: h.hotel_provider || 'offline', hotelCode: String(h.hotel_code || ''), hotelId: Number(h.hotel_id || 0),
+       itineraryRouteId: Number(h.itinerary_route_id), destination: String(h.itinerary_route_location || ''),
+       date: new Date(h.itinerary_route_date!).toISOString().slice(0, 10),
+       hotelName: String(snapshot.hotelName || masters.find(m => m.hotel_id === h.hotel_id)?.hotel_name || 'Hotel name not recorded'),
+       roomType: String(types.find(t => t.room_type_id === r?.room_type_id)?.room_type_title || snapshot.roomType || 'Not recorded'),
+       mealPlan: String(snapshot.mealPlan || snapshot.mealPlanCode || 'UNKNOWN'), noOfRooms: Number(r?.room_qty || 0),
+     }));
+   });
+ }
+
  async downloadHotelVoucherPdf(
   itineraryPlanId: number,
   res: Response,
   branding?: 'agent',
+  groupType?: number,
 ) {
+  const draftPlan = groupType === undefined ? undefined : await this.prisma.dvi_itinerary_plan_details.findFirst({ where: { itinerary_plan_ID: itineraryPlanId, deleted: 0 } });
+  if (groupType !== undefined && !draftPlan) throw new NotFoundException('Itinerary not found.');
   const agentBrand = branding === 'agent'
-    ? await this.requireAgentVoucherBrand(itineraryPlanId)
+    ? await this.requireAgentVoucherBrand(itineraryPlanId, draftPlan ? Number(draftPlan.agent_id || 0) : undefined)
     : undefined;
   const data =
-    await this.itinerariesService.getVoucherDetails(
+    draftPlan ? { summary: { shouldShowHotels: true, tripStartDateTime: draftPlan.trip_start_date_and_time, tripEndDateTime: draftPlan.trip_end_date_and_time } } as any : await this.itinerariesService.getVoucherDetails(
       itineraryPlanId,
     );
 
@@ -708,6 +777,7 @@ const downloadHotelReference = async () => {
     .map((line) => line.trim())
     .filter(Boolean);
 
+const selectedRows = draftPlan ? await this.loadSavedVoucherHotelRows(itineraryPlanId, groupType!) : await (async () => {
 const confirmedPlan =
   await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
     where: {
@@ -730,7 +800,7 @@ const hotelData =
     confirmedPlan.confirmed_itinerary_plan_ID,
   );
 
-const selectedRows = (hotelData.hotels || [])
+return (hotelData.hotels || [])
   .filter((row) => !row.voucherCancelled &&
     /^\d{4}-\d{2}-\d{2}$/.test(String(row.date || '')) &&
     Number.isFinite(Date.parse(row.date)) &&
@@ -742,6 +812,8 @@ const selectedRows = (hotelData.hotels || [])
     mealPlan: String(row.mealPlan || '').trim() || 'UNKNOWN',
   }));
 
+})();
+
 const combinedPdf = await PDFMerger.create();
 
 const nextDay = (value: string): string => {
@@ -750,9 +822,11 @@ const nextDay = (value: string): string => {
   return date.toISOString().slice(0, 10);
 };
 
+type VoucherHotelRow = (typeof selectedRows)[number];
+
 const rowsByHotel = new Map<
   string,
-  typeof selectedRows
+  VoucherHotelRow[]
 >();
 
 for (const row of selectedRows) {
@@ -769,14 +843,14 @@ for (const row of selectedRows) {
   rowsByHotel.set(key, existing);
 }
 
-const stays: Array<typeof selectedRows> = [];
+const stays: VoucherHotelRow[][] = [];
 
 for (const rows of rowsByHotel.values()) {
   rows.sort((a, b) =>
     String(a.date).localeCompare(String(b.date)),
   );
 
-  let current: typeof selectedRows = [];
+  let current: VoucherHotelRow[] = [];
 
   for (const row of rows) {
     const previous = current[current.length - 1];
@@ -941,6 +1015,8 @@ res.setHeader('Content-Length', pdfBuffer.length);
 
 res.end(pdfBuffer);
 };
+
+ if (draftPlan) return downloadHotelReference();
 
  const selectedHotels =
   await this.prisma
@@ -1286,12 +1362,13 @@ async downloadVehicleVoucherPdf(
   itineraryPlanId: number,
   res: Response,
   branding?: 'agent',
+  draft?: { plan: any; customer: any },
 ) {
   const agentBrand = branding === 'agent'
-    ? await this.requireAgentVoucherBrand(itineraryPlanId)
+    ? await this.requireAgentVoucherBrand(itineraryPlanId, draft ? Number(draft.plan.agent_id || 0) : undefined)
     : undefined;
   const data = await this.itinerariesService.getTransportVoucherDetails(
-    itineraryPlanId,
+    itineraryPlanId, draft,
   );
   if (agentBrand) {
     data.company = {
@@ -1336,11 +1413,12 @@ async downloadVehicleVoucherPdf(
   async downloadDviVehicleVoucherPdf(
     itineraryPlanId: number,
     res: Response,
+    draft?: { plan: any; customer: any },
   ) {
     const data =
       await this.itinerariesService
         .getDviTransportVoucherDetails(
-          itineraryPlanId,
+          itineraryPlanId, draft,
         );
 
     const safeVoucherNo =

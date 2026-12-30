@@ -723,8 +723,8 @@ canCreateVoucher:
     }));
   }
 
-  async getTransportVoucherDetails(itineraryPlanId: number): Promise<TransportVoucherDetails> {
-    const plan = await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
+  async getTransportVoucherDetails(itineraryPlanId: number, draft?: { plan: any; customer: any }): Promise<TransportVoucherDetails> {
+    const plan = draft ? draft.plan : await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
       where: { itinerary_plan_ID: itineraryPlanId, deleted: 0 },
     });
 
@@ -743,7 +743,7 @@ canCreateVoucher:
       vehicles,
       vehicleImages,
     ] = await Promise.all([
-      this.prisma.dvi_confirmed_itinerary_customer_details.findFirst({
+      draft ? Promise.resolve(draft.customer) : this.prisma.dvi_confirmed_itinerary_customer_details.findFirst({
         where: { itinerary_plan_ID: itineraryPlanId, primary_customer: 1, deleted: 0 },
       }),
 this.prisma.dvi_global_settings.findFirst({
@@ -754,24 +754,24 @@ this.prisma.dvi_global_settings.findFirst({
     vehicle_voucher_terms_condition: true,
   },
 }),
-      this.prisma.dvi_confirmed_itinerary_route_details.findMany({
+      (draft ? (this.prisma as any).dvi_itinerary_route_details : this.prisma.dvi_confirmed_itinerary_route_details).findMany({
         where: { itinerary_plan_ID: itineraryPlanId, deleted: 0 },
         orderBy: [{ itinerary_route_date: 'asc' }, { itinerary_route_ID: 'asc' }],
       }),
-      (this.prisma as any).dvi_confirmed_itinerary_route_hotspot_details.findMany({
+      (draft ? (this.prisma as any).dvi_itinerary_route_hotspot_details : (this.prisma as any).dvi_confirmed_itinerary_route_hotspot_details).findMany({
         where: { itinerary_plan_ID: itineraryPlanId, deleted: 0, status: 1 },
         orderBy: [{ itinerary_route_ID: 'asc' }, { hotspot_order: 'asc' }, { route_hotspot_ID: 'asc' }],
       }),
-      this.prisma.dvi_confirmed_itinerary_plan_vendor_eligible_list.findMany({
+      (draft ? (this.prisma as any).dvi_itinerary_plan_vendor_eligible_list : this.prisma.dvi_confirmed_itinerary_plan_vendor_eligible_list).findMany({
         where: {
           itinerary_plan_id: itineraryPlanId,
           deleted: 0,
           status: 1,
           itineary_plan_assigned_status: 1,
         },
-        orderBy: [{ confirmed_itinerary_plan_vendor_eligible_ID: 'asc' }],
+        orderBy: draft ? [{ itinerary_plan_vendor_eligible_ID: 'asc' }] : [{ confirmed_itinerary_plan_vendor_eligible_ID: 'asc' }],
       }),
-      this.prisma.dvi_confirmed_itinerary_plan_vehicle_voucher_details.findMany({
+      draft ? Promise.resolve([]) : this.prisma.dvi_confirmed_itinerary_plan_vehicle_voucher_details.findMany({
         where: { itinerary_plan_id: itineraryPlanId, deleted: 0 },
         orderBy: [{ updatedon: 'desc' }, { cnf_itinerary_plan_vehicle_voucher_details_ID: 'desc' }],
       }),
@@ -1303,7 +1303,7 @@ const fallbackVoucherNo = this.buildTransportVoucherNumber(
   plan.createdon || new Date(),
 );
     const rawVoucherNo = String(selectedVehicleVoucher?.vehicle_confirmed_reservation || '').trim();
-    const voucherNo = rawVoucherNo && rawVoucherNo.length > 3 ? rawVoucherNo : fallbackVoucherNo;
+    const voucherNo = draft ? "NOT CONFIRMED" : rawVoucherNo && rawVoucherNo.length > 3 ? rawVoucherNo : fallbackVoucherNo;
 
     const primaryGuestName = customer
       ? `${String(customer.customer_salutation || '').trim()} ${String(customer.customer_name || '').trim()}`.trim()
@@ -1425,7 +1425,7 @@ departureTime: plan.trip_end_date_and_time
           'All transfers and sightseeing as per itinerary',
         ],
         notes: [
-          'This voucher is valid only for the dates mentioned above.',
+          draft ? 'NOT CONFIRMED - saved itinerary reference only; not proof of reservation or payment.' : 'This voucher is valid only for the dates mentioned above.',
           'Itinerary is subject to change due to weather, traffic or unforeseen circumstances.',
           'Please carry a valid ID proof during travel.',
           'Please be ready 10 minutes before the scheduled start time.',
@@ -1440,11 +1440,11 @@ stateContacts: await this.loadTransportStateContacts(routes),
 
 
   async getDviTransportVoucherDetails(
-    itineraryPlanId: number,
+    itineraryPlanId: number, draft?: { plan: any; customer: any },
   ): Promise<TransportVoucherDetails> {
     const data =
       await this.getTransportVoucherDetails(
-        itineraryPlanId,
+        itineraryPlanId, draft,
       );
 
    const settings =

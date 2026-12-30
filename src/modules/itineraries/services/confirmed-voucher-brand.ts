@@ -56,7 +56,13 @@ export async function loadConfirmedAgentVoucherBrand(
     orderBy: { confirmed_itinerary_plan_ID: 'desc' },
     select: { agent_id: true },
   });
-  const agentId = Number(plan?.agent_id || 0);
+  return loadAgentVoucherBrandById(prisma, Number(plan?.agent_id || 0), root);
+}
+
+/** Resolve the assigned agent for an already-authorized itinerary. */
+export async function loadAgentVoucherBrandById(
+  prisma: PrismaService, agentId: number, root: string,
+): Promise<AgentVoucherBrand | null> {
   if (!Number.isSafeInteger(agentId) || agentId <= 0) return null;
 
   const [agent, config] = await Promise.all([
