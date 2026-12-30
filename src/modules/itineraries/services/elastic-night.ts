@@ -88,29 +88,32 @@ function verifyRoutes(result: NightEvaluation, draft: ElasticDraft, baseline: Aw
     }
   }
   if (draft.requests.some(request => visits.filter(id => id === request.venueId).length !== 1)) throw stale();
-  if (offer.movedVisits?.length) {
+  {
+    const activeRoutes = new Set(baseline.saved.routes.filter(row => row.status === 1 && !row.deleted).map(row => row.itinerary_route_ID));
     for (const visit of baseline.rows.timeline) {
-      if (visit.item_type !== 4 || visit.status !== 1 || visit.deleted) continue;
+      if (visit.item_type !== 4 || visit.status !== 1 || visit.deleted || !activeRoutes.has(visit.itinerary_route_ID)) continue;
       const count = plannedStopCounts.get(visit.hotspot_ID) ?? 0;
       if (!count) throw stale();
       plannedStopCounts.set(visit.hotspot_ID, count - 1);
     }
-    if (offer.movedVisits.some(visit => plannedStopCounts.get(visit.id) !== 0)) throw stale();
+    if (offer.movedVisits?.some(visit => plannedStopCounts.get(visit.id) !== 0)) throw stale();
   }
 }
 
-async function verifySavedRoutes(tx: Tx, child: number, offer: NightOffer) {
+async function verifySavedRoutes(tx: Tx, child: number, offer: NightOffer, routePlan: NightRoutePlan) {
   const { saved, rows } = await snapshot(tx, child);
   const routes = saved.routes.filter(route => route.status === 1 && !route.deleted)
     .sort((a, b) => a.no_of_days - b.no_of_days);
   if (!saved.plan?.trip_end_date_and_time || nightDate(saved.plan.trip_end_date_and_time) !== offer.newEnd ||
-      saved.plan.no_of_nights !== offer.nights || routes.length !== offer.days.length) throw stale();
+      saved.plan.no_of_nights !== offer.nights || saved.plan.no_of_days !== offer.days.length || routes.length !== offer.days.length) throw stale();
   for (const [index, route] of routes.entries()) {
     const day = offer.days[index];
     const order = rows.timeline.filter(row => row.itinerary_route_ID === route.itinerary_route_ID &&
       row.item_type === 4 && row.status === 1 && !row.deleted)
       .sort((a, b) => a.hotspot_order - b.hotspot_order).map(row => row.hotspot_ID);
-    if (!route.itinerary_route_date || nightDate(route.itinerary_route_date) !== day.date ||
+    const expected = routePlan.routes[index];
+    if (!expected || route.no_of_days !== expected.day || route.location_name !== expected.from ||
+        route.next_visiting_location !== expected.to || !route.itinerary_route_date || nightDate(route.itinerary_route_date) !== day.date ||
         order.join() !== day.stops.flatMap(stop => stop.id === null ? [] : [stop.id]).join()) throw stale();
   }
   return { routes, timeline: rows.timeline };
@@ -119,10 +122,9 @@ async function verifySavedRoutes(tx: Tx, child: number, offer: NightOffer) {
 async function saveNightVisitDecisions(tx: Tx, before: Awaited<ReturnType<typeof snapshot>>,
   routes: Awaited<ReturnType<typeof verifySavedRoutes>>['routes'],
   timeline: Awaited<ReturnType<typeof verifySavedRoutes>>['timeline'],
-  pending: Map<string, NonNullable<NightOffer['pendingAdmissions']>[number]>) {
+  pending: Map<string, NonNullable<NightOffer['pendingAdmissions']>[number]>, addedDay: number) {
   const oldRoutes = new Map(before.saved.routes.map(route => [route.itinerary_route_ID, route]));
   const oldVisits = before.rows.timeline.filter(row => row.item_type === 4 && row.status === 1 && !row.deleted);
-  const addedDay = routes.length - 1;
   for (const route of routes) {
     const date = nightDate(route.itinerary_route_date!);
     const visits = timeline.filter(row => row.itinerary_route_ID === route.itinerary_route_ID &&
@@ -130,14 +132,14 @@ async function saveNightVisitDecisions(tx: Tx, before: Awaited<ReturnType<typeof
     for (const visit of visits) {
       const matches = oldVisits.filter(row => row.hotspot_ID === visit.hotspot_ID);
       const original = matches.length === 1 ? matches[0] : matches.find(row =>
-        oldRoutes.get(row.itinerary_route_ID)?.itinerary_route_date?.getTime() === route.itinerary_route_date!.getTime());
+        oldRoutes.get(row.itinerary_route_ID)?.no_of_days === (route.no_of_days >= addedDay ? route.no_of_days - 1 : route.no_of_days));
       const prior = original && oldRoutes.get(original.itinerary_route_ID);
       let reason: string | undefined;
       if (!matches.length) reason = 'Included as a requested visit after checking opening hours, driving time and the arrival margin.';
       else if (prior && prior.no_of_days !== route.no_of_days) {
         reason = route.no_of_days === addedDay
           ? `Moved from Day ${prior.no_of_days} to the added hotel day to retain the visit in the revised itinerary.`
-          : `Moved from Day ${prior.no_of_days} with the revised departure schedule after checking the new date.`;
+          : `Moved from Day ${prior.no_of_days} with the revised itinerary after checking the new date.`;
       } else if (original && original.hotspot_start_time && visit.hotspot_start_time &&
         approvedWallClock(original.hotspot_start_time) !== approvedWallClock(visit.hotspot_start_time)) {
         reason = 'Retimed on the same day to fit the revised driving schedule while retaining the visit.';
@@ -186,7 +188,7 @@ async function prepare(tx: Tx, planner: NightPlanner | undefined, scope: Scope, 
   if (process.env.ITINERARY_ELASTIC_EXTRA_NIGHT_ENABLED !== 'true' || !planner) {
     return blocked('The added driving day cannot be checked by this server.');
   }
-  if (!routePlan) return blocked('Open Smart Add on the final hotel stay to check an extra day.');
+  if (!routePlan) return blocked('The selected stay needs consecutive saved days and matching hotel and onward locations.');
   if (before.saved.routes.some(route => route.status === 1 && !route.deleted &&
     route.own_transport_confirmed && !route.itinerary_route_date)) return blocked('A saved transfer has no verified date.');
   const window = 10 * 60_000;
@@ -227,7 +229,7 @@ type HotelChoice = {
 };
 
 export function preferRetainedNightHotels(groups: number[], original: HotelChoice[], revised: HotelChoice[],
-  selectedGroup?: number | null) {
+  selectedGroup?: number | null, addedDate?: string) {
   const stay = (row: HotelChoice) => row.itinerary_route_date && nightDate(row.itinerary_route_date);
   const property = (row: HotelChoice) => row.hotel_code
     ? `${row.hotel_provider?.toLowerCase() ?? ''}:${row.hotel_code.trim()}` : row.hotel_id ? `master:${row.hotel_id}` : '';
@@ -240,7 +242,8 @@ export function preferRetainedNightHotels(groups: number[], original: HotelChoic
       .map(row => [stay(row), row]));
     let sameHotel = 0, sameRate = 0;
     for (const [date, saved] of before) {
-      const matching = current.get(date);
+      const revisedDate = date && addedDate && date >= addedDate ? nightDate(nextNightDate(new Date(date))) : date;
+      const matching = current.get(revisedDate);
       if (matching && property(saved) === property(matching)) {
         sameHotel++;
         if (rate(saved) === rate(matching)) sameRate++;
@@ -251,7 +254,7 @@ export function preferRetainedNightHotels(groups: number[], original: HotelChoic
   return scored.sort((a, b) => b.sameHotel - a.sameHotel || b.sameRate - a.sameRate).map(row => row.group);
 }
 
-async function rankedNightHotelGroups(db: PrismaService, parent: number, child: number, groups: number[], selected?: number | null) {
+async function rankedNightHotelGroups(db: PrismaService, parent: number, child: number, groups: number[], selected?: number | null, addedDate?: string) {
   if (groups.length <= 1) return groups;
   const [rows, routes] = await Promise.all([
     db.dvi_itinerary_plan_hotel_details.findMany({
@@ -265,7 +268,7 @@ async function rankedNightHotelGroups(db: PrismaService, parent: number, child: 
   const dated = rows.map(row => ({ ...row,
     itinerary_route_date: row.itinerary_route_date ?? dates.get(row.itinerary_route_id) ?? null }));
   return preferRetainedNightHotels(groups, dated.filter(row => row.itinerary_plan_id === parent),
-    dated.filter(row => row.itinerary_plan_id === child), selected);
+    dated.filter(row => row.itinerary_plan_id === child), selected, addedDate);
 }
 
 async function reconcileEditHotelRoutes(
@@ -335,7 +338,7 @@ export async function applyNightEdit(
       throw new ConflictException('Edit did not return a verified hotel search with complete rates for the revised stay.');
     }
     const groups = hotelsRequired
-      ? await rankedNightHotelGroups(db, scope.planId, child.planId, search.pricedGroups!, staged.before.saved.plan?.selected_hotel_group_type)
+      ? await rankedNightHotelGroups(db, scope.planId, child.planId, search.pricedGroups!, staged.before.saved.plan?.selected_hotel_group_type, request.routePlan.routes.find(row => row.added)?.date)
       : [null];
     const rechecked = await reconcileEditHotelRoutes(db, result, child, groups);
     const total = await edit.price(child, hotelsRequired);
@@ -347,11 +350,13 @@ export async function applyNightEdit(
     return await db.$transaction(async tx => {
       await tx.$queryRaw`SELECT itinerary_plan_ID FROM dvi_itinerary_plan_details WHERE itinerary_plan_ID = ${scope.planId} FOR UPDATE`;
       if ((await snapshot(tx, scope.planId)).hash !== staged.prepared.parentHash) throw stale();
-      const { routes, timeline } = await verifySavedRoutes(tx, child.planId, result.offer);
+      const { routes, timeline } = await verifySavedRoutes(tx, child.planId, result.offer, request.routePlan);
       const pending = new Map([...(result.offer.pendingAdmissions ?? []), ...(Array.isArray(rechecked) ? rechecked : [])]
         .map(visit => [`${visit.date}/${visit.id}`, visit]));
       const pendingAdmissions = [...pending.values()];
-      await saveNightVisitDecisions(tx, staged.before, routes, timeline, pending);
+      const addedDay = request.routePlan.routes.find(row => row.added)?.day;
+      if (!addedDay) throw stale();
+      await saveNightVisitDecisions(tx, staged.before, routes, timeline, pending, addedDay);
       await publishItineraryRevision({ $transaction: fn => fn(tx) }, child.planId, search.searchRunId, total);
       const receipt: Receipt = { ...staged.prepared, overallCost: total, pendingAdmissions,
         ...(priceComparison && { priceComparison }),

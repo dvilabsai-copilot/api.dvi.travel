@@ -1,3 +1,4 @@
+import { selectedNightInsertion, proposedNightRows } from './elastic-night-insertion';
 import { approvedWallClock, type RebuildRows } from '../engines/helpers/approved-hotspot-rebuild';
 import { admissionUnconfirmed, arrivalPolicy, dailyRoadEligibility, loadDailyRoadContext, validateDailyDraft } from './daily-optimization-scheduler';
 import { bufferedRoadMinutes, sightseeingDriveMinutes } from './arrival-time-policy';
@@ -43,23 +44,10 @@ export function extendedRoutePlan(
     'location_name' | 'next_visiting_location'>[],
   routeId: number,
 ): NightRoutePlan | undefined {
-  const { trip_start_date_and_time: start, trip_end_date_and_time: end } = plan;
-  const departure = rows.at(-1);
-  const city = rows.at(-2)?.next_visiting_location;
-  const selected = rows.find(row => row.itinerary_route_ID === routeId);
-  if (!start || !end || !departure || !city || !cityKey(city) || !selected ||
-      rows.length !== plan.no_of_nights + 1 || rows.length !== plan.no_of_days ||
-      !departure.itinerary_route_date || nightDate(departure.itinerary_route_date) !== nightDate(end) ||
-      cityKey(selected.next_visiting_location ?? '') !== cityKey(city) || cityKey(departure.location_name ?? '') !== cityKey(city) ||
-      rows.some((row, index) => !row.location_name || !row.next_visiting_location || !row.itinerary_route_date ||
-        row.no_of_days !== index + 1 ||
-        nightDate(row.itinerary_route_date) !== nightDate(new Date(Date.parse(nightDate(start)) + index * 86_400_000)))) return;
-  const routes: NightRoutePlan['routes'] = rows.slice(0, -1).map(row => ({
-    day: row.no_of_days, date: nightDate(row.itinerary_route_date!), from: row.location_name!, to: row.next_visiting_location!,
-  }));
-  routes.push({ day: rows.length, date: nightDate(end), from: city, to: city, added: true },
-    { day: rows.length + 1, date: nightDate(nextNightDate(end)), from: departure.location_name!, to: departure.next_visiting_location! });
-  return { routes, departureTime: end.getUTCHours() * 60 + end.getUTCMinutes() };
+  const insertion = selectedNightInsertion(plan, rows, routeId, cityKey);
+  if (!insertion || !plan.trip_end_date_and_time) return;
+  const end = plan.trip_end_date_and_time;
+  return { routes: proposedNightRows(rows, insertion), departureTime: end.getUTCHours() * 60 + end.getUTCMinutes() };
 }
 
 export function savedNightDay(day: SavedDay, original: RebuildRows): ElasticPreviewDay | null {
@@ -329,25 +317,51 @@ export async function redistributeLastHotelVisits(source: SavedDay, extra: Saved
 }
 
 export async function measureNightDay(day: SavedDay, ids: number[], until: number,
-  pendingAdmissionPreview: ReadonlySet<number> = pendingIds(day, ids), earliest = day.start): Promise<ElasticPart | { reason: string }> {
+  pendingAdmissionPreview: ReadonlySet<number> = pendingIds(day, ids), earliest = day.start,
+  retryOrder = false): Promise<ElasticPart | { reason: string }> {
   const measured = await loadDailyRoadContext(day, true, { smartAdd: true, stayGraph: 'auto', deadlineMs: until });
   if (!measured.roads) return { reason: 'Road travel estimates are unavailable.' };
-  const manual = new Set(ids);
   let reason: string | undefined;
-  for (let start = day.start; start >= earliest; start--) {
-    if (start !== day.start && Date.now() >= until) break;
-    const scheduled = start === day.start ? day : elasticDayVariant(day, start, day.deadline);
-    const context = dailyRoadEligibility(scheduled, measured.roads, undefined, false, true, true, manual, pendingAdmissionPreview);
-    const validation = validateDailyDraft(context, ids.map(id => ({ id, preference: null })), manual, true);
-    const route = validation.proposed;
-    if (route?.road && !validation.blockers.length && !validation.skipped.length && route.arrival <= validation.policy.target &&
-      route.stops.filter(stop => stop.kind === 'visit').map(stop => stop.id).join() === ids.join()) {
-      return { context, validation, selected: ids, actual: ids, manual: ids, originalStart: day.start, originalCutoff: day.deadline };
+  const orders = [ids];
+  // All retries use the same measured road matrix and the same arrival target.
+  if (retryOrder && !day.fixed.length && !day.vias.length && !day.lunchStop && !day.timelineEdits?.length) {
+    const seen = new Set([ids.join(',')]);
+    const add = (next: number[]) => {
+      const key = next.join(',');
+      if (!seen.has(key) && orders.length < 96) { seen.add(key); orders.push(next); }
+    };
+    add([...ids].reverse());
+    // Explore multiple relocations, not just a single moved visit.
+    for (let k = 0; k < orders.length && orders.length < 96; k++) {
+      for (let i = orders[k].length - 1; i >= 0 && orders.length < 96; i--) {
+        for (let j = 0; j < ids.length && orders.length < 96; j++) {
+          if (i === j) continue;
+          const next = orders[k].slice();
+          next.splice(j, 0, next.splice(i, 1)[0]);
+          add(next);
+        }
+      }
     }
-    const skipped = validation.skipped[0];
-    reason ??= validation.blockers[0] || (skipped && [
-      day.candidates.find(venue => venue.id === skipped.id)?.name, skipped.reason,
-    ].filter(Boolean).join(' · ')) || 'The route cannot preserve the required arrival margin and visit order.';
+  }
+  for (const order of orders) {
+    if (order !== ids && Date.now() >= until) break;
+    const manual = new Set(ids);
+
+    for (let start = day.start; start >= earliest; start--) {
+      if (start !== day.start && Date.now() >= until) break;
+      const scheduled = start === day.start ? day : elasticDayVariant(day, start, day.deadline);
+      const context = dailyRoadEligibility(scheduled, measured.roads, undefined, false, true, true, manual, pendingAdmissionPreview);
+      const validation = validateDailyDraft(context, order.map(id => ({ id, preference: null })), manual, order === ids);
+      const route = validation.proposed;
+      if (route?.road && !validation.blockers.length && !validation.skipped.length && route.arrival <= validation.policy.target &&
+        route.stops.filter(stop => stop.kind === 'visit').map(stop => stop.id).join() === order.join()) {
+        return { context, validation, selected: order, actual: order, manual: order, originalStart: day.start, originalCutoff: day.deadline };
+      }
+      const skipped = validation.skipped[0];
+      reason ??= validation.blockers[0] || (skipped && [
+        day.candidates.find(venue => venue.id === skipped.id)?.name, skipped.reason,
+      ].filter(Boolean).join(' · ')) || 'The route cannot preserve the required arrival margin and visit order.';
+    }
   }
   return { reason: reason ?? 'The route could not be verified within the available time.' };
 }
