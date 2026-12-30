@@ -6154,15 +6154,15 @@ async processConfirmationWithTboBookings(
     return this.voucherReadService.getVoucherDetails(itineraryPlanId);
   }
 
-  async getTransportVoucherDetails(itineraryPlanId: number): Promise<TransportVoucherDetails> {
-    return this.voucherReadService.getTransportVoucherDetails(itineraryPlanId);
+  async getTransportVoucherDetails(itineraryPlanId: number, draft?: { plan: any; customer: any }): Promise<TransportVoucherDetails> {
+    return this.voucherReadService.getTransportVoucherDetails(itineraryPlanId, draft);
   }
 
   async getDviTransportVoucherDetails(
-    itineraryPlanId: number,
+    itineraryPlanId: number, draft?: { plan: any; customer: any },
   ): Promise<TransportVoucherDetails> {
     return this.voucherReadService.getDviTransportVoucherDetails(
-      itineraryPlanId,
+      itineraryPlanId, draft,
     );
   }
 
@@ -6209,8 +6209,8 @@ async processConfirmationWithTboBookings(
       }
     }
 
-  async getPluckCardData(itineraryPlanId: number) {
-    return this.invoiceReadService.getPluckCardData(itineraryPlanId);
+  async getPluckCardData(itineraryPlanId: number, draft?: { plan: any; customer: any }) {
+    return this.invoiceReadService.getPluckCardData(itineraryPlanId, draft);
   }
 
   async getPluckCardDataByConfirmedId(confirmedPlanId: number) {
