@@ -600,6 +600,9 @@ test('TBO RATE_OPTION preview keeps the commercial room when its session token a
   };
 
   service.prisma = {
+    dvi_global_settings: {
+      findFirst: async () => ({ hotel_margin: 0, dvi_service_margin_config: null }),
+    },
     dvi_itinerary_plan_details: {
       findUnique: async () => ({ itinerary_quote_ID: 'DVI2026082' }),
     },
