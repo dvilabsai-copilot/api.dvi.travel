@@ -197,7 +197,7 @@ function setup({
     prisma as unknown as ConstructorParameters<typeof OfflineHotelBookingController>[0],
     access as unknown as ConstructorParameters<typeof OfflineHotelBookingController>[1],
     mail as unknown as ConstructorParameters<typeof OfflineHotelBookingController>[2],
-    new HotelBlockingService(prisma as never, mail as never),
+    new HotelBlockingService(prisma as never, mail as never, {} as ConstructorParameters<typeof HotelBlockingService>[2]),
   );
   const confirmation = new HotelVoucherConfirmationController(
     prisma as unknown as ConstructorParameters<typeof HotelVoucherConfirmationController>[0],
@@ -466,7 +466,7 @@ test('daily pricing and unverified GST disclosure are included in voucher previe
   assert.match(html, /Total payable to hotel \(Tea Castle\)/);
   // DVI SCRUM-466 single payable line regression
   assert.match(html, /Total payable to hotel \(Tea Castle\) = ₹7,913\.04/);
-  assert.match(html, /<p class="payable" data-complete="true">Total payable to hotel \(Tea Castle\)/);
+  assert.match(html, /<p class="payable" data-complete="true">\s*Total payable to hotel \(Tea Castle\)/);
   assert.doesNotMatch(html, /Hotel Payable Summary|Total payable \(recorded rates\)|>Travel Expert<\/h2>/);
   assert.match(html, /7,913\.04/);
   assert.match(html, /GST Details/);
@@ -488,7 +488,7 @@ test('daily pricing and unverified GST disclosure are included in voucher previe
   assert.equal(delivery.results[0].status, 'sent');
   assert.match(messages[0], /7,913\.04/);
   assert.match(messages[0], /Total payable to hotel \(Tea Castle\) = ₹7,913\.04/);
-  assert.match(messages[0], /<p style="[^"]*background:#f3e9fc;border:1px solid #e6dfee;[^"]*font-weight:700;[^"]*">Total payable to hotel \(Tea Castle\)/);
+  assert.match(messages[0], /<p style="[^"]*background:#f3e9fc;border:1px solid #e6dfee;[^"]*font-weight:700;[^"]*">\s*Total payable to hotel \(Tea Castle\)/);
   assert.match(messageTexts[0], /^Total payable to hotel \(Tea Castle\) = ₹7,913\.04$/m);
   assert.doesNotMatch(messageTexts[0], /Hotel Payable Summary|Total payable \(recorded rates\)/);
   assert.doesNotMatch(messages[0], /Hotel Payable Summary|>Travel Expert<\/h2>/);
@@ -635,4 +635,19 @@ test('explicit selected recipient is scoped to a saved hotel email and has no ex
   const result = await controller.sendVouchers(42, 1, { ...body, stays: [{ ...stay, version: saved.version, recipientEmail: 'primary@example.com' }] }, request);
   assert.equal(result.results[0].status, 'sent');
   assert.equal(calls.filter(call => call === 'send').length, 1);
+});
+
+
+test('a confirmed stay can be saved without a mobile number', async () => {
+  const { controller } = setup();
+  const saved = await controller.save(42, 1, {
+    ...stay,
+    details: {
+      ...bookingDetails,
+      status: 'confirmed',
+      confirmedBy: 'Reservations Team',
+      phone: '',
+    },
+  }, request);
+  assert.equal(saved.version, 4);
 });
