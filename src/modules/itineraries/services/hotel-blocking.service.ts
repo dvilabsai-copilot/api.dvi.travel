@@ -1452,7 +1452,7 @@ export class HotelBlockingService {
   async getLeadGuest(planId: number, confirmedPlanId?: number | null) {
     const saved = await this.getGuestDetails(planId);
     const name = typeof saved?.name === 'string' ? saved.name.trim() : '';
-    if (name) return { name, salutation: normalizeText(saved.salutation).replace(/\.+$/, '') };
+    if (name) return { name, salutation: normalizeText(saved.salutation).replace(/\.+$/, ''), contactNo: normalizeText(saved.contactNo ?? saved.phone) };
 
     if (confirmedPlanId === undefined) {
       const confirmed = await this.prisma.dvi_confirmed_itinerary_plan_details.findFirst({
@@ -1480,7 +1480,7 @@ export class HotelBlockingService {
     };
   }
 
-  async saveLeadGuest(planId: number, input: { name?: unknown; salutation?: unknown } | undefined, userId?: number | string) {
+  async saveLeadGuest(planId: number, input: { name?: unknown; salutation?: unknown; contactNo?: unknown } | undefined, userId?: number | string) {
     const name = typeof input?.name === 'string' ? input.name.trim() : '';
     const salutation = typeof input?.salutation === 'string' ? input.salutation.trim().replace(/\.+$/, '') : '';
     if (!name || name.length > 250 || /[\r\n]/.test(name)) {
@@ -1490,7 +1490,10 @@ export class HotelBlockingService {
       throw new BadRequestException('Enter a salutation of up to 20 characters.');
     }
 
-    const guest = { name, salutation };
+    if (input?.contactNo !== undefined && (typeof input.contactNo !== 'string' || input.contactNo.length > 30 || /[\r\n]/.test(input.contactNo))) {
+      throw new BadRequestException('Enter a valid guest mobile number of up to 30 characters.');
+    }
+    const guest = { name, salutation, ...(typeof input?.contactNo === 'string' ? { contactNo: input.contactNo.trim() } : {}) };
     await this.prisma.$executeRawUnsafe(
       `INSERT INTO dvi_hotel_block_guest_details
         (itinerary_plan_id, guest_payload, created_by, updated_at)
@@ -1502,7 +1505,7 @@ export class HotelBlockingService {
       JSON.stringify(guest),
       Number(userId || 0) || null,
     );
-    return guest;
+    return this.getLeadGuest(planId);
   }
 
   async saveGuestDetails(planId: number, payload: Record<string, unknown>, actor?: Actor) {
