@@ -19,6 +19,7 @@ import { ItineraryPricingService, money } from './itinerary-pricing.service';
 import { PrismaService } from '../../prisma.service';
 import type { Prisma } from '@prisma/client';
 import { LatestItineraryQueryDto } from './dto/latest-itinerary-query.dto';
+import { configuredTollClass, estimateStoredRoute, serviceDay } from '../locations/services/route-toll-estimator';
 import { calculateRouteTollCharges, getEffectiveTimeLimitKm } from './engines/vehicle-calculation.helpers';
 import { filterActiveVendorCandidateRows } from './utils/active-vendor-candidate.util';
 import {
@@ -5769,7 +5770,7 @@ sightseeingDistance, // local sightseeing separately
     const getTollBreakupForRow = async (eligible: any, vd: any): Promise<string[]> => {
       const routeId = Number((vd as any).itinerary_route_id || 0);
       const vehicleTypeId = Number((vd as any).vehicle_type_id || 0);
-      const cacheKey = `${routeId}_${vehicleTypeId}`;
+      const cacheKey = String((vd as any).itinerary_plan_vendor_vehicle_details_ID);
       if (!routeId || !vehicleTypeId) return [];
       if (tollBreakupCache.has(cacheKey)) return tollBreakupCache.get(cacheKey) || [];
 
@@ -5815,6 +5816,34 @@ sightseeingDistance, // local sightseeing separately
         breakupForDisplay = [{ label: routePairLabel, charge: storedToll }];
       }
 
+      // Display-only reference estimates; never change persisted charges.
+      const tollClass = configuredTollClass(vehicleTypeId);
+      if (process.env.DVI_TOLL_BREAKUP_PLAZA_PREVIEW === 'true' && tollClass && storedToll > 0 && routeFrom && routeTo) {
+        try {
+          const stops = [routeFrom, ...viaRouteNames, routeTo];
+          const plazaRows: Array<{ label: string; charge: number }> = [];
+          let complete = true;
+          for (let i = 1; i < stops.length; i++) {
+            if (stops[i - 1] === stops[i]) continue;
+            const matches = await this.prisma.dvi_stored_locations.findMany({
+              where: { source_location: stops[i - 1], destination_location: stops[i], status: 1, deleted: 0 },
+              select: { location_ID: true }, take: 2,
+            });
+            if (matches.length !== 1) { complete = false; break; }
+            const estimate = await estimateStoredRoute(this.prisma, Number(matches[0].location_ID), serviceDay((vd as any).itinerary_route_date));
+            if (!estimate.eligible || estimate.totals[tollClass] === null) { complete = false; break; }
+            for (const plaza of estimate.plazas) {
+              const charge = plaza.rates[tollClass];
+              if (charge === null) { complete = false; break; }
+              plazaRows.push({ label: `${plaza.name} (estimate)`, charge });
+            }
+            if (!complete) break;
+          }
+          const cents = plazaRows.reduce((sum, row) => sum + Math.round(row.charge * 100), 0);
+          if (complete && plazaRows.length && cents === Math.round(storedToll * 100)) breakupForDisplay = plazaRows;
+        } catch { /* Keep the saved route breakdown when reference data is unavailable. */ }
+      }
+
       const uniqueFormatted = breakupForDisplay
         .map((item) => `${item.label} - ₹ ${Number(item.charge || 0).toFixed(2)}`)
         .filter(Boolean);
@@ -5828,15 +5857,12 @@ sightseeingDistance, // local sightseeing separately
     for (const eligible of eligibleRows) {
       const eligibleId = Number((eligible as any).itinerary_plan_vendor_eligible_ID || 0);
       const dayWiseDetailsForEligible = vehicleDetailsByEligible.get(eligibleId) || [];
-      const uniqueDayRows = dayWiseDetailsForEligible.filter((vd: any, index: number, all: any[]) => {
-        const routeId = Number((vd as any).itinerary_route_id || 0);
-        return routeId > 0 && index === all.findIndex((item: any) => Number(item?.itinerary_route_id || 0) === routeId);
-      });
+      const uniqueDayRows = dayWiseDetailsForEligible;
 
       for (const vd of uniqueDayRows) {
         tollBreakupTasks.push((async () => {
           const routeId = Number((vd as any).itinerary_route_id || 0);
-          const cacheKey = `${routeId}_${Number((vd as any).vehicle_type_id || 0)}`;
+          const cacheKey = String((vd as any).itinerary_plan_vendor_vehicle_details_ID);
           if (!routeId || tollBreakupByRouteId.has(cacheKey)) return;
           tollBreakupByRouteId.set(cacheKey, await getTollBreakupForRow(eligible, vd));
         })());
@@ -6084,9 +6110,9 @@ sightseeingDistance, // local sightseeing separately
  // Keep day-wise totals in sync with persisted route-level billing components.
         dayData.driver += dayBefore6Driver + dayBefore6Vehicle + dayAfter8Driver + dayAfter8Vehicle;
         dayData.toll += parseFloat((vd as any).vehicle_toll_charges || 0);
-        const tollBreakupText = tollBreakupByRouteId.get(`${Number((vd as any).itinerary_route_id || 0)}_${Number((vd as any).vehicle_type_id || 0)}`) || [];
+        const tollBreakupText = tollBreakupByRouteId.get(String((vd as any).itinerary_plan_vendor_vehicle_details_ID)) || [];
         if (tollBreakupText.length > 0) {
-          dayData.tollBreakupText = Array.from(new Set([...(dayData.tollBreakupText || []), ...tollBreakupText]));
+          dayData.tollBreakupText = [...(dayData.tollBreakupText || []), ...tollBreakupText];
         }
         const parkingBreakupText = parkingBreakupByRouteId.get(`${Number((vd as any).itinerary_route_id || 0)}_${Number((vd as any).vehicle_type_id || 0)}`) || [];
         if (parkingBreakupText.length > 0) {
