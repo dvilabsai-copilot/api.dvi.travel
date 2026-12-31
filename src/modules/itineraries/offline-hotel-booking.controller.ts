@@ -325,7 +325,7 @@ export class OfflineHotelBookingController {
     if (details.status === 'cancelled') await assertManualCancellationAllowed(this.prisma, scope);
     if (!validCancellationPolicy(details)) throw new BadRequestException('Invalid cancellation policy data.');
     const bookings = this.prisma.dvi_itinerary_offline_hotel_booking;
-    if (details.status === 'confirmed' && (!confirmedBy || !details.emails.length || !phone)) {
+    if (details.status === 'confirmed' && (!confirmedBy || !details.emails.length)) {
       const previous = version > 0 && details.emails.length
         ? await bookings.findUnique({
             where: { itinerary_plan_id_group_type_route_id_hotel_key_check_in_check_out: scope },
@@ -336,9 +336,8 @@ export class OfflineHotelBookingController {
         throw new ConflictException('This stay was updated. Reopen Offline Booking to load the latest details.');
       }
       const savedDetails = plainToInstance(OfflineHotelBookingDetailsDto, previous?.details);
-      if (savedDetails?.status !== 'confirmed' || (!confirmedBy && savedDetails.confirmedBy?.trim())
-        || (!phone && savedDetails.phone?.trim())) {
-        throw new BadRequestException('Enter the confirmer, email address and phone for a confirmed stay.');
+      if (savedDetails?.status !== 'confirmed' || (!confirmedBy && savedDetails.confirmedBy?.trim())) {
+        throw new BadRequestException('Enter the confirmer and email address for a confirmed stay.');
       }
     }
     const rooms = details.rooms.map((room) => ({ ...room, category: room.category.trim() }));
