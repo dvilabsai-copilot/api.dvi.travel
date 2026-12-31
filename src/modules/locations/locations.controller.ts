@@ -12,6 +12,7 @@ import {
   Query,
   Req,
 } from '@nestjs/common';
+import { TollSyncService } from './services/toll-sync.service';
 import {
   ApiBearerAuth,
   ApiExtraModels,
@@ -44,7 +45,26 @@ import {
 @ApiExtraModels(ViaRouteResponseDto, SuggestedRouteResponseDto)
 @Controller('locations')
 export class LocationsController {
-  constructor(private readonly svc: LocationsService) {}
+  constructor(
+    private readonly svc: LocationsService,
+    private readonly tollSyncService: TollSyncService,
+  ) {}
+
+  @Get('toll-sync/preview')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Preview external toll rates without saving',
+  })
+  @ApiQuery({
+    name: 'state',
+    required: false,
+    type: String,
+  })
+  previewExternalTolls(
+    @Query('state') state?: string,
+  ) {
+    return this.tollSyncService.preview(state);
+  }
 
   @Get()
   @ApiOperation({ summary: 'List locations with filters & pagination' })
@@ -523,6 +543,13 @@ deleteLocationName(@Query('location') location: string) {
     @Param('suggestedRouteId') suggestedRouteId: string,
   ) {
     return this.svc.deleteSuggestedRoute(Number(id), Number(suggestedRouteId));
+  }
+
+  @Get(':id/route-toll-estimate')
+  @ApiOperation({ summary: 'Read-only toll estimate along the selected OSRM route' })
+  @ApiQuery({ name: 'date', required: false, type: String })
+  previewRouteTolls(@Param('id') id: string, @Query('date') date?: string) {
+    return this.svc.previewRouteTolls(Number(id), date);
   }
 
   @Get(':id/tolls')

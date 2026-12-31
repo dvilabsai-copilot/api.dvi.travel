@@ -2523,6 +2523,7 @@ const updRes =
 
         const calcCtx: VehicleCalculationContext = {
           prisma: tx,
+          allowLocalRouteTollEstimate: true, // Actual use requires explicit non-production env flag and vehicle class mapping.
 
           itinerary_plan_ID: planId,
           vehicle_type_id: vehicleTypeId,
