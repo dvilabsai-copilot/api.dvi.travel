@@ -13,6 +13,7 @@ import {
   resolveCityRecordByName,
 } from '../utils/city-normalization.util';
 import { getCachedStoredLocationPair } from '../../locations/stored-location-cache.helper';
+import { localEstimatedToll, localRouteTollsEnabled } from '../../locations/services/route-toll-estimator';
 import { shouldSuppressSyntheticLocalPickup } from './helpers/local-pickup-policy.helper';
 import { findNoVehicleRepositioning, sameNoVehicleCity } from '../utils/daily-vehicle-usage.util';
 
@@ -318,6 +319,7 @@ export interface VehicleCalculationContext {
   transport_local_package_km?: number | null;
   explicitLocalDailyUsage?: Map<string, { hours: number; km: number }>;
   draftQuote?: boolean;
+  allowLocalRouteTollEstimate?: boolean;
   buildCache?: VehicleCalcRunCache;
 }
 
@@ -999,7 +1001,8 @@ export async function calculateRouteTollCharges(
   vehicle_type_id: number,
   source_location: string,
   destination_location: string,
-  via_route_names: string[] = []
+  via_route_names: string[] = [],
+  localEstimateDate?: unknown,
 ): Promise<{ total: number; breakup: Array<{ label: string; charge: number }> }> {
   let totalToll = 0;
   const breakup: Array<{ label: string; charge: number }> = [];
@@ -1010,7 +1013,27 @@ export async function calculateRouteTollCharges(
       return { locationId: 0, toll: 0, label: `${from} → ${to}` };
     }
 
-    const toll = await calculateVehicleTollCharges(prisma, vehicle_type_id, BigInt(locationId));
+    const savedToll = await calculateVehicleTollCharges(prisma, vehicle_type_id, BigInt(locationId));
+    const estimate = localEstimateDate && localRouteTollsEnabled()
+      ? await localEstimatedToll(prisma, locationId, vehicle_type_id, localEstimateDate)
+      : null;
+    const toll = estimate ?? savedToll;
+
+    if (localEstimateDate && localRouteTollsEnabled()) console.info('[DVI_TOLL_DIAGNOSTIC]', {
+      from,
+      to,
+      locationId,
+      vehicle_type_id,
+      localEstimateDate,
+      enabled: localRouteTollsEnabled(),
+      savedToll,
+      estimate,
+      finalToll: toll,
+      source: estimate !== null ? 'API_ESTIMATE' : 'DVI_MASTER',
+    });
+    if (estimate !== null) {
+      console.info('[DVI_LOCAL_ROUTE_TOLL_ESTIMATE]', { from, to, vehicle_type_id, savedToll, estimate });
+    }
     let label = `${from} → ${to}`;
     if (toll > 0) {
       try {
@@ -2478,7 +2501,7 @@ async function calculateExplicitTransferRoute(ctx: VehicleCalculationContext, ro
     const rate = await resolveExplicitOneWayRate(prisma,{vendorId:vendor_id,branchId:vendor_branch_id,vendorVehicleTypeId:vendor_vehicle_type_ID,date:serviceDate},pickup.id,drop.id);
     fare = calculateExplicitOneWayFare(rate.fixedFare,distance);
   } catch(error) { throw new ExplicitTransportPricingError(error instanceof Error ? error.message : 'One Way rate unavailable.'); }
-  const toll = await calculateRouteTollCharges(prisma,vehicle_type_id,route.location_name,route.next_visiting_location,[]);
+  const toll = await calculateRouteTollCharges(prisma,vehicle_type_id,route.location_name,route.next_visiting_location,[], ctx.allowLocalRouteTollEstimate ? route.itinerary_route_date : undefined);
   const permit = ctx.draftQuote ? 0 : await calculatePermitCharges(prisma,itinerary_plan_ID,route.itinerary_route_ID,vendor_id,vendor_vehicle_type_ID,vendor_branch_id,buildCache);
   // Fixed rental includes vendor operating/repositioning costs. Existing toll, permit, GST and margin remain separate.
   return { travel_type:2,time_limit_id:0,kms_limit_id:0,
@@ -3276,6 +3299,7 @@ if (debugInsert) {
     route.location_name,
     route.next_visiting_location,
     viaRouteNames,
+    ctx.allowLocalRouteTollEstimate && !noVehicle ? route.itinerary_route_date : undefined,
   );
   let tollCharges = tollChargesResult.total;
   const tollBreakup = [...tollChargesResult.breakup];

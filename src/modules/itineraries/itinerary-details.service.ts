@@ -5809,7 +5809,7 @@ sightseeingDistance, // local sightseeing separately
         charge: Number(item?.charge || 0),
       }));
       if (
-        storedToll > 0 &&
+        Number.isFinite(storedToll) && storedToll >= 0 &&
         (breakupForDisplay.length === 0 || Math.abs(computedBreakupTotal - storedToll) > 0.01)
       ) {
         breakupForDisplay = [{ label: routePairLabel, charge: storedToll }];

@@ -13,6 +13,7 @@ import {
   LocationResponseDto,
 } from './dto/location.dto';
 import { LocationGeoPolicyService } from './services/location-geo-policy.service';
+import { estimateStoredRoute, configuredTollClass, localRouteTollsEnabled, serviceDay } from './services/route-toll-estimator';
 
 type ListQuery = {
   search?: string;
@@ -486,41 +487,26 @@ async dropdowns(query: DropdownQuery = {}) {
    */
   const [sourceRows, destinationRows] =
     await Promise.all([
-      this.prisma.dvi_stored_locations.findMany({
-        where: {
-          deleted: 0,
-          source_location: {
-            not: '',
-          },
-        },
-        select: {
-          source_location: true,
-        },
-        distinct: ['source_location'],
-        orderBy: {
-          source_location: 'asc',
-        },
-        take: 3000,
-      }),
-
-      this.prisma.dvi_stored_locations.findMany({
-        where: {
-          deleted: 0,
-          destination_location: {
-            not: '',
-          },
-        },
-        select: {
-          destination_location: true,
-        },
-        distinct: [
-          'destination_location',
-        ],
-        orderBy: {
-          destination_location: 'asc',
-        },
-        take: 3000,
-      }),
+      this.prisma.$queryRaw<{ source_location: string }[]>`
+        SELECT MIN(source_location) AS source_location
+        FROM dvi_stored_locations
+        WHERE deleted = 0
+          AND source_location IS NOT NULL
+          AND source_location <> ''
+        GROUP BY BINARY source_location
+        ORDER BY source_location ASC
+        LIMIT 3000
+      `,
+      this.prisma.$queryRaw<{ destination_location: string }[]>`
+        SELECT MIN(destination_location) AS destination_location
+        FROM dvi_stored_locations
+        WHERE deleted = 0
+          AND destination_location IS NOT NULL
+          AND destination_location <> ''
+        GROUP BY BINARY destination_location
+        ORDER BY destination_location ASC
+        LIMIT 3000
+      `,
     ]);
 
   return {
@@ -3383,6 +3369,26 @@ private async resolveReturnRoute(
     });
 
     return { rows, total: rows.length, duplicatesSkipped };
+  }
+
+  // Read-only: compare OSRM route estimate against active DVI master rows.
+  async previewRouteTolls(locationId: number, date?: string) {
+    const day = serviceDay(date ?? new Date());
+    if (!day || !Number.isSafeInteger(locationId) || locationId <= 0) {
+      throw new BadRequestException('Invalid location ID or travel date');
+    }
+    const vehicles = await this.getTolls(locationId);
+    const estimate = await estimateStoredRoute(this.prisma, locationId, day);
+    const saved = await this.prisma.dvi_vehicle_toll_charges.findMany({
+      where: { location_id: BigInt(locationId), status: 1, deleted: 0 },
+      orderBy: { vehicle_toll_charge_ID: 'asc' },
+      select: { vehicle_type_id: true, toll_charge: true },
+    });
+    const rates = new Map(saved.map(row => [row.vehicle_type_id, Number(row.toll_charge)]));
+    return { ...estimate, automaticLocalMode: localRouteTollsEnabled(), vehicles: vehicles.map(v => {
+      const tollClass = configuredTollClass(v.vehicle_type_id);
+      return { ...v, toll_charge: rates.get(v.vehicle_type_id) ?? 0, tollClass, estimate: tollClass ? estimate.totals[tollClass] : null };
+    }) };
   }
 
   async getTolls(locationId: number) {
