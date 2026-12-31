@@ -69,7 +69,7 @@ export class HotelBlockingController {
   @ApiOperation({ summary: 'Save the itinerary lead guest name and salutation' })
   async saveLeadGuest(
     @Param('planId', ParseIntPipe) planId: number,
-    @Body() body: { name?: unknown; salutation?: unknown },
+    @Body() body: { name?: unknown; salutation?: unknown; contactNo?: unknown },
     @Req() request: Request,
   ) {
     this.assertStaffOrAgent(request);
