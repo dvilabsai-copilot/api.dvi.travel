@@ -75,8 +75,13 @@ export async function buildDirectAirportTransfer(
   let slot = verifiedRoad ? airportTransferSlot({ ...window, pickup: pickupSeconds }) : null;
   const latestPickup = arrivalTarget - tripMinutes * 60;
   let adjustedAirportPickupTime: Date | undefined;
-  if (verifiedRoad && !slot && sameDayPickup && reportDeadlineSeconds > pickupSeconds &&
+  // An earlier flight can put the old pickup at or after the new reporting
+  // deadline. Still calculate the latest verified same-day pickup when the
+  // caller explicitly permits adjustment; never move an explicit pickup edit.
+  if (verifiedRoad && !slot && sameDayPickup &&
+      Number.isSafeInteger(reportDeadlineSeconds) && reportDeadlineSeconds > 0 && reportDeadlineSeconds < 86400 &&
       input.earliestAdjustedPickupSeconds !== undefined &&
+      Number.isSafeInteger(input.earliestAdjustedPickupSeconds) && input.earliestAdjustedPickupSeconds >= 0 &&
       latestPickup >= input.earliestAdjustedPickupSeconds && latestPickup < pickupSeconds) {
     slot = airportTransferSlot({ ...window, pickup: latestPickup });
     if (slot) adjustedAirportPickupTime = TimeConverter.secondsToDate(latestPickup);

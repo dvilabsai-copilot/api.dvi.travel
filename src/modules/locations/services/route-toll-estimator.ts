@@ -177,14 +177,19 @@ async function queryEstimate(a:Point,b:Point,date:string,master:number|null,rout
   } catch {return fail(date,'OSRM or external toll dataset unavailable; retain DVI charge',master);}
 }
 export async function estimateStoredRoute(prisma:any, locationId:number, day:string):Promise<Estimate>{
+  return estimateStoredRouteInternal(prisma, locationId, day, false);
+}
+async function estimateStoredRouteInternal(prisma:any, locationId:number, day:string, previewResolved: boolean):Promise<Estimate>{
   const date=serviceDay(day);
   if(!date||!Number.isSafeInteger(locationId)||locationId<=0)return fail(date,'Invalid route ID or service date');
   try {
     const row=await prisma.dvi_stored_locations.findFirst({where:{location_ID:BigInt(locationId),status:1,deleted:0},select:{source_location:true,destination_location:true,source_location_lattitude:true,source_location_longitude:true,destination_location_lattitude:true,destination_location_longitude:true,distance:true}});
     if(!row)return fail(date,'Stored route not found');
     // Match the UI's exact-location ambiguity rule.
-    const duplicate=await prisma.dvi_stored_locations.findMany({where:{source_location:row.source_location,destination_location:row.destination_location,status:1,deleted:0},select:{location_ID:true},take:2});
-    if(duplicate.length!==1)return fail(date,'Ambiguous stored route');
+    if (!previewResolved) {
+      const duplicate=await prisma.dvi_stored_locations.findMany({where:{source_location:row.source_location,destination_location:row.destination_location,status:1,deleted:0},select:{location_ID:true},take:2});
+      if(duplicate.length!==1)return fail(date,'Ambiguous stored route');
+    }
     const a=point(row.source_location_longitude,row.source_location_lattitude),b=point(row.destination_location_longitude,row.destination_location_lattitude);
     const rawMaster=numeric(row.distance), master=rawMaster!==null&&rawMaster>0?rawMaster:null;
     if(!a||!b||metres(a,b)<1)return fail(date,'Missing or identical route coordinates',master);
@@ -208,4 +213,73 @@ export async function localEstimatedToll(prisma:any,locationId:number,vehicleTyp
   const amount=value.eligible?value.totals[k]:null;
   // Zero matches or a zero-only tariff must not erase a saved positive toll.
   return amount!==null&&amount>0?amount:null;
+}
+
+// Display-only route selection and candidate details. Never used for billing.
+export type TollPlazaPreview = {
+  from: string;
+  to: string;
+  reason: string;
+  estimatedTotal: number | null;
+  plazas: Array<{ name: string; charge: number | null; note: string }>;
+};
+
+export async function previewStoredRoutePlazas(
+  prisma: any, from: string, to: string, day: string,
+  vehicleTypeId: number, preferredId?: number,
+): Promise<TollPlazaPreview> {
+  const empty = (reason: string): TollPlazaPreview => ({
+    from, to, reason, estimatedTotal: null, plazas: [],
+  });
+  const where = { source_location: from, destination_location: to, status: 1, deleted: 0 };
+  const select = {
+    location_ID: true, source_location_lattitude: true, source_location_longitude: true,
+    destination_location_lattitude: true, destination_location_longitude: true, distance: true,
+  };
+  try {
+    // The itinerary's persisted route ID is authoritative only if it matches both stops.
+    const preferred = Number.isSafeInteger(preferredId) && Number(preferredId) > 0
+      ? await prisma.dvi_stored_locations.findFirst({
+          where: { ...where, location_ID: BigInt(preferredId!) }, select,
+        })
+      : null;
+    let selected = preferred;
+    if (!selected) {
+      const matches = await prisma.dvi_stored_locations.findMany({
+        where, select, orderBy: { location_ID: 'asc' }, take: 51,
+      });
+      if (!matches.length) return empty('No stored route with matching endpoints.');
+      // Duplicate rows with exactly the same route inputs produce the same OSRM request.
+      const signature = (r: any) => {
+        const a = point(r.source_location_longitude, r.source_location_lattitude);
+        const b = point(r.destination_location_longitude, r.destination_location_lattitude);
+        if (!a || !b) return null;
+        const d = numeric(r.distance);
+        return JSON.stringify([a, b, d !== null && d > 0 ? d : null]);
+      };
+      const key = signature(matches[0]);
+      if (matches.length > 1 && (matches.length === 51 || !key || !matches.every((r: any) => signature(r) === key))) {
+        return empty('Multiple different stored routes; select or correct the itinerary route before estimating.');
+      }
+      selected = matches[0];
+    }
+    const estimate = await estimateStoredRouteInternal(prisma, Number(selected.location_ID), day, true);
+    const tollClass = configuredTollClass(vehicleTypeId);
+    const total = estimate.eligible && tollClass ? estimate.totals[tollClass] : null;
+    return {
+      from, to,
+      reason: !tollClass && estimate.plazas.length
+        ? estimate.reason + '; vehicle toll class is not mapped'
+        : estimate.eligible && total === null ? estimate.reason + '; rate missing for selected vehicle class' : estimate.reason,
+      estimatedTotal: total,
+      plazas: estimate.plazas.map(p => ({
+        name: p.name,
+        // A nearby or unverified plaza is a candidate, not a charge.
+        charge: total !== null && tollClass ? p.rates[tollClass] : null,
+        note: p.note,
+      })),
+    };
+  } catch {
+    return empty('Route preview unavailable; saved DVI charge retained.');
+  }
 }

@@ -1304,7 +1304,7 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
       } = arrivalHotelDecision;
 
       const freshScopedRebuild = options?.allowScopedSameCityFallback === true && options.preserveExistingHotspots === false;
-      const addDirectAirportWindow = async (earliestPickup = 0): Promise<boolean> => {
+      const addDirectAirportWindow = async (earliestPickup = 0, adjustmentOnly = false): Promise<boolean> => {
         if (!(options?.prepareAirportSightseeingWindow && Number(options.scopeToRouteId) === Number(route.itinerary_route_ID) &&
           isLastRoute && !isFirstRoute && !isHouseboatDay && isPlanAirportDepartureRoute(route, plan) &&
           !options.protectedHotspotIds?.length &&
@@ -1319,7 +1319,9 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
           const pickup = routePickup === null ? null : Math.max(routePickup, earliestPickup);
           const deadline = Math.min(lastRouteArrivalDeadlineSeconds, timeToSeconds(routeEndTime));
           const transportOnly = Number(plan.itinerary_preference) === 2;
-          if (pickup === null || !Number.isFinite(deadline) || deadline <= pickup) {
+          const canAdjustPickup = options?.adjustLateAirportPickup === true;
+          if (pickup === null || !Number.isFinite(deadline) || deadline <= 0 ||
+              (!canAdjustPickup && deadline <= pickup)) {
             throw new BadRequestException('Airport pickup must be before the reporting deadline.');
           }
           const pickupHotel = transportOnly ? null : await this.getHotelDetailsForRoute(tx, planId, previousRoute.itinerary_route_ID);
@@ -1334,31 +1336,54 @@ forceNoSightseeingOnThisRoute: existingForceNoSightseeingOnThisRoute,
               this.logBookingRule({ rule: 'AIRPORT_SUPPLIER_PICKUP_UNRESOLVED_USE_ROUTE_ESTIMATE', planId, routeId: route.itinerary_route_ID, reason: String(error?.message) });
             }
           }
-          const terminal = await buildDirectAirportTransfer(tx, {
+          const buildTransfer = () => buildDirectAirportTransfer(tx, {
             planId, routeId: route.itinerary_route_ID, locationId: route.location_id,
             hotelId: pickupHotel?.hotelId ?? null, source: sourceCity, destination: destinationCity,
             pickupSeconds: pickup, reportDeadlineSeconds: deadline, order, userId: createdByUserId,
             allowStoredSource: transportOnly || (!pickupHotel?.hotelId && !supplierPickup), reserveLeisure: true, verifiedSupplierPickup: supplierPickup,
+            earliestAdjustedPickupSeconds: canAdjustPickup ? earliestPickup : undefined,
           });
+          let result: Awaited<ReturnType<typeof buildTransfer>>;
+          try {
+            result = await buildTransfer();
+          } catch (error) {
+            // When the existing pickup still has a window, allow the normal
+            // sightseeing scheduler to try its verified route. Otherwise the
+            // old pickup is impossible and the edit must roll back.
+            if (adjustmentOnly && deadline > pickup && error instanceof BadRequestException) return false;
+            throw error;
+          }
+          const { adjustedAirportPickupTime, ...terminal } = result;
+          if (adjustmentOnly && !adjustedAirportPickupTime) return false;
+          const effectivePickup = adjustedAirportPickupTime
+            ? timeToSeconds(TimeConverter.toTimeString(adjustedAirportPickupTime)) : pickup;
+          if (adjustedAirportPickupTime) {
+            adjustedAirportPickup = { routeId: route.itinerary_route_ID, time: adjustedAirportPickupTime };
+          }
           if (!transportOnly && !pickupHotel?.hotelId && !supplierPickup) {
             terminal.isConflict = true;
             terminal.conflictReason = AIRPORT_ROUTE_ESTIMATE_NOTE;
           }
           const transferStart = timeToSeconds(TimeConverter.toTimeString(terminal.hotspot_start_time));
-          if (transferStart > pickup) {
+          if (transferStart > effectivePickup) {
             const leisure = this.buildFreeTimeBreakRow({ planId, routeId: route.itinerary_route_ID,
-              order: order++, startTime: secondsToTime(pickup), endTime: secondsToTime(transferStart), userId: createdByUserId });
+              order: order++, startTime: secondsToTime(effectivePickup), endTime: secondsToTime(transferStart), userId: createdByUserId });
             leisure.via_location_name = 'Leisure / Shopping Time';
             hotspotRows.push(leisure);
           }
           terminal.hotspot_order = order++;
           hotspotRows.push(terminal);
           this.logBookingRule({ rule: 'AIRPORT_TIME_EDIT_VERIFIED_LEISURE_WINDOW', planId, routeId: route.itinerary_route_ID,
-            pickup, deadline, transferStart, leisureSeconds: transferStart - pickup, distanceKm: terminal.hotspot_travelling_distance });
+            pickup: effectivePickup, deadline, transferStart, leisureSeconds: transferStart - effectivePickup, distanceKm: terminal.hotspot_travelling_distance });
           return true;
         }
         return false;
       };
+      // Before evaluating sightseeing for a shortened final day, give the
+      // verified direct transfer a chance to move an impossible pickup earlier.
+      // If the current pickup fits, Auto Add still evaluates sightseeing normally.
+      if (freshScopedRebuild && options?.adjustLateAirportPickup &&
+          await addDirectAirportWindow(0, true)) continue;
       if (!freshScopedRebuild && await addDirectAirportWindow()) continue;
       const baseRouteKm = Number(String((route as any).no_of_km ?? '').trim());
       const hillStationCity =
@@ -8281,7 +8306,17 @@ const { row: toHotelRow, nextTime: tAfterHotel } =
         const hotelCutoffSeconds = routeEndSeconds;
 
  // Use the actual arrival time, but respect the route cutoff
-        if ((reserveInteriorHotelTravel || emptyViaRoad) && hotelArrivalAbsoluteSeconds > hotelCutoffSeconds) {
+        if (
+          (
+            reserveInteriorHotelTravel ||
+            emptyViaRoad ||
+            (
+              options?.scopeToRouteId === route.itinerary_route_ID &&
+              routeEndSeconds > routeStartSeconds
+            )
+          ) &&
+          hotelArrivalAbsoluteSeconds > hotelCutoffSeconds
+        ) {
           throw new BadRequestException(`Day ${routeIndex}: full measured final transfer exceeds the route deadline. Adjust mandatory travel timing.`);
         }
         const finalHotelEndSeconds = Math.min(hotelArrivalAbsoluteSeconds, hotelCutoffSeconds);
