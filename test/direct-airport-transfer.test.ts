@@ -143,3 +143,24 @@ test('quote save keeps the transfer unscheduled when the stored route does not m
   assert.match(transfer.airportPickupWarning ?? '', /airport transfer is unscheduled/);
   assert.equal(transfer.isConflict, true);
 });
+
+
+test('shortened flight window moves pickup earlier even when the old pickup equals or exceeds the deadline', async () => {
+  const input = { ...base, reportDeadlineSeconds: 8 * 3600,
+    reserveLeisure: true, earliestAdjustedPickupSeconds: 0 };
+  const shortRoad = async (): Promise<(RoadLeg | null)[][]> => [[null, [15, 10]], [null, null]];
+  for (const pickupSeconds of [8 * 3600, 9 * 3600]) {
+    const row = await buildDirectAirportTransfer(db(), { ...input, pickupSeconds }, shortRoad);
+    assert.equal(TimeConverter.toTimeString(row.adjustedAirportPickupTime), '06:39:00');
+    assert.equal(TimeConverter.toTimeString(row.hotspot_start_time), '06:39:00');
+    assert.equal(TimeConverter.toTimeString(row.hotspot_end_time), '07:15:00');
+    assert.equal(row.isConflict, undefined);
+  }
+  // Explicit pickup edits and already-scheduled earlier blocks remain strict.
+  await assert.rejects(buildDirectAirportTransfer(db(), {
+    ...input, pickupSeconds: 8 * 3600, earliestAdjustedPickupSeconds: undefined,
+  }, shortRoad), /misses the required/);
+  await assert.rejects(buildDirectAirportTransfer(db(), {
+    ...input, pickupSeconds: 8 * 3600, earliestAdjustedPickupSeconds: 7 * 3600,
+  }, shortRoad), /misses the required/);
+});

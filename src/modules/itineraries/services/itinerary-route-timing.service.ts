@@ -247,7 +247,18 @@ transportEarlyArrivalLocationName?: string | null,
           String(newS).padStart(2, '0');
       }
 
- // 2) Persist requested route start/end times
+       // Reject invalid ordinary day windows before persisting.
+      // Earlier flight departure retains its verified pickup adjustment.
+      if (
+        changeType !== 'FINAL_DAY_DEPARTURE' &&
+        effectiveEndTime <= normalizedStartTime
+      ) {
+        throw new BadRequestException(
+          'Day End Time must be later than Day Start Time.',
+        );
+      }
+
+// 2) Persist requested route start/end times
       await (tx as any).dvi_itinerary_route_details.update({
         where: { itinerary_route_ID: normalizedRouteId },
         data: {
@@ -578,6 +589,11 @@ planUpdateData.transport_early_arrival_location_name =
 
  // 4) Rebuild itinerary timeline rows (same core build as createPlan hotspot stage)
       const rerunDepartureAutoAdd = departureTimeForPlan !== null && departureTimeForPlan !== currentPlanDepartureTime;
+      const adjustEarlierAirportPickup = changeType === 'FINAL_DAY_DEPARTURE' &&
+        isLastRouteUpdated && departureType === 1 && departureTimeForPlan !== null &&
+        hhmmss.test(currentPlanDepartureTime) && departureTimeForPlan < currentPlanDepartureTime &&
+        Number(firstRoute.itinerary_route_ID) !== normalizedRouteId;
+      let effectiveStartTime = normalizedStartTime;
       const rebuildResult = isDay1RouteUpdated
         ? await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId)
         : await this.hotspotEngine.rebuildRouteHotspots(tx, normalizedPlanId, undefined, {
@@ -585,7 +601,22 @@ planUpdateData.transport_early_arrival_location_name =
           ...(rerunDepartureAutoAdd ? { preserveExistingHotspots: false, allowScopedSameCityFallback: true } : {}),
           prepareAirportSightseeingWindow: isLastRouteUpdated && departureType === 1 &&
             (changeType === 'ROUTE_START' || changeType === 'FINAL_DAY_DEPARTURE' || changeType === 'ROUTE_END'),
+          ...(adjustEarlierAirportPickup ? { adjustLateAirportPickup: true } : {}),
         });
+      // The engine only adjusts the pickup after measuring a feasible airport
+      // transfer. Use that persisted clock for validation and the API response.
+      if (rebuildResult.adjustedAirportPickupRouteId === normalizedRouteId) {
+        const updatedRoute = await tx.dvi_itinerary_route_details.findFirst({
+          where: { itinerary_route_ID: normalizedRouteId, itinerary_plan_ID: normalizedPlanId, deleted: 0, status: 1 },
+          select: { route_start_time: true },
+        });
+        const adjustedStart = updatedRoute?.route_start_time == null ? '' : toTimeString(updatedRoute.route_start_time);
+        if (!adjustEarlierAirportPickup || !hhmmss.test(adjustedStart) ||
+            adjustedStart >= normalizedStartTime || adjustedStart >= effectiveEndTime) {
+          throw new BadRequestException('The earlier airport pickup could not be verified. No timing change was saved.');
+        }
+        effectiveStartTime = adjustedStart;
+      }
       if (isLastRouteUpdated && departureType === 1 && String(targetRoute.vehicle_usage || '') !== 'STANDBY' && /\bairport\b/i.test(String(targetRoute.next_visiting_location || ''))) {
         const terminalRows = await tx.dvi_itinerary_route_hotspot_details.findMany({ where: {
           itinerary_plan_ID: normalizedPlanId, itinerary_route_ID: normalizedRouteId, item_type: 7, status: 1, deleted: 0,
@@ -602,7 +633,7 @@ planUpdateData.transport_early_arrival_location_name =
         const travel = seconds(terminal?.hotspot_traveling_time);
         const buffer = terminal?.itinerary_travel_type_buffer_time == null ? 0 : seconds(terminal.itinerary_travel_type_buffer_time);
         if (terminalRows.length !== 1 || ![deadline,start,end,travel,buffer].every(Number.isFinite) ||
-            start < startTimeSeconds || travel <= 0 || buffer < 0 || end - start < travel + buffer || end > deadline) {
+            start < seconds(effectiveStartTime) || travel <= 0 || buffer < 0 || end - start < travel + buffer || end > deadline) {
           throw new BadRequestException('The airport transfer cannot be verified within the reporting deadline. Adjust the pickup or remove sightseeing. No timing change was saved.');
         }
       }
@@ -617,7 +648,7 @@ planUpdateData.transport_early_arrival_location_name =
         planId: normalizedPlanId,
         routeId: normalizedRouteId,
         routeTimes: {
-          startTime: normalizedStartTime,
+          startTime: effectiveStartTime,
           endTime: effectiveEndTime,
           departureTime: departureTimeForPlan,
         },
@@ -632,6 +663,8 @@ planUpdateData.transport_early_arrival_location_name =
         },
         finalDayDeparture: {
           autoExpanded: autoExpandedFinalDayDeparture,
+          pickupAdjusted: effectiveStartTime !== normalizedStartTime,
+          pickupTime: effectiveStartTime,
           departureTime: departureTimeForPlan,
           routeEndTime: effectiveEndTime,
         },

@@ -50,11 +50,11 @@ function harness(departureType = 1, singleDay = false, failRebuild = false) {
   const update = (changeType: 'FINAL_DAY_DEPARTURE' | 'ROUTE_END', time = '21:00:00', routeId = 30) =>
     service.updateRouteTimes(1, routeId, '07:06:00', time, undefined, undefined,
       undefined, undefined, undefined, undefined, changeType);
-  return { update, writes, events, rebuildScopes, autoAddRuns, service, prisma, plan, route, tx };
+  return { update, writes, events, rebuildScopes, autoAddRuns, service, prisma, plan, route, tx, engine };
 }
 
 test('actual departure and buffered cutoff save together before rebuild, parking and pricing', async () => {
-  for (const [type, cutoff] of [[1, '19:00:00'], [2, '20:00:00'], [3, '21:00:00']]) {
+  for (const [type, cutoff] of [[1, '19:00:00'], [2, '20:00:00'], [3, '21:00:00']] as const) {
     const h = harness(type);
     const result = await h.update('FINAL_DAY_DEPARTURE');
     assert.equal(result.routeTimes.departureTime, '21:00:00');
@@ -152,4 +152,69 @@ test('conflict after rebuilding rolls back and replays DB work with parking and 
   assert.equal(result.routeTimes.endTime, '19:00:00');
   assert.equal(h.writes.filter(x => x.kind === 'plan').length, 1);
   assert.deepEqual(h.events, ['lock', 'rebuild', 'lock', 'rebuild', 'parking', 'pricing']);
+});
+
+
+test('earlier 10 AM flight moves an 8 AM pickup before the reporting deadline and returns the saved start', async () => {
+  const h = harness();
+  h.route.route_start_time = '08:00:00';
+  h.route.route_end_time = '14:00:00';
+  h.route.next_visiting_location = 'Chennai International Airport';
+  h.plan.trip_end_date_and_time = new Date('2026-11-24T16:00:00Z');
+  const rebuild = h.engine.rebuildRouteHotspots;
+  h.engine.rebuildRouteHotspots = async (...args: any[]) => {
+    assert.equal(args[3].adjustLateAirportPickup, true);
+    const result = await rebuild(...args);
+    h.route.route_start_time = '06:39:00';
+    return { ...result, adjustedAirportPickupRouteId: 30 };
+  };
+  h.tx.dvi_itinerary_route_hotspot_details = { findMany: async () => [{
+    hotspot_start_time: '06:39:00', hotspot_end_time: '07:15:00',
+    hotspot_traveling_time: '00:15:00', itinerary_travel_type_buffer_time: '00:21:00',
+  }] };
+  const result = await h.service.updateRouteTimes(1, 30, '08:00:00', '10:00:00',
+    undefined, undefined, undefined, undefined, undefined, undefined, 'FINAL_DAY_DEPARTURE');
+  assert.deepEqual(result.routeTimes, { startTime: '06:39:00', endTime: '08:00:00', departureTime: '10:00:00' });
+  assert.equal(result.finalDayDeparture.pickupAdjusted, true);
+  assert.equal(result.finalDayDeparture.pickupTime, '06:39:00');
+  assert.equal(h.writes.find(x => x.kind === 'plan').data.trip_end_date_and_time.toISOString(), '2026-11-24T10:00:00.000Z');
+  assert.deepEqual(h.rebuildScopes, [30]);
+  assert.deepEqual(h.events, ['lock', 'rebuild', 'parking', 'pricing']);
+});
+
+test('earlier flight does not commit an unverified or out-of-window adjusted transfer', async () => {
+  const h = harness();
+  h.route.next_visiting_location = 'Chennai International Airport';
+  h.plan.trip_end_date_and_time = new Date('2026-11-24T16:00:00Z');
+  const rebuild = h.engine.rebuildRouteHotspots;
+  h.engine.rebuildRouteHotspots = async (...args: any[]) => {
+    const result = await rebuild(...args);
+    h.route.route_start_time = '06:00:00';
+    return { ...result, adjustedAirportPickupRouteId: 30 };
+  };
+  h.tx.dvi_itinerary_route_hotspot_details = { findMany: async () => [{
+    hotspot_start_time: '06:00:00', hotspot_end_time: '08:01:00',
+    hotspot_traveling_time: '01:30:00', itinerary_travel_type_buffer_time: '00:30:00',
+  }] };
+  await assert.rejects(() => h.service.updateRouteTimes(1, 30, '08:00:00', '10:00:00',
+    undefined, undefined, undefined, undefined, undefined, undefined, 'FINAL_DAY_DEPARTURE'), /reporting deadline/);
+  assert.equal(h.writes.length, 0);
+  assert.deepEqual(h.events, ['lock', 'rebuild']);
+});
+
+test('later flight and explicit pickup edits do not automatically move the pickup', async () => {
+  for (const changeType of ['FINAL_DAY_DEPARTURE', 'ROUTE_START'] as const) {
+    const h = harness();
+    h.plan.trip_end_date_and_time = new Date('2026-11-24T16:00:00Z');
+    const rebuild = h.engine.rebuildRouteHotspots;
+    h.engine.rebuildRouteHotspots = async (...args: any[]) => {
+      assert.equal(args[3].adjustLateAirportPickup, undefined);
+      return rebuild(...args);
+    };
+    const result = await h.service.updateRouteTimes(1, 30, '07:00:00', '21:00:00',
+      undefined, undefined, undefined, undefined, undefined, undefined, changeType);
+    assert.equal(result.routeTimes.startTime, '07:00:00');
+    assert.equal(result.finalDayDeparture.pickupAdjusted, false);
+    if (changeType === 'ROUTE_START') assert.equal(result.routeTimes.departureTime, null);
+  }
 });
