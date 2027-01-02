@@ -312,8 +312,20 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
   // prevents overwriting any concurrent selection or approval.
   const repaired = structuredClone(row.state as unknown as State);
   const orphaned = removeOrphanedElasticConfirmations(repaired, savedVenues);
+  const beforeRouteCheck = repaired.requests;
   const unmatched = removeUnmatchedElasticRequests(repaired, stay.configuredRouteVenues, savedVenues);
-  if (unmatched) warnings.push('Requests with no matching Hotspot Master route were removed from the draft. The saved itinerary is unchanged.');
+  if (unmatched) {
+    // Removed venues are absent from the filtered catalogue. Use the original inventory when available.
+    const removed = beforeRouteCheck.filter(request => !repaired.requests.includes(request));
+    const names = removed.map(({ venueId }) => {
+      for (const { day } of stay.days) {
+        const candidate = day.candidates.find(place => venueKey(place.id) === venueId);
+        if (candidate?.name) return candidate.name;
+      }
+      return 'Hotspot #' + venueId;
+    });
+    warnings.push(`Smart Add removed ${names.join(', ')} from the draft because no Hotspot Master route matched. The saved itinerary is unchanged.`);
+  }
   if (orphaned || unmatched) {
     const id = row.id, version = row.version;
     if (row.saved_hash !== context.savedHash) throw conflict();

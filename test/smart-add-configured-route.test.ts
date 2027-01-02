@@ -93,7 +93,7 @@ function fixture(t: TestContext) {
 import { prepareStay } from '../src/modules/itineraries/services/smart-stay';
 import { protectedItineraryState } from '../src/modules/itineraries/services/itinerary-approval-state';
 import { matchesConfiguredHotspotRoute, configuredHotspotsByRoute } from '../src/modules/itineraries/services/smart-add-configured-route';
-import { elasticContext, advanceElasticState, removeUnmatchedElasticRequests, type ElasticDraftState } from '../src/modules/itineraries/services/elastic-draft';
+import { elasticContext, advanceElasticState, openElasticDraft, removeUnmatchedElasticRequests, type ElasticDraftState } from '../src/modules/itineraries/services/elastic-draft';
 
 const master = (from: string | null, to: string | null) => ({hotspot_location: from, hotspot_to_location: to});
 test('Munnar local and transfer routes require both endpoints in the configured direction', () => {
@@ -180,4 +180,37 @@ test('only unmatched, unsaved draft requests are removed; confirmed/saved and ma
   assert.deepEqual(state.requests.map(r=>r.venueId),[2,3,4]);assert.deepEqual(state.confirmed,[2]);
   assert.deepEqual(state.order,[2,3,4]);assert.deepEqual(state.placements,{2:99,3:99,4:99});
   assert.equal(removeUnmatchedElasticRequests(state,new Set([4]),new Set([2,3])),false);
+});
+
+test('reopening warns about removed draft venues once and preserves matching and confirmed requests', async t => {
+  const { db, advisor, contexts, catalogue } = fixture(t);
+  catalogue.find(row => row.hotspot_ID === 26)!.hotspot_to_location = '';
+  const saved = await protectedItineraryState(db, 44);
+  const scope = { actor: 22, planId: 44, routeId: 12, costs: false };
+  const stay = await prepareStay(db, advisor, contexts, scope, {mode: 'stay'}, 'SYNTHETIC', saved, saved.plan!, true, 'day');
+  const state: ElasticDraftState = {
+    requests: [1, 21, 26, 999].map((venueId, index) => ({venueId, sequence: index + 1})),
+    confirmed: [1], nextSequence: 5, preference: 'neutral', declined: [],
+    order: [26, 999, 21, 1], placements: {21: 12, 26: 12},
+  };
+  let row = { id: '11111111-1111-4111-8111-111111111111', version: 3, saved_hash: stay.snapshot.baseline,
+    state, expires_at: new Date(Date.now() + 60000), discarded_at: null };
+  const drafts = {
+    findFirst: async () => row,
+    updateMany: async ({data}: {data: {state: ElasticDraftState}}) => {
+      row = {...row, version: row.version + 1, state: data.state};
+      return {count: 1};
+    },
+  };
+  const client = Object.assign(db, {dvi_elastic_draft: drafts});
+  const first = await openElasticDraft(client, scope, stay, {mode: 'day'});
+  assert.equal(first.warnings.length, 1);
+  assert.match(first.warnings[0], /Place 26, Hotspot #999.*no Hotspot Master route matched.*saved itinerary is unchanged/);
+  assert.deepEqual(first.draft.confirmed, [1]);
+  assert.deepEqual(first.draft.order, [21, 1]);
+  assert.deepEqual(first.draft.placements, {21: 12});
+  assert.equal(first.draft.version, 4);
+  const again = await openElasticDraft(client, scope, stay, {mode: 'day', resumeId: row.id});
+  assert.deepEqual(again.warnings, []);
+  assert.deepEqual(again.draft, first.draft);
 });
