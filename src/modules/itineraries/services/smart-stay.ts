@@ -13,6 +13,7 @@ import { assertApprovalEndpoints, previewRows } from './itinerary-approval.servi
 import { isTerminalLocation } from './same-city-cross-day-optimizer.shared';
 import { commitmentConflict } from './smart-add-planner';
 import { venueKey } from './smart-add-remaining';
+import { configuredHotspotsByRoute } from './smart-add-configured-route';
 import type { Scope } from './smart-add.service';
 import { arrangementsEnabled, changesPolicy, type Policy } from './smart-arrangement';
 import type { TripAdvisorContextService } from './trip-advisor-context';
@@ -82,12 +83,14 @@ function availability({ day, protectedBy }: InventoryDay, c: Candidate, hasPin: 
 // Keep the physical venue as the selector key and preserve the actual entrance on each date.
 // Never combine one entrance's hours with a different entrance's map pin.
 export function stayCatalogue(days: InventoryDay[], occupied: Set<number>, excluded: Set<number>,
-  pins: ReadonlySet<number>, elastic = false, showOtherDays = false) {
+  pins: ReadonlySet<number>, elastic = false, showOtherDays = false,
+  configuredEntrances?: ReadonlyMap<number, ReadonlySet<number>>) {
   type Slot = ReturnType<typeof availability>;
   const venues = new Map<number, { id: number; name: string; type: string; priority: number; availability: Slot[] }>();
   for (const item of days) {
     const seen = new Map<number, Slot>();
     for (const candidate of item.day.candidates) {
+      if (configuredEntrances && !configuredEntrances.get(item.day.routeId)?.has(candidate.id)) continue;
       const id = venueKey(candidate.id);
       if (occupied.has(id) || excluded.has(id) || (candidate.venueScheduledElsewhere && !showOtherDays)) continue;
       const checked = availability(item, candidate, pins.has(candidate.id), elastic);
@@ -237,16 +240,22 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
       roadDiscovery:input.roadDiscovery, corridorWarning: day.warnings.find(w => w.startsWith('Road corridor')), protectedBy, controls });
   }
   const pins = new Set(catalogue.filter(c => tripPoint(c.hotspot_latitude, c.hotspot_longitude)).map(c => c.hotspot_ID));
-  const all = stayCatalogue(days, occupied, policy.excluded, pins, elastic);
+  // Elastic Smart Add uses the exact directed Hotspot Master pair. Keep the
+  // general routing inventory and existing saved controls unchanged.
+  const configuredEntrances = elastic ? configuredHotspotsByRoute(indexes.map(index => ({
+    routeId: trip.endpointSources[index].routeId, from: facts[index].from, to: facts[index].to,
+  })), catalogue) : undefined;
+  const configuredRouteVenues = configuredEntrances && new Set([...configuredEntrances.values()].flatMap(ids => [...ids].map(venueKey)));
+  const all = stayCatalogue(days, occupied, policy.excluded, pins, elastic, false, configuredEntrances);
   const anchorDays = days.filter(({ day }) => day.routeId === routeId);
   const catalogueDays = elasticView === 'day' ? anchorDays : days;
   const visibleCatalogue = elasticView === 'day'
-    ? stayCatalogue(anchorDays, occupied, policy.excluded, pins, elastic)
+    ? stayCatalogue(anchorDays, occupied, policy.excluded, pins, elastic, false, configuredEntrances)
     : all;
   const search = query.search?.trim().toLowerCase() ?? '';
   const searchCatalogue = search && elasticView ? stayCatalogue(catalogueDays,
     new Set(policy.controls.filter(control => control.route === routeId).map(control => venueKey(control.id))),
-    policy.excluded, pins, elastic, true).map(venue => occupied.has(venue.id) ? {
+    policy.excluded, pins, elastic, true, configuredEntrances).map(venue => occupied.has(venue.id) ? {
       ...venue, requestable: false, availability: venue.availability.map(slot => ({
         ...slot, requestable: false, reason: 'Already reserved or scheduled on another day.',
       })),
@@ -290,7 +299,7 @@ export async function prepareStay(db: Prisma.TransactionClient, advisor: TripAdv
       .flatMap(p => p.hotspot_gallery_name ? [p.hotspot_gallery_name] : []).slice(0, 10) })),
     selectionLimit: 5, recommendedIds: hints.recommendedIds, recommendedFitCount: hints.recommendedFitCount,
     source: 'rules', actions: { compare: canSwap, confirm: false } };
-  return { response, snapshot, policy, trip, rows, all, visibleCatalogue, days, replacementHistory };
+  return { response, snapshot, policy, trip, rows, all, visibleCatalogue, days, replacementHistory, configuredRouteVenues };
 }
 
 export async function discoverStay(...args: Parameters<typeof prepareStay>) {

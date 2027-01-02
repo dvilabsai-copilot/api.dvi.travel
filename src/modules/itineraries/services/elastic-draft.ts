@@ -234,6 +234,22 @@ export function removeOrphanedElasticConfirmations(state: ElasticDraftState, sav
   return true;
 }
 
+// Remove only stale, unsaved requests with no configured route in this stay.
+// Confirmed/saved visits must never be removed by a catalogue rule.
+export function removeUnmatchedElasticRequests(state: ElasticDraftState, configured: ReadonlySet<number> | undefined,
+  saved: ReadonlySet<number>): boolean {
+  if (!configured) return false;
+  const confirmed = new Set(state.confirmed ?? []);
+  const unmatched = new Set(state.requests.filter(request =>
+    !configured.has(request.venueId) && !saved.has(request.venueId) && !confirmed.has(request.venueId)
+  ).map(request => request.venueId));
+  if (!unmatched.size) return false;
+  state.requests = state.requests.filter(request => !unmatched.has(request.venueId));
+  if (state.order) state.order = state.order.filter(id => !unmatched.has(id));
+  for (const id of unmatched) if (state.placements) delete state.placements[id];
+  return true;
+}
+
 export async function openElasticDraft(db: PrismaService, scope: Scope, stay: Stay, body: ElasticOpenInput) {
   const context = elasticContext(stay);
   const savedRoutes = new Set(context.routeIds);
@@ -295,7 +311,10 @@ export async function openElasticDraft(db: PrismaService, scope: Scope, stay: St
   // Repair already-existing matching drafts as well. A versioned compare-and-set
   // prevents overwriting any concurrent selection or approval.
   const repaired = structuredClone(row.state as unknown as State);
-  if (removeOrphanedElasticConfirmations(repaired, savedVenues)) {
+  const orphaned = removeOrphanedElasticConfirmations(repaired, savedVenues);
+  const unmatched = removeUnmatchedElasticRequests(repaired, stay.configuredRouteVenues, savedVenues);
+  if (unmatched) warnings.push('Requests with no matching Hotspot Master route were removed from the draft. The saved itinerary is unchanged.');
+  if (orphaned || unmatched) {
     const id = row.id, version = row.version;
     if (row.saved_hash !== context.savedHash) throw conflict();
     const result = await db.dvi_elastic_draft.updateMany({
