@@ -6,7 +6,7 @@ import { withGlobalSettingsCc } from '../../../common/utils/default-email-cc.uti
 import { renderHotelBlockEmailHtml, type HotelBlockEmailTemplateInput } from '../templates/hotel-block-email.template';
 import { prepareVoucherEmail } from './voucher-email-delivery';
 // DVI SCRUM-466 inline hotel voucher logo
-import { embedOfflineVoucherEmailLogo } from './offline-voucher-email-logo';
+import type { OfflineVoucherNativeEmail } from './offline-voucher-native-email';
 // DVI SCRUM-466 cancellation notes and voucher PDF
 import { offlineVoucherLocalTestRecipient, renderOfflineVoucherPdf, type OfflineVoucherPdf } from './offline-voucher-pdf';
 import type { HoldNotificationRecipient } from '../utils/hotel-hold-recipient.util';
@@ -128,23 +128,17 @@ export class HotelBlockEmailService {
     if (voucherPdf) {
       this.logger.log('[OfflineVoucher] PDF_START');
       try {
-        const content = await renderOfflineVoucherPdf(voucherPdf);
-        attachments = [{ filename: voucherPdf.filename, content, contentType: 'application/pdf' }];
+        // DVI_NATIVE_VOUCHER_EMAIL_V1: email-safe HTML + separate original PDF.
+        const generated: { email?: OfflineVoucherNativeEmail } = {};
+        const content = await renderOfflineVoucherPdf(voucherPdf, (email) => { generated.email = email; });
+        if (!generated.email) throw new Error('Native voucher email generation failed.');
+        mailMessage.html = generated.email.html;
+        attachments = [{ filename: voucherPdf.filename, content, contentType: 'application/pdf' }, ...generated.email.attachments];
+        this.logger.log('[OfflineVoucher] NATIVE_EMAIL_READY (' + generated.email.attachments.length + ' inline artwork images)');
         this.logger.log('[OfflineVoucher] PDF_READY (' + content.length + ' bytes)');
       } catch (error) {
         this.logger.warn('[OfflineVoucher] PDF_FAILED: ' + (error instanceof Error ? error.message : 'Unknown PDF error'));
         throw new Error('Voucher PDF could not be generated. Check backend PDF logs and Chromium installation.');
-      }
-    }
-    // Keep the PDF intact and attach only the email-body logo as an inline MIME image.
-    if (voucherPdf && attachments) {
-      const logo = embedOfflineVoucherEmailLogo(mailMessage.html, voucherPdf.logoUrl);
-      if (logo) {
-        mailMessage.html = logo.html;
-        attachments.push(logo.attachment);
-        this.logger.log('[OfflineVoucher] INLINE_LOGO_READY');
-      } else {
-        this.logger.warn('[OfflineVoucher] INLINE_LOGO_UNAVAILABLE');
       }
     }
     const cc = ccAddress && !recipients.some((recipient) =>

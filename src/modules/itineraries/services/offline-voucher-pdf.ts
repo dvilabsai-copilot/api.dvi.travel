@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { renderOfflineVoucherNativeEmail, type OfflineVoucherNativeEmail } from './offline-voucher-native-email';
 import { isEmail } from 'class-validator';
 
 // DVI SCRUM-466 cancellation notes and voucher PDF
@@ -38,7 +39,10 @@ export function prepareOfflineVoucherPrintHtml(html: string): string {
 export type OfflineVoucherPdf = { html: string; filename: string; logoUrl?: string };
 
 // Server-owned HTML only. Never execute scripts, or fetch arbitrary resources.
-export async function renderOfflineVoucherPdf(voucher: OfflineVoucherPdf): Promise<Buffer> {
+export async function renderOfflineVoucherPdf(
+  voucher: OfflineVoucherPdf,
+  onEmailLayout?: (email: OfflineVoucherNativeEmail) => void,
+): Promise<Buffer> {
   if (!voucher.html.includes('data-voucher-design="dvi-branded-preview-v1"')) {
     throw new Error('Branded hotel voucher HTML is required.');
   }
@@ -81,6 +85,8 @@ export async function renderOfflineVoucherPdf(voucher: OfflineVoucherPdf): Promi
     if (!isOnePage(pdf) && scale - 0.025 >= 0.55) pdf = await page.pdf({ ...options, scale: scale - 0.025 });
     if (!isOnePage(pdf)) throw new Error('Voucher PDF could not be generated. Single-page output could not be verified.');
     if (pdf.subarray(0, 5).toString() !== '%PDF-') throw new Error('Voucher PDF generation failed.');
+    // DVI_NATIVE_VOUCHER_EMAIL_V1: reuse the verified DOM; no full-page screenshot.
+    if (onEmailLayout) onEmailLayout(await renderOfflineVoucherNativeEmail(page));
     return pdf;
     })(), 30000, "Voucher PDF rendering");
   } finally { await voucherDeliveryDeadline(browser.close(), 5000, "Voucher PDF browser cleanup"); }
