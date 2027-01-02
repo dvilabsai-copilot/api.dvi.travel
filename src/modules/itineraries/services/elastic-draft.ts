@@ -135,6 +135,15 @@ export function elasticDraftView(row: DraftRow): ElasticDraft {
     stateHash: approvalHash([ELASTIC_CONTRACT_VERSION, row.id, row.version, row.saved_hash, row.state]) };
 }
 
+// A pending request's timing edits must not survive its removal or a move to another day.
+function clearPendingVenueTimings(state: ElasticDraftState, venueId: number, keepRoute?: number) {
+  if (!state.timeline?.length) return;
+  state.timeline = state.timeline.filter(edit => {
+    if (keepRoute !== undefined && edit.routeId === keepRoute) return true;
+    return !/^h[1-9][0-9]*$/.test(edit.ref) || venueKey(Number(edit.ref.slice(1))) !== venueId;
+  });
+}
+
 export function advanceElasticState(state: State, actions: ElasticAction[], context: Pick<Context, 'allowed' | 'routeIds' | 'editable'>,
   limit: number, confirmed: ReadonlySet<number> = new Set()): State {
   const next: State = structuredClone(state);
@@ -157,6 +166,8 @@ export function advanceElasticState(state: State, actions: ElasticAction[], cont
       if (!next.requests.some(r => r.venueId === action.venueId) ||
           (action.routeId !== null && (!context.routeIds.includes(action.routeId) ||
           (context.editable && !context.editable.has(action.routeId))))) throw invalid();
+      if (!confirmed.has(action.venueId) && !next.confirmed?.includes(action.venueId))
+        clearPendingVenueTimings(next, action.venueId, action.routeId ?? undefined);
       next.placements ??= {};
       if (action.routeId === null) delete next.placements[action.venueId];
       else next.placements[action.venueId] = action.routeId;
@@ -186,6 +197,8 @@ export function advanceElasticState(state: State, actions: ElasticAction[], cont
       if (declined.length) next.declinedRetimings = declined;
       else delete next.declinedRetimings;
     } else if (action.type === 'remove') {
+      if (next.requests.some(r => r.venueId === action.venueId) && !confirmed.has(action.venueId) && !next.confirmed?.includes(action.venueId))
+        clearPendingVenueTimings(next, action.venueId);
       if (next.placements) delete next.placements[action.venueId];
       if (next.order) next.order = next.order.filter(id => id !== action.venueId);
       next.requests = next.requests.filter(r => r.venueId !== action.venueId);
@@ -217,6 +230,10 @@ function owner(scope: Scope, context: Context) {
 // Saved confirmed visits are absent from the requestable catalogue by design.
 export function reconcileElasticRequests(state: ElasticDraftState, allowed: ReadonlySet<number>, saved: ReadonlySet<number>) {
   const confirmed = new Set((state.confirmed ?? []).filter(id => saved.has(id)));
+  for (const request of state.requests) {
+    if (!allowed.has(request.venueId) && !confirmed.has(request.venueId) && !saved.has(request.venueId))
+      clearPendingVenueTimings(state, request.venueId);
+  }
   state.requests = state.requests.filter(request => allowed.has(request.venueId) || confirmed.has(request.venueId));
   if (state.confirmed) state.confirmed = [...confirmed];
   if (state.savedRequests) state.savedRequests = state.savedRequests.filter(request => confirmed.has(request.venueId));
@@ -246,7 +263,10 @@ export function removeUnmatchedElasticRequests(state: ElasticDraftState, configu
   if (!unmatched.size) return false;
   state.requests = state.requests.filter(request => !unmatched.has(request.venueId));
   if (state.order) state.order = state.order.filter(id => !unmatched.has(id));
-  for (const id of unmatched) if (state.placements) delete state.placements[id];
+  for (const id of unmatched) {
+    if (state.placements) delete state.placements[id];
+    clearPendingVenueTimings(state, id);
+  }
   return true;
 }
 
